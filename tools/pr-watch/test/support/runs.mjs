@@ -11,10 +11,15 @@ import { Hub, REPO } from "./hub.mjs";
 
 export const AGENT = "mac:worker";
 
-/** Takes each request ID once for each agent, and looks for that before it looks for the agent, as ono-worker does. */
+/**
+ * Takes each request ID once for each agent, and looks for that before it looks whether the agent still runs. ono-worker does too, but before
+ * both it refuses an agent that it no longer knows. For that see drive/bundles.mjs.
+ */
 export class Desk {
   live = new Set([AGENT]);
   reachable = true;
+  /** The orchestrator of every project, or null. */
+  holder = null;
   /** By request ID, the text. */
   taken = new Map();
   /** What agents got, in order. */
@@ -26,6 +31,7 @@ export class Desk {
     const refuse = (code, retry) => ({ isError: true, structuredContent: { error: { code, message: "no", retry } } });
     const take = structuredContent => ({ structuredContent });
     if (name === "hosts_list") return take({ hosts: [{ hostId: "linux" }, { hostId: "mac" }] });
+    if (name === "projects_get") return take({ project: { orchestrator: this.holder === null ? "vacant" : { id: this.holder } } });
     if (name === "agents_get") {
       if (this.live.has(args.agentId)) return take({ agent: { status: "working" } });
       return args.agentId === AGENT ? take({ agent: { status: "unavailable" } }) : refuse("unknownAgent", "never");

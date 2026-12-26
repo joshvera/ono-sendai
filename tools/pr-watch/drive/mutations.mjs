@@ -1,5 +1,5 @@
-// One broken rule each: [source file, expression that occurs once, replacement]. specs/pr-watch.spock and
-// specs/run-watch.spock name them.
+// One broken rule each: [source file, expression that occurs once, replacement]. specs/pr-watch.spock, specs/pr-bundles.spock
+// and specs/run-watch.spock name them.
 // The shipped source is patched as it loads. Nothing on disk changes, and a stale mutation is an error.
 import { registerHooks } from "node:module";
 
@@ -15,6 +15,30 @@ const mutations = {
   skipped_is_not_enough: ["github", "checks.map(check => check.context)", 'checks.filter(check => check.verdict === "passed").map(check => check.context)'],
   sends_what_is_muted: ["diff", "wakes: wakes.filter(wake => !mute.has(wake.kind)),", "wakes,"],
   forgets_what_was_muted: ["diff", "snapshot: settle(snapshot, wakes.filter(wake => mute.has(wake.kind))),", "snapshot,"],
+
+  writes_it_down_afterwards: ["deliver", `      // Before it is sent. Otherwise a crash right after that would leave no trace of it.
+      await deps.save(state);`, ""],
+  takes_a_new_id_each_time: ["deliver", "before?.agentId === orchestrator ? before", "false ? before"],
+  takes_a_conflict_for_a_yes: ["deliver", 'if (receipt === "conflict") had = await taken(orchestrator, requestId, open.tries);', ""],
+  guesses_which_was_taken: ["deliver", "had = await taken(orchestrator, requestId, open.tries);", "had = open.tries.at(-1);"],
+  takes_a_doubt_for_a_refusal: ["deliver", " && !error.isInDoubt", ""],
+  keeps_a_refused_try: ["deliver", "again === undefined && error instanceof Refused", "false && error instanceof Refused"],
+  keeps_the_tries_of_another: ["deliver", "before?.agentId === orchestrator ?", "before !== undefined ?"],
+  forgets_what_had_no_room: ["deliver", "notices: told.map(toldOf), ifTaken: foresee(state, told)", "notices: news.map(toldOf), ifTaken: foresee(state, news)"],
+  repeats_it_word_for_word: ["deliver", "open.tries.find(one => idsOf(one.notices) === idsOf(told)) ??", "open.tries.at(-1) ??"],
+  tries_without_end: ["deliver", "open.tries.length >= most", "open.tries.length < 0"],
+  passes_go_first: ["bundle", "rank(a) - rank(b)", "rank(b) - rank(a)"],
+  counts_every_notice: ["deliver", "[...recent, deps.now()]", "[...recent, ...(had?.notices ?? []).map(() => deps.now())]"],
+  brings_back_a_conflict: ["watch", "const wakes = update(prs, before);", `const wakes = update(prs, before);
+        prs.set(pr.number, { ...prs.get(pr.number) ?? before, mergeable: before.mergeable });`],
+  brings_back_an_end: ["watch", "const wakes = update(prs, before);", `const wakes = update(prs, before);
+        prs.set(pr.number, { ...prs.get(pr.number) ?? before, state: before.state });`],
+  brings_back_a_count: ["watch", "const wakes = update(prs, before);", `const wakes = update(prs, before);
+        prs.set(pr.number, { ...prs.get(pr.number) ?? before, trusted: before.trusted, outsiders: before.outsiders });`],
+  brings_back_a_silence: ["watch", "[state, ...triesOf(hostWatch).map(({ ifTaken }) => ifTaken)]", "[state]"],
+  settles_a_late_answer_as_it_was: ["watch", "const wakes = update(prs, before);", "const wakes: Pending[] = [];"],
+  waits_for_other_news: ["deliver", "open.tries.map(one => ifTaken.get(one) ?? []).find(({ length }) => length > 0) ?? []", "[]"],
+  takes_the_same_words_for_the_same_news: ["deliver", "apart(text, open.tries)", "text"],
 
   follows_a_rerun: ["runs", `const path = \`/attempts/\${about.attempt}\`;
   const { at, answer } = await askFor(gh, about, path);
