@@ -280,7 +280,7 @@ const interruptsFirst = (a: Pick<Mail, "delivery">, b: Pick<Mail, "delivery">) =
  * The oldest prompt or timer, or before that a wake for the signals that are older, and for the prompts to workers that were
  * due before. Those that are not worth one stay, and do not hold up the prompt.
  */
-export function nextFor(draft: Draft, session: string): Sent | null {
+function nextFor(draft: Draft, session: string): Sent | null {
   const mine = draft.next.mailbox.filter(mail => recipient(draft.next, mail.target) === session);
   const [first] = mine.filter(({ source }) => source.type !== "signal").sort(interruptsFirst);
   const prompt = first ? promptOf(first) : null;

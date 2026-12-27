@@ -1,169 +1,175 @@
-// Drives specs/queued-reason.spock. onod, its tab and the connection belong to the driver. What is queued, out or said is
+// Drives specs/queued-reason.spock. onod, its tabs and the connections belong to the driver. What is queued, out or said is
 // read from ono-otp's state.
 import { waitsOn } from "#otp/queued";
 import { completed, World } from "./world.ts";
 
+const WHO = ["First", "Second"];
+const HOSTS = { First: "h1", Second: "h2" };
+/** As an onod of today, which reports the holds of its tabs by itself. */
+const FEATURES = ["recovery"];
+/** What onod calls the hold of each tab here. An attempt's hold names an attempt that nothing else knows. */
+const HOLDS = {
+  First: { state: "dirty", key: { attempt: "typed" } },
+  Second: { state: "held", key: { hold: "person" } },
+};
 const SAID = {
   vacant: "Vacant", host_offline: "HostOffline", sending: "Sending", turn: "Turn", unconfirmed: "Unconfirmed",
-  tab_held: "TabHeld", composer: "Composer", mail: "MailFirst", refused: "Refused", nothing_known: "NothingKnown",
+  tab_held: "TabHeld", composer: "Composer", starting: "Starting", nothing_known: "NothingKnown",
 };
 const some = value => value === null ? "None" : { Some: value };
 
-export function queuedReason({ hasTrouble, hasRoles, hasHolds, hasNews }) {
+export function queuedReason({ hasTrouble, hasHolds, hasOwn, hasDoubt }) {
   const w = new World();
-  // The worker is on a host of its own, which stays online.
-  w.online("h");
-  w.online("h2");
+  // Nothing here is a matter of time.
+  w.tick = 1;
+  for (const host of Object.values(HOSTS)) w.online(host, FEATURES);
   const project = w.project("p");
-  const tab = w.open(project);
-  const worker = w.open(project, "h2");
-  w.promote(project, tab);
+  const tabs = { First: w.open(project, HOSTS.First), Second: w.open(project, HOSTS.Second) };
+  w.promote(project, tabs.First);
 
-  let events = 0, turn = null, freed = false, news = null;
+  let events = 0;
+  const turns = { First: null, Second: null };
+  /** The tab that p was sent to, and the one that it is for alone. */
+  let asked = null, alone = null;
   const input = value => w.must(value);
   const command = (name, args) => input({ type: "command", command: { name, args } });
-  const hears = (session, event) => input({ type: "event", event: w.event(session, `e${++events}`, event) });
-  const unwatch = () => command("agents_unsupervise", { worker: tab });
+  const hears = (name, event) => input({ type: "event", event: w.event(tabs[name], `e${++events}`, event) });
+  /** No signal of a tab is mail for the role. Whoever loses the role is supervised by it again. */
+  const unwatch = () => {
+    for (const name of WHO) command("agents_unsupervise", { worker: tabs[name] });
+  };
   unwatch();
-  // Both have had a turn, so neither is starting.
-  for (const session of [tab, worker]) {
-    hears(session, { type: "working" });
-    hears(session, completed(`e${events}`));
-  }
-  const takeWakes = () => {
-    hears(tab, { type: "ready" });
-    for (const { key } of w.state.inFlight) input({ type: "reply", key, result: { type: "delivered" } });
-    hears(tab, { type: "working" });
-    hears(tab, completed(`e${events}`));
-  };
-  // The role has read of the worker's turn, and the tab has had one of its own.
-  takeWakes();
-  hears(worker, { type: "working" });
-  let workerTurn = `e${events}`;
+  // First has had a turn. Second has said nothing yet.
+  hears("First", { type: "working" });
+  hears("First", completed(`e${events}`));
 
-  const session = () => w.state.sessions.get(tab);
-  const holder = () => w.state.projects.get(project).orchestrator !== "vacant";
-  const isOnline = () => w.state.hosts.get("h").online;
+  const session = name => w.state.sessions.get(tabs[name]);
+  const nameOf = id => WHO.find(name => tabs[name] === id) ?? null;
+  const holder = () => {
+    const { orchestrator } = w.state.projects.get(project);
+    return orchestrator === "vacant" ? null : nameOf(orchestrator.session);
+  };
+  const isOnline = name => w.state.hosts.get(HOSTS[name]).online;
+  const connection = (name, online) => input({ type: "connection", host: { id: HOSTS[name], online, features: FEATURES } });
   const submission = requestId => [...w.state.submissions].find(([, item]) => item.requestId === requestId);
-  const attempt = requestId => w.state.inFlight.find(({ key }) => key.message === submission(requestId)?.[0]);
-  const wake = () => w.state.inFlight.find(({ mail }) => mail.source.type === "wake");
+  const attempt = (requestId, name) => w.state.inFlight
+    .find(({ key }) => key.message === submission(requestId)?.[0] && key.session === tabs[name]);
   const mail = requestId => {
-    const status = submission(requestId)?.[1].status;
-    if (status === undefined) return "Unsent";
-    if (status === "unconfirmed") return "Unconfirmed";
-    if (status !== "queued") return "Over";
-    const out = attempt(requestId);
-    return out ? out.refused ? "Refused" : "Typed" : "Queued";
+    const item = submission(requestId)?.[1];
+    if (!item) return "Unsent";
+    if (item.status === "unconfirmed") return { Undecided: nameOf(item.key.session) };
+    return item.status === "queued" ? "Queued" : "Over";
   };
-  const isTyped = () => mail("earlier") === "Typed" || mail("p") === "Typed" || wake() !== undefined;
-  const hasNewsWaiting = () => w.state.mailbox.some(({ source }) => source.type === "signal");
-  const isDeciding = () => w.state.pendingSettles.length > 0;
-  const isHeld = () => w.state.uncleared.length > 0;
-  const hasComposer = () => w.state.refusals.has(tab);
-  const prompt = requestId => command("agents_prompt", { agentId: tab, requestId, text: requestId });
-  const key = requestId => attempt(requestId).key;
-  const decided = () => w.state.pendingSettles[0];
+  const isDeciding = name => w.state.pendingSettles.some(key => key.session === tabs[name]);
+  const isHeld = name => w.state.uncleared.some(({ key }) => key.session === tabs[name]);
+  const hasText = name => w.state.refusals.has(tabs[name]);
+  const hold = name => ({ state: HOLDS[name].state, key: { session: tabs[name], ...HOLDS[name].key } });
+  const prompt = (name, requestId) => command("agents_prompt", { agentId: tabs[name], requestId, text: requestId });
 
-  /** The reason, and that what comes with it is so. */
+  /** The reason. One whose turn, place in the line or hold is not that of the tab is no answer that the model ever gives. */
   function said() {
-    if (!submission("p")) return "NotQueued";
-    const answer = waitsOn(w.state, tab, "p", w.clock);
+    const answer = asked === null ? null : waitsOn(w.state, tabs[asked], "p");
     if (answer === null) return "NotQueued";
+    const reader = alone ?? holder();
     if (answer.reason === "turn") {
-      const ahead = ["Queued", "Refused"].includes(mail("earlier")) ? 1 : 0;
-      if (answer.turn !== session().activeTurn || answer.ahead !== ahead) throw new Error(`not this turn: ${JSON.stringify(answer)}`);
+      const isAhead = mail("earlier") === "Queued" && holder() === reader && !attempt("earlier", reader);
+      if (answer.turn !== turns[reader] || answer.ahead !== Number(isAhead)) return "NotQueued";
     }
-    if (answer.reason === "tab_held" && answer.hold !== "dirty") throw new Error(`not this hold: ${answer.hold}`);
+    if (answer.reason === "tab_held" && answer.hold !== HOLDS[reader].state) return "NotQueued";
     return SAID[answer.reason];
   }
 
   const steps = {
-    disconnects() {
-      if (!hasTrouble || !isOnline()) return false;
-      input({ type: "connection", host: { id: "h", online: false } });
+    disconnects(name) {
+      if (!hasTrouble || !isOnline(name)) return false;
+      connection(name, false);
     },
-    reconnects() {
-      if (isOnline()) return false;
-      input({ type: "connection", host: { id: "h", online: true } });
+    reconnects(name) {
+      if (isOnline(name)) return false;
+      connection(name, true);
     },
-    turn_starts() {
-      if (!isOnline() || turn !== null) return false;
-      hears(tab, { type: "working" });
-      turn = `e${events}`;
+    turn_starts(name) {
+      if (!isOnline(name) || turns[name] !== null) return false;
+      hears(name, { type: "working" });
+      turns[name] = `e${events}`;
     },
-    turn_ends(frees) {
-      if (!isOnline() || turn === null || (frees && mail("earlier") !== "Unconfirmed")) return false;
-      hears(tab, completed(turn));
-      turn = null;
-      freed ||= frees;
+    turn_ends(name) {
+      if (!isOnline(name) || turns[name] === null) return false;
+      hears(name, completed(turns[name]));
+      turns[name] = null;
     },
-    tab_is_ready() {
-      if (!isOnline() || turn !== null || session().ready || isHeld() || hasComposer() || isDeciding() || isTyped()) return false;
-      if (mail("earlier") === "Unconfirmed" && !freed) return false;
-      hears(tab, { type: "ready" });
+    tab_is_ready(name) {
+      if (!isOnline(name) || turns[name] !== null || session(name).ready) return false;
+      if (isHeld(name) || hasText(name) || isDeciding(name)) return false;
+      hears(name, { type: "ready" });
     },
     earlier_comes() {
-      if (!holder() || mail("earlier") !== "Unsent" || mail("p") !== "Unsent") return false;
-      prompt("earlier");
+      if (holder() === null || mail("earlier") !== "Unsent" || mail("p") !== "Unsent") return false;
+      prompt(holder(), "earlier");
     },
-    prompt_comes() {
-      if (!holder() || mail("p") !== "Unsent") return false;
-      prompt("p");
+    prompt_comes(name) {
+      if (mail("p") !== "Unsent" || (holder() !== name && !hasOwn)) return false;
+      alone = holder() === name ? null : name;
+      asked = name;
+      prompt(name, "p");
     },
-    news_comes() {
-      if (!hasNews || hasNewsWaiting() || wake()) return false;
-      news = mail("earlier") === "Unsent" && mail("p") === "Unsent" ? "BeforeBoth" : mail("p") === "Unsent" ? "Between" : "AfterBoth";
-      hears(worker, completed(workerTurn));
-      hears(worker, { type: "working" });
-      workerTurn = `e${events}`;
+    is_delivered(what, name) {
+      const out = attempt(what === "Earlier" ? "earlier" : "p", name);
+      if (!isOnline(name) || !out || out.refused) return false;
+      // In a turn onod tells of the delivery by the link to it, which is an answer as well.
+      input(turns[name] === null ? { type: "reply", key: out.key, result: { type: "delivered" } }
+        : { type: "turn_linked", key: out.key, turn: turns[name] });
     },
-    is_delivered(what) {
-      const out = what === "News" ? wake() : attempt(what === "Earlier" ? "earlier" : "p");
-      if (!isOnline() || !out || out.refused) return false;
-      input({ type: "reply", key: out.key, result: { type: "delivered" } });
+    is_refused(name) {
+      const out = attempt("p", name);
+      if (!isOnline(name) || !out || out.refused) return false;
+      input({ type: "reply", key: out.key, result: { type: "busy", state: "rex_unavailable" } });
     },
-    is_refused(what) {
-      const name = what === "Earlier" ? "earlier" : "p";
-      if (!isOnline() || what === "News" || mail(name) !== "Typed") return false;
-      input({ type: "reply", key: key(name), result: { type: "busy", state: "rex_unavailable" } });
-    },
-    earlier_is_given_up() {
-      if (!isOnline() || !holder() || mail("earlier") !== "Typed") return false;
-      input({ type: "unresolved", key: key("earlier") });
-      freed = false;
+    earlier_is_given_up(name) {
+      const out = attempt("earlier", name);
+      if (!hasDoubt || !isOnline(name) || !out) return false;
+      input({ type: "unresolved", key: out.key });
     },
     person_decides(read) {
-      if (mail("earlier") !== "Unconfirmed") return false;
-      input({ type: "settle", settle: { ...w.state.unresolved[0].key, action: read ? "read" : "resend" } });
-      freed = false;
+      const [undecided] = w.state.unresolved;
+      if (!undecided) return false;
+      input({ type: "settle", settle: { ...undecided.key, action: read ? "read" : "resend" } });
     },
-    onod_answers(frees) {
-      if (!isOnline() || !isDeciding() || (frees && (turn !== null || isHeld() || isTyped())) || (!frees && !hasHolds)) return false;
-      const { action: _action, ...settled } = decided();
-      input({ type: "settled", key: settled, gateOpen: frees });
+    onod_answers(name, frees) {
+      const decided = w.state.pendingSettles.filter(key => key.session === tabs[name]);
+      if (!isOnline(name) || decided.length === 0) return false;
+      if (frees && (turns[name] !== null || isHeld(name) || hasText(name))) return false;
+      // The last answer says how the tab is now.
+      decided.forEach(({ action: _action, ...key }, at) =>
+        input({ type: "settled", key, gateOpen: frees && at === decided.length - 1 }));
     },
-    tab_is_cleared() {
-      if (!isOnline() || !isHeld()) return false;
-      const [{ state, key: held }] = w.state.uncleared;
-      input({ type: "tab_hold", state: "freed", key: { ...held, state } });
+    tab_is_held(name) {
+      if (!hasHolds || !isOnline(name) || isHeld(name) || session(name).ready) return false;
+      input({ type: "tab_hold", ...hold(name) });
     },
-    composer_is_refused() {
-      if (!hasHolds || !isOnline() || hasComposer() || session().ready) return false;
-      input({ type: "composer_refusal", session: tab, refused: true });
+    tab_is_cleared(name) {
+      if (!isOnline(name) || !isHeld(name)) return false;
+      input({ type: "tab_hold", state: "freed", key: hold(name).key });
     },
-    composer_is_empty() {
-      if (!isOnline() || !hasComposer()) return false;
-      input({ type: "composer_refusal", session: tab, refused: false });
+    composer_is_refused(name) {
+      if (!hasHolds || !isOnline(name) || hasText(name) || session(name).ready) return false;
+      input({ type: "composer_refusal", session: tabs[name], refused: true });
     },
-    role_is_vacated() {
-      if (!hasRoles || !holder() || wake() || mail("earlier") === "Unconfirmed" || isDeciding()) return false;
-      command("projects_move", { sessions: [tab], projectId: null });
-      command("projects_move", { sessions: [tab], projectId: project });
+    composer_is_empty(name) {
+      if (!isOnline(name) || !hasText(name)) return false;
+      input({ type: "composer_refusal", session: tabs[name], refused: false });
+    },
+    role_goes_to(name) {
+      if (holder() === name) return false;
+      w.promote(project, tabs[name]);
       unwatch();
     },
-    role_returns() {
-      if (holder()) return false;
-      w.promote(project, tab);
+    role_is_vacated() {
+      const old = holder();
+      if (old === null) return false;
+      // Whoever leaves the project leaves the role, and nothing else about its tab changes.
+      command("projects_move", { sessions: [tabs[old]], projectId: null });
+      command("projects_move", { sessions: [tabs[old]], projectId: project });
       unwatch();
     },
   };
@@ -174,9 +180,20 @@ export function queuedReason({ hasTrouble, hasRoles, hasHolds, hasNews }) {
       return steps[action](...args) !== false;
     },
     snapshot: () => ({
-      holder: holder(), online: isOnline(), ready: session().ready, turn: turn !== null,
-      p: mail("p"), earlier: mail("earlier"), news: some(hasNewsWaiting() ? news : null), wake: wake() !== undefined,
-      freed, deciding: isDeciding(), hold: isHeld(), composer: hasComposer(), said: said(),
+      holder: some(holder()),
+      online: WHO.filter(isOnline),
+      ready: WHO.filter(name => session(name).ready),
+      turn: WHO.filter(name => turns[name] !== null),
+      started: session("Second").sequence > 0,
+      earlier: mail("earlier"),
+      p: mail("p"),
+      alone: some(alone),
+      before: WHO.filter(name => attempt("earlier", name)),
+      tries: WHO.map(name => [name, attempt("p", name) ? attempt("p", name).refused ? "Refused" : "Out" : "NotOut"]),
+      deciding: WHO.filter(isDeciding),
+      hold: WHO.filter(isHeld),
+      composer: WHO.filter(hasText),
+      said: said(),
     }),
   };
 }

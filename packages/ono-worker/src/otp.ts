@@ -63,7 +63,7 @@ export class AccountOtp implements Otp {
     agents_submission: async ({ agentId, submissionId, waitMs = 0 }) => {
       const result = await this.#submission(agentId, submissionId, waitMs);
       if (!result.ok) return result;
-      const s = { ...result.value, waitsOn: waitsOn(this.#state, agentId, submissionId, Date.now()) };
+      const s = { ...result.value, waitsOn: waitsOn(this.#state, agentId, submissionId) };
       if (s.status !== "delivered" || !s.turn || !s.outcome) return ok(s);
       const record = this.#machine.issue(s.key.session, s.turn, s.requestId, s.outcome);
       return ok(record ? { ...s, record } : s);
@@ -158,7 +158,7 @@ export class AccountOtp implements Otp {
       }, TURN_WAIT_MS);
       return ok({
         ...response, submission: settled ?? response.submission,
-        waitsOn: waitsOn(this.#state, args.agentId, args.requestId, Date.now()),
+        waitsOn: waitsOn(this.#state, args.agentId, args.requestId),
       });
     },
     agents_cancel: async args => {

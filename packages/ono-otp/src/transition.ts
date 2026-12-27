@@ -41,7 +41,7 @@ export const transition: Transition = (state, input, context) => {
     draft.response = {
       submission: found.value, duplicate: submission(state, agentId, requestId).ok,
       waitsBehind: waiting.waitsBehind(draft.next, submissionKey(agentId, requestId)),
-      waitsOn: waitsOn(draft.next, agentId, requestId, context.now),
+      waitsOn: waitsOn(draft.next, agentId, requestId),
     };
   }
   schedule(draft, input.type === "alarm");

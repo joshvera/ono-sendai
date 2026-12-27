@@ -136,7 +136,7 @@ export const agentTools = [
   define({
     name: "agents_prompt",
     description:
-      "Send a prompt to a managed agent. quiet silences only its linked plain completion. followUp (default) and steer wait until the agent is ready, turn is delivered now or refused as busy, interrupt asks the current turn to stop and goes ahead of other waiting prompts. If waitsBehind is not null, the prompt waits for that turn of the agent to end, and ahead other prompts go in before it. waitsOn says why a queued prompt is not delivered yet, as agents_submission does. Do not send it again for any reason.",
+      "Send a prompt to a managed agent. quiet silences only its linked plain completion. followUp (default) and steer wait until the agent is ready, turn is delivered now or refused as busy, interrupt asks the current turn to stop and goes ahead of other waiting prompts. If waitsBehind is not null, the prompt waits for that turn of the agent to end, and ahead other prompts go in before it. waitsOn says what a queued prompt waits for, as far as that is known, and agents_submission lists its reasons. Do not send it again for any reason.",
     family: "agents",
     effect: "write",
     input: object({ agentId, requestId: key, text }, { quiet: boolean, delivery: oneOf(["followUp", "steer", "turn", "interrupt"]) }),
@@ -157,7 +157,7 @@ export const agentTools = [
   }),
   define({
     name: "agents_submission",
-    description: "Poll or long-poll (waitMs up to 30000) the status of a prompt submission. completed means the turn ended normally. The task or its subagents may still be unfinished. waitsOn is null unless the state is queued. Then its reason is the first that is known: vacant (nobody has the role, and no attempt is on its way), host_offline, sending, turn (with turnId and ahead), mail (another message is being typed into that tab), unconfirmed (an earlier delivery into that tab; a person decides), tab_held (a person looks at the tab), composer (text in it), starting, mail (something else goes first), refused (the tab did not take it, and is asked again when ready) or nothing_known. The prompt stays queued: do not send it again.",
+    description: "Poll or long-poll (waitMs up to 30000) the status of a prompt submission. completed means the turn ended normally. The task or its subagents may still be unfinished. waitsOn is null unless the state is queued. Then its reason is the first of these that is known of the tab that is to get the prompt now, which after a handover of the role is the tab of its new holder: vacant (nobody has the role), host_offline, sending (onod was given it for that tab and has not said that it typed nothing), turn (with turnId and ahead), unconfirmed (an earlier delivery into that tab is unconfirmed: a person has to decide, or onod has yet to answer what was decided), tab_held (onod reports a hold of that tab, and hold says which), composer (text in it), starting (the agent has said nothing yet) or nothing_known. A reason is a fact about that tab, not proof that nothing else holds the prompt. The prompt stays queued: do not send it again.",
     family: "agents",
     effect: "read",
     input: object({ agentId, submissionId: id }, { waitMs: integer(0, 30_000) }),

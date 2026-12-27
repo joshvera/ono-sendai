@@ -194,14 +194,11 @@ export type SubmissionStatus =
 export type WaitsBehind = { turn: string | null; ahead: number };
 
 /**
- * What a queued submission waits for, as far as ono-worker knows: the first of these that holds. A new value is no new
- * state. RFD 0012 says what each means and what ono-worker cannot see.
+ * What a queued submission waits for, as far as ono-worker knows: the first of these that holds of the tab that is to get
+ * it now. A new value is no new state. RFD 0012 says what each means and what ono-worker cannot see.
  */
 export type WaitsOn =
-  | {
-      reason: "vacant" | "host_offline" | "sending" | "unconfirmed" | "composer" | "starting" | "mail" | "refused"
-        | "nothing_known";
-    }
+  | { reason: "vacant" | "host_offline" | "sending" | "unconfirmed" | "composer" | "starting" | "nothing_known" }
   | ({ reason: "turn" } & WaitsBehind)
   | { reason: "tab_held"; hold: ActiveHold["state"] };
 
