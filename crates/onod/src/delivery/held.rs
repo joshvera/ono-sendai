@@ -51,7 +51,7 @@ impl Session {
         self.acknowledged(key);
     }
     /// The first look was good and a later one is not.
-    fn settle_without_freeing(&mut self) {
+    pub(super) fn settle_without_freeing(&mut self) {
         if self.looks.settles
             && let Some(key) = self.unsent().cloned()
         {
@@ -167,7 +167,7 @@ impl Log {
                 {
                     // Its turn was never seen to start, so Esc may have taken the prompt back.
                     s.forget_injected();
-                    s.empty_slot();
+                    s.slot = Slot::Free;
                     s.expecting = None;
                     s.pasted = None;
                 }

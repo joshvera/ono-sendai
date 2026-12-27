@@ -157,10 +157,10 @@ impl Session {
                     let spot = self.spot.take();
                     self.link(key, turn, spot);
                 }
-                self.empty_slot();
+                self.slot = Slot::Free;
             } else if has_run && is_over {
                 // That was its turn. Its text goes back to the composer, but not at once.
-                self.empty_slot();
+                self.slot = Slot::Free;
                 self.refused = true;
                 self.refused_look_at = now.saturating_add(LOOK_AGAIN_MS);
             } else {
@@ -295,6 +295,8 @@ impl Log {
                 emptied: false,
                 failing: None,
             };
+            // What freed the tab of the attempt before says nothing about this one.
+            s.freeing = Freeing::default();
             s.entered_at = None;
             s.pasted = s.assignment.clone();
             s.full = false;
@@ -533,6 +535,8 @@ impl Log {
                     // What would have freed the tab without this prompt still does: that it
                     // came says more about the text, not less. onod looks first, as there,
                     // and not before a turn that this prompt starts would show.
+                    // A `read` that waits for its second look is given first, and kept too.
+                    s.settle_without_freeing();
                     let freeing = s.freeing;
                     s.submit(key);
                     s.freeing = freeing;
