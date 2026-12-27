@@ -157,7 +157,8 @@ struct Turn {
 /// What may free a tab that is held, without a clear.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Freeing {
-    /// A turn is running that onod saw in the held tab.
+    /// A turn is running that onod saw work in the held tab, or after the last Enter of an
+    /// attempt that it may still give up on.
     worked: bool,
     /// Such a turn has ended with `done`.
     turned: bool,
@@ -744,7 +745,8 @@ impl Session {
     pub fn is_refused(&self) -> bool {
         self.refused
     }
-    /// Whether a held tab is free as soon as its composer is empty.
+    /// Whether a tab that is held, or whose prompt came late, is free as soon as its agent
+    /// rests and its composer is empty.
     pub fn frees_itself(&self) -> bool {
         self.freeing.turned || self.freeing.read
     }
@@ -829,9 +831,12 @@ impl Session {
             });
             self.slot = Slot::Unconfirmed(key);
             self.looks = Looks::default();
+            // A turn that has ended since the last Enter frees the tab as one that ends
+            // from now on does. Otherwise an agent that waits for mail stays held.
             self.freeing = Freeing {
                 worked: self.turn.is_some() && !has_stopped(&self.records, self.doubt),
-                ..Freeing::default()
+                turned: self.freeing.turned,
+                read: false,
             };
         }
     }
@@ -844,6 +849,20 @@ impl Session {
     }
     fn is_held(&self) -> bool {
         matches!(self.slot, Slot::Unconfirmed(_) | Slot::Dirty(_))
+    }
+    /// The text is typed and its last Enter is sent, and no prompt has come for it yet.
+    fn has_entered(&self) -> bool {
+        matches!(self.slot, Slot::Typing { due, .. } if due != u64::MAX)
+    }
+    /// Whether looks at the tab can free it: a held one, and one whose prompt came late.
+    fn waits_for_looks(&self) -> bool {
+        self.is_held() || matches!(self.slot, Slot::Submitted { after: Some(_), .. })
+    }
+    /// The attempt is done with the tab, and so is whatever could have freed it.
+    fn empty_slot(&mut self) {
+        self.slot = Slot::Free;
+        self.freeing = Freeing::default();
+        self.looks = Looks::default();
     }
     fn busy(&self) -> Option<BusyState> {
         if self.closing {

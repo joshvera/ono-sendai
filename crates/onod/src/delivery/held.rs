@@ -167,7 +167,7 @@ impl Log {
                 {
                     // Its turn was never seen to start, so Esc may have taken the prompt back.
                     s.forget_injected();
-                    s.slot = Slot::Free;
+                    s.empty_slot();
                     s.expecting = None;
                     s.pasted = None;
                 }
@@ -205,7 +205,7 @@ impl Log {
         })
     }
 
-    /// Looks at a held tab when it is time to.
+    /// Looks at a held tab when it is time to, and at one whose prompt came late.
     pub(super) fn tend_held(
         &mut self,
         id: &str,
@@ -214,6 +214,10 @@ impl Log {
     ) -> io::Result<()> {
         let now = clock.awake_ms();
         let s = self.session(id)?;
+        // A prompt in time, or one that Rex has said nothing about yet, waits for its turn.
+        if !s.waits_for_looks() {
+            return Ok(());
+        }
         if let Some(emptying) = s.emptying.clone() {
             return self.go_on_emptying(id, emptying, tab, clock);
         }
@@ -235,7 +239,7 @@ impl Log {
         }
         let good = self.rests(id, tab, clock)? && self.composer_is_empty(id, tab, clock);
         // An event can have changed everything meanwhile.
-        if !self.session(id)?.is_held() {
+        if !self.session(id)?.waits_for_looks() {
             return Ok(());
         }
         match looks.first_good {
