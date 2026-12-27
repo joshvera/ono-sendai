@@ -1,0 +1,158 @@
+// What frees a tab after a turn, without a clear: RFD 0001, "A held tab frees itself", and the rule of specs/delivery.spock
+// that a turn after the last Enter counts, also when onod gives up only once it is over (issue 90).
+//
+// onod typed A, and no hook of its prompt came in time. `slot`: 0 free, 1 typing, 2 submitted by a prompt that came late,
+// 3 held. `text`: something is in the composer. `frees`: onod has seen a turn end with `done` that counts, so the tab is
+// free once the agent rests and the composer is empty. `taken`: the prompt came, late. `enters`: how many were sent.
+// A turn here runs from its beginning to its end. What a prompt proves that comes while one runs is drive/late-hook.spock.
+struct Tab { slot: 0..=3, text: Bool, frees: Bool, taken: Bool, enters: 0..=2 }
+
+impl Tab {
+    action init() -> Tab { Tab { slot: 0, text: false, frees: false, taken: false, enters: 0 } }
+    action paste(self) -> Tab {
+        require self.enters == 0;
+        Self { ..self, slot: 1, enters: 1 }
+    }
+    // The agent swallows the Enter, and the text waits.
+    action paste_unsent(self) -> Tab {
+        require self.enters == 0;
+        Self { ..self, slot: 1, text: true, enters: 1 }
+    }
+    // It counts while onod waits for the prompt and while the tab is held. A tab whose prompt came late is free as soon as
+    // the agent works.
+    action a_turn_ends_with_done(self) -> Tab {
+        if self.slot == 2 { Self { ..self, slot: 0, frees: false } }
+        else { Self { ..self, frees: self.slot != 0 } }
+    }
+    action a_turn_fails(self) -> Tab {
+        if self.slot == 2 { Self { ..self, slot: 0, frees: false } } else { self }
+    }
+    // What the agent did before this Enter says nothing about the text that it sends.
+    action second_enter(self) -> Tab {
+        require self.slot == 1 && self.text && self.enters == 1;
+        Self { ..self, text: false, enters: 2, frees: false }
+    }
+    action onod_gives_up(self) -> Tab {
+        require self.slot == 1 && !self.text;
+        Self { ..self, slot: 3 }
+    }
+    action prompt_comes_late(self) -> Tab {
+        require (self.slot == 1 || self.slot == 3) && !self.text && !self.taken;
+        Self { ..self, slot: 2, taken: true }
+    }
+    action person_types(self) -> Tab {
+        require self.slot >= 2 && !self.text;
+        Self { ..self, text: true }
+    }
+    action person_deletes_it(self) -> Tab {
+        require self.slot >= 2 && self.text;
+        Self { ..self, text: false }
+    }
+    action onod_restarts(self) -> Tab {
+        Self { ..self, slot: if self.slot == 1 { 3 } else { self.slot } }
+    }
+    // Eight seconds: longer than onod waits after a late prompt, and two looks a second apart.
+    action onod_looks(self) -> Tab {
+        require self.slot >= 2;
+        if self.frees && !self.text { Self { ..self, slot: 0, frees: false } } else { self }
+    }
+    action next(self) -> Tab {
+        any {
+            self.paste(), self.paste_unsent(), self.a_turn_ends_with_done(), self.a_turn_fails(), self.second_enter(),
+            self.onod_gives_up(), self.prompt_comes_late(), self.person_types(), self.person_deletes_it(),
+            self.onod_restarts(), self.onod_looks(),
+        }
+    }
+}
+model freeing { init = Tab::init; next = Tab::next; deadlock = false; }
+
+test freeing_drive {
+    model = freeing;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "freeing", "--", "freeing"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = ok;
+}
+
+test a_turn_while_onod_waits_is_forgotten {
+    model = freeing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["freeing", "a_turn_while_onod_waits_is_forgotten"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test giving_up_forgets_the_turn {
+    model = freeing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["freeing", "giving_up_forgets_the_turn"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_turn_before_the_last_enter_counts {
+    model = freeing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["freeing", "a_turn_before_the_last_enter_counts"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_late_prompt_forgets_the_turn {
+    model = freeing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["freeing", "a_late_prompt_forgets_the_turn"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_late_prompt_is_never_looked_at {
+    model = freeing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["freeing", "a_late_prompt_is_never_looked_at"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test any_end_of_a_turn_frees_the_tab {
+    model = freeing;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["freeing", "any_end_of_a_turn_frees_the_tab"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}

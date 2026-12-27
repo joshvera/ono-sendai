@@ -245,6 +245,13 @@ const rules = {
   a_late_hook_is_linked: ["input", "self.update(id, |s| s.confirmation(report, false, clock.awake_ms()))?;\n            }\n        }\n        Ok(true)", "self.update(id, |s| s.confirmation(report, true, clock.awake_ms()))?;\n            }\n        }\n        Ok(true)"],
   a_hook_that_was_killed_counts: ["ipc", "            _ => Patience::Gone,", "            _ => Patience::GaveUp,"],
   every_late_hook_counts: ["daemon", "if !engine.late_hook(caller, harness, event, payload)? {", "if engine.hook(caller, harness, event, payload).is_err() {"],
+  // What frees a tab after a turn.
+  a_turn_while_onod_waits_is_forgotten: ["status", "self.freeing.worked = self.is_held() || self.has_entered();", "self.freeing.worked = self.is_held();"],
+  giving_up_forgets_the_turn: ["mod", "turned: self.freeing.turned,", "turned: false,"],
+  a_turn_before_the_last_enter_counts: ["input", "// A turn from before this Enter was not the one of this text.\n                        s.freeing = Freeing::default();", "();"],
+  a_late_prompt_forgets_the_turn: ["input", "s.freeing = freeing;", "();"],
+  a_late_prompt_is_never_looked_at: ["input", "Slot::Submitted { .. } => self.tend_held(id, tab, clock),", "Slot::Submitted { .. } => Ok(()),"],
+  any_end_of_a_turn_frees_the_tab: ["status", "std::mem::take(&mut self.freeing.worked) && *outcome == Outcome::Completed", "std::mem::take(&mut self.freeing.worked)"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
@@ -298,7 +305,7 @@ if (isOfOno) {
     .replace(/^onod = .*$/m, 'onod = { package = "' + pkg + '", path = "../onod" }'));
   tree("crates/ono/src").forEach(path => copy(path));
   copy("crates/ono/examples/settle.rs", "crates/ono/examples/" + example + ".rs");
-} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook"].includes(model) ? model : model === "beside_shells" ? "resting" : model === "heard" ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing"].includes(model) ? model : model === "beside_shells" ? "resting" : model === "heard" ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
