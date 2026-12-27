@@ -1,7 +1,7 @@
 //! Everything onod does, one step at a time. The daemon holds a lock around it.
 use crate::{
     background::{self, Background, Heard, Sender},
-    caller::{self, Refusal, Roots},
+    caller::{self, Caller, Refusal, Roots},
     clock::SystemClock,
     config::Config,
     decision::{Decisions, Restarts},
@@ -1665,7 +1665,7 @@ impl Engine {
 
     /// Whether this caller may be in a tab that onod is still getting to know. Its
     /// hook is worth a short wait, or a new agent could miss its assignment.
-    pub fn may_know_soon(&self, caller: Option<ProcessIdentity>) -> bool {
+    pub fn may_know_soon(&self, caller: &Caller) -> bool {
         // Without Rex every session is closing, and after a restart its tab is not listed yet.
         let unlisted = self.link.is_none() && self.has_unlisted();
         let expected = self.running.values().any(|r| r.opens) || self.lacks_root() || unlisted;
@@ -1692,7 +1692,7 @@ impl Engine {
     /// A hook that `ono hook` passed on. A refused one changes nothing.
     pub fn hook(
         &mut self,
-        caller: Option<ProcessIdentity>,
+        caller: &Caller,
         harness: Harness,
         event: &str,
         payload: &[u8],
@@ -1722,7 +1722,7 @@ impl Engine {
                         Refusal::OtherCodex => "a Codex that is no tab's own sent it",
                         Refusal::Nested => "another agent in the tab sent it",
                     };
-                    let pid = caller.map_or(0, |c| c.pid);
+                    let pid = caller.pid().unwrap_or_default();
                     self.refuse(harness, event, &format!("{reason} (pid {pid})"));
                     return Ok(HookAnswer {
                         is_early: self.is_early(refusal),
@@ -1821,7 +1821,7 @@ impl Engine {
     /// The session of a hook that no tab's own Claude Code sent, if there is one.
     fn in_background(
         &mut self,
-        caller: Option<ProcessIdentity>,
+        caller: &Caller,
         event: &str,
         payload: &[u8],
     ) -> io::Result<Option<(String, Sender)>> {
@@ -1903,7 +1903,59 @@ impl Engine {
         })
     }
 
-    fn refuse(&mut self, harness: Harness, event: &str, reason: &str) {
+    /// A hook whose `ono hook` had given up by then. The agent has gone on, so there is
+    /// nothing to answer, and all that still counts is a prompt that onod typed
+    /// (`Log::late_prompt`). Returns whether this was one.
+    pub fn late_hook(
+        &mut self,
+        caller: &Caller,
+        harness: Harness,
+        event: &str,
+        payload: &[u8],
+        gave_up_at: u64,
+    ) -> io::Result<bool> {
+        let Ok(parsed) = self.adapters.get(harness).parse(event, payload) else {
+            return Ok(false);
+        };
+        let (Some(prompt), Moment::Prompt | Moment::Start) = (&parsed.prompt, &parsed.moment)
+        else {
+            return Ok(false);
+        };
+        // Not from a session in the background: there the prompt would have to prove, by
+        // coming in time, that it goes on in that process.
+        let (id, shared) = match caller::session_of(caller, &self.roots) {
+            Ok(id) => (id.to_owned(), false),
+            Err(Refusal::OtherCodex) if harness == Harness::Codex => {
+                match self.tied_to(event, payload)? {
+                    Some(id) => (id, true),
+                    None => return Ok(false),
+                }
+            }
+            Err(_) => return Ok(false),
+        };
+        if self.log.session(&id)?.harness() != harness {
+            return Ok(false);
+        }
+        let mut counted = false;
+        let is_caught_up = self.catch_up(&id, CATCH_UP_MS)?;
+        let mut count = |engine: &mut Self| {
+            counted = engine.with_tab(&id, Purpose::Look, |log, tab, clock| {
+                log.late_prompt(&id, prompt, gave_up_at, tab, clock)
+            })?;
+            Ok(())
+        };
+        if is_caught_up {
+            count(self)?;
+        } else {
+            self.without_rex(count)?;
+        }
+        if shared && counted {
+            self.tie(&parsed.conversation.id, &id)?;
+        }
+        Ok(counted)
+    }
+
+    pub(crate) fn refuse(&mut self, harness: Harness, event: &str, reason: &str) {
         self.note(&format!("refused a {event} hook of {harness:?}: {reason}"));
     }
 
@@ -2323,15 +2375,14 @@ mod tests {
         let Answer::Open(Ok((_, root))) = &mut finished.answer else {
             panic!("the tab did not open");
         };
-        let agent = root.take();
-        assert!(agent.is_some());
+        let agent = Caller::of(root.take().unwrap());
         engine.complete(finished).unwrap();
         assert_eq!(
-            caller::session_of(agent, &engine.roots),
+            caller::session_of(&agent, &engine.roots),
             Err(Refusal::NoTab)
         );
         until(&mut engine, "the root", |e| !e.roots.is_empty());
-        assert_eq!(caller::session_of(agent, &engine.roots), Ok("s"));
+        assert_eq!(caller::session_of(&agent, &engine.roots), Ok("s"));
     }
 
     /// Its tab is only unknown until Rex has listed it. The revision is on file, so if the
@@ -2344,7 +2395,7 @@ mod tests {
         let Answer::Open(Ok((_, root))) = &mut finished.answer else {
             panic!("the tab did not open");
         };
-        let agent = *root;
+        let agent = Caller::of(root.unwrap());
         engine.complete(finished).unwrap();
         until(&mut engine, "the root", |e| e.roots.contains_key("s"));
         let assignment = Assignment {
@@ -2363,8 +2414,8 @@ mod tests {
             });
             let payload = serde_json::to_vec(&payload).unwrap();
             // As the daemon does it.
-            until(engine, "the tab", |e| !e.may_know_soon(agent));
-            let answer = engine.hook(agent, Harness::Claude, event, &payload);
+            until(engine, "the tab", |e| !e.may_know_soon(&agent));
+            let answer = engine.hook(&agent, Harness::Claude, event, &payload);
             let answer = answer.unwrap();
             engine.answered(&answer).unwrap();
             answer.output.is_some()
@@ -2378,11 +2429,11 @@ mod tests {
         assert!(hook(&mut engine, "SessionStart", ("source", "compact")));
 
         // Nobody waits for a tab that is hidden, or for a stranger's.
-        let stranger = ProcessIdentity::of(std::process::id());
-        assert!(!engine.may_know_soon(stranger));
+        let stranger = Caller::of(ProcessIdentity::of(std::process::id()).unwrap());
+        assert!(!engine.may_know_soon(&stranger));
         engine.roots.clear();
         engine.log.gap("s").unwrap();
-        assert!(!engine.may_know_soon(stranger));
+        assert!(!engine.may_know_soon(&stranger));
     }
 
     #[test]
@@ -2492,7 +2543,7 @@ mod tests {
             state: BusyState::Typing,
         };
         assert_eq!(engine.deliver(&delivery).unwrap(), typing);
-        let caller = ProcessIdentity::of(std::process::id());
+        let caller = Caller::of(ProcessIdentity::of(std::process::id()).unwrap());
         let mut prompt = |text: &str| {
             let payload = serde_json::json!({
                 "hook_event_name": "UserPromptSubmit",
@@ -2501,7 +2552,7 @@ mod tests {
             });
             let payload = serde_json::to_vec(&payload).unwrap();
             let answer = engine
-                .hook(caller, Harness::Claude, "UserPromptSubmit", &payload)
+                .hook(&caller, Harness::Claude, "UserPromptSubmit", &payload)
                 .unwrap();
             engine.answered(&answer).unwrap();
             answer.output.is_some()
@@ -2548,7 +2599,7 @@ mod tests {
                 state: BusyState::Typing,
             };
             assert_eq!(engine.deliver(&delivery).unwrap(), typing);
-            let caller = ProcessIdentity::of(std::process::id());
+            let caller = Caller::of(ProcessIdentity::of(std::process::id()).unwrap());
             let hook = |engine: &mut Engine, prompt: &str, native: &str| {
                 let payload = serde_json::json!({
                     "hook_event_name": "UserPromptSubmit", "session_id": "conversation",
@@ -2556,7 +2607,7 @@ mod tests {
                 });
                 let payload = serde_json::to_vec(&payload).unwrap();
                 engine
-                    .hook(caller, Harness::Claude, "UserPromptSubmit", &payload)
+                    .hook(&caller, Harness::Claude, "UserPromptSubmit", &payload)
                     .unwrap();
             };
             let notice = "<task-notification>done</task-notification>";
@@ -2623,7 +2674,7 @@ mod tests {
             until(&mut engine, "idle", |e| {
                 e.log.session("s").unwrap().gate_open()
             });
-            let caller = ProcessIdentity::of(std::process::id());
+            let caller = Caller::of(ProcessIdentity::of(std::process::id()).unwrap());
             let transcript = state.join("transcript.jsonl");
             let (event, payload) = if harness == Harness::Claude {
                 let lines = "{\"type\":\"user\",\"promptId\":\"p1\"}\n\
@@ -2643,7 +2694,7 @@ mod tests {
                 next["prompt_id"] = "p2".into();
                 for payload in [&payload, &next] {
                     let payload = serde_json::to_vec(payload).unwrap();
-                    engine.hook(caller, harness, event, &payload).unwrap();
+                    engine.hook(&caller, harness, event, &payload).unwrap();
                 }
             }
             std::fs::write(state.join("work"), "").unwrap();
@@ -2652,7 +2703,7 @@ mod tests {
             });
             if !by_itself {
                 let payload = serde_json::to_vec(&payload).unwrap();
-                engine.hook(caller, harness, event, &payload).unwrap();
+                engine.hook(&caller, harness, event, &payload).unwrap();
             }
             std::fs::write(state.join("fail"), "").unwrap();
             let cause = |e: &Engine| {
@@ -2682,7 +2733,7 @@ mod tests {
             *root = ProcessIdentity::of(std::process::id());
         }
         engine.complete(finished).unwrap();
-        let caller = ProcessIdentity::of(std::process::id());
+        let caller = Caller::of(ProcessIdentity::of(std::process::id()).unwrap());
         for (event, transcript, agent) in [
             ("SessionStart", "/parent.jsonl", None),
             ("SubagentStart", "/child.jsonl", Some("child")),
@@ -2699,7 +2750,7 @@ mod tests {
             }
             let payload = serde_json::to_vec(&payload).unwrap();
             engine
-                .hook(caller, Harness::Codex, event, &payload)
+                .hook(&caller, Harness::Codex, event, &payload)
                 .unwrap();
             let session = engine.log.session("s").unwrap();
             let conversation = session.conversation().unwrap();

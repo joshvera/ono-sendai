@@ -3,7 +3,7 @@
 use crate::{
     caller,
     engine::{Action, Engine, HostCommand, Next, Question, Settings, Told, new_id},
-    ipc::{self, Receiver, Request, Response},
+    ipc::{self, Patience, Receiver, Request, Response},
     worker::{self, WorkerStatus},
 };
 use ono_harnesses::event::{Event, HostReport};
@@ -233,7 +233,8 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
     let caller = caller::connected(stream)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let Some(request) = Receiver::new(stream).receive()? else {
+    let mut said = Receiver::new(stream);
+    let Some(request) = said.receive()? else {
         return Ok(());
     };
     match request {
@@ -243,16 +244,38 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             payload,
         } => {
             let deadline = Instant::now() + UNKNOWN_TAB;
-            while shared.engine()?.may_know_soon(caller) {
+            while shared.engine()?.may_know_soon(&caller) {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     break;
                 }
                 shared.wait_for_change(left)?;
             }
-            let answer = change(shared, |engine| {
-                engine.hook(caller, harness, &event, payload.as_bytes())
+            let payload = payload.as_bytes();
+            let answer = change(shared, |engine| match said.patience() {
+                Patience::Waits => {
+                    let answer = engine.hook(&caller, harness, &event, payload)?;
+                    // Rex may have taken its time.
+                    if let Patience::GaveUp { at } = said.patience() {
+                        engine.late_hook(&caller, harness, &event, payload, at)?;
+                        return Ok(None);
+                    }
+                    Ok(Some(answer))
+                }
+                Patience::GaveUp { at } => {
+                    if !engine.late_hook(&caller, harness, &event, payload, at)? {
+                        engine.refuse(harness, &event, "it had given up on onod");
+                    }
+                    Ok(None)
+                }
+                Patience::Gone => {
+                    engine.refuse(harness, &event, "it was gone before onod got to it");
+                    Ok(None)
+                }
             })?;
+            let Some(answer) = answer else {
+                return Ok(());
+            };
             let response = if answer.is_early {
                 // Pi takes an empty answer for a sign that onod has heard of a compaction.
                 Response::Error {
@@ -291,10 +314,10 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             ipc::send(stream, &response)
         }
         Request::RestartPlan { targets } => {
-            let sessions = restart::plan(shared, &targets, caller)?;
+            let sessions = restart::plan(shared, &targets, &caller)?;
             ipc::send(stream, &Response::RestartPlan { sessions })
         }
-        Request::Restart { approval } => restart::run(shared, stream, caller, &approval),
+        Request::Restart { approval } => restart::run(shared, stream, &caller, &approval),
         Request::Focus { session } => {
             let found = shared.engine()?.focusing(&session);
             let focused =
@@ -358,7 +381,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
         } => {
             let session = match session {
                 Some(session) => Ok(session),
-                None => shared.engine()?.agent_of(caller),
+                None => shared.engine()?.agent_of(&caller),
             };
             let adopted = match session {
                 Ok(session) => adopt(shared, stream, &session, name, emoji)?.map(|()| session),

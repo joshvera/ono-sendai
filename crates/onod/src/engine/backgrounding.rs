@@ -211,7 +211,7 @@ impl Host {
         let payload = serde_json::to_vec(&payload).unwrap();
         let engine = self.engine();
         let answer = engine
-            .hook(Some(caller), Harness::Claude, event, &payload)
+            .hook(&Caller::of(caller), Harness::Claude, event, &payload)
             .unwrap();
         engine.answered(&answer).unwrap();
         answer.output.unwrap_or_default()
@@ -668,9 +668,8 @@ fn a_shell_is_no_session_of_a_daemon() {
         vec![first],
         &["--exact", "engine::backgrounding::as_kin"],
     );
-    let hook = ProcessIdentity::of(family.pid("the hook"));
-    assert!(hook.is_some());
-    assert_eq!(caller::hosted_agent(hook), None);
+    let hook = ProcessIdentity::of(family.pid("the hook")).unwrap();
+    assert_eq!(caller::hosted_agent(&Caller::of(hook)), None);
 }
 
 /// It never says so again. The tab may show it, so that it gets what onod types there.

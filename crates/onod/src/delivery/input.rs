@@ -1,6 +1,7 @@
 use crate::delivery::{
     held::LOOK_AGAIN_MS,
     marker::{is_closed, markers, openings},
+    status::tells_of_a_turn,
     *,
 };
 use ono_harnesses::{assignment_text, history::Markers};
@@ -127,12 +128,27 @@ impl Session {
         }
         self.stops.get(turn).copied()
     }
+    /// The agent has the text of the attempt that has the tab.
+    fn submit(&mut self, key: Unresolved) {
+        self.expecting = None;
+        self.stop_looking();
+        if self.full {
+            self.injected = self.pasted.as_ref().map(|a| a.revision);
+            self.bare = 0;
+        } else if self.pasted.is_some() {
+            self.bare = self.bare.saturating_add(1);
+        }
+        self.slot = Slot::Submitted { key, after: None };
+    }
     fn confirmation(&mut self, report: Report, link: bool, now: u64) -> io::Result<()> {
         if let Slot::Submitted { key, after: None } = &self.slot {
             let key = key.clone();
             // It waits in Claude Code for the end of a turn that is not its own.
             let link = link && !self.queued;
             let has_run = std::mem::take(&mut self.ran_unexplained) && !self.queued;
+            let gave_up_at = self.gave_up_at.take();
+            let has_ended = gave_up_at.is_some_and(|at| report.updated_at > at)
+                && tells_of_a_turn(&report.status);
             let is_over = matches!(
                 report.status,
                 Status::Idle
@@ -146,6 +162,8 @@ impl Session {
                     let spot = self.spot.take();
                     self.link(key, turn, spot);
                 }
+                self.slot = Slot::Free;
+            } else if has_ended {
                 self.slot = Slot::Free;
             } else if has_run && is_over {
                 // That was its turn. Its text goes back to the composer, but not at once.
@@ -345,6 +363,7 @@ impl Log {
             let now = clock.awake_ms();
             s.entered_at = Some(now);
             s.ran_unexplained = false;
+            s.gave_up_at = None;
             if let Slot::Typing { due, enters, .. } = &mut s.slot {
                 *enters = 1;
                 *due = now.saturating_add(HOOK_MS);
@@ -437,14 +456,7 @@ impl Log {
                 s.take(key);
             }
             if let Some(key) = current {
-                s.stop_looking();
-                if s.full {
-                    s.injected = s.pasted.as_ref().map(|a| a.revision);
-                    s.bare = 0;
-                } else if s.pasted.is_some() {
-                    s.bare = s.bare.saturating_add(1);
-                }
-                s.slot = Slot::Submitted { key, after: None };
+                s.submit(key);
             } else if let Slot::Typing { key, .. } = &s.slot {
                 // The agent has this message already, or the person sent something else.
                 let earlier = credited.iter().any(|taken| taken.message == key.message);
@@ -483,6 +495,68 @@ impl Log {
             }
         }
         Ok(confirmed)
+    }
+
+    /// A prompt whose hook has given up on onod by now, at this time on Rex's clock. It tells
+    /// of the past (specs/late-hook.spock), so it counts for what onod typed and for nothing
+    /// else: the turn that runs now can be a later one. Returns whether it counted.
+    pub fn late_prompt(
+        &mut self,
+        id: &str,
+        prompt: &str,
+        gave_up_at: u64,
+        tab: &mut impl Tab,
+        clock: &impl Clock,
+    ) -> io::Result<bool> {
+        let s = self.session(id)?;
+        if s.ended {
+            return Ok(false);
+        }
+        let credited = s.credited_by(prompt);
+        let current = match &s.slot {
+            Slot::Free => None,
+            // The hook can have given up while onod was at it.
+            Slot::Submitted { key, .. } => Some(key).filter(|key| s.texts_in(prompt).contains(key)),
+            _ => s.unsent().filter(|key| credited.contains(key)),
+        };
+        let current = current.cloned();
+        let ignored = s.ignored(prompt, &credited);
+        self.note(ignored);
+        if credited.is_empty() && current.is_none() {
+            return Ok(false);
+        }
+        let is_current = current.is_some();
+        self.update(id, |s| {
+            for key in &credited {
+                s.take(key);
+            }
+            match (current, &s.slot) {
+                (Some(key), Slot::Submitted { .. }) => {
+                    s.slot = Slot::Submitted { key, after: None };
+                }
+                (Some(key), _) => s.submit(key),
+                // The agent has the message of the next attempt already.
+                (None, Slot::Typing { key, .. })
+                    if credited.iter().any(|taken| taken.message == key.message) =>
+                {
+                    s.abandon(Abandoned::EarlierTaken);
+                    s.pasted = None;
+                }
+                _ => {}
+            }
+            if is_current {
+                s.gave_up_at = Some(gave_up_at);
+            }
+            Ok(())
+        })?;
+        if is_current {
+            let deadline = clock.awake_ms().saturating_add(READ_MS);
+            // Without an answer `tick` asks again.
+            if let Ok(report) = self.checked_read(id, tab, clock, deadline)? {
+                self.update(id, |s| s.confirmation(report, false, clock.awake_ms()))?;
+            }
+        }
+        Ok(true)
     }
 
     /// Claude Code can be prompted while its turn is open, if it rests beside its jobs.
