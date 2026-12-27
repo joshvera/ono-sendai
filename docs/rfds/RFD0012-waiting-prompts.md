@@ -24,7 +24,7 @@ All of these hold, from what `ono-worker` knows:
 - It is in `mailbox`, for a session that has not ended or been archived.
 - The session is in a turn or waits for a person, by the same rule as for a stuck prompt.
 - Its host is online. Otherwise the prompt is `stuck`, and nobody knows whether the turn goes on.
-- **No attempt is out that could have begun this very turn.** The `working` of a prompt's own turn can come before the answer that it was delivered. If `onod` has answered that it typed nothing, the prompt waits after all. `Pending` gets the field `refused` for that, which is gone as soon as `onod` is asked again or says that it is typing.
+- **No attempt is out that could have begun this very turn.** The `working` of a prompt's own turn can come before the answer that it was delivered. If `onod` has answered that it typed nothing, the prompt waits after all. `Pending` gets the field `refused` for that, which is gone as soon as `onod` is asked again or says that it is typing. An attempt in the tab of a former holder of the role is no such attempt: it cannot have begun a turn of the new holder, so a prompt to the role waits behind that turn.
 
 **So a prompt is never `stuck` and `waiting` at once.** They stay two kinds, since they ask for different things: a stuck prompt needs somebody at the tab, and a waiting one needs a decision about the turn, or none.
 
@@ -91,35 +91,41 @@ So the answers of `agents_prompt` and `agents_submission` have `waitsOn`:
 { "submission": { "state": "queued" }, "waitsOn": { "reason": "unconfirmed" } }
 ```
 
-It is `null` if the submission is not queued. It is read from the state when the answer is written, and stored nowhere. So there is nothing to upgrade or roll back. It works for a prompt to any session, also to the orchestrator and its role. `waitsBehind` is as before.
+It is `null` if the submission is not queued. It is read from the state when the answer is written, and stored nowhere. So there is nothing to upgrade or roll back. It works for a prompt to any session, also to the orchestrator and its role.
 
-It names the first of these that `ono-worker` can show from its state:
+**Every reason is one fact that `ono-worker` knows about the tab that is to get the prompt now**, or about the attempt at the prompt in that tab. A prompt to a session is for the tab of that session. A prompt to the orchestrator is for the role, so after a handover it is for the tab of the new holder. An attempt at the prompt that is still out in the tab of the old holder, what a person has to decide there, and what `onod` reports of that tab say nothing about the prompt any more, unless the role comes back.
 
-| `reason` | What is so | Why it comes here |
+It names the first of these that holds:
+
+| `reason` | What is so | What ends it |
 |---|---|---|
-| `vacant` | It is for the role, nobody has it, and no attempt at it is out | There is no tab yet to say anything about |
-| `host_offline` | The recipient's host is offline. With nobody in the role, that of the tab that the attempt names | What was last heard of its tabs proves nothing |
-| `sending` | An attempt at it is out, and `onod` has not said that it typed nothing, also if the role has been vacated meanwhile | It is on its way |
-| `turn` | The recipient is in a turn or asks a person. With `turnId` and `ahead`, as in `waitsBehind` | It is normal. A turn ends by itself, and a question waits until the person answers it |
-| `mail` | Another message has an attempt out to that tab that `onod` has not refused | It goes in first, and nobody has to act, although an older one can be unconfirmed or the tab held |
-| `unconfirmed` | A delivery into that tab is unconfirmed, and a person has to decide, or `onod` has not answered what was decided | A person has to act |
-| `tab_held` | `onod` reports that the tab is held. `hold` is `dirty`, `submitted` or `held` | A person can have to clear it |
-| `composer` | `onod` found text or a menu in the composer | A person has to look |
-| `starting` | The agent has not reported yet | It ends by itself |
-| `mail` | Something else goes into the tab first: another prompt, a timer's message or a wake | It ends when that is in |
-| `refused` | `onod` typed nothing when it was last asked, and will be asked again | The cause is not one of those above |
-| `nothing_known` | None of these. It is what goes in when the tab is ready | |
+| `vacant` | The prompt is for the role, and nobody has it | Somebody gets the role |
+| `host_offline` | The host of that tab is offline. What was last heard of the tab proves nothing then, so nothing else is looked at | The host connects |
+| `sending` | `onod` was given the prompt for that tab, and has not said that it typed nothing | `onod` answers |
+| `turn` | The agent in that tab is in a turn or asks a person. With `turnId` and `ahead`, as in `waitsBehind` | The turn ends, or the person answers |
+| `unconfirmed` | An earlier delivery into that tab is unconfirmed and a person has to decide, or `onod` has not answered what was decided | The person decides, and `onod` answers |
+| `tab_held` | `onod` reports a hold of that tab. `hold` is `dirty`, `submitted` or `held` | `onod` reports that it is free. A person can have to clear it |
+| `composer` | `onod` found text or a menu in the composer of that tab | A person empties it |
+| `starting` | The agent in that tab has said nothing yet | It reports |
+| `nothing_known` | None of these | |
 
 **The prompt stays queued in every case, so do not send it again.** A `requestId` that is sent again changes nothing, and answers with what holds then.
 
+**A reason is a fact, and no proof that nothing else holds the prompt.** Two of them need that said:
+
+- **`unconfirmed` does not say that the tab is shut.** A tab whose delivery is unconfirmed frees itself after a turn, and the message stays for a person to decide. `ono-worker` hears no more of that than that the tab is ready, and gives it the next mail. For that mail the answer is then `sending`. For what is behind it the answer stays `unconfirmed` until a turn begins, which is true and not what holds it at that moment.
+- **`nothing_known` says only that none of the facts above is known.** The tab is not ready as far as `ono-worker` knows, and nothing that it has heard says why. Other mail can be going into it first: another prompt, a timer's message or a wake. `onod` can have refused the prompt for a cause that it does not report: Rex does not answer, the tab is out of sight, or jobs or subagents run. Or the agent is idle and `onod` has yet to say so.
+
+`waitsBehind` is as before, but for an attempt in the tab of a former holder of the role, which no longer hides the turn of the new one (section 1).
+
 **What `ono-worker` cannot see:**
 
-- **Why a tab is not ready**, if `onod` reports no hold: Rex does not answer, the tab is out of sight, or jobs or subagents run. `onod` says that with a refusal, and it is not stored. The answer is `refused` or `nothing_known`.
-- **Whether an unconfirmed tab has freed itself.** It can, after a turn, and the message stays for a person to decide. `ono-worker` then hears only that the tab is ready, and sends what is queued. So `unconfirmed` says that the question is open, not that `onod` was seen to hold the tab just now.
-- **Whether an attempt that the role left behind has been answered.** `ono-worker` keeps it in case the role comes back. Once `onod` has linked a turn to it, the answer is `vacant` again. If `onod` only said that it was delivered, it looks like one that is out, and the answer is `sending` for as long as the message stays queued, also after another session has taken the role.
+- **Why a tab is not ready**, if `onod` reports no hold. `onod` says that with a refusal, and it is not stored. The answer is `nothing_known`.
+- **Whether an unconfirmed tab has freed itself**, as above.
+- **Whether the agent in the tab of an old holder has taken the prompt.** `ono-worker` keeps that attempt in case the role comes back, and until then the new holder has not seen the prompt, so it waits on.
 - **Text in a composer that `onod` has not looked at**, and anything that has happened and is still on its way, including a connection that has died without a word.
 
-[`specs/queued-reason.spock`](../../specs/queued-reason.spock) has one tab, a prompt, one that came before it and a signal. What it checks: a reason that is given is so, an offline host is named, the tab of the issue is named, what is on its way or behind what is being typed is named, and with `nothing_known` the prompt is the next to go in. Fourteen models each drop one rule, and seven show that the cases are reached. The shipped code is driven through two of the models, and thirteen runs break one rule in it, each noticed. **Not modeled:** an agent that is starting, a `submitted` or `held` hold, a timer's message, a prompt to be delivered at once, a prompt to a worker, a wake that is refused or given up on, and an attempt of a role that was vacated that `onod` links to a turn or gives up on. Tests cover all of these but a timer's message, a refused wake and such an attempt that is given up on.
+[`specs/queued-reason.spock`](../../specs/queued-reason.spock) has two tabs on hosts of their own, a role that is handed from one to the other and back or left with nobody, a prompt that is for the role or for one tab alone, and one that was sent to the role before it. What it checks: a reason that is given is so of the tab that is to get the prompt, and of no other. An offline host, a prompt on its way and a turn are named whenever they are there. The tab of the issue is named. And nothing is known only of a tab that is not ready. The model has 389,654 states. A second one leaves out the connections, the holds, the composer and the prompts for one tab alone, so that a random run gets to a handover more often. Sixteen models each drop one rule, and nine show that the cases are reached, among them a turn of the new holder that is named while the old tab still has an attempt at the prompt. The shipped code is driven through both, for 512 random runs each, and sixteen more runs break one rule in it, each noticed. **Not modeled:** which hold it is, a timer's message, a wake, a prompt to be delivered at once, the prompt itself when `onod` gives up on it, and a session that ends. Tests cover these but a timer's message.
 
 ## 5. What the orchestrator is told to do
 
@@ -176,6 +182,7 @@ Sixteen models each drop one rule, and a property breaks. Ten show that the inte
 ## Alternatives
 
 - **A stored notice for each prompt**, as for stuck ones. That was built first. It has to be taken back wherever a prompt, a turn, a silence or a role ends, and it marks prompts as told before anybody has read of them. A review found a notice about no prompt at all, one about a prompt that had not waited, and one that came twice, and the older code did not know the kind after a rollback.
+- **More reasons for a queued prompt:** `mail` for one behind other mail, `refused` for one that `onod` had refused, and `sending` for an attempt in a tab that had left the role. That was built first too. Each needed a guard to stay true, and a review found two cases without one. After a handover, the attempt in the old tab made a prompt `sending` that the new holder had never been given. And the role's mail that was still out in the old tab made a prompt for that tab alone wait for `mail`, although the tab was held. That other mail goes first changes nothing that anyone can do, and once the turn of that mail begins, the turn is named. So every reason that is left reads one fact of one tab.
 - **A cause of `stuck`.** It has its own clock and a limit of 5 minutes, and its rule is that waiting for a turn is no cause. An orchestrator is told never to resend such a prompt and to tell the user, which is wrong here.
 - **Only a line in the notices of a silence.** A worker that goes on writing is reported after 3 hours.
 - **A notice again every 20 minutes.** The project has decided against repeated notices.
