@@ -1,0 +1,151 @@
+// specs/shared-daemon.spock: the daemon's own dispatch, `daemon::hear`, for hooks from the daemon that Codex tabs share, with a real engine
+// and hooks of real processes over real connections. The adapter is the one of late-hook.spock, examples/late_hook.rs.
+
+// Two tabs with a Codex each that a person started, S and T, and two conversations. Their hooks come from a process named `codex` that is in
+// no tab, so only what a hook says tells whose it is. onod typed a text into each tab, with a marker of its own, and started again. In
+// `shared_same` the two were given the same message and attempt, so both texts are one.
+// `hook`: 1 waits, 2 gave up. `says`: it has the text that onod typed into S or into T, a prompt of a person's, or it tells that its
+// conversation is resumed. `of`: that conversation. `refused`: onod refused the last hook that it heard.
+// `marked`: the tab took a text of onod's, and onod has not heard in time since that its conversation may go on elsewhere. `in_s`, `in_t`: the
+// conversation that a hook in time told onod the tab is in. A conversation is tied to the tab that is marked in it.
+const SAME: Bool;
+type Conv = | Red | Blue
+type Says = | TextOfS | TextOfT | APersons | Resumed
+struct Shared {
+    taken_s: Bool, taken_t: Bool, marked_s: Bool, marked_t: Bool, in_s: Option<Conv>, in_t: Option<Conv>,
+    hook: 0..=2, says: Option<Says>, of: Option<Conv>, refused: Bool,
+}
+
+impl Shared {
+    action init() -> Shared {
+        Shared {
+            taken_s: false, taken_t: false, marked_s: false, marked_t: false, in_s: None, in_t: None,
+            hook: 0, says: None, of: None, refused: false,
+        }
+    }
+    fn comes(self, says: Says, of: Conv) -> Shared { Self { ..self, hook: 1, says: Some(says), of: Some(of) } }
+    // An agent takes a text once.
+    action text_of_s_comes(self, of: Conv) -> Shared { require self.hook == 0 && !self.taken_s; self.comes(TextOfS, of) }
+    action text_of_t_comes(self, of: Conv) -> Shared { require self.hook == 0 && !self.taken_t; self.comes(TextOfT, of) }
+    action a_persons_prompt_comes(self, of: Conv) -> Shared { require self.hook == 0; self.comes(APersons, of) }
+    action a_resume_comes(self, of: Conv) -> Shared { require self.hook == 0; self.comes(Resumed, of) }
+    action hook_gives_up(self) -> Shared { require self.hook == 1; Self { ..self, hook: 2 } }
+    // Whether the tab is being sent the marker that the hook's prompt has.
+    fn s_is_sent_it(self) -> Bool { !self.taken_s && (self.says == Some(TextOfS) || SAME && self.says == Some(TextOfT)) }
+    fn t_is_sent_it(self) -> Bool { !self.taken_t && (self.says == Some(TextOfT) || SAME && self.says == Some(TextOfS)) }
+    fn s_is_tied(self) -> Bool { self.marked_s && self.in_s == self.of }
+    fn t_is_tied(self) -> Bool { self.marked_t && self.in_t == self.of }
+    action onod_hears(self) -> Shared {
+        require self.hook != 0;
+        let in_time = self.hook == 1;
+        let heard = Self { ..self, hook: 0, says: None, of: None, refused: false };
+        let refuses = Self { ..heard, refused: true };
+        // Only a hook in time tells where its conversation is: in one tab and no other, or perhaps in another one from now on.
+        let untied = Self { ..heard, marked_s: self.marked_s && !self.s_is_tied(), marked_t: self.marked_t && !self.t_is_tied() };
+        if self.s_is_sent_it() && self.t_is_sent_it() {
+            // Either could have it.
+            refuses
+        } else if self.s_is_sent_it() {
+            if in_time { Self { ..untied, taken_s: true, marked_s: true, in_s: self.of } } else { Self { ..heard, taken_s: true, marked_s: true } }
+        } else if self.t_is_sent_it() {
+            if in_time { Self { ..untied, taken_t: true, marked_t: true, in_t: self.of } } else { Self { ..heard, taken_t: true, marked_t: true } }
+        } else if !in_time {
+            // No other late hook does anything.
+            refuses
+        } else if self.says == Some(Resumed) {
+            Self { ..untied, refused: true }
+        } else if self.s_is_tied() || self.t_is_tied() {
+            heard
+        } else {
+            refuses
+        }
+    }
+    action next(self) -> Shared {
+        any {
+            any of: Conv {
+                any { self.text_of_s_comes(of), self.text_of_t_comes(of), self.a_persons_prompt_comes(of), self.a_resume_comes(of) }
+            },
+            self.hook_gives_up(), self.onod_hears(),
+        }
+    }
+}
+model shared { const SAME = false; init = Shared::init; next = Shared::next; deadlock = false; }
+model shared_same { ..shared; const SAME = true; }
+
+test shared_drive {
+    model = shared;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "late_hook", "--", "shared"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = ok;
+}
+
+test shared_same_drive {
+    model = shared_same;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "late_hook", "--", "shared_same"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = ok;
+}
+
+test a_late_prompt_of_the_daemon_never_counts {
+    model = shared;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["shared", "a_late_prompt_of_the_daemon_never_counts"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_late_prompt_asks_the_tie {
+    model = shared;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["shared", "a_late_prompt_asks_the_tie"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_late_prompt_ties {
+    model = shared;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["shared", "a_late_prompt_ties"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_marker_of_two_tabs_counts_for_one {
+    model = shared_same;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["shared_same", "a_marker_of_two_tabs_counts_for_one"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
