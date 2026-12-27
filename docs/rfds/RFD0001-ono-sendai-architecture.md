@@ -1204,8 +1204,8 @@ with `launchctl bootstrap`. The agents are Rex's children and not `onod`'s, so a
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 870 models with Spock v0.18.0. Twenty-nine of them belong to
-[RFD 0002](RFD0002-supervision-and-model-selection.md), sixty to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), sixty-four to [RFD 0005](RFD0005-role-timer-and-silence.md), forty-six to [RFD 0007](RFD0007-stuck-prompts.md), thirty to [RFD 0008](RFD0008-failure-causes.md), eighty to [RFD 0011](RFD0011-heavy.md), thirty-eight to [RFD 0012](RFD0012-waiting-prompts.md)
+`node tools/spock/check.mjs` runs 897 models with Spock v0.18.0. Twenty-nine of them belong to
+[RFD 0002](RFD0002-supervision-and-model-selection.md), sixty to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), sixty-four to [RFD 0005](RFD0005-role-timer-and-silence.md), forty-six to [RFD 0007](RFD0007-stuck-prompts.md), thirty to [RFD 0008](RFD0008-failure-causes.md), eighty to [RFD 0011](RFD0011-heavy.md), sixty-five to [RFD 0012](RFD0012-waiting-prompts.md)
 and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Forty-four are about `ono settle`, see [below](#ono-settle), twenty-nine about [a turn that rests beside its jobs](#what-the-models-check-about-a-rest), twenty-two about [sessions in the background](../research/2026-12-24-claude-in-the-background.md) and seventeen about [`ono restart`](RFD0010-restart.md). Sixty-six check the watchers of pull requests, runs and hosts ([`tools/pr-watch`](../../tools/pr-watch/README.md), [`tools/host-watch`](../../tools/host-watch/README.md)), and thirty-one are in [`specs/one-copy.spock`](../../specs/one-copy.spock), [`specs/role-instructions.spock`](../../specs/role-instructions.spock) and [`specs/slow-close.spock`](../../specs/slow-close.spock), which say what they check. Of the other 231, thirty-three are searched in full and hold:
 
 | Model | States | Shows |

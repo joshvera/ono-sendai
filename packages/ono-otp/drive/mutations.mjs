@@ -231,6 +231,23 @@ Object.assign(mutations, {
   a_step_sends_every_assignment: ["draft", 'this.effects.findIndex(sent => sent.type === "assign" && sent.session === id)', "-1"],
   a_moved_orchestrator_keeps_its_role: ["projects", 'draft.assign(id, assignmentFor(project, "worker"));', 'draft.assign(id, assignmentFor(project, vacates && project ? "orchestrator" : "worker"));'],
   a_connection_brings_no_assignment: ["host", 'draft.effects.push({ type: "assign", session: id, assignment });', ""],
+  // queued-reason.spock
+  a_delivered_prompt_still_waits: ["queued", 'if (state.submissions.get(message)?.status !== "queued") return null;', ""],
+  a_vacant_role_is_not_said: ["queued", 'if (!session) return { reason: "vacant" };', 'if (!session) return { reason: "nothing_known" };'],
+  an_offline_host_is_not_said: ["queued", 'if (state.hosts.get(session.host)?.online !== true) return { reason: "host_offline" };', ""],
+  a_refused_attempt_is_on_its_way: ["queued", "key.session === session.id && refused !== true", "key.session === session.id"],
+  an_attempt_in_another_tab_is_on_its_way: ["queued", "key.session === session.id && refused !== true", "refused !== true"],
+  a_turn_is_not_said: ["queued", "if (behind) return", "if (false) return"],
+  an_attempt_in_another_tab_hides_the_turn: ["waiting", " || key.session !== worker.id", ""],
+  an_unconfirmed_delivery_is_not_said: ["queued", "state.unresolved.some(({ key }) => key.session === session.id)", "false"],
+  an_unconfirmed_delivery_into_another_tab_is_said: ["queued", "state.unresolved.some(({ key }) => key.session === session.id)", "state.unresolved.length > 0"],
+  an_unanswered_decision_is_not_said: ["queued", "state.pendingSettles.some(key => key.session === session.id)", "false"],
+  a_decision_about_another_tab_is_said: ["queued", "state.pendingSettles.some(key => key.session === session.id)", "state.pendingSettles.length > 0"],
+  a_hold_is_not_said: ["queued", "if (hold) return", "if (false) return"],
+  a_hold_of_another_tab_is_said: ["queued", "state.uncleared.find(({ key }) => key.session === session.id)", "state.uncleared[0]"],
+  a_composer_is_not_said: ["queued", 'if (state.refusals.has(session.id)) return { reason: "composer" };', ""],
+  a_composer_of_another_tab_is_said: ["queued", "state.refusals.has(session.id)", "state.refusals.size > 0"],
+  a_new_tab_is_not_said: ["queued", 'if (sessionStatus(session) === "starting") return { reason: "starting" };', ""],
 });
 
 export function breakRule(name) {

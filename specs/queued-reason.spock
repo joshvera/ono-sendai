@@ -1,0 +1,1008 @@
+// RFD 0012, section 4: a queued prompt says what it waits for.
+//
+// Two tabs of one project, each on a host of its own. First has the project's role at the start. The role can be handed to Second, handed back,
+// or left with nobody. A prompt, p, and one that was sent to the role before it, earlier. p is for the role if it is sent to the tab that has
+// the role, and for that tab alone if it is sent to the other one. said is what agents_prompt and agents_submission answer for p. It is stored
+// nowhere: after every step it is read anew from what ono-worker has heard.
+//
+// The issue that this is for: an earlier prompt was typed and nobody knows whether the agent has it. onod keeps the tab shut, the agent is
+// idle, and p stays queued, with nothing to say why.
+//
+// Every reason is one fact that ono-worker knows of the tab that is to get p now, or of the attempt at p in that tab. After a handover that is
+// the tab of the new holder. The mail of the role follows the role, but an attempt at it stays in the tab into which it was typed, and so does
+// what a person has to decide there or what onod reports of that tab. None of that says anything about p any more, unless the role comes back.
+//
+// A reason is no proof that nothing else holds the prompt, and Unconfirmed is no proof that the tab is shut: a tab whose delivery is
+// unconfirmed frees itself after a turn, and ono-worker hears no more of that than that the tab is ready.
+
+// What else can happen: a host goes, onod reports a hold or a composer that is not empty, p is for one tab alone, and onod gives up on earlier.
+const HAS_TROUBLE: Bool;
+const HAS_HOLDS: Bool;
+const HAS_OWN: Bool;
+const HAS_DOUBT: Bool;
+const ONLY_WHAT_IS_QUEUED_HAS_ONE: Bool;
+const A_VACANT_ROLE_IS_NAMED: Bool;
+const OFFLINE_OUTRANKS_THE_REST: Bool;
+const A_REFUSED_ATTEMPT_IS_NOT_ON_ITS_WAY: Bool;
+const ONLY_AN_ATTEMPT_IN_THAT_TAB_IS_ON_ITS_WAY: Bool;
+const A_TURN_IS_NAMED: Bool;
+const ONLY_AN_ATTEMPT_IN_THAT_TAB_HIDES_ITS_TURN: Bool;
+const AN_UNCONFIRMED_DELIVERY_IS_NAMED: Bool;
+const ONLY_A_DELIVERY_INTO_THAT_TAB_IS_NAMED: Bool;
+const AN_UNANSWERED_DECISION_IS_NAMED: Bool;
+const ONLY_A_DECISION_ABOUT_THAT_TAB_IS_NAMED: Bool;
+const A_HOLD_IS_NAMED: Bool;
+const ONLY_A_HOLD_OF_THAT_TAB_IS_NAMED: Bool;
+const A_COMPOSER_IS_NAMED: Bool;
+const ONLY_A_COMPOSER_OF_THAT_TAB_IS_NAMED: Bool;
+const A_NEW_TAB_IS_NAMED: Bool;
+
+type Who =
+    | First
+    | Second
+
+type Which =
+    | Earlier
+    | Prompt
+
+// Out: onod has been given it for that tab and has not answered. Refused: onod has said that it typed nothing.
+type Attempt =
+    | NotOut
+    | Out
+    | Refused
+
+// Undecided: onod typed it into that tab and cannot see whether the agent has it. A person has to say.
+type Mail =
+    | Unsent
+    | Queued
+    | Undecided(Who)
+    | Over
+
+// NotQueued is no answer at all.
+type Reason =
+    | NotQueued
+    | Vacant
+    | HostOffline
+    | Sending
+    | Turn
+    | Unconfirmed
+    | TabHeld
+    | Composer
+    | Starting
+    | NothingKnown
+
+struct State {
+    holder: Option<Who>,
+    online: Set<Who>,
+    ready: Set<Who>,
+    turn: Set<Who>,
+    // Second has said something. First has from the start.
+    started: Bool,
+    earlier: Mail,
+    p: Mail,
+    // The tab that p is for alone, if it is not for the role.
+    alone: Option<Who>,
+    // The tabs in which an attempt at earlier is out.
+    before: Set<Who>,
+    // The attempts at p.
+    tries: Map<Who, Attempt>,
+    // onod was told what became of an unconfirmed delivery into that tab, and has not answered.
+    deciding: Set<Who>,
+    // onod reports a hold of the tab, or text in its composer.
+    hold: Set<Who>,
+    composer: Set<Who>,
+    said: Reason,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            holder: Some(First),
+            online: {First, Second},
+            ready: {},
+            turn: {},
+            started: false,
+            earlier: Unsent,
+            p: Unsent,
+            alone: None,
+            before: {},
+            tries: {w -> NotOut for w: Who},
+            deciding: {},
+            hold: {},
+            composer: {},
+            said: NotQueued,
+        }
+    }
+
+    // ─── Who is to get it ────────────────────────────────────────────────────
+
+    // The mail of the role goes to whoever has the role now. What is for a tab alone stays with it.
+    fn reader(self, what: Which) -> Option<Who> {
+        if what == Prompt && self.alone != None { self.alone } else { self.holder }
+    }
+
+    fn is_for(self, what: Which, w: Who) -> Bool {
+        self.reader(what) == Some(w)
+    }
+
+    // ─── What is said ────────────────────────────────────────────────────────
+
+    // What is known of a tab counts for the prompt that this tab is to get, and for no other.
+    fn is_it(at: Who, w: Who, is_only_that_tab: Bool) -> Bool {
+        at == w || !is_only_that_tab
+    }
+
+    fn is_on_its_way(self, w: Who) -> Bool {
+        exists at: Who {
+            State::is_it(at, w, ONLY_AN_ATTEMPT_IN_THAT_TAB_IS_ON_ITS_WAY)
+            && (
+                self.tries[at] == Out
+                || self.tries[at] == Refused && !A_REFUSED_ATTEMPT_IS_NOT_ON_ITS_WAY
+            )
+        }
+    }
+
+    // An attempt without an answer can be what has begun the turn of its own tab, and of no other.
+    fn is_behind_the_turn(self, w: Who) -> Bool {
+        (w in self.turn)
+        && all at: Who {
+            self.tries[at] != Out || at != w && ONLY_AN_ATTEMPT_IN_THAT_TAB_HIDES_ITS_TURN
+        }
+    }
+
+    fn is_unconfirmed(self, w: Who) -> Bool {
+        exists at: Who {
+            State::is_it(at, w, ONLY_A_DELIVERY_INTO_THAT_TAB_IS_NAMED)
+            && self.earlier == Undecided(at)
+            && AN_UNCONFIRMED_DELIVERY_IS_NAMED
+            || State::is_it(at, w, ONLY_A_DECISION_ABOUT_THAT_TAB_IS_NAMED)
+            && (at in self.deciding)
+            && AN_UNANSWERED_DECISION_IS_NAMED
+        }
+    }
+
+    fn is_held(self, w: Who) -> Bool {
+        A_HOLD_IS_NAMED
+        && exists at: Who {
+            State::is_it(at, w, ONLY_A_HOLD_OF_THAT_TAB_IS_NAMED) && (at in self.hold)
+        }
+    }
+
+    fn has_text(self, w: Who) -> Bool {
+        A_COMPOSER_IS_NAMED
+        && exists at: Who {
+            State::is_it(at, w, ONLY_A_COMPOSER_OF_THAT_TAB_IS_NAMED) && (at in self.composer)
+        }
+    }
+
+    // The first that holds of the tab that is to get p.
+    fn answer_for(self, w: Who) -> Reason {
+        if !(w in self.online) && OFFLINE_OUTRANKS_THE_REST {
+            HostOffline
+        } else if self.is_on_its_way(w) {
+            Sending
+        } else if self.is_behind_the_turn(w) && A_TURN_IS_NAMED {
+            Turn
+        } else if self.is_unconfirmed(w) {
+            Unconfirmed
+        } else if self.is_held(w) {
+            TabHeld
+        } else if self.has_text(w) {
+            Composer
+        } else if w == Second && !self.started && A_NEW_TAB_IS_NAMED {
+            Starting
+        } else {
+            NothingKnown
+        }
+    }
+
+    fn answer(self) -> Reason {
+        if self.p == Unsent || self.p != Queued && ONLY_WHAT_IS_QUEUED_HAS_ONE {
+            NotQueued
+        } else {
+            match self.reader(Prompt) {
+                Some(w) => self.answer_for(w),
+                None => if A_VACANT_ROLE_IS_NAMED { Vacant } else { NothingKnown },
+            }
+        }
+    }
+
+    // ─── The end of every input ──────────────────────────────────────────────
+
+    // What would be sent to this tab: the oldest mail that is for it.
+    fn next_for(self, w: Who) -> Option<Which> {
+        if self.earlier == Queued && self.is_for(Earlier, w) {
+            Some(Earlier)
+        } else if self.p == Queued && self.is_for(Prompt, w) {
+            Some(Prompt)
+        } else {
+            None
+        }
+    }
+
+    // A ready tab whose host is there takes it at once. If this tab has an attempt at it already, onod is asked about that one again.
+    fn dispatched_to(self, w: Who) -> State {
+        let next = self.next_for(w);
+        if !(w in self.ready) || !(w in self.online) || next == None {
+            self
+        } else if next == Some(Earlier) {
+            State {
+                ..self,
+                ready: self.ready - {w},
+                before: self.before | {w},
+            }
+        } else {
+            State {
+                ..self,
+                ready: self.ready - {w},
+                tries: self.tries.update(w, Out),
+            }
+        }
+    }
+
+    fn done(self) -> State {
+        let next = self.dispatched_to(First).dispatched_to(Second);
+        State {
+            ..next,
+            said: next.answer(),
+        }
+    }
+
+    // What onod refused for this tab is asked about again, if the tab is still the one to get it.
+    fn retried(self, w: Who) -> State {
+        if self.tries[w] == Refused && self.is_for(Prompt, w) && (w in self.online) {
+            State {
+                ..self,
+                ready: self.ready - {w},
+                tries: self.tries.update(w, Out),
+            }
+        } else {
+            self
+        }
+    }
+
+    // ─── The hosts and the agents ────────────────────────────────────────────
+
+    action disconnects(self, w: Who) -> State {
+        require HAS_TROUBLE && (w in self.online);
+        State {
+            ..self,
+            online: self.online - {w},
+        }.done()
+    }
+
+    action reconnects(self, w: Who) -> State {
+        require !(w in self.online);
+        State {
+            ..self,
+            online: self.online | {w},
+        }.dispatched_to(w).retried(w).done()
+    }
+
+    action turn_starts(self, w: Who) -> State {
+        require (w in self.online) && !(w in self.turn);
+        State {
+            ..self,
+            turn: self.turn | {w},
+            ready: self.ready - {w},
+            started: self.started || w == Second,
+        }.done()
+    }
+
+    action turn_ends(self, w: Who) -> State {
+        require (w in self.online) && (w in self.turn);
+        State {
+            ..self,
+            turn: self.turn - {w},
+        }.done()
+    }
+
+    // onod says that the tab is ready, which it is only with nothing in it and nothing in the way. A tab whose delivery is unconfirmed can
+    // have freed itself.
+    action tab_is_ready(self, w: Who) -> State {
+        require (w in self.online) && !(w in self.turn) && !(w in self.ready);
+        require !(w in self.hold) && !(w in self.composer) && !(w in self.deciding);
+        State {
+            ..self,
+            ready: self.ready | {w},
+            started: self.started || w == Second,
+        }.dispatched_to(w).retried(w).done()
+    }
+
+    // ─── The mail ────────────────────────────────────────────────────────────
+
+    // To whoever has the role.
+    action earlier_comes(self) -> State {
+        require self.holder != None && self.earlier == Unsent && self.p == Unsent;
+        State {
+            ..self,
+            earlier: Queued,
+        }.done()
+    }
+
+    // Sent to this tab. That is a prompt to the role if the tab has it, and else one for the tab alone.
+    action prompt_comes(self, w: Who) -> State {
+        require self.p == Unsent;
+        require self.holder == Some(w) || HAS_OWN;
+        State {
+            ..self,
+            p: Queued,
+            alone: if self.holder == Some(w) { None } else { Some(w) },
+        }.done()
+    }
+
+    // onod says that the agent in this tab has it. If the tab is no longer the one to get it, ono-worker keeps the attempt for when the role
+    // comes back, and the message waits on.
+    action is_delivered(self, what: Which, w: Who) -> State {
+        require w in self.online;
+        require what == Earlier ==> (w in self.before);
+        require what == Prompt ==> self.tries[w] == Out;
+        if !self.is_for(what, w) {
+            self.done()
+        } else if what == Earlier {
+            State {
+                ..self,
+                earlier: Over,
+                before: {},
+            }.done()
+        } else {
+            State {
+                ..self,
+                p: Over,
+                tries: {t -> NotOut for t: Who},
+            }.done()
+        }
+    }
+
+    // onod says that it typed nothing.
+    action is_refused(self, w: Who) -> State {
+        require (w in self.online) && self.tries[w] == Out;
+        State {
+            ..self,
+            ready: self.ready - {w},
+            tries: self.tries.update(w, Refused),
+        }.done()
+    }
+
+    // onod typed earlier and cannot see whether it went in. If the tab is no longer the one to get it, nobody has to decide: ono-worker lets
+    // go of the attempt, and tells onod so.
+    action earlier_is_given_up(self, w: Who) -> State {
+        require HAS_DOUBT && (w in self.online) && (w in self.before);
+        if self.is_for(Earlier, w) {
+            State {
+                ..self,
+                ready: self.ready - {w},
+                earlier: Undecided(w),
+                before: self.before - {w},
+            }.done()
+        } else {
+            State {
+                ..self,
+                ready: self.ready - {w},
+                before: self.before - {w},
+                deciding: self.deciding | {w},
+            }.done()
+        }
+    }
+
+    // ─── A person's decision ─────────────────────────────────────────────────
+
+    fn is_undecided(self) -> Bool {
+        exists w: Who {
+            self.earlier == Undecided(w)
+        }
+    }
+
+    fn undecided_in(self) -> Set<Who> {
+        {w for w: Who if self.earlier == Undecided(w)}
+    }
+
+    // The agent has it, or it is to be sent again. onod hears of it when it can.
+    action person_decides(self, read: Bool) -> State {
+        require self.is_undecided();
+        State {
+            ..self,
+            earlier: if read { Over } else { Queued },
+            before: {w for w in self.before if !read},
+            deciding: self.deciding | self.undecided_in(),
+        }.done()
+    }
+
+    // onod has done what it was told, and says whether the tab is free.
+    action onod_answers(self, w: Who, frees: Bool) -> State {
+        require (w in self.online) && (w in self.deciding);
+        require frees ==> !(w in self.turn) && !(w in self.hold) && !(w in self.composer);
+        State {
+            ..self,
+            deciding: self.deciding - {w},
+            ready: if frees { self.ready | {w} } else { self.ready - {w} },
+        }.done()
+    }
+
+    // ─── What onod reports of a tab ──────────────────────────────────────────
+
+    action tab_is_held(self, w: Who) -> State {
+        require HAS_HOLDS && (w in self.online) && !(w in self.hold) && !(w in self.ready);
+        State {
+            ..self,
+            hold: self.hold | {w},
+        }.done()
+    }
+
+    action tab_is_cleared(self, w: Who) -> State {
+        require (w in self.online) && (w in self.hold);
+        State {
+            ..self,
+            hold: self.hold - {w},
+        }.done()
+    }
+
+    action composer_is_refused(self, w: Who) -> State {
+        require HAS_HOLDS && (w in self.online) && !(w in self.composer) && !(w in self.ready);
+        State {
+            ..self,
+            composer: self.composer | {w},
+        }.done()
+    }
+
+    action composer_is_empty(self, w: Who) -> State {
+        require (w in self.online) && (w in self.composer);
+        State {
+            ..self,
+            composer: self.composer - {w},
+        }.done()
+    }
+
+    // ─── The role ────────────────────────────────────────────────────────────
+
+    // What a person still had to decide about in the tab of the old holder goes to whoever has the role next, and onod is told to let go
+    // of it.
+    fn released(self) -> State {
+        if self.is_undecided() {
+            State {
+                ..self,
+                earlier: Queued,
+                deciding: self.deciding | self.undecided_in(),
+            }
+        } else {
+            self
+        }
+    }
+
+    // A handover, or the end of a vacancy.
+    action role_goes_to(self, w: Who) -> State {
+        require self.holder != Some(w);
+        State {
+            ..self.released(),
+            holder: Some(w),
+        }.done()
+    }
+
+    action role_is_vacated(self) -> State {
+        require self.holder != None;
+        State {
+            ..self.released(),
+            holder: None,
+        }.done()
+    }
+
+    action next(self) -> State {
+        any {
+            self.earlier_comes(),
+            self.role_is_vacated(),
+            any w: Who {
+                self.disconnects(w),
+                self.reconnects(w),
+                self.turn_starts(w),
+                self.turn_ends(w),
+                self.tab_is_ready(w),
+                self.prompt_comes(w),
+                self.is_refused(w),
+                self.earlier_is_given_up(w),
+                self.tab_is_held(w),
+                self.tab_is_cleared(w),
+                self.composer_is_refused(w),
+                self.composer_is_empty(w),
+                self.role_goes_to(w),
+                any what: Which {
+                    any { self.is_delivered(what, w), }
+                },
+                any frees: Bool {
+                    any { self.onod_answers(w, frees), }
+                },
+            },
+            any read: Bool {
+                any { self.person_decides(read), }
+            },
+        }
+    }
+
+    // ─── What has to hold ────────────────────────────────────────────────────
+
+    fn waits_for(self, w: Who) -> Bool {
+        self.p == Queued && self.is_for(Prompt, w)
+    }
+
+    // What the reason says of this tab is so, by what happened there and not by the order in which the reasons are looked at.
+    fn is_so_of(self, w: Who) -> Bool {
+        match self.said {
+            NotQueued => false,
+            Vacant => false,
+            HostOffline => !(w in self.online),
+            Sending => self.tries[w] == Out,
+            Turn => w in self.turn,
+            Unconfirmed => self.earlier == Undecided(w) || (w in self.deciding),
+            TabHeld => w in self.hold,
+            Composer => w in self.composer,
+            Starting => w == Second && !self.started,
+            NothingKnown => (w in self.online)
+            && self.tries[w] != Out
+            && !(w in self.turn)
+            && self.earlier != Undecided(w)
+            && !(w in self.deciding)
+            && !(w in self.hold)
+            && !(w in self.composer)
+            && (w == First || self.started),
+        }
+    }
+
+    // Whatever is said is so of the tab that is to get p now, and of no other.
+    fn a_reason_is_true(self) -> Bool {
+        if self.p != Queued {
+            self.said == NotQueued
+        } else {
+            match self.reader(Prompt) {
+                Some(w) => self.is_so_of(w),
+                None => self.said == Vacant,
+            }
+        }
+    }
+
+    fn only_what_is_queued_has_one(self) -> Bool {
+        (self.said == NotQueued) == (self.p != Queued)
+    }
+
+    // What was last heard of a tab proves nothing while its host is offline.
+    fn an_offline_host_is_said(self) -> Bool {
+        all w: Who {
+            self.waits_for(w) && !(w in self.online) ==> self.said == HostOffline
+        }
+    }
+
+    fn what_is_on_its_way_is_said(self) -> Bool {
+        all w: Who {
+            self.waits_for(w) && (w in self.online) && self.tries[w] == Out ==> self.said == Sending
+        }
+    }
+
+    // Also while an attempt at the prompt is still out in the tab of an old holder.
+    fn a_turn_is_said(self) -> Bool {
+        all w: Who {
+            self.waits_for(w)
+            && (w in self.online)
+            && self.tries[w] != Out
+            && (w in self.turn)
+            ==> self.said == Turn
+        }
+    }
+
+    // The case of the issue: idle, nothing of the prompt being typed, and the tab held by an earlier one that nobody is sure of.
+    fn the_held_tab_is_named(self) -> Bool {
+        all w: Who {
+            self.waits_for(w)
+            && (w in self.online)
+            && self.tries[w] != Out
+            && !(w in self.turn)
+            && (self.earlier == Undecided(w) || (w in self.deciding) || (w in self.hold))
+            ==> self.said == Unconfirmed || self.said == TabHeld
+        }
+    }
+
+    // A tab that is known to be ready has been given the prompt, or what goes before it.
+    fn nothing_is_known_of_a_tab_that_is_not_ready(self) -> Bool {
+        all w: Who {
+            self.waits_for(w) && self.said == NothingKnown ==> !(w in self.ready)
+        }
+    }
+
+    // Only mail that waits has attempts, and what is for one tab alone has none in the other.
+    fn attempts_are_at_what_waits(self) -> Bool {
+        (self.earlier == Queued || self.is_undecided() || self.before.len() == 0)
+        && all w: Who {
+            (self.p == Queued || self.tries[w] == NotOut)
+            && (self.alone == None || self.alone == Some(w) || self.tries[w] == NotOut)
+        }
+    }
+
+    // ─── Witnesses ───────────────────────────────────────────────────────────
+
+    // After a handover the prompt waits behind the turn of the new holder, while an attempt at it is still out in the old tab.
+    fn no_turn_is_named_while_the_old_tab_has_an_attempt(self) -> Bool {
+        !(self.said == Turn && self.holder == Some(Second) && self.tries[First] == Out)
+    }
+
+    // The role was with Second, which was given the prompt as well, and is back with First, whose attempt counts again.
+    fn no_attempt_counts_again(self) -> Bool {
+        !(
+            self.said == Sending && self.holder == Some(First) && self.alone == None
+            && self.tries[Second] != NotOut
+        )
+    }
+
+    fn no_vacant_role_is_named_while_an_attempt_is_out(self) -> Bool {
+        !(self.said == Vacant && self.tries[First] == Out)
+    }
+
+    // The handover gave the unconfirmed prompt to the new holder. onod has not answered for the old tab, and that is not what p waits for.
+    fn no_handover_leaves_a_decision_with_the_old_tab(self) -> Bool {
+        !(
+            self.holder == Some(Second) && (First in self.deciding) && self.alone == None
+            && self.said == NothingKnown
+        )
+    }
+
+    // The role's earlier prompt is still out in the tab of First, which has lost the role. p is for First alone and waits for the hold.
+    fn no_prompt_for_a_tab_alone_waits_beside_the_roles_mail(self) -> Bool {
+        !(
+            self.alone == Some(First) && self.holder == Some(Second) && (First in self.before)
+            && self.said == TabHeld
+        )
+    }
+
+    fn no_prompt_waits_for_an_unconfirmed_one(self) -> Bool {
+        self.said != Unconfirmed
+    }
+
+    // It takes what is queued, although a person still has to decide.
+    fn no_freed_tab_takes_the_prompt(self) -> Bool {
+        !(
+            self.said == Sending
+            && exists w: Who {
+                self.earlier == Undecided(w) && self.tries[w] == Out
+            }
+        )
+    }
+
+    fn no_new_tab_is_named(self) -> Bool {
+        self.said != Starting
+    }
+
+    fn nothing_is_always_known(self) -> Bool {
+        self.said != NothingKnown
+    }
+}
+
+// ─── What holds ──────────────────────────────────────────────────────────────
+
+model queued_reason {
+    const HAS_TROUBLE = true;
+    const HAS_HOLDS = true;
+    const HAS_OWN = true;
+    const HAS_DOUBT = true;
+    const ONLY_WHAT_IS_QUEUED_HAS_ONE = true;
+    const A_VACANT_ROLE_IS_NAMED = true;
+    const OFFLINE_OUTRANKS_THE_REST = true;
+    const A_REFUSED_ATTEMPT_IS_NOT_ON_ITS_WAY = true;
+    const ONLY_AN_ATTEMPT_IN_THAT_TAB_IS_ON_ITS_WAY = true;
+    const A_TURN_IS_NAMED = true;
+    const ONLY_AN_ATTEMPT_IN_THAT_TAB_HIDES_ITS_TURN = true;
+    const AN_UNCONFIRMED_DELIVERY_IS_NAMED = true;
+    const ONLY_A_DELIVERY_INTO_THAT_TAB_IS_NAMED = true;
+    const AN_UNANSWERED_DECISION_IS_NAMED = true;
+    const ONLY_A_DECISION_ABOUT_THAT_TAB_IS_NAMED = true;
+    const A_HOLD_IS_NAMED = true;
+    const ONLY_A_HOLD_OF_THAT_TAB_IS_NAMED = true;
+    const A_COMPOSER_IS_NAMED = true;
+    const ONLY_A_COMPOSER_OF_THAT_TAB_IS_NAMED = true;
+    const A_NEW_TAB_IS_NAMED = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::a_reason_is_true,
+        State::only_what_is_queued_has_one,
+        State::an_offline_host_is_said,
+        State::what_is_on_its_way_is_said,
+        State::a_turn_is_said,
+        State::the_held_tab_is_named,
+        State::nothing_is_known_of_a_tab_that_is_not_ready,
+        State::attempts_are_at_what_waits,
+    ];
+    deadlock = false;
+}
+
+// What a random run of the shipped code gets to more often: the hosts stay, no tab is held, and every prompt is for the role, which moves.
+model queued_reason_while_the_role_moves {
+    ..queued_reason;
+    const HAS_TROUBLE = false;
+    const HAS_HOLDS = false;
+    const HAS_OWN = false;
+}
+
+// ─── Negative controls: drop one rule, break the property it protects ────────
+
+model a_delivered_prompt_still_waits {
+    ..queued_reason;
+    const ONLY_WHAT_IS_QUEUED_HAS_ONE = false;
+    invariants = [State::only_what_is_queued_has_one];
+    expect = invariant(State::only_what_is_queued_has_one);
+}
+
+model a_vacant_role_is_not_said {
+    ..queued_reason;
+    const A_VACANT_ROLE_IS_NAMED = false;
+    invariants = [State::a_reason_is_true];
+    expect = invariant(State::a_reason_is_true);
+}
+
+model an_offline_host_is_not_said {
+    ..queued_reason;
+    const OFFLINE_OUTRANKS_THE_REST = false;
+    invariants = [State::an_offline_host_is_said];
+    expect = invariant(State::an_offline_host_is_said);
+}
+
+model a_refused_attempt_is_on_its_way {
+    ..queued_reason;
+    const A_REFUSED_ATTEMPT_IS_NOT_ON_ITS_WAY = false;
+    invariants = [State::a_reason_is_true];
+    expect = invariant(State::a_reason_is_true);
+}
+
+model an_attempt_in_another_tab_is_on_its_way {
+    ..queued_reason;
+    const ONLY_AN_ATTEMPT_IN_THAT_TAB_IS_ON_ITS_WAY = false;
+    invariants = [State::a_reason_is_true];
+    expect = invariant(State::a_reason_is_true);
+}
+
+model a_turn_is_not_said {
+    ..queued_reason;
+    const A_TURN_IS_NAMED = false;
+    invariants = [State::a_turn_is_said];
+    expect = invariant(State::a_turn_is_said);
+}
+
+model an_attempt_in_another_tab_hides_the_turn {
+    ..queued_reason;
+    const ONLY_AN_ATTEMPT_IN_THAT_TAB_HIDES_ITS_TURN = false;
+    invariants = [State::a_turn_is_said];
+    expect = invariant(State::a_turn_is_said);
+}
+
+model an_unconfirmed_delivery_is_not_said {
+    ..queued_reason;
+    const AN_UNCONFIRMED_DELIVERY_IS_NAMED = false;
+    invariants = [State::the_held_tab_is_named];
+    expect = invariant(State::the_held_tab_is_named);
+}
+
+model an_unconfirmed_delivery_into_another_tab_is_said {
+    ..queued_reason;
+    const ONLY_A_DELIVERY_INTO_THAT_TAB_IS_NAMED = false;
+    invariants = [State::a_reason_is_true];
+    expect = invariant(State::a_reason_is_true);
+}
+
+model an_unanswered_decision_is_not_said {
+    ..queued_reason;
+    const AN_UNANSWERED_DECISION_IS_NAMED = false;
+    invariants = [State::the_held_tab_is_named];
+    expect = invariant(State::the_held_tab_is_named);
+}
+
+model a_decision_about_another_tab_is_said {
+    ..queued_reason;
+    const ONLY_A_DECISION_ABOUT_THAT_TAB_IS_NAMED = false;
+    invariants = [State::a_reason_is_true];
+    expect = invariant(State::a_reason_is_true);
+}
+
+model a_hold_is_not_said {
+    ..queued_reason;
+    const A_HOLD_IS_NAMED = false;
+    invariants = [State::the_held_tab_is_named];
+    expect = invariant(State::the_held_tab_is_named);
+}
+
+model a_hold_of_another_tab_is_said {
+    ..queued_reason;
+    const ONLY_A_HOLD_OF_THAT_TAB_IS_NAMED = false;
+    invariants = [State::a_reason_is_true];
+    expect = invariant(State::a_reason_is_true);
+}
+
+model a_composer_is_not_said {
+    ..queued_reason;
+    const A_COMPOSER_IS_NAMED = false;
+    invariants = [State::a_reason_is_true];
+    expect = invariant(State::a_reason_is_true);
+}
+
+model a_composer_of_another_tab_is_said {
+    ..queued_reason;
+    const ONLY_A_COMPOSER_OF_THAT_TAB_IS_NAMED = false;
+    invariants = [State::a_reason_is_true];
+    expect = invariant(State::a_reason_is_true);
+}
+
+model a_new_tab_is_not_said {
+    ..queued_reason;
+    const A_NEW_TAB_IS_NAMED = false;
+    invariants = [State::a_reason_is_true];
+    expect = invariant(State::a_reason_is_true);
+}
+
+// ─── Witnesses: the interesting states are reachable ─────────────────────────
+
+model a_turn_is_named_while_the_old_tab_has_an_attempt {
+    ..queued_reason;
+    invariants = [State::no_turn_is_named_while_the_old_tab_has_an_attempt];
+    expect = invariant(State::no_turn_is_named_while_the_old_tab_has_an_attempt);
+}
+
+model an_attempt_counts_again_when_the_role_is_back {
+    ..queued_reason;
+    invariants = [State::no_attempt_counts_again];
+    expect = invariant(State::no_attempt_counts_again);
+}
+
+model a_vacant_role_is_named_while_an_attempt_is_out {
+    ..queued_reason;
+    invariants = [State::no_vacant_role_is_named_while_an_attempt_is_out];
+    expect = invariant(State::no_vacant_role_is_named_while_an_attempt_is_out);
+}
+
+model a_handover_leaves_a_decision_with_the_old_tab {
+    ..queued_reason;
+    invariants = [State::no_handover_leaves_a_decision_with_the_old_tab];
+    expect = invariant(State::no_handover_leaves_a_decision_with_the_old_tab);
+}
+
+model a_prompt_for_a_tab_alone_waits_beside_the_roles_mail {
+    ..queued_reason;
+    invariants = [State::no_prompt_for_a_tab_alone_waits_beside_the_roles_mail];
+    expect = invariant(State::no_prompt_for_a_tab_alone_waits_beside_the_roles_mail);
+}
+
+model a_prompt_waits_for_an_unconfirmed_one {
+    ..queued_reason;
+    invariants = [State::no_prompt_waits_for_an_unconfirmed_one];
+    expect = invariant(State::no_prompt_waits_for_an_unconfirmed_one);
+}
+
+model a_freed_tab_takes_the_prompt {
+    ..queued_reason;
+    invariants = [State::no_freed_tab_takes_the_prompt];
+    expect = invariant(State::no_freed_tab_takes_the_prompt);
+}
+
+model a_new_tab_is_named {
+    ..queued_reason;
+    invariants = [State::no_new_tab_is_named];
+    expect = invariant(State::no_new_tab_is_named);
+}
+
+model nothing_is_known_at_times {
+    ..queued_reason;
+    invariants = [State::nothing_is_always_known];
+    expect = invariant(State::nothing_is_always_known);
+}
+
+// ─── The shipped code ────────────────────────────────────────────────────────
+
+test queued_drive {
+    model = queued_reason;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["queued_reason"];
+    seeds = 512;
+    steps = 40;
+    coverage = partial;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test queued_role_drive {
+    ..queued_drive;
+    model = queued_reason_while_the_role_moves;
+    args = ["queued_reason_while_the_role_moves"];
+}
+
+// Each of these breaks one rule in the shipped code as it loads (packages/ono-otp/drive/mutations.mjs).
+
+test a_delivered_prompt_still_waits {
+    ..queued_drive;
+    args = ["queued_reason", "a_delivered_prompt_still_waits"];
+    expect = diverges;
+}
+
+test a_vacant_role_is_not_said {
+    ..queued_drive;
+    args = ["queued_reason", "a_vacant_role_is_not_said"];
+    expect = diverges;
+}
+
+test an_offline_host_is_not_said {
+    ..queued_drive;
+    args = ["queued_reason", "an_offline_host_is_not_said"];
+    expect = diverges;
+}
+
+test a_refused_attempt_is_on_its_way {
+    ..queued_drive;
+    args = ["queued_reason", "a_refused_attempt_is_on_its_way"];
+    expect = diverges;
+}
+
+test an_attempt_in_another_tab_is_on_its_way {
+    ..queued_drive;
+    args = ["queued_reason", "an_attempt_in_another_tab_is_on_its_way"];
+    expect = diverges;
+}
+
+test a_turn_is_not_said {
+    ..queued_drive;
+    args = ["queued_reason", "a_turn_is_not_said"];
+    expect = diverges;
+}
+
+test an_attempt_in_another_tab_hides_the_turn {
+    ..queued_drive;
+    args = ["queued_reason", "an_attempt_in_another_tab_hides_the_turn"];
+    expect = diverges;
+}
+
+test an_unconfirmed_delivery_is_not_said {
+    ..queued_drive;
+    args = ["queued_reason", "an_unconfirmed_delivery_is_not_said"];
+    expect = diverges;
+}
+
+test an_unconfirmed_delivery_into_another_tab_is_said {
+    ..queued_drive;
+    args = ["queued_reason", "an_unconfirmed_delivery_into_another_tab_is_said"];
+    expect = diverges;
+}
+
+test an_unanswered_decision_is_not_said {
+    ..queued_drive;
+    args = ["queued_reason", "an_unanswered_decision_is_not_said"];
+    expect = diverges;
+}
+
+test a_decision_about_another_tab_is_said {
+    ..queued_drive;
+    args = ["queued_reason", "a_decision_about_another_tab_is_said"];
+    expect = diverges;
+}
+
+test a_hold_is_not_said {
+    ..queued_drive;
+    args = ["queued_reason", "a_hold_is_not_said"];
+    expect = diverges;
+}
+
+test a_hold_of_another_tab_is_said {
+    ..queued_drive;
+    args = ["queued_reason", "a_hold_of_another_tab_is_said"];
+    expect = diverges;
+}
+
+test a_composer_is_not_said {
+    ..queued_drive;
+    args = ["queued_reason", "a_composer_is_not_said"];
+    expect = diverges;
+}
+
+test a_composer_of_another_tab_is_said {
+    ..queued_drive;
+    args = ["queued_reason", "a_composer_of_another_tab_is_said"];
+    expect = diverges;
+}
+
+test a_new_tab_is_not_said {
+    ..queued_drive;
+    args = ["queued_reason", "a_new_tab_is_not_said"];
+    expect = diverges;
+}

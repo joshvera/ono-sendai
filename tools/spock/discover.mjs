@@ -22,6 +22,7 @@ export const drives = [
   "specs/one-copy.spock",
   "specs/pr-bundles.spock",
   "specs/pr-watch.spock",
+  "specs/queued-reason.spock",
   "specs/role-instructions.spock",
   "specs/role-timer.spock",
   "specs/run-watch.spock",

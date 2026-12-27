@@ -389,7 +389,8 @@ test("prompt replay compares normalized arguments across handover and keeps the 
   assert.equal(first.createdAt, first.updatedAt);
   account.promote(projectId, worker);
   assert.ok(account.run("agents_prompt", { ...args, delivery: "followUp" }));
-  assert.deepEqual(account.response, { submission: first, duplicate: true, waitsBehind: null });
+  // The role's prompt is now for the worker, which has said nothing yet.
+  assert.deepEqual(account.response, { submission: first, duplicate: true, waitsBehind: null, waitsOn: { reason: "starting" } });
   assert.equal(account.state.mailbox.length, 1);
   for (const change of [{ delivery: "turn" }, { text: "different" }]) {
     assert.equal(account.run("agents_prompt", { ...args, ...change }), false);

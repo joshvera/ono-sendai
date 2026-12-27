@@ -25,12 +25,13 @@ const isUndecided = ({ unresolved }: State, message: string) => unresolved.some(
 
 /**
  * From what is known, and what was last heard proves nothing while the host is offline. An attempt without an answer can
- * be what has begun the turn, and so can one that a person decides about.
+ * be what has begun the turn, and so can one that a person decides about. An attempt in the tab of a former holder of
+ * the role cannot: this turn is not that tab's.
  */
 const isBehind = (state: State, worker: Session, message: string) => isInTurn(worker)
   && state.hosts.get(worker.host)?.online === true
   && !isUndecided(state, message)
-  && state.inFlight.every(({ key, refused }) => key.message !== message || refused === true);
+  && state.inFlight.every(({ key, refused }) => key.message !== message || key.session !== worker.id || refused === true);
 
 /** In the order in which the worker gets them. */
 function behind(state: State, worker: Session): readonly Letter[] {

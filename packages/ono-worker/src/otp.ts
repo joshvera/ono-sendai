@@ -4,6 +4,7 @@ import type {
   Command, Commands, ContractError, HistoryPage, HostResult, Otp, Project, Queries, Result, State, Stop, Submission,
 } from "ono-otp/contract";
 import * as queries from "ono-otp/queries";
+import { waitsOn } from "ono-otp/queued";
 import type { Applied, Machine } from "#worker/machine";
 import type { Answer } from "#worker/protocol";
 
@@ -62,10 +63,10 @@ export class AccountOtp implements Otp {
     agents_submission: async ({ agentId, submissionId, waitMs = 0 }) => {
       const result = await this.#submission(agentId, submissionId, waitMs);
       if (!result.ok) return result;
-      const s = result.value;
-      if (s.status !== "delivered" || !s.turn || !s.outcome) return result;
+      const s = { ...result.value, waitsOn: waitsOn(this.#state, agentId, submissionId) };
+      if (s.status !== "delivered" || !s.turn || !s.outcome) return ok(s);
       const record = this.#machine.issue(s.key.session, s.turn, s.requestId, s.outcome);
-      return record ? ok({ ...s, record }) : result;
+      return ok(record ? { ...s, record } : s);
     },
     agents_supervisions: args => ok(queries.supervisions(this.#state, args)),
     agents_adoptable: () => ok(queries.adoptable(this.#state)),
@@ -155,7 +156,10 @@ export class AccountOtp implements Otp {
         const now = queries.submission(this.#state, args.agentId, args.requestId);
         return now.ok && now.value.status !== "queued" ? now.value : undefined;
       }, TURN_WAIT_MS);
-      return ok({ ...response, submission: settled ?? response.submission });
+      return ok({
+        ...response, submission: settled ?? response.submission,
+        waitsOn: waitsOn(this.#state, args.agentId, args.requestId),
+      });
     },
     agents_cancel: async args => {
       const applied = this.#run({ name: "agents_cancel", args });
