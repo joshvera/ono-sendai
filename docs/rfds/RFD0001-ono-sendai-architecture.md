@@ -425,7 +425,7 @@ set whatever the delivery state is, and closes the gate too ("Text that comes ba
   - A hook that gives up while `onod` is at it was heard in time. It gets no answer and is not heard again.
   - A late prompt from a session in the background does not count, since only a prompt in time proves that the session goes on there. One from Codex's shared daemon counts by
     its marker alone. What its conversation is tied to is neither asked nor changed, since the conversation can have gone on in another tab by then. So a tie that a resume in
-    another tab should have ended outlasts a late hook of that resume, until a hook in time ends it.
+    another tab should have ended outlasts a late hook of that resume, until a hook in time ends it ([`specs/shared-daemon.spock`](../../specs/shared-daemon.spock), which `crates/onod/drive/shared-daemon.spock` replays against the engine).
   - Only the attempt that has the tab is confirmed by what Rex says, so no other late prompt waits for Rex while `onod` holds its lock.
   - Esc after the prompt's hook has ended, while another hook of Claude Code's still runs, takes the text back although it counts as `taken`. Nothing tells `onod` of that Esc, and a
     hook in time has the same limit.
@@ -801,6 +801,7 @@ first and then asks whether the caller still holds its end of the connection, an
   - The tie ends when the tab ends or another conversation is tied to the tab. If two tabs could own a
     conversation, for example after it was resumed in a second one, it belongs to neither until a
     marker decides again. The same goes for a marker that two tabs are being sent at once, which takes the same message and attempt for both.
+    If one of the two attempts is settled while the hook of its prompt is on its way, the marker names the other tab alone by then, and the prompt counts for that one, in time or late. `ono-otp` gives every tab an attempt of its own, so this needs another worker.
 - **Claude Code moves a session to the background** by going on with a copy of it in a process of a daemon that all tabs share. The tab's own process only shows it
   ([measurements and rules](../research/2026-12-24-claude-in-the-background.md), [`specs/background.spock`](../../specs/background.spock)). Its hooks are refused until one of a prompt has the marker of an attempt for which `onod` pressed Enter at most 5 s before.
   That ties the process, not the conversation, so an agent below it is still another agent. Ancestry proves nothing here. It only leaves out what does not look like a session of the daemon, such as `claude -p` in a tool.
@@ -1204,9 +1205,9 @@ with `launchctl bootstrap`. The agents are Rex's children and not `onod`'s, so a
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 897 models with Spock v0.18.0. Twenty-nine of them belong to
+`node tools/spock/check.mjs` runs 908 models with Spock v0.18.0. Twenty-nine of them belong to
 [RFD 0002](RFD0002-supervision-and-model-selection.md), sixty to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), sixty-four to [RFD 0005](RFD0005-role-timer-and-silence.md), forty-six to [RFD 0007](RFD0007-stuck-prompts.md), thirty to [RFD 0008](RFD0008-failure-causes.md), eighty to [RFD 0011](RFD0011-heavy.md), sixty-five to [RFD 0012](RFD0012-waiting-prompts.md)
-and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Forty-four are about `ono settle`, see [below](#ono-settle), twenty-nine about [a turn that rests beside its jobs](#what-the-models-check-about-a-rest), twenty-two about [sessions in the background](../research/2026-12-24-claude-in-the-background.md) and seventeen about [`ono restart`](RFD0010-restart.md). Sixty-six check the watchers of pull requests, runs and hosts ([`tools/pr-watch`](../../tools/pr-watch/README.md), [`tools/host-watch`](../../tools/host-watch/README.md)), and thirty-one are in [`specs/one-copy.spock`](../../specs/one-copy.spock), [`specs/role-instructions.spock`](../../specs/role-instructions.spock) and [`specs/slow-close.spock`](../../specs/slow-close.spock), which say what they check. Of the other 231, thirty-three are searched in full and hold:
+and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Forty-four are about `ono settle`, see [below](#ono-settle), twenty-nine about [a turn that rests beside its jobs](#what-the-models-check-about-a-rest), twenty-two about [sessions in the background](../research/2026-12-24-claude-in-the-background.md) and seventeen about [`ono restart`](RFD0010-restart.md). Sixty-six check the watchers of pull requests, runs and hosts ([`tools/pr-watch`](../../tools/pr-watch/README.md), [`tools/host-watch`](../../tools/host-watch/README.md)), and thirty-one are in [`specs/one-copy.spock`](../../specs/one-copy.spock), [`specs/role-instructions.spock`](../../specs/role-instructions.spock) and [`specs/slow-close.spock`](../../specs/slow-close.spock), which say what they check. Of the other 242, thirty-five are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -1238,13 +1239,15 @@ and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and a
 | `a_prompt_counts` | 442,257 | The same without Esc, in time: what the agent has taken counts as taken, however late `onod` hears of it |
 | `a_tab_is_freed` | 49,083 | The same if the turn of a prompt still runs when `onod` hears of it: every tab gets free again |
 | `a_short_turn_frees_the_tab` | 442,257 | The same if that turn can be over by then: every tab gets free again, also one that `onod` gave up on |
+| `shared_daemon` | 4,253 | Two Codex tabs that a person opened and that share a daemon, two conversations and a text for each tab, with resumes in the other tab, attempts that are settled, and hooks that `onod` hears in time or after they gave up, in any order: what counts as taken its agent has, a prompt whose marker names its tab alone counts however late it is heard, and no late hook changes what `onod` has heard in time since of where a conversation is. Each tab has an attempt of its own, as `ono-otp` gives them. Ties are in it only as far as a late hook could change them |
+| `one_attempt_for_both_tabs` | 3,063 | The same if both tabs are given the same message and attempt, so that both texts have one marker. It takes for granted that such an attempt is not settled while the hook of its prompt is on its way |
 | `open_without_answer` | 278,932 | One open whose answer can be lost, while a person renames, moves, closes and brings back its tab, another tab has its label, and `onod` and Rex restart: after `failed` its tab is not there, not even hidden, and none appears later; `onod` follows no other tab and no placeholder; and an outcome never changes. It does not open the second tab itself: `failed` stands for it. It takes for granted the three assumptions named in section 2, that a person who settles an open is right, that Rex names a tab's program correctly and never uses a block id twice, that no line in the file is lost, and that `onod` can tell when a block is gone for good |
 | `lost_answers_are_settled` | 6,094 | The same in time and without restarts: every lost answer is settled. That needs a repeated request to be answered at some point, each placeholder to write its id or go away, and `onod` to look at a tab while it is shown, even if a person keeps hiding it |
 | `assignment` | 3,621,666 | One conversation with two revisions of the assignment, compactions, clears, lost hooks, lost and late answers, failed attempts, Esc, use in another tab and `onod` restarts: at most fifty confirmed prompts run after the conversation has lost the assignment, however many hooks are lost; none does unless `onod` never heard of a compaction or the prompt's own hook got no answer; and after a hook that got no answer the next prompt has it, unless there was a compaction before that `onod` never heard of. A rewind counts as such a compaction. It leaves out how `agy` finds the assignment in its transcript |
 | `a_repeated_start_needs_no_refresh` | 3,579 | The same for Pi and `agy`, whose compactions `onod` always hears of in the end: without a count, at most one confirmed prompt in a row runs without the assignment |
 | `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 
-A hundred and seventy more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
+A hundred and seventy-six more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
 
 | Rule removed | What breaks |
 |---|---|
@@ -1330,6 +1333,12 @@ A hundred and seventy more each remove one rule, or one assumption about the age
 | Nor does a turn that ran while `onod` typed | the same |
 | A hook is heard once | a free tab still expects the `working` of the prompt before, and would link the next prompt's turn to it |
 | A tab whose prompt came late frees itself after a turn that `onod` saw end | a tab stays `submitted` while its agent waits for mail |
+| A late prompt from Codex's shared daemon counts | an attempt stays `unconfirmed` although the agent took it |
+| It counts whatever its conversation is tied to | the same, if a prompt in time has tied the conversation to the other tab meanwhile |
+| It ties nothing | a conversation that `onod` has heard resumed since is tied to the tab that it may have left |
+| A late resume ends no tie | a tie that a marker has made since is gone |
+| A marker that two tabs are being sent names neither | the prompt of one tab counts for the other, whose agent never took it |
+| An attempt that two tabs share is not settled while the hook of its prompt is on its way (assumed) | the same: the marker names the tab that is left |
 | A prompt that the agent has taken shows its turn before `onod` has looked twice (assumed) | the next prompt is pasted before the agent starts on the last one |
 | Claude Code keeps no prompt while Rex says `working` | a turn begins in a free tab, also after a hook in time |
 | Esc comes while the prompt's own hook runs | a prompt that Esc took back counts as taken, also after a hook in time |
@@ -1412,11 +1421,11 @@ A hundred and seventy more each remove one rule, or one assumption about the age
 | Explicit placement wins | the request is ignored |
 | The project's default comes before its name | the default is ignored |
 
-The last twenty-eight are witnesses. Twenty-two show that the case is reached at all: a tab ends after an answer that did not come, a hook counts that `onod` gets to late, a prompt is typed without the assignment, a tab frees itself while its message still waits for a person, a `read` frees the tab at once, a person is asked again after a `resend`, a `resend` is taken without a `clear`, a late prompt settles a message that waits for a person, a late prompt stops a `resend` that is not typed yet, a request that Rex carries out after `failed` opens nothing, a trusted answer is used after the four minutes, a hidden tab is followed once it is back, a message is cancelled, a second hold is shown, a closed tab comes back, a moved one goes on, an Esc is sent, a notice names an
+The last thirty-one are witnesses. Twenty-four show that the case is reached at all: a tab ends after an answer that did not come, a hook counts that `onod` gets to late, a late prompt from Codex's shared daemon counts, also one whose conversation is tied to the other tab by then, a prompt is typed without the assignment, a tab frees itself while its message still waits for a person, a `read` frees the tab at once, a person is asked again after a `resend`, a `resend` is taken without a `clear`, a late prompt settles a message that waits for a person, a late prompt stops a `resend` that is not typed yet, a request that Rex carries out after `failed` opens nothing, a trusted answer is used after the four minutes, a hidden tab is followed once it is back, a message is cancelled, a second hold is shown, a closed tab comes back, a moved one goes on, an Esc is sent, a notice names an
 earlier turn while another runs, a tab `onod` emptied is
 prompted again, an orchestrator does end
 with mail waiting, a session spawned, readied and then promoted does receive it, and a message that
-was given up on and released is delivered after the role comes back. The other six show limits: fifty prompts in a row can run without the assignment, a message can be taken twice if its first prompt comes after the second attempt was entered, one turn can
+was given up on and released is delivered after the role comes back. The other seven show limits: fifty prompts in a row can run without the assignment, a tie can outlast a resume whose hook came late, a message can be taken twice if its first prompt comes after the second attempt was entered, one turn can
 get two Escs after a gap, and, as section 2 says, a turn can pass unseen while `onod` is down, an agent that has ended can be reported as `failed`,
 and an open can be left for a person to settle.
 

@@ -21,6 +21,7 @@ const files = {
   decision: "crates/onod/src/decision.rs",
   deciding: "crates/onod/src/engine/deciding.rs",
   daemon: "crates/onod/src/daemon.rs",
+  engine: "crates/onod/src/engine.rs",
   prompt: "crates/ono/src/settle/prompt.rs",
   // The status table that onod asks about turns and the gate.
   report: "crates/onod/src/restarted.rs",
@@ -245,6 +246,11 @@ const rules = {
   a_late_hook_is_linked: ["input", "self.update(id, |s| s.confirmation(report, false, clock.awake_ms()))?;\n            }\n        }\n        Ok(true)", "self.update(id, |s| s.confirmation(report, true, clock.awake_ms()))?;\n            }\n        }\n        Ok(true)"],
   a_hook_that_was_killed_counts: ["ipc", "            _ => Patience::Gone,", "            _ => Patience::GaveUp,"],
   every_late_hook_counts: ["daemon", "if !engine.late_hook(caller, harness, event, payload)? {", "if engine.hook(caller, harness, event, payload).is_err() {"],
+  // A late prompt from the daemon that Codex tabs share.
+  a_late_prompt_of_the_daemon_never_counts: ["engine", "[id] => id.to_owned(),", "[id] if false => id.to_owned(),"],
+  a_late_prompt_asks_the_tie: ["engine", "[id] => id.to_owned(),", "[id] if self.ties.get(&parsed.conversation.id).is_none_or(|tied| tied.as_str() == id) => id.to_owned(),"],
+  a_late_prompt_ties: ["engine", "        Ok(counted)\n    }", "        if counted && matches!(caller::session_of(caller, &self.roots), Err(Refusal::OtherCodex)) {\n            self.tie(&parsed.conversation.id, &id)?;\n        }\n        Ok(counted)\n    }"],
+  a_marker_of_two_tabs_counts_for_one: ["engine", "[id] => id.to_owned(),", "[id, ..] => id.to_owned(),"],
   // What frees a tab after a turn.
   a_turn_while_onod_waits_is_forgotten: ["status", "self.freeing.worked = self.is_held() || self.has_entered();", "self.freeing.worked = self.is_held();"],
   giving_up_forgets_the_turn: ["mod", "turned: self.freeing.turned,", "turned: false,"],
@@ -307,7 +313,7 @@ if (isOfOno) {
     .replace(/^onod = .*$/m, 'onod = { package = "' + pkg + '", path = "../onod" }'));
   tree("crates/ono/src").forEach(path => copy(path));
   copy("crates/ono/examples/settle.rs", "crates/ono/examples/" + example + ".rs");
-} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing"].includes(model) ? model : model === "beside_shells" ? "resting" : model === "heard" ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing"].includes(model) ? model : model === "beside_shells" ? "resting" : ["heard", "shared", "shared_same"].includes(model) ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
