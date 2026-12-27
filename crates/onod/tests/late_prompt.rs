@@ -106,8 +106,9 @@ fn a_late_prompt_of_an_earlier_attempt_stops_the_next_one() {
     assert!(notes.contains(&earlier), "{notes:?}");
 }
 
-/// For anything it asks Rex, every tab waits behind it, so it asks only for the attempt
-/// that has the tab.
+/// For anything it asks Rex, every tab waits behind it, so it is to ask only for the
+/// attempt that has the tab. This says which prompts those are. That the engine waits for
+/// no other is not measured: no test has a Rex that lags.
 #[test]
 fn only_a_late_prompt_of_the_attempt_that_has_the_tab_asks_rex() {
     let asks = |h: &Host, text: &str| h.log.asks_rex_about("s", text).unwrap();

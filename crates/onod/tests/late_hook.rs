@@ -6,13 +6,18 @@ mod machine;
 use common::*;
 use machine::*;
 use ono_harnesses::event::*;
-use ono_rex::Status;
-use onod::{delivery::Receipt, ipc, names::Names, process::ProcessIdentity};
+use ono_rex::{Change, RecordId, Status};
+use onod::{
+    delivery::{Place, Receipt},
+    ipc,
+    names::Names,
+    process::ProcessIdentity,
+};
 use std::{
     io::Write,
     os::unix::net::UnixStream,
-    path::Path,
-    process::{Command, Stdio},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -147,25 +152,80 @@ fn machine() -> Machine {
 
 /// The same with this agent, which a person started.
 fn machine_of(harness: Harness, agent: ProcessIdentity) -> Machine {
+    let mut host = typing(harness, agent);
+    host.tab.blind = true;
+    host.seconds(20);
+    assert_eq!(host.s().receipt(&key()), Some(Receipt::Abandoned));
+    started(host)
+}
+
+/// onod types "a" into the tab of this agent, which a person started.
+fn typing(harness: Harness, agent: ProcessIdentity) -> Host {
     let mut host = Host::with_agent(harness, Some(agent));
     host.tab.reporter = Some(agent.pid);
     host.log.adopt("s", Names::adopted(None, None)).unwrap();
     host.report(Status::Idle);
     host.tab.swallows = true;
     assert_eq!(host.send("a"), busy(BusyState::Typing));
-    host.tab.blind = true;
-    host.seconds(20);
-    assert_eq!(host.s().receipt(&key()), Some(Receipt::Abandoned));
+    host
+}
+
+fn started(host: Host) -> Machine {
     let mut machine = Machine::new(Some(host));
     machine.start();
     machine
 }
 
 fn receipt(machine: &Machine) -> Option<Receipt> {
+    receipt_in(machine, "s")
+}
+
+fn receipt_in(machine: &Machine, id: &str) -> Option<Receipt> {
+    let key = Unresolved {
+        session: id.into(),
+        ..key()
+    };
     let daemon = machine.daemon.as_ref().unwrap();
     daemon
-        .with(|engine| Ok(engine.log().session("s")?.receipt(&key())))
+        .with(|engine| Ok(engine.log().session(id)?.receipt(&key)))
         .unwrap()
+}
+
+/// The agent of a tab as a process other than this one, so that a hook that this one
+/// starts descends from no tab. It ends with the test.
+struct Agent(Child);
+impl Agent {
+    fn start() -> Self {
+        Self(Command::new("/bin/sleep").arg("60").spawn().unwrap())
+    }
+    fn identity(&self) -> ProcessIdentity {
+        ProcessIdentity::of(self.0.id()).unwrap()
+    }
+}
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A copy of this program named `codex`. Make it first in a test: a process that another
+/// test starts meanwhile holds the copy open until it runs its own program, and Linux
+/// runs no file that is open for writing.
+fn codex(dir: &Directory) -> PathBuf {
+    let codex = dir.0.join("codex");
+    std::fs::copy(std::env::current_exe().unwrap(), &codex).unwrap();
+    codex
+}
+
+/// Waits until the journal says this after `from`.
+fn noted(machine: &Machine, from: usize, note: &str, otherwise: &str) {
+    let deadline = Instant::now() + LIMIT;
+    while !machine.journal()[from..].contains(note) {
+        let journal = machine.journal();
+        assert!(Instant::now() < deadline, "{otherwise}: {journal}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -209,12 +269,7 @@ fn no_other_hook_counts_once_its_process_is_gone() {
         let before = machine.journal().len();
         late(&machine, harness, event, prompt, end);
         let refused = format!("refused a {event} hook");
-        let deadline = Instant::now() + LIMIT;
-        while !machine.journal()[before..].contains(&refused) {
-            let journal = machine.journal();
-            assert!(Instant::now() < deadline, "{event} counts: {journal}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        noted(&machine, before, &refused, &format!("{event} counts"));
     }
     assert_eq!(receipt(&machine), Some(Receipt::Abandoned));
 }
@@ -224,12 +279,10 @@ fn no_other_hook_counts_once_its_process_is_gone() {
 /// tied to no tab, since it can have gone on in another one by then.
 #[test]
 fn a_late_prompt_from_the_daemon_that_codex_tabs_share_counts_and_ties_nothing() {
-    // The tab's agent is another process, so the hook descends from no tab.
-    let mut agent = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-    let machine = machine_of(Harness::Codex, ProcessIdentity::of(agent.id()).unwrap());
     let dir = short();
-    let codex = dir.0.join("codex");
-    std::fs::copy(std::env::current_exe().unwrap(), &codex).unwrap();
+    let codex = codex(&dir);
+    let agent = Agent::start();
+    let machine = machine_of(Harness::Codex, agent.identity());
     let (codex, prompt) = (Some(codex.as_path()), "UserPromptSubmit");
 
     late_from(
@@ -251,13 +304,65 @@ fn a_late_prompt_from_the_daemon_that_codex_tabs_share_counts_and_ties_nothing()
     let before = machine.journal().len();
     let next = said(&machine, Harness::Codex, prompt, "a person's");
     run(next, End::InTime, codex);
-    let untied = "no tab is tied to its conversation";
-    let deadline = Instant::now() + LIMIT;
-    while !machine.journal()[before..].contains(untied) {
-        let journal = machine.journal();
-        assert!(Instant::now() < deadline, "tied: {journal}");
-        std::thread::sleep(Duration::from_millis(20));
+    noted(
+        &machine,
+        before,
+        "no tab is tied to its conversation",
+        "tied",
+    );
+}
+
+/// The worker can give two tabs the same message and attempt. Then the marker names
+/// neither, late as in time, or the prompt of one would count for the other.
+#[test]
+fn a_late_prompt_whose_marker_two_tabs_were_sent_counts_for_neither() {
+    let dir = short();
+    let codex = codex(&dir);
+    let agent = Agent::start();
+    let mut host = typing(Harness::Codex, agent.identity());
+    // A second tab, "t", is sent the same.
+    let place = Place {
+        tab: tab_in(1).0,
+        ..host.s().place().unwrap().clone()
+    };
+    host.log
+        .place("t", Harness::Codex, "boot", place, Names::default())
+        .unwrap();
+    host.log.adopt("t", Names::adopted(None, None)).unwrap();
+    host.tab.home = 1;
+    host.tab.composer.clear();
+    host.tab.stamp += 1;
+    let change = Change::Reported {
+        record: RecordId::Main,
+        report: host.tab.records[&RecordId::Main].clone(),
+        reporter: Some(agent.identity().pid),
+    };
+    host.log.change("t", change, &host.time).unwrap();
+    let same = Delivery {
+        session: "t".into(),
+        ..mail("a")
+    };
+    assert_eq!(host.deliver(&same), busy(BusyState::Typing));
+    assert_eq!(host.tab.pastes, [typed_text("a"), typed_text("a")]);
+    let machine = started(host);
+
+    let prompt = "UserPromptSubmit";
+    let before = machine.journal().len();
+    late_from(
+        &machine,
+        Some(&codex),
+        Harness::Codex,
+        prompt,
+        &typed_text("a"),
+        End::GivesUp,
+    );
+    noted(
+        &machine,
+        before,
+        "refused a UserPromptSubmit hook",
+        "counted",
+    );
+    for id in ["s", "t"] {
+        assert_ne!(receipt_in(&machine, id), Some(Receipt::Taken), "{id}");
     }
-    agent.kill().unwrap();
-    agent.wait().unwrap();
 }

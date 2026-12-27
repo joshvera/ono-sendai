@@ -423,7 +423,8 @@ set whatever the delivery state is, and closes the gate too ("Text that comes ba
   - So if the turn is over before `onod` hears of its prompt, the tab stays `submitted` until the agent works again or a person decides. The message counts as delivered.
   - A hook that gives up while `onod` is at it was heard in time. It gets no answer and is not heard again.
   - A late prompt from a session in the background does not count, since only a prompt in time proves that the session goes on there. One from Codex's shared daemon counts by
-    its marker alone. What its conversation is tied to is neither asked nor changed, since the conversation can have gone on in another tab by then.
+    its marker alone. What its conversation is tied to is neither asked nor changed, since the conversation can have gone on in another tab by then. So a tie that a resume in
+    another tab should have ended outlasts a late hook of that resume, until a hook in time ends it.
   - Only the attempt that has the tab is confirmed by what Rex says, so no other late prompt waits for Rex while `onod` holds its lock.
   - Esc after the prompt's hook has ended, while another hook of Claude Code's still runs, takes the text back although it counts as `taken`. Nothing tells `onod` of that Esc, and a
     hook in time has the same limit.
@@ -787,7 +788,7 @@ first and then asks whether the caller still holds its end of the connection, an
   ([measurements](../research/2026-12-22-turn-endings.md#codexs-shared-daemon)). So `onod` starts Codex
   with `--no-daemon`, where hooks descend from the tab.
 - **A Codex tab a person opened** may use the daemon. There, only a prompt hook with the marker of an
-  attempt in progress says which tab it is, and ties that Codex conversation to the tab. The words of
+  attempt in progress says which tab it is, and one that comes in time ties that Codex conversation to the tab. The words of
   a prompt or the folder never do, since two tabs can share both. Until it is tied, `onod` leaves approvals to the keyboard and adds no context beyond what a typed prompt
   carries.
   - A hook without a marker from an untied conversation names no tab, so it changes no delivery. An
