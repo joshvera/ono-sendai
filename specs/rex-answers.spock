@@ -1,0 +1,230 @@
+// RFD 0001 and slow-close.spock. One link, two tabs. The read stream is the
+// authority for events. The other streams have copies of them. A broken close
+// tells us nothing about either of the others, or whether the tab is still there.
+//
+// Count block.close requests and the distinct sockets Rex received them on.
+// The engine hands off work before any I/O, including replacement. While the
+// first close is outstanding another tab can still use reads AND keys.
+// A failed dial counts as no request. Only the worker retries an unknown
+// delete. After an explicit refusal it takes a new command to try again.
+// The engine's existing rules for moves and exits are in closing.spock.
+const ISOLATE: Bool;
+const WAIT_FOR_EVIDENCE: Bool;
+const REPLACE: Bool;
+const REPLY_SECONDS: Int;
+const HOLD_LOCK: Bool;
+const WAIT_PER_TAB: Bool;
+
+type First = | New | InFlight | Lost | Refused | Missing
+type Result = | Waiting | Unknown | Failed | Done
+
+struct Close {
+    first: First,
+    result: Result,
+    other_typed: Bool,
+    dial_failed: Bool,
+    exited: Bool,
+    repeated: Bool,
+    gap: Bool,
+    calls: 0..=2,
+    sockets: 0..=2,
+}
+impl Close {
+    action init() -> Close {
+        Close {
+            first: New, result: Waiting, other_typed: false, dial_failed: false,
+            exited: false, repeated: false, gap: false, calls: 0, sockets: 0,
+        }
+    }
+    action begin(self) -> Close {
+        require self.first == New;
+        Self { ..self, first: InFlight, calls: 1, sockets: 1 }
+    }
+    action other_tab(self) -> Close {
+        require self.first == InFlight && !self.other_typed;
+        Self { ..self, other_typed: true }
+    }
+    // Timeout or EOF. No resend on the transport.
+    action no_answer(self) -> Close {
+        require self.first == InFlight;
+        Self { ..self, first: Lost, gap: !ISOLATE, result: if WAIT_FOR_EVIDENCE { Unknown } else { Failed } }
+    }
+    action cannot_reconnect(self) -> Close {
+        require self.first == Lost && !self.gap && !self.dial_failed && !self.exited && !self.repeated;
+        Self { ..self, dial_failed: true, result: Unknown }
+    }
+    action refuses(self) -> Close {
+        require self.first == InFlight;
+        Self { ..self, first: Refused, result: Failed }
+    }
+    // NotFound and no tab on a fresh search. It could be moving.
+    action missing(self) -> Close {
+        require self.first == InFlight;
+        Self { ..self, first: Missing, result: Unknown }
+    }
+    // The authoritative stream has since told of its end.
+    action exit(self) -> Close {
+        require self.result == Unknown && !self.gap && !self.exited && !self.repeated;
+        Self { ..self, exited: true }
+    }
+    fn again(self) -> Close {
+        let tried = Self { ..self, repeated: true };
+        if self.exited { Self { ..tried, result: Done } }
+        else if self.first == Lost && !REPLACE { tried }
+        else { Self { ..tried, result: Done, calls: self.calls + 1, sockets: if self.first == Lost { 2 } else { 1 } } }
+    }
+    // If the program has not ended, the tab is visible again and Rex accepts the close.
+    action retry(self) -> Close {
+        require self.result == Unknown && !self.repeated && !self.gap;
+        self.again()
+    }
+    action new_command(self) -> Close {
+        require self.first == Refused && !self.repeated;
+        self.again()
+    }
+    fn other_tab_stays_connected(self) -> Bool { !self.gap }
+    fn only_a_refusal_fails(self) -> Bool {
+        self.repeated || match self.first {
+            New | InFlight => self.result == Waiting,
+            Refused => self.result == Failed,
+            Lost | Missing => self.result == Unknown,
+        }
+    }
+    fn only_the_caller_repeats(self) -> Bool {
+        self.calls == (if self.first == New { 0 } else if self.repeated && !self.exited { 2 } else { 1 })
+    }
+    fn retry_settles(self) -> Bool {
+        !self.repeated || self.result == Done && self.sockets == (if self.first == Lost && !self.exited { 2 } else { 1 })
+    }
+    action next(self) -> Close {
+        any {
+            self.begin(), self.other_tab(), self.no_answer(), self.refuses(), self.missing(),
+            self.cannot_reconnect(), self.exit(), self.retry(), self.new_command(),
+        }
+    }
+}
+
+model close_answers {
+    const ISOLATE = true;
+    const WAIT_FOR_EVIDENCE = true;
+    const REPLACE = true;
+    const REPLY_SECONDS = 15;
+    const HOLD_LOCK = false;
+    const WAIT_PER_TAB = false;
+    init = Close::init;
+    next = Close::next;
+    invariants = [Close::other_tab_stays_connected, Close::only_a_refusal_fails, Close::retry_settles, Close::only_the_caller_repeats];
+    deadlock = false;
+}
+model close_breaks_the_link {
+    ..close_answers;
+    const ISOLATE = false;
+    expect = invariant(Close::other_tab_stays_connected);
+}
+model no_answer_means_failure {
+    ..close_answers;
+    const WAIT_FOR_EVIDENCE = false;
+    expect = invariant(Close::only_a_refusal_fails);
+}
+model still_using_the_broken_closer {
+    ..close_answers;
+    const REPLACE = false;
+    expect = invariant(Close::retry_settles);
+}
+
+// Time in half-seconds. Each save holds up one reply for 11 seconds (one
+// 10 s save plus scheduling). The engine can spend one tick waiting for a
+// read, including an earlier key. A hook gives up after six. A single busy
+// lane must not cost another tick for each tab in the engine's loop.
+//
+// This is per outstanding job, not a bound on a whole engine step or CLI
+// invocation. "ono" waits 30 s for some commands with several calls.
+// A transport timeout invalidates that connection. No more calls on it.
+const SAVE: Int = 22;
+const LIMIT: Int = 2 * REPLY_SECONDS;
+const OBSERVE: Int = 40; // By 20 s, after the deadline and before the CLI gives up.
+type Phase = | Ready | Reading | ReadBack | Typing | KeyBack | Broken
+
+struct Wait {
+    phase: Phase,
+    checks: 0..=3,
+    pastes: 0..=2,
+    gap: Bool,
+    held: 0..=40,
+}
+impl Wait {
+    action init() -> Wait { Wait { phase: Ready, checks: 0, pastes: 0, gap: false, held: 0 } }
+    action slow_read(self) -> Wait {
+        require self.phase == Ready;
+        Self { ..self, phase: Reading, held: if HOLD_LOCK { SAVE } else { 1 } }
+    }
+    action read_returns(self) -> Wait {
+        require self.phase == Reading;
+        let still_waiting = self.held >= SAVE && LIMIT > SAVE;
+        Self { ..self, phase: ReadBack, gap: LIMIT <= SAVE, pastes: if still_waiting { 1 } else { 0 } }
+    }
+    // Another tab. Its reads were quick. The paste does not wait for its answer.
+    action slow_key(self) -> Wait {
+        require self.phase == ReadBack && !self.gap;
+        Self { ..self, phase: Typing, pastes: self.pastes + 1, held: if HOLD_LOCK { SAVE } else { 0 } }
+    }
+    action check_tab(self) -> Wait {
+        require self.phase == Typing && self.checks < 3;
+        let left = if WAIT_PER_TAB || self.held == 0 { 1 } else { 0 };
+        Self { ..self, checks: self.checks + 1, held: self.held + left }
+    }
+    action key_returns(self) -> Wait {
+        require self.phase == Typing && self.checks == 3;
+        Self { ..self, phase: KeyBack, gap: LIMIT <= SAVE }
+    }
+    // A read outside the engine lock, with no reply at all.
+    action silent_read(self) -> Wait {
+        require self.phase == KeyBack && !self.gap;
+        Self { ..self, phase: Broken, gap: LIMIT <= OBSERVE, held: 0 }
+    }
+    // The key connection is still part of the link. An EOF ends it too.
+    action lost_key(self) -> Wait {
+        require self.phase == Ready;
+        Self { ..self, phase: Broken, gap: true, pastes: 1 }
+    }
+    action saves(self) -> Wait {
+        any { self.slow_read(), self.read_returns(), self.slow_key(), self.check_tab(), self.key_returns(), self.silent_read() }
+    }
+    fn outlasts_one_save(self) -> Bool { self.phase == Broken || !self.gap }
+    fn bounded_wait_under_lock(self) -> Bool { self.held <= 1 && (self.phase != Typing || self.checks > 0 || self.held == 0) }
+    fn only_the_fresh_read_types(self) -> Bool {
+        if self.phase == Ready || self.phase == Reading || self.phase == ReadBack { self.pastes == 0 } else { self.pastes == 1 }
+    }
+    fn silence_breaks_the_link(self) -> Bool { self.phase != Broken || self.gap }
+}
+model rex_answers {
+    ..close_answers;
+    init = Wait::init;
+    next = Wait::saves;
+    invariants = [Wait::outlasts_one_save, Wait::bounded_wait_under_lock, Wait::only_the_fresh_read_types, Wait::silence_breaks_the_link];
+    deadlock = false;
+}
+model key_breaks {
+    ..rex_answers;
+    next = Wait::lost_key;
+}
+model five_seconds_for_a_save {
+    ..rex_answers;
+    const REPLY_SECONDS = 5;
+    expect = invariant(Wait::outlasts_one_save);
+}
+model engine_waits_for_rex {
+    ..rex_answers;
+    const HOLD_LOCK = true;
+    expect = invariant(Wait::bounded_wait_under_lock);
+}
+model every_tab_waits_for_one_key {
+    ..rex_answers;
+    const WAIT_PER_TAB = true;
+    expect = invariant(Wait::bounded_wait_under_lock);
+}
+model no_deadline {
+    ..rex_answers;
+    const REPLY_SECONDS = 60;
+    expect = invariant(Wait::silence_breaks_the_link);
+}
