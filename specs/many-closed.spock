@@ -1,0 +1,382 @@
+// RFD 0001, "A closed tab can come back", when many tabs close at once.
+//
+// `onod` ends a tab that Rex has let go of once enough searches have not found it (specs/closing.spock has one tab). On 27 December 2026
+// somebody archived 32 agents at once on a busy machine. `onod` searched for one tab after the other under the engine's lock, so a round
+// took six seconds. A pause of two seconds between two answers started the wait over, so no tab ever ended. That went on for two hours,
+// and `ono hook`, which waits three seconds, often gave up before `onod` heard it.
+//
+// Time is counted in units of one second. `since` is how long ago `onod` last asked about the tab, `gone` what the pauses between answers
+// add up to. A pause can be long because somebody else had the lock, or because all stood still, Rex too. So it counts for one unit.
+//
+// Tabs close at any time, but `onod` searches for all of them at once, and once a second at most.
+//
+// `answers` is history. That a tab on its way to another session arrives before Rex has answered FEW searches in a row is an
+// assumption about time. The old rule could end a tab after seven answers, this one needs eleven.
+//
+// `waited` is how long `onod` has been searching without a pause. A hook that comes meanwhile gets the lock when time passes without a
+// search. Tabs that a search finds are read one by one, as ever. That is not in here.
+
+const TABS: Int;
+const NEEDED: Int;
+const FEW: Int;
+const PATIENCE: Int;
+const LONG: Int;
+// How often Rex gives no answer, or an event about a tab comes.
+const TROUBLES: Int;
+
+type Pause =
+    | StartsOver
+    | CountsOnce
+    | CountsWhole
+
+// The rules.
+const LONG_PAUSE: Pause;
+const ONE_SEARCH_FOR_ALL: Bool;
+const ONE_SEARCH_A_SECOND: Bool;
+const NO_ANSWER_STARTS_OVER: Bool;
+
+type Tab = 0..TABS;
+
+type Place =
+    | Open
+    | Moving
+    | Shown
+    | Gone
+
+struct Closed {
+    place: Place,
+    // Whether the last search was answered.
+    asked: Bool,
+    since: 0..=LONG,
+    gone: 0..=NEEDED,
+    ended: Bool,
+    answers: 0..=FEW,
+}
+
+struct State {
+    tabs: Map<Tab, Closed>,
+    // How long ago the last search was.
+    searched: 0..=LONG,
+    waited: 0..=2 * TABS,
+    troubles: 0..=TROUBLES,
+}
+
+fn least(a: Int, b: Int) -> Int {
+    if a < b { a } else { b }
+}
+
+impl Closed {
+    fn is_followed(self) -> Bool {
+        !self.ended && (self.place == Moving || self.place == Gone)
+    }
+
+    // What the answer to a search says that did not find it.
+    fn not_found(self) -> Closed {
+        let pause = if !self.asked {
+            0
+        } else if self.since <= 1 {
+            self.since
+        } else {
+            match LONG_PAUSE {
+                StartsOver => 0 - self.gone,
+                CountsOnce => 1,
+                CountsWhole => self.since,
+            }
+        };
+        let gone = least(NEEDED, self.gone + pause);
+        Closed {
+            ..self,
+            asked: true,
+            gone,
+            ended: gone == NEEDED,
+            answers: least(FEW, self.answers + 1),
+        }
+    }
+
+    fn starts_over(self) -> Closed {
+        Closed {
+            ..self,
+            asked: false,
+            gone: 0,
+            answers: 0,
+        }
+    }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            tabs:
+                {
+                    t -> Closed {
+                        place: Open,
+                        asked: false,
+                        since: LONG,
+                        gone: 0,
+                        ended: false,
+                        answers: 0,
+                    } for t: Tab
+                },
+            searched: LONG,
+            waited: 0,
+            troubles: 0,
+        }
+    }
+
+    // A search is about all of them, also those that were asked about just now.
+    fn due(self) -> Set<Tab> {
+        let followed = {t for t in 0..TABS if self.tabs[t].is_followed()};
+        let waiting = {t for t in followed if self.tabs[t].since >= 1};
+        if waiting == {} || ONE_SEARCH_A_SECOND && self.searched == 0 {
+            {}
+        } else if ONE_SEARCH_FOR_ALL {
+            followed
+        } else {
+            waiting
+        }
+    }
+
+    // For good, or on its way to another session.
+    action tab_closes(self, t: Tab) -> State {
+        require self.tabs[t].place == Open;
+        let place = one_of({Moving, Gone});
+        Self {
+            ..self,
+            tabs:
+                self.tabs.update(
+                    t,
+                    Closed {
+                        ..self.tabs[t],
+                        place,
+                        since: LONG,
+                    }
+                ),
+        }
+    }
+
+    action tab_arrives(self, t: Tab) -> State {
+        require self.tabs[t].place == Moving;
+        Self {
+            ..self,
+            tabs:
+                self.tabs.update(
+                    t,
+                    Closed {
+                        ..self.tabs[t],
+                        place: Shown,
+                    }
+                ),
+        }
+    }
+
+    // One search takes a second at most. Without the rule each tab has its own, and is asked about again after a whole round.
+    fn looked(self, answered: Bool) -> State {
+        let due = self.due();
+        let took = if ONE_SEARCH_FOR_ALL { 1 } else { due.len() };
+        let since = if ONE_SEARCH_FOR_ALL { 0 } else { least(LONG, due.len()) };
+        State {
+            ..self,
+            tabs:
+                {
+                    t -> if t in due {
+                        let c = self.tabs[t];
+                        let c = if answered {
+                            c.not_found()
+                        } else if NO_ANSWER_STARTS_OVER {
+                            c.starts_over()
+                        } else {
+                            c.not_found()
+                        };
+                        Closed {
+                            ..c,
+                            since,
+                        }
+                    } else {
+                        self.tabs[t]
+                    } for t: Tab
+                },
+            searched: 0,
+            waited: least(2 * TABS, self.waited + took),
+        }
+    }
+
+    action onod_looks(self) -> State {
+        require self.due() != {};
+        // An assumption about time.
+        require all t in self.due() {
+            self.tabs[t].place == Moving ==> self.tabs[t].answers + 1 < FEW
+        };
+        self.looked(true)
+    }
+
+    action rex_does_not_answer(self) -> State {
+        require self.due() != {} && self.troubles < TROUBLES;
+        let next = self.looked(false);
+        let due = self.due();
+        Self {
+            ..next,
+            troubles: self.troubles + 1,
+            // No answer is none, whatever onod makes of it.
+            tabs:
+                {
+                    t -> if t in due {
+                        Closed {
+                            ..next.tabs[t],
+                            answers: 0,
+                        }
+                    } else {
+                        next.tabs[t]
+                    } for t: Tab
+                },
+        }
+    }
+
+    action event_comes(self, t: Tab) -> State {
+        require self.troubles < TROUBLES && self.tabs[t].is_followed();
+        Self {
+            ..self,
+            troubles: self.troubles + 1,
+            tabs: self.tabs.update(t, self.tabs[t].starts_over()),
+        }
+    }
+
+    // A second, or as long as another has the lock or all stands still.
+    action time_passes(self) -> State {
+        let units = one_of({1, LONG});
+        require exists t: Tab {
+            self.tabs[t].is_followed()
+        };
+        Self {
+            ..self,
+            tabs:
+                {
+                    t -> Closed {
+                        ..self.tabs[t],
+                        since: least(LONG, self.tabs[t].since + units),
+                    } for t: Tab
+                },
+            searched: least(LONG, self.searched + units),
+            waited: 0,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any t: Tab { self.tab_closes(t), self.tab_arrives(t), self.event_comes(t) },
+            self.onod_looks(),
+            self.rex_does_not_answer(),
+            self.time_passes(),
+        }
+    }
+
+    fn only_a_gone_tab_ends(self) -> Bool {
+        all t: Tab {
+            self.tabs[t].ended ==> self.tabs[t].place == Gone
+        }
+    }
+
+    // `ono hook` is still there when onod gets to it.
+    fn no_hook_waits_long(self) -> Bool {
+        self.waited <= PATIENCE
+    }
+
+    fn a_gone_tab_ends() -> Temporal {
+        leads_to(
+            fn(s: State) {
+                exists t: Tab {
+                    s.tabs[t].place == Gone && !s.tabs[t].ended
+                }
+            },
+            fn(s: State) {
+                all t: Tab {
+                    s.tabs[t].place == Gone ==> s.tabs[t].ended
+                }
+            }
+        )
+    }
+
+    // Witness.
+    fn no_tab_ends_after_trouble(self) -> Bool {
+        !(
+            self.troubles == TROUBLES
+            && exists t: Tab {
+                self.tabs[t].ended
+            }
+        )
+    }
+}
+
+model many_closed {
+    const TABS = 3;
+    const NEEDED = 3;
+    const FEW = 4;
+    const PATIENCE = 2;
+    const LONG = 3;
+    const TROUBLES = 2;
+    const LONG_PAUSE = CountsOnce;
+    const ONE_SEARCH_FOR_ALL = true;
+    const ONE_SEARCH_A_SECOND = true;
+    const NO_ANSWER_STARTS_OVER = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::only_a_gone_tab_ends,
+        State::no_hook_waits_long,
+    ];
+    deadlock = false;
+}
+
+model closed_tabs_end {
+    ..many_closed;
+    invariants = [];
+    properties = [State::a_gone_tab_ends];
+    fairness = [
+        weakly_fair(fn(s: State) { s.onod_looks() }),
+        weakly_fair(fn(s: State) { s.time_passes() }),
+        weakly_fair(
+            fn(s: State) {
+                any t: Tab {
+                    s.tab_arrives(t)
+                }
+            }
+        ),
+    ];
+}
+
+// As it was. One search for all is not enough: others have the lock at times.
+model a_long_pause_starts_over {
+    ..closed_tabs_end;
+    const LONG_PAUSE = StartsOver;
+    expect = property(State::a_gone_tab_ends);
+}
+
+model a_standstill_counts_whole {
+    ..many_closed;
+    const LONG_PAUSE = CountsWhole;
+    expect = invariant(State::only_a_gone_tab_ends);
+}
+
+// As it was.
+model each_tab_has_its_own_search {
+    ..many_closed;
+    const ONE_SEARCH_FOR_ALL = false;
+    expect = invariant(State::no_hook_waits_long);
+}
+
+model each_close_has_its_own_search {
+    ..many_closed;
+    const ONE_SEARCH_A_SECOND = false;
+    expect = invariant(State::no_hook_waits_long);
+}
+
+model no_answer_counts {
+    ..many_closed;
+    const NO_ANSWER_STARTS_OVER = false;
+    expect = invariant(State::only_a_gone_tab_ends);
+}
+
+model a_tab_ends_after_trouble {
+    ..many_closed;
+    invariants = [State::no_tab_ends_after_trouble];
+    expect = invariant(State::no_tab_ends_after_trouble);
+}
