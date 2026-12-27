@@ -48,6 +48,11 @@ const LATE_PROMPT_STOPS_A_RESEND: Bool;
 // A tab that is held is freed once a turn has run in it, or once the person says that the message was taken.
 const TURN_FREES_THE_TAB: Bool;
 const READ_FREES_THE_TAB: Bool;
+// A turn that `onod` sees after its last Enter counts as one in the held tab. So the tab is freed also if `onod` gives up
+// only when that turn is over, and the agent waits for mail and starts no other (issue 90).
+const TURN_BEFORE_GIVING_UP_COUNTS: Bool;
+// What would free a held tab still does once its prompt has come late. The same goes for a tab that is still `Typing`.
+const LATE_PROMPT_KEEPS_THE_FREEING: Bool;
 // Both only if the composer is empty and no prompt is about to start, and neither says that the message was taken.
 const FREEING_CHECKS_THE_COMPOSER: Bool;
 const FREEING_WAITS_FOR_A_START: Bool;
@@ -170,7 +175,7 @@ struct Tab {
     of: Map<Attempt, Option<Message>>,
     mail: Map<Message, Mail>,
     settles: Set<Settle>,
-    // While the tab is held: `onod` has seen a turn in it, and the person has said `read`.
+    // `onod` has seen a turn since its last Enter, or in the held tab, and the person has said `read`.
     turned: Bool,
     read: Bool,
     // Attempts whose receipt has a later turn or gap than the person was shown when they last decided about the
@@ -233,6 +238,23 @@ impl Tab {
         match self.slot {
             Unconfirmed(_) => true,
             Dirty(_) => true,
+            _ => false,
+        }
+    }
+
+    // Typed and entered, with no prompt for it yet.
+    fn entered(self) -> Bool {
+        match self.slot {
+            Typing(_) => self.enters > 0,
+            _ => false,
+        }
+    }
+
+    // A prompt that came late has it. Which one came late is not modeled: specs/late-hook.spock has that, and
+    // specs/resting.spock has what a prompt in time proves after a turn.
+    fn submitted(self) -> Bool {
+        match self.slot {
+            Submitted(_) => true,
             _ => false,
         }
     }
@@ -527,7 +549,7 @@ impl Tab {
             ..self,
             slot: Unconfirmed(a),
             result: self.result.update(a, Abandoned),
-            turned: self.view == Works,
+            turned: self.view == Works || (self.turned && TURN_BEFORE_GIVING_UP_COUNTS),
             read: false,
         }
     }
@@ -541,7 +563,9 @@ impl Tab {
             news: if turn { self.noted() } else { self.news },
             reports: self.reports.tail(),
             view: r,
-            turned: self.turned || (self.held() && r == Works),
+            turned:
+                self.turned
+                || ((self.held() || (self.entered() && TURN_BEFORE_GIVING_UP_COUNTS)) && r == Works),
         };
         match self.slot {
             Submitted(_) => if r == Works { now.let_go() } else { now },
@@ -640,6 +664,8 @@ impl Tab {
             slot: Typing(a),
             enters: if ENTER_WITH_PASTE { 1 } else { 0 },
             misses: 0,
+            turned: false,
+            read: false,
             result: self.result.update(a, Typed),
             repeated: self.repeated || self.would_repeat(a),
             outran:
@@ -676,10 +702,12 @@ impl Tab {
         && !self.menu
         && (self.composer != {} || self.draft)
         && !swallowed;
+        // A turn from before this Enter was not the one of this text.
         let pressed = Tab {
             ..self,
             enters: self.enters + 1,
             misses: 0,
+            turned: false,
             answered_dialog: self.answered_dialog || self.agent == Asking || self.menu,
             sent_a_draft: self.sent_a_draft || (sends && self.draft),
             repeated:
@@ -746,8 +774,8 @@ impl Tab {
             result: self.result.update(a, Took),
             news: self.news - {a},
             turn_on_record: self.report() == Works,
-            turned: false,
-            read: false,
+            turned: self.turned && LATE_PROMPT_KEEPS_THE_FREEING,
+            read: self.read && LATE_PROMPT_KEEPS_THE_FREEING,
         };
         if read.view == Works || !TAB_WAITS_FOR_TURN { now.let_go() } else { now }
     }
@@ -888,9 +916,9 @@ impl Tab {
     }
 
     // Without a person, after a turn that `onod` saw or a `read` that could not free the tab at once. While text is in
-    // the composer, `onod` looks again every two seconds.
+    // the composer, `onod` looks again every two seconds. A tab whose prompt came late is freed the same way.
     action tab_heals(self) -> Tab {
-        require self.onod_up && self.held();
+        require self.onod_up && (self.held() || self.submitted());
         require (self.turned && TURN_FREES_THE_TAB) || self.read;
         require self.nothing_is_left();
         self.free()
@@ -1198,6 +1226,26 @@ impl Tab {
         }
     }
 
+    // Nobody is at the tab, and `onod` keeps running. The agent works on what it has taken and then waits for mail.
+    action next_while_the_agent_waits(self) -> Tab {
+        any {
+            self.turn_ends(false),
+            self.hear_report(),
+            self.press_enter(false),
+            self.tab_heals(),
+            any p in self.hooks {
+                self.hook_arrives(p)
+            },
+            any a: Attempt { self.turn_starts(Some(a)), self.give_up(a) },
+            any m: Message {
+                self.paste(m, false, false),
+                self.paste(m, false, true),
+                self.learn_taken(m),
+                any a: Attempt { self.choose_attempt(m, a), self.learn_abandoned(m, a) },
+            },
+        }
+    }
+
     // The same with restarts, but nobody prompts while `onod` is down.
     action next_without_clears_but_restarts(self) -> Tab {
         any {
@@ -1356,6 +1404,11 @@ impl Tab {
         leads_to(fn(t: Tab) { t.slot == Unconfirmed(1) }, fn(t: Tab) { !t.held() })
     }
 
+    // Whatever becomes of its hook: in time, late, or never heard.
+    fn a_taken_prompt_frees_the_tab() -> Temporal {
+        leads_to(fn(t: Tab) { t.taken[1] > 0 }, fn(t: Tab) { t.slot == Free })
+    }
+
     fn a_read_frees_the_tab() -> Temporal {
         leads_to(
             fn(t: Tab) {
@@ -1475,6 +1528,8 @@ model delivery {
     const LATE_PROMPT_STOPS_A_RESEND = true;
     const TURN_FREES_THE_TAB = true;
     const READ_FREES_THE_TAB = true;
+    const TURN_BEFORE_GIVING_UP_COUNTS = true;
+    const LATE_PROMPT_KEEPS_THE_FREEING = true;
     const FREEING_CHECKS_THE_COMPOSER = true;
     const FREEING_WAITS_FOR_A_START = true;
     const FREEING_CONFIRMS = false;
@@ -1620,6 +1675,21 @@ model a_turn_frees_the_tab {
         weakly_fair(fn(t: Tab) { t.turn_starts(None) }),
         weakly_fair(fn(t: Tab) { t.turn_starts(Some(1)) }),
         weakly_fair(fn(t: Tab) { t.turn_ends(false) }),
+    ];
+}
+
+// Issue 90. Nobody is at the tab. The agent takes the prompt, works on it and then waits for mail. Its hook comes in time,
+// late or never, and `onod` gives up at any moment, also when the turn is over. The tab is free again all the same.
+model an_agent_that_waits_gets_mail {
+    ..a_turn_frees_the_tab;
+    next = Tab::next_while_the_agent_waits;
+    properties = [Tab::a_taken_prompt_frees_the_tab];
+    fairness = [
+        strongly_fair(fn(t: Tab) { t.tab_heals() }),
+        weakly_fair(fn(t: Tab) { t.hear_report() }),
+        weakly_fair(fn(t: Tab) { t.turn_starts(Some(1)) }),
+        weakly_fair(fn(t: Tab) { t.turn_ends(false) }),
+        weakly_fair(fn(t: Tab) { t.give_up(1) }),
     ];
 }
 
@@ -1853,6 +1923,20 @@ model read_needs_a_clear {
     ..a_read_frees_the_tab;
     const READ_FREES_THE_TAB = false;
     expect = property(Tab::a_read_frees_the_tab);
+}
+
+// `onod` gave up when the turn was over. No turn follows, since the agent waits for the mail that the tab keeps out.
+model an_agent_that_waits_stays_held {
+    ..an_agent_that_waits_gets_mail;
+    const TURN_BEFORE_GIVING_UP_COUNTS = false;
+    expect = property(Tab::a_taken_prompt_frees_the_tab);
+}
+
+// The turn was over when its prompt came late. The tab waits for a turn that does not come.
+model a_late_prompt_holds_the_tab {
+    ..an_agent_that_waits_gets_mail;
+    const LATE_PROMPT_KEEPS_THE_FREEING = false;
+    expect = property(Tab::a_taken_prompt_frees_the_tab);
 }
 
 model tab_heals_without_a_look {

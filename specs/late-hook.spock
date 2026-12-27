@@ -16,9 +16,12 @@
 //   prompt until then. It can be the end of a job in the background. Either way the prompt's turn is still to come.
 // - A turn that ran while `onod` typed can be one that the agent started by itself, whose own hook was late as well.
 //
-// So a late hook frees the tab when Rex says `working`, as one in time does, and until then the tab is `submitted`. The price: if the
-// turn is over when `onod` hears of its prompt, the tab stays `submitted` until the agent works again or a person decides
-// (`a_short_turn_holds_the_tab`). The message counts as delivered all the same.
+// So a late hook frees the tab when Rex says `working`, as one in time does, and until then the tab is `submitted`. If the turn is
+// over when `onod` hears of its prompt, no `working` follows: an agent that waits for mail starts no turn (issue 90). Then the tab
+// frees itself as a held one does (specs/delivery.spock). `onod` has seen a turn end since its last Enter, and it looks twice: the
+// agent rests, every event is handled and the composer is empty. It does not know whose turn that was, so the looks carry the
+// rule, and they take for granted that a prompt which the agent has taken shows its turn by then (`the_looks_miss_a_start`).
+// Without such a turn the tab stays `submitted` until the agent works or a person decides. The message counts as delivered all the same.
 //
 // `onod` asks whether the hook still waits when it gets to it, and then hears it as one in time, whatever happens meanwhile. One that
 // gives up while `onod` is at it gets no answer and is not heard a second time.
@@ -59,6 +62,10 @@ const TURN_IS_OVER: Proof;
 const A_RUN_COUNTS: Bool;
 // A hook that gives up while onod is at it is heard again, as a late one.
 const HEARS_IT_TWICE: Bool;
+// A tab that is held, or whose prompt came late, frees itself once onod has seen a turn end since its last Enter.
+const A_SEEN_TURN_FREES: Bool;
+// What its two looks take for granted: a prompt that the agent has taken shows its turn before the second one.
+const A_START_SHOWS_BY_THE_LOOKS: Bool;
 // The world: a turn can be over before onod hears of its prompt.
 const SHORT_TURNS: Bool;
 // The world: Esc comes while the prompt's own hook still runs. Another hook of Claude Code's can run longer.
@@ -119,6 +126,8 @@ struct State {
     worked_at: Time,
     slot: Slot,
     ran: Bool,
+    // onod has seen a turn end since its last Enter, in a tab that still waits for the prompt.
+    turned: Bool,
     expecting: Option<Time>,
     prompts: 0..=PROMPTS,
     escapes: 0..=ESCAPES,
@@ -144,6 +153,7 @@ impl State {
             worked_at: 0,
             slot: Free,
             ran: false,
+            turned: false,
             expecting: None,
             prompts: 0,
             escapes: 0,
@@ -184,6 +194,15 @@ impl State {
         }
     }
 
+    fn waits_for_its_prompt(self) -> Bool {
+        match self.slot {
+            Typing(_) => true,
+            Held(_) => true,
+            _ => false,
+        }
+    }
+
+    // The end of a job follows no `working`, and Esc ends a turn with `idle`.
     fn reports(self, status: Status) -> State {
         let at = self.at + 1;
         State {
@@ -192,6 +211,7 @@ impl State {
             at,
             worked_at: if status == Working { at } else { self.worked_at },
             ran: self.ran || status == Working && self.types(),
+            turned: self.turned || status == Done && self.shown == Working && self.waits_for_its_prompt(),
         }
     }
 
@@ -305,6 +325,7 @@ impl State {
             ..self,
             text: false,
             slot: Free,
+            turned: false,
             expecting: None,
         }
     }
@@ -375,6 +396,7 @@ impl State {
             ..self,
             slot: Typing(prompt),
             ran: false,
+            turned: false,
             text: true,
             prompts: prompt,
         }
@@ -392,19 +414,14 @@ impl State {
 
     // Every `working` up to now, from the stream or at a read.
     fn caught_up(self) -> State {
+        let works = match self.slot {
+            Submitted { prompt: _, after } => self.worked_at > after,
+            _ => false,
+        };
         State {
             ..self,
-            slot:
-                match self.slot {
-                    Submitted { prompt, after } => {
-                        if self.worked_at > after {
-                            Free
-                        } else {
-                            Submitted { prompt, after }
-                        }
-                    },
-                    other => other,
-                },
+            slot: if works { Free } else { self.slot },
+            turned: self.turned && !works,
             expecting:
                 match self.expecting {
                     Some(after) => {
@@ -439,14 +456,17 @@ impl State {
                 ..self,
                 slot: Free,
                 ran: false,
+                turned: false,
                 expecting: None,
                 taken: self.taken | {prompt},
             }
         } else {
+            // What a turn that ran proves to a hook in time is in specs/resting.spock.
             State {
                 ..self,
                 slot: Submitted { prompt, after: self.at },
                 ran: false,
+                turned: false,
                 expecting: Some(self.at),
                 taken: self.taken | {prompt},
             }
@@ -472,7 +492,11 @@ impl State {
             _ => false,
         };
         if !self.has_the_tab(prompt) && !again {
-            self
+            // The tab has freed itself by now, or another prompt has it. The text counts all the same.
+            State {
+                ..self,
+                taken: self.taken | {prompt},
+            }
         } else {
             let has_run = A_RUN_COUNTS && self.ran && self.shown != Working;
             let is_free = self.shown == Working || self.turn_is_over(h) || has_run;
@@ -480,6 +504,8 @@ impl State {
                 ..self,
                 slot: if is_free { Free } else { Submitted { prompt, after: self.at } },
                 ran: false,
+                // What would have freed the tab without this prompt still does.
+                turned: self.turned && !is_free,
                 // A second look leaves what the first one expects.
                 expecting: if again { self.expecting } else { None },
                 taken: self.taken | {prompt},
@@ -575,8 +601,27 @@ impl State {
         }
     }
 
+    // The tab frees itself. onod reads it twice, a second apart and not before a turn that a late prompt starts would
+    // show: the agent rests, every event is handled, and the composer is empty.
+    action onod_looks(self) -> State {
+        require A_SEEN_TURN_FREES && !self.busy && !self.at_a_hook() && self.caught_up() == self;
+        require match self.slot {
+            Held(_) => true,
+            Submitted { prompt: _, after: _ } => true,
+            _ => false,
+        };
+        require self.turned && self.shown != Working && !self.text;
+        require !self.is_about_to_begin() || !A_START_SHOWS_BY_THE_LOOKS;
+        Self {
+            ..self,
+            slot: Free,
+            turned: false,
+        }
+    }
+
     action next(self) -> State {
         any {
+            self.onod_looks(),
             self.agent_takes_it(),
             self.agent_keeps_it(),
             self.turn_starts(),
@@ -669,6 +714,8 @@ model late_hook {
     const TURN_IS_OVER = OnlyWorking;
     const A_RUN_COUNTS = false;
     const HEARS_IT_TWICE = false;
+    const A_SEEN_TURN_FREES = true;
+    const A_START_SHOWS_BY_THE_LOOKS = true;
     const SHORT_TURNS = true;
     const ESC_KILLS_ITS_HOOK = true;
     init = State::init;
@@ -702,6 +749,7 @@ model a_prompt_counts {
         // The engine is free again and again, and a hook that waits gets its turn.
         strongly_fair(fn(s: State) { s.onod_hears() }),
         strongly_fair(fn(s: State) { s.onod_sees_the_turn() }),
+        strongly_fair(fn(s: State) { s.onod_looks() }),
     ];
 }
 
@@ -712,11 +760,26 @@ model a_tab_is_freed {
     properties = [State::a_tab_gets_free_again];
 }
 
-// The limit of this rule. A `done` does not say whose turn is over.
-model a_short_turn_holds_the_tab {
+// Issue 90: also if the turn is over when onod hears of its prompt, or gives up on it. The agent waits for mail then.
+model a_short_turn_frees_the_tab {
     ..a_prompt_counts;
     properties = [State::a_tab_gets_free_again];
+}
+
+// As it was. A `done` does not say whose turn is over, and no `working` follows.
+model a_short_turn_holds_the_tab {
+    ..a_short_turn_frees_the_tab;
+    const A_SEEN_TURN_FREES = false;
     expect = property(State::a_tab_gets_free_again);
+}
+
+// What the looks cannot see. Claude Code kept the prompt until a turn of the agent's own was over, and another hook of
+// its own runs longer than onod looks.
+model the_looks_miss_a_start {
+    ..late_hook;
+    const JOBS = 0;
+    const A_START_SHOWS_BY_THE_LOOKS = false;
+    expect = step_property(State::onod_frees_no_tab_before_its_turn);
 }
 
 // The limit of every rule here, also for a hook in time (specs/resting.spock).
