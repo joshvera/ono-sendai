@@ -157,7 +157,7 @@ export const agentTools = [
   }),
   define({
     name: "agents_submission",
-    description: "Poll or long-poll (waitMs up to 30000) the status of a prompt submission. completed means the turn ended normally. The task or its subagents may still be unfinished. waitsOn is null unless the state is queued. Then its reason is the first that is known: vacant (nobody has the role), host_offline, sending, turn (with turnId and ahead), unconfirmed (an earlier delivery into that tab; a person decides), tab_held (a person looks at the tab), composer (text in it), starting, mail (something else goes first), refused (the tab did not take it, and is asked again when ready) or nothing_known. The prompt stays queued: do not send it again.",
+    description: "Poll or long-poll (waitMs up to 30000) the status of a prompt submission. completed means the turn ended normally. The task or its subagents may still be unfinished. waitsOn is null unless the state is queued. Then its reason is the first that is known: vacant (nobody has the role, and no attempt is on its way), host_offline, sending, turn (with turnId and ahead), mail (another message is being typed into that tab), unconfirmed (an earlier delivery into that tab; a person decides), tab_held (a person looks at the tab), composer (text in it), starting, mail (something else goes first), refused (the tab did not take it, and is asked again when ready) or nothing_known. The prompt stays queued: do not send it again.",
     family: "agents",
     effect: "read",
     input: object({ agentId, submissionId: id }, { waitMs: integer(0, 30_000) }),

@@ -6,15 +6,18 @@ import { nextFor } from "#otp/mailbox";
 import { sessionStatus } from "#otp/queries";
 import { waitsBehind } from "#otp/waiting";
 
+/** Whether something else is being typed into the tab: an attempt that onod has not refused. */
+function isBehindTyped(state: State, session: string, message: string): boolean {
+  return state.inFlight.some(({ key, refused }) => key.session === session && key.message !== message && refused !== true);
+}
+
 /**
- * Whether the tab gets something else first: what is being typed into it, or what would be sent to it if it were ready.
- * now says which hosts may still be sending what had happened before, so that no wake speaks of their prompts yet.
+ * Whether something else would be sent to the tab first if it were ready. now says which hosts may still be sending what had
+ * happened before, so that no wake speaks of their prompts yet.
  */
 function isBehindMail(state: State, session: string, message: string, now: number): boolean {
-  const isTyped = state.inFlight.some(({ key, refused }) =>
-    key.session === session && key.message !== message && refused !== true);
   // Nothing of this draft is kept.
-  return isTyped || nextFor(new Draft(state, { now, inputId: "", mailboxLimit: 0 }), session)?.message !== message;
+  return nextFor(new Draft(state, { now, inputId: "", mailboxLimit: 0 }), session)?.message !== message;
 }
 
 /** The first that holds, or null if the submission is not queued. */
@@ -25,13 +28,17 @@ export function waitsOn(state: State, agentId: string, requestId: string, now: n
   // A prompt to be delivered at once is in no mailbox.
   const mail = state.mailbox.find(other => other.message === message) ?? attempts[0]?.mail;
   const id = mail ? recipient(state, mail.target) : null;
-  const session = id === null ? undefined : state.sessions.get(id);
+  const sent = attempts.filter(({ refused }) => refused !== true);
+  // With nobody in the role, an attempt that is out still names its tab. One with a turn has its answer.
+  const session = state.sessions.get(id ?? sent.find(({ turn }) => turn === null)?.key.session ?? "");
   if (!session) return { reason: "vacant" };
   // What was last heard of a tab proves nothing while its host is offline.
   if (state.hosts.get(session.host)?.online !== true) return { reason: "host_offline" };
-  if (attempts.some(({ refused }) => refused !== true)) return { reason: "sending" };
+  if (sent.length > 0) return { reason: "sending" };
   const behind = waitsBehind(state, message);
   if (behind) return { reason: "turn", ...behind };
+  // Nobody has to act for it to go in, whatever holds the tab besides.
+  if (isBehindTyped(state, session.id, message)) return { reason: "mail" };
   // Somebody has to decide, or onod has not answered what was decided. The tab can have freed itself since, but then it
   // is soon ready and takes what is queued.
   const isUnconfirmed = state.unresolved.some(({ key }) => key.session === session.id)
