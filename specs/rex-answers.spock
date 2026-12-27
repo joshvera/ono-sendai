@@ -228,3 +228,64 @@ model no_deadline {
     const REPLY_SECONDS = 60;
     expect = invariant(Wait::silence_breaks_the_link);
 }
+
+// The real engine and control client against a private WebSocket peer. Run the
+// two timed paths once. Their steps are deterministic and use wall time.
+test closes {
+    model = close_answers;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "rex_answers", "--", "close_answers"];
+    coverage = strict;
+    disabled_every = 0;
+    seeds = 32;
+    steps = 6;
+    shrink = false;
+    expect = ok;
+}
+test saves {
+    ..closes;
+    model = rex_answers;
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "rex_answers", "--", "rex_answers"];
+    seeds = 1;
+    steps = 8;
+}
+test broken_key {
+    ..closes;
+    model = key_breaks;
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "rex_answers", "--", "key_breaks"];
+    seeds = 1;
+    steps = 1;
+}
+
+test lose_every_connection {
+    ..closes;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["close_answers", "close_breaks_the_link"];
+    expect = diverges;
+}
+test fail_the_delete {
+    ..lose_every_connection;
+    args = ["close_answers", "no_answer_means_failure"];
+}
+test never_replace {
+    ..lose_every_connection;
+    args = ["close_answers", "cannot_replace_the_closer"];
+}
+test replace_after_refusal {
+    ..lose_every_connection;
+    args = ["close_answers", "a_refusal_breaks_the_closer"];
+}
+test old_deadline {
+    ..saves;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["rex_answers", "five_seconds_for_a_save"];
+    expect = diverges;
+}
+test fresh_wait_per_tab {
+    ..old_deadline;
+    args = ["rex_answers", "every_tab_waits_for_one_key"];
+}
