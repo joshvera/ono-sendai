@@ -22,6 +22,8 @@ const files = {
   deciding: "crates/onod/src/engine/deciding.rs",
   daemon: "crates/onod/src/daemon.rs",
   engine: "crates/onod/src/engine.rs",
+  link: "crates/onod/src/link.rs",
+  control: "crates/ono-rex/src/control.rs",
   prompt: "crates/ono/src/settle/prompt.rs",
   // The status table that onod asks about turns and the gate.
   report: "crates/onod/src/restarted.rs",
@@ -30,6 +32,13 @@ const files = {
 };
 // [module, unique expression, replacement]
 const rules = {
+  // The effect of a late or lost Rex answer.
+  close_breaks_the_link: ["engine", 'self.note(&format!("no answer closing {session}: {e}"));', "self.disconnect(&e)?;"],
+  no_answer_means_failure: ["engine", "Err(CloseError::Unanswered(e)) => {", "Err(CloseError::Unanswered(e)) => { return Ok(Some(report(&request, &session, HostResult::Failed { reason: e.to_string() })));"],
+  cannot_replace_the_closer: ["link", "*current = Some(driver);", "*current = Some(driver); } else { self.closed.store(true, Ordering::Relaxed);"],
+  a_refusal_breaks_the_closer: ["link", "if !matches!(result, Err(CloseError::Unanswered(_))) {", "if result.is_ok() {"],
+  every_tab_waits_for_one_key: ["link", "KEY_WAIT.saturating_sub(start.elapsed())", "KEY_WAIT"],
+  five_seconds_for_a_save: ["control", "REPLY_TIMEOUT: Duration = Duration::from_secs(15)", "REPLY_TIMEOUT: Duration = Duration::from_secs(5)"],
   hidden_report_blocks_typing: ["status", "s.reopen(records, clock)", "s.reopen(s.records.clone(), clock)"],
   typing_without_reading: ["input","if let Err(why) = self.checked_read(id, tab, clock, deadline)? {\n            return Ok(Check::Failed(why));","if let Some(why) = None::<Unread> {\n            return Ok(Check::Failed(why));"],
   a_later_stop_wipes_held_text: ["input", "if s.hold.is_none() {", "if true {"],
@@ -297,9 +306,22 @@ function copy(path, to = path) {
 const absolute = manifest => manifest.replaceAll('"../ono-', '"' + resolve("crates") + "/ono-");
 let manifest = absolute(read("crates/onod/Cargo.toml"))
   .replace('name = "onod"', 'name = "' + pkg + '"');
-if (moduleName === "table" || moduleName === "kinds") {
+// The driver and the harnesses must use the same copy of ono-rex.
+function withRex(manifest) {
+  return manifest.replace(/^ono-rex = .*$/m,
+    'ono-rex = { package = "rex-' + fault + '", path = "../ono-rex" }');
+}
+if (moduleName === "control") {
+  const rex = "crates/ono-rex";
+  put(rex + "/Cargo.toml", read(rex + "/Cargo.toml")
+    .replace('name = "ono-rex"', 'name = "rex-' + fault + '"') + '\n[lib]\nname = "ono_rex"\n');
+  tree(rex + "/src").forEach(path => copy(path));
+  manifest = withRex(manifest);
+}
+if (["table", "kinds", "control"].includes(moduleName)) {
   const table = "crates/ono-harnesses";
-  put(table + "/Cargo.toml", absolute(read(table + "/Cargo.toml"))
+  const harnesses = absolute(read(table + "/Cargo.toml"));
+  put(table + "/Cargo.toml", (moduleName === "control" ? withRex(harnesses) : harnesses)
     .replace('name = "ono-harnesses"', 'name = "table-' + fault + '"') + '\n[lib]\nname = "ono_harnesses"\n');
   tree(table + "/src").forEach(path => copy(path));
   manifest = manifest.replace(/^ono-harnesses = .*$/m,
@@ -313,6 +335,9 @@ if (isOfOno) {
     .replace(/^onod = .*$/m, 'onod = { package = "' + pkg + '", path = "../onod" }'));
   tree("crates/ono/src").forEach(path => copy(path));
   copy("crates/ono/examples/settle.rs", "crates/ono/examples/" + example + ".rs");
+} else if (["rex_answers", "close_answers", "key_breaks"].includes(model)) {
+  copy("crates/onod/examples/rex_answers.rs", "crates/onod/examples/" + example + ".rs");
+  copy("crates/onod/tests/common/rex_peer.rs");
 } else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing"].includes(model) ? model : model === "beside_shells" ? "resting" : ["heard", "shared", "shared_same"].includes(model) ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");

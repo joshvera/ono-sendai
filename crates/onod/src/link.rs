@@ -10,8 +10,8 @@ use crate::names::Write;
 use crate::process::ProcessIdentity;
 use ono_harnesses::{Screen, event::Harness};
 use ono_rex::{
-    Change, Exit, LabelError, Launch, MuxDriver, MuxEvent, OpenError, Records, Removal, Reporters,
-    RexDriver, TabId, TabRead, WindowChange, WindowLabel,
+    Change, CloseError, Exit, LabelError, Launch, MuxDriver, MuxEvent, OpenError, Records, Removal,
+    Reporters, RexDriver, TabId, TabRead, WindowChange, WindowLabel,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -90,22 +90,22 @@ pub struct Stalled(VecDeque<io::Result<MuxEvent>>);
 /// Calls Rex. What it returns hands over the answer.
 type Job = Box<dyn FnOnce(&RexDriver) -> Box<dyn FnOnce()> + Send>;
 
-/// Runs one call at a time on its own thread, since the driver's calls can take
-/// five seconds and nothing here may wait that long.
+/// Rex can take seconds to reply. The engine only waits on this thread's
+/// answer, never on the driver's mutex or the socket.
 struct Lane {
     jobs: mpsc::Sender<Job>,
-    busy: Arc<(Mutex<bool>, Condvar)>,
+    busy: Arc<(Mutex<Option<Instant>>, Condvar)>,
 }
 impl Lane {
     fn new(driver: Arc<RexDriver>) -> Self {
         let (jobs, queue) = mpsc::channel::<Job>();
-        let busy = Arc::new((Mutex::new(false), Condvar::new()));
+        let busy = Arc::new((Mutex::new(None), Condvar::new()));
         let done = Arc::clone(&busy);
         thread::spawn(move || {
             for job in queue {
                 let answer = job(&driver);
                 // First, or whoever gets the answer could find the lane still busy.
-                *lock(&done.0) = false;
+                *lock(&done.0) = None;
                 done.1.notify_all();
                 answer();
             }
@@ -116,13 +116,20 @@ impl Lane {
         self.idle_within(Duration::ZERO)
     }
     fn idle_within(&self, wait: Duration) -> bool {
+        self.wait_for_idle(wait).is_none()
+    }
+    // Many tabs can ask in one engine step. Give a single outstanding
+    // job half a second in all, not another half second for each waiter.
+    fn wait_for_idle(&self, wait: Duration) -> MutexGuard<'_, Option<Instant>> {
         let busy = lock(&self.busy.0);
+        let Some(start) = *busy else { return busy };
+        let left = KEY_WAIT.saturating_sub(start.elapsed());
         let (busy, _) = self
             .busy
             .1
-            .wait_timeout_while(busy, wait, |busy| *busy)
+            .wait_timeout_while(busy, wait.min(left), |busy| busy.is_some())
             .unwrap_or_else(PoisonError::into_inner);
-        !*busy
+        busy
     }
     /// The answer, or None if an earlier call or this one takes too long.
     fn call<T: Send + 'static>(
@@ -131,16 +138,11 @@ impl Lane {
         f: impl FnOnce(&RexDriver) -> T + Send + 'static,
     ) -> Option<T> {
         let deadline = Instant::now() + wait;
-        let busy = lock(&self.busy.0);
-        let (mut busy, _) = self
-            .busy
-            .1
-            .wait_timeout_while(busy, wait, |busy| *busy)
-            .unwrap_or_else(PoisonError::into_inner);
-        if *busy {
+        let mut busy = self.wait_for_idle(wait);
+        if busy.is_some() {
             return None;
         }
-        *busy = true;
+        *busy = Some(Instant::now());
         drop(busy);
         let (reply, answer) = mpsc::channel();
         self.jobs
@@ -210,7 +212,8 @@ struct Item {
 
 pub struct Link {
     driver: Arc<RexDriver>,
-    closer: Arc<RexDriver>,
+    closer: Arc<Closer>,
+    close_errors: mpsc::Receiver<io::Error>,
     /// The Rex server at the other end.
     instance: String,
     reads: Lane,
@@ -271,13 +274,21 @@ impl Link {
         let instance = driver.instance()?;
         // The events of the others are the same ones. They have to be read all the same.
         let input = subscribe(false)?;
-        let closer = subscribe(false)?;
+        let (errors, close_errors) = mpsc::channel();
+        let closer = Arc::new(Closer {
+            socket: socket.to_owned(),
+            instance: instance.clone(),
+            closed: Arc::clone(&following.closed),
+            current: Mutex::new(None),
+            errors,
+        });
         Ok(Self {
             reads: Lane::new(Arc::clone(&driver)),
             keys: Lane::new(Arc::clone(&input)),
             labels: Labels::new(input),
             driver,
             closer,
+            close_errors,
             instance,
             queue,
             _following: following,
@@ -305,8 +316,12 @@ impl Link {
 
     /// Only to close tabs. Its events are not followed, so the `seq` of what it reads
     /// means nothing to anybody else.
-    pub fn closer(&self) -> &Arc<RexDriver> {
-        &self.closer
+    pub fn closer(&self) -> Arc<Closer> {
+        Arc::clone(&self.closer)
+    }
+
+    pub fn close_error(&self) -> Option<io::Error> {
+        self.close_errors.try_recv().ok()
     }
 
     pub fn instance(&self) -> &str {
@@ -539,7 +554,7 @@ fn only_opening(change: &Change) -> bool {
     )
 }
 
-// These wait for Rex, up to five seconds each. Never call them under the engine's lock.
+// These wait for Rex, sometimes for several replies. Never call them under the engine's lock.
 
 /// What Rex knows of a tab, whoever opened it.
 pub struct Listed {
@@ -627,18 +642,66 @@ pub fn read(driver: &RexDriver, tab: TabId) -> io::Result<Opened> {
     })
 }
 
-/// Closes a tab, also if it has just moved. `NotFound` if it is in no session. Rex takes the
-/// tab out of its session at once, and refuses keys and reads from then on. It answers when
-/// the program has ended, which it gives a second.
-pub fn close(driver: &RexDriver, tab: &TabId) -> io::Result<()> {
-    match driver.close(tab) {
-        Err(gone) if gone.kind() == io::ErrorKind::NotFound => {
-            match driver.program_status_records(tab)? {
-                TabRead::Found { tab, .. } => driver.close(&tab),
-                TabRead::NotFound { .. } => Err(gone),
-            }
+/// Work::run takes this lock outside the engine. A second close can have been
+/// queued before the first broke its socket. Pick the connection at use time.
+pub struct Closer {
+    socket: PathBuf,
+    instance: String,
+    closed: Arc<AtomicBool>,
+    current: Mutex<Option<Arc<RexDriver>>>,
+    errors: mpsc::Sender<io::Error>,
+}
+
+impl Closer {
+    fn connect(self: &Arc<Self>) -> io::Result<Arc<RexDriver>> {
+        let driver = Arc::new(RexDriver::new(&self.socket));
+        let events = driver.events()?;
+        if driver.instance()? != self.instance {
+            return Err(io::Error::other(
+                "Rex changed while reconnecting to close a tab",
+            ));
         }
-        result => result,
+        // Drain the duplicate events, but never put a gap on the read queue.
+        let closer = Arc::downgrade(self);
+        let source = Arc::downgrade(&driver);
+        thread::spawn(move || {
+            for event in events {
+                let Some(closer) = closer.upgrade() else {
+                    break;
+                };
+                if let Err(error) = event {
+                    // If a call broke it, that call reports the error itself.
+                    let mut current = lock(&closer.current);
+                    if let Some(source) = source.upgrade()
+                        && current.as_ref().is_some_and(|d| Arc::ptr_eq(d, &source))
+                    {
+                        *current = None;
+                        let _ = closer.errors.send(error);
+                    }
+                    break;
+                }
+            }
+        });
+        Ok(driver)
+    }
+
+    pub fn close(self: &Arc<Self>, tab: &TabId) -> Result<(), CloseError> {
+        let mut current = lock(&self.current);
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(CloseError::Unanswered(io::ErrorKind::NotConnected.into()));
+        }
+        let driver = match current.take() {
+            Some(driver) => driver,
+            None => self.connect().map_err(CloseError::Unanswered)?,
+        };
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(CloseError::Unanswered(io::ErrorKind::NotConnected.into()));
+        }
+        let result = driver.close_wherever(tab);
+        if !matches!(result, Err(CloseError::Unanswered(_))) {
+            *current = Some(driver);
+        }
+        result
     }
 }
 
@@ -833,14 +896,12 @@ mod tests {
         let between = server.socket.with_file_name("between");
         let listener = UnixListener::bind(&between).unwrap();
         let rex = server.socket.clone();
-        // Two get through, and the third is refused.
+        // Reads get through, keys are refused. Closes connect on first use.
         let connections = thread::spawn(move || {
-            let through = [(); 2].map(|()| {
-                let (ours, _) = listener.accept().unwrap();
-                let theirs = UnixStream::connect(&rex).unwrap();
-                pass(theirs.try_clone().unwrap(), ours.try_clone().unwrap());
-                pass(ours, theirs)
-            });
+            let (ours, _) = listener.accept().unwrap();
+            let theirs = UnixStream::connect(&rex).unwrap();
+            pass(theirs.try_clone().unwrap(), ours.try_clone().unwrap());
+            let through = pass(ours, theirs);
             drop(listener.accept().unwrap());
             through
         });
@@ -861,10 +922,8 @@ mod tests {
             label: None,
         };
         open(other.driver(), &target, &launch).unwrap();
-        for end in through {
-            let ended = end.recv_timeout(Duration::from_secs(5));
-            assert_eq!(ended, Ok(()), "a connection stays open");
-        }
+        let ended = through.recv_timeout(Duration::from_secs(5));
+        assert_eq!(ended, Ok(()), "a connection stays open");
     }
 
     /// Read as an Undo, it would make the harness's first `idle` look like the

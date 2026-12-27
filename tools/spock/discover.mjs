@@ -10,7 +10,7 @@ const find = pattern => globSync(pattern, { cwd: root }).sort();
 
 const rustDrives = find("crates/*/drive/*.spock");
 // Most of these compile a crate again for each mutant, and all are slow.
-const slowDrives = [...rustDrives, "specs/adoption-and-rename.spock", "specs/heavy-guard.spock", "specs/heavy-queue.spock", "specs/heavy-switch.spock", "specs/host-watch.spock", "specs/pr-bundles.spock", "specs/run-watch.spock", "specs/settle.spock", "specs/waiting-prompts.spock"];
+const slowDrives = [...rustDrives, "specs/adoption-and-rename.spock", "specs/heavy-guard.spock", "specs/heavy-queue.spock", "specs/heavy-switch.spock", "specs/host-watch.spock", "specs/pr-bundles.spock", "specs/rex-answers.spock", "specs/run-watch.spock", "specs/settle.spock", "specs/waiting-prompts.spock"];
 export const drives = [
   ...find("tools/spock/drive/*.spock"),
   "specs/adoption-and-rename.spock",
@@ -23,6 +23,7 @@ export const drives = [
   "specs/pr-bundles.spock",
   "specs/pr-watch.spock",
   "specs/queued-reason.spock",
+  "specs/rex-answers.spock",
   "specs/role-instructions.spock",
   "specs/role-timer.spock",
   "specs/run-watch.spock",

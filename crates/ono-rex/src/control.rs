@@ -34,10 +34,14 @@ pub(crate) struct Control {
     sequence: u64,
     /// How many there have been.
     pub request: u64,
-    pub broken: bool,
+    /// Also reported to the subscriber, which may be the only one logging it.
+    pub broken: Option<io::Error>,
 }
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+// Leave room for one ten-second state save. This is per reply, after sending.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROTOCOL: &str = "rex.control.v1";
 /// The first with which Rex keeps to the `area` of a `format` call. Before that it returns
 /// the scrollback too, and the cursor's row does not fit the rows.
@@ -50,8 +54,8 @@ impl Control {
 
     pub fn connect_with(path: &Path, revision: u32) -> Result<Self> {
         let socket = UnixStream::connect(path)?;
-        socket.set_read_timeout(Some(TIMEOUT))?;
-        socket.set_write_timeout(Some(TIMEOUT))?;
+        socket.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+        socket.set_write_timeout(Some(SOCKET_TIMEOUT))?;
         let mut req = "ws://rex/api/control"
             .into_client_request()
             .map_err(io::Error::other)?;
@@ -66,7 +70,7 @@ impl Control {
             pending: VecDeque::new(),
             sequence: 0,
             request: 0,
-            broken: false,
+            broken: None,
         };
         control.send(json!({"type":"hello","api_revision":revision,"client":{
             "kind":"cli","name":"ono","platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION")
@@ -133,19 +137,38 @@ impl Control {
     }
 
     pub fn call(&mut self, method: &str, payload: Value) -> Result<Reply> {
-        if self.broken {
+        if self.broken.is_some() {
             return Err(io::ErrorKind::NotConnected.into());
         }
-        // Any incomplete exchange invalidates the connection. Never resend.
-        self.broken = true;
+        self.exchange(method, payload).map_err(|error| {
+            // An incomplete exchange invalidates the connection. Never resend.
+            let why = format!("{method}: {error}");
+            self.broken = Some(io::Error::new(error.kind(), why.clone()));
+            io::Error::new(error.kind(), why)
+        })?
+    }
+
+    // A refusal is a complete exchange. Only the outer error loses the stream.
+    fn exchange(&mut self, method: &str, payload: Value) -> Result<Result<Reply>> {
         self.request += 1;
         let id = self.request.to_string();
         self.send(json!({"type":"request","id":id,"method":method,"payload":payload}))?;
-        let deadline = Instant::now() + TIMEOUT;
+        let timeout = if method == "block.close" {
+            CLOSE_TIMEOUT
+        } else {
+            REPLY_TIMEOUT
+        };
+        let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
-                .ok_or(io::ErrorKind::TimedOut)?;
+                .filter(|left| !left.is_zero())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("timed out after {timeout:?}"),
+                    )
+                })?;
             self.ws.get_ref().set_read_timeout(Some(remaining))?;
             let Some(value) = self.receive()? else {
                 continue;
@@ -163,20 +186,17 @@ impl Control {
             }
             if let Some(error) = value.get("error") {
                 let error: Rejection = serde_json::from_value(error.clone())?;
-                self.broken = false;
                 let kind = match error.code.as_str() {
                     "session_not_found" | "not_found" => io::ErrorKind::NotFound,
                     "bad_request" => io::ErrorKind::InvalidInput,
                     _ => io::ErrorKind::Other,
                 };
-                return Err(io::Error::new(
+                return Ok(Err(io::Error::new(
                     kind,
                     format!("{method}: {}: {}", error.code, error.message),
-                ));
+                )));
             }
-            let reply = serde_json::from_value(value)?;
-            self.broken = false;
-            return Ok(reply);
+            return Ok(Ok(serde_json::from_value(value)?));
         }
     }
 }
@@ -190,14 +210,14 @@ mod tests {
 
     fn pair() -> (Control, WebSocket<UnixStream>) {
         let (client, server) = UnixStream::pair().unwrap();
-        server.set_read_timeout(Some(TIMEOUT)).unwrap();
+        server.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
         (
             Control {
                 ws: WebSocket::from_raw_socket(client, Role::Client, None),
                 pending: VecDeque::new(),
                 sequence: 0,
                 request: 0,
-                broken: false,
+                broken: None,
             },
             WebSocket::from_raw_socket(server, Role::Server, None),
         )
@@ -230,7 +250,7 @@ mod tests {
             panic!("accepted gap")
         };
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
-        assert!(client.broken);
+        assert!(client.broken.is_some());
         peer.join().unwrap();
     }
 
