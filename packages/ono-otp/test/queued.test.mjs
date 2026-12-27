@@ -164,3 +164,43 @@ test("a prompt to be delivered at once is on its way until it is answered", () =
   account.pass(DAY / 60_000);
   assert.equal(ask(account, account.worker, "now", "turn"), null);
 });
+
+test("a prompt behind one that is being typed says mail, also while an earlier one is unconfirmed or the tab is held", () => {
+  const account = team();
+  account.prompt(account.orchestrator, "first");
+  const key = typedInto(account, account.orchestrator);
+  account.must({ type: "unresolved", key });
+  account.prompt(account.orchestrator, "second");
+  account.prompt(account.orchestrator, "third");
+  // The tab has freed itself, and takes mail again.
+  assert.equal(account.status("first"), "unconfirmed");
+  typedInto(account, account.orchestrator);
+  assert.deepEqual(ask(account, account.orchestrator, "third"), { reason: "mail" });
+  account.must({ type: "tab_hold", state: "dirty", key: { session: key.session, attempt: key.attempt } });
+  assert.deepEqual(ask(account, account.orchestrator, "third"), { reason: "mail" });
+  account.must({ type: "composer_refusal", session: account.orchestrator, refused: true });
+  assert.deepEqual(ask(account, account.orchestrator, "third"), { reason: "mail" });
+});
+
+test("a prompt that is on its way says so after the role is vacated, until onod says that it typed nothing", () => {
+  const account = team();
+  account.prompt(account.orchestrator, "one");
+  const key = typedInto(account, account.orchestrator);
+  account.run("projects_move", { sessions: [account.orchestrator], projectId: null });
+  assert.deepEqual(ask(account, account.orchestrator, "one"), { reason: "sending" });
+  disconnect(account);
+  assert.deepEqual(ask(account, account.orchestrator, "one"), { reason: "host_offline" });
+  reconnect(account);
+  account.busy(key, "rex_unavailable");
+  assert.deepEqual(ask(account, account.orchestrator, "one"), { reason: "vacant" });
+});
+
+test("a prompt that the agent has taken in the tab that left the role waits for a holder", () => {
+  const account = team();
+  account.prompt(account.orchestrator, "one");
+  const key = typedInto(account, account.orchestrator);
+  account.run("projects_move", { sessions: [account.orchestrator], projectId: null });
+  account.must({ type: "turn_linked", key, turn: "t1" });
+  assert.equal(account.status("one"), "queued");
+  assert.deepEqual(ask(account, account.orchestrator, "one"), { reason: "vacant" });
+});

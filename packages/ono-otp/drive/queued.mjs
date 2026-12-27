@@ -128,7 +128,7 @@ export function queuedReason({ hasTrouble, hasRoles, hasHolds, hasNews }) {
       input({ type: "reply", key: key(name), result: { type: "busy", state: "rex_unavailable" } });
     },
     earlier_is_given_up() {
-      if (!isOnline() || mail("earlier") !== "Typed") return false;
+      if (!isOnline() || !holder() || mail("earlier") !== "Typed") return false;
       input({ type: "unresolved", key: key("earlier") });
       freed = false;
     },
@@ -156,7 +156,7 @@ export function queuedReason({ hasTrouble, hasRoles, hasHolds, hasNews }) {
       input({ type: "composer_refusal", session: tab, refused: false });
     },
     role_is_vacated() {
-      if (!hasRoles || !holder() || isTyped() || mail("earlier") === "Unconfirmed" || isDeciding()) return false;
+      if (!hasRoles || !holder() || wake() || mail("earlier") === "Unconfirmed" || isDeciding()) return false;
       command("projects_move", { sessions: [tab], projectId: null });
       command("projects_move", { sessions: [tab], projectId: project });
       unwatch();
