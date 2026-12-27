@@ -9,7 +9,6 @@ use std::{
     io,
     os::{fd::AsRawFd, unix::net::UnixStream},
     path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// A shell, a runtime and a tool or two are typical. No agent's chain is this long.
@@ -43,20 +42,40 @@ impl Caller {
 }
 
 /// Ask as soon as it has connected.
+///
+/// The kernel names the caller by a number, and that is the caller's only while it lives:
+/// later another process can have it, and then that is whom this has looked at. So this
+/// looks first and then asks whether the caller still holds its end of the connection. If
+/// it does, it has lived all the while, unless it gave its end to another process. No clock
+/// is asked, since one that was set back would turn away a caller that lives.
 pub fn connected(stream: &UnixStream) -> io::Result<Caller> {
     let (uid, pid) = credentials(stream)?;
     // SAFETY: geteuid has no preconditions.
     if uid != unsafe { libc::geteuid() } {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let process = still_the_process(pid, SystemTime::now());
-    Ok(process.map(Caller::of).unwrap_or_default())
+    let caller = ProcessIdentity::of(pid).map(Caller::of);
+    let is_gone = has_hung_up(stream)?;
+    Ok(caller.filter(|_| !is_gone).unwrap_or_default())
 }
 
-fn still_the_process(pid: u32, connected_at: SystemTime) -> Option<ProcessIdentity> {
-    let process = ProcessIdentity::of(pid)?;
-    let connected_at = connected_at.duration_since(UNIX_EPOCH).ok()?;
-    (Duration::from_micros(process.started) <= connected_at).then_some(process)
+/// Whether the other end of the connection is closed. Does not wait.
+fn has_hung_up(stream: &UnixStream) -> io::Result<bool> {
+    let mut end = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLHUP,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: one pollfd that is valid for this call, which does not wait.
+        if unsafe { libc::poll(&mut end, 1, 0) } >= 0 {
+            return Ok(end.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 #[cfg(target_vendor = "apple")]
@@ -234,7 +253,10 @@ fn is_shell(program: &Option<PathBuf>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::{Child, Command};
+    use std::{
+        process::{Child, Command},
+        time::Duration,
+    };
 
     /// `sh`, standing in for a tab's root, starts `sleep`, standing in for a hook.
     struct Pane(Child, ProcessIdentity);
@@ -319,14 +341,57 @@ mod tests {
         assert_eq!(session_of(&caller, &roots), Ok("mine"));
     }
 
+    const CALLER: &str = "ONO_TEST_CALLER";
+
+    /// Stands in for a caller, in a process of its own: it connects, says something and
+    /// hangs up when it is told to, but lives on. As a test it does nothing.
     #[test]
-    fn a_pid_that_names_a_later_process_is_no_caller() {
-        let pane = Pane::start();
-        let started = UNIX_EPOCH + Duration::from_micros(pane.root().started);
-        let second = Duration::from_secs(1);
-        let pid = pane.root().pid;
-        assert_eq!(still_the_process(pid, started + second), Some(pane.root()));
-        assert_eq!(still_the_process(pid, started - second), None);
+    fn as_caller() {
+        use std::io::Write;
+        let Ok(socket) = std::env::var(CALLER) else {
+            return;
+        };
+        let mut stream = UnixStream::connect(socket).unwrap();
+        stream.write_all(b"said before it went").unwrap();
+        let mut told = String::new();
+        std::io::stdin().read_line(&mut told).unwrap();
+        drop(stream);
+        std::io::stdin().read_line(&mut told).unwrap();
+    }
+
+    /// Its number can name a later process by then. Here it does not, and still nobody is
+    /// looked at.
+    #[test]
+    fn a_caller_that_has_hung_up_is_nobody() {
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixListener,
+            process::Stdio,
+        };
+        // A socket's path must be short.
+        let socket = PathBuf::from(format!("/tmp/ono-caller-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut caller = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "caller::tests::as_caller"])
+            .env(CALLER, &socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        std::fs::remove_file(&socket).unwrap();
+        assert_eq!(connected(&stream).unwrap().pid(), Some(caller.id()));
+        let mut told = caller.stdin.take().unwrap();
+        writeln!(told, "hang up").unwrap();
+        // Until it has.
+        let mut said = vec![];
+        stream.read_to_end(&mut said).unwrap();
+        assert!(ProcessIdentity::of(caller.id()).is_some_and(|c| c.is_running()));
+        // macOS does not even say who it was.
+        let now = connected(&stream).ok().and_then(|caller| caller.pid());
+        assert_eq!(now, None);
+        drop(told);
+        assert!(caller.wait().unwrap().success());
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::{
     os::unix::net::UnixStream,
     path::PathBuf,
     process::ExitCode,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 /// onod answers within a second. The agent waits for this process.
@@ -88,12 +88,8 @@ fn ask(harness: Option<Harness>, mut args: Args) -> Result<Option<String>, Strin
     }
 }
 
-/// The agent goes on as soon as this process exits, so whatever it does is later than this.
+/// The agent goes on as soon as this process exits.
 fn give_up(stream: &UnixStream) -> io::Result<()> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?;
-    let at = u64::try_from(now.as_nanos()).map_err(io::Error::other)?;
     stream.set_write_timeout(Some(LAST_WORD))?;
-    ipc::send(stream, &LastWord::GaveUp { at })
+    ipc::send(stream, &LastWord::GaveUp)
 }

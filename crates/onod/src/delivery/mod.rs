@@ -404,10 +404,6 @@ pub struct Session {
     /// hook of Claude Code's has refused the prompt, and it waits for no other one then.
     #[serde(skip)]
     ran_unexplained: bool,
-    /// When the hook of the prompt in `Slot::Submitted` gave up on onod, if it did, on Rex's
-    /// clock. A turn that ended after that was the prompt's.
-    #[serde(skip)]
-    gave_up_at: Option<u64>,
     #[serde(skip)]
     doubt: Option<Doubt>,
     /// When a read may settle that doubt, on the awake clock.
@@ -497,7 +493,6 @@ impl Session {
             sent: None,
             went_on: false,
             ran_unexplained: false,
-            gave_up_at: None,
             doubt: None,
             doubt_due: None,
             heard: None,

@@ -49,7 +49,7 @@ const rules = {
   link_from_a_late_read: ["input", "                    s.confirmation(report, false,", "                    s.confirmation(report, true,"],
   link_survives_a_gap: ["status", "self.expecting = None;\n        self.abandon(why);", "self.abandon(why);"],
   link_survives_another_prompt: ["input", "s.expecting = None;", "();"],
-  new_idle_proves_the_turn: ["status", "Status::Resting\n            | Status::RestingBeside { .. }\n            | Status::Blocked { .. }\n            | Status::Done", "Status::Idle | Status::Resting\n            | Status::RestingBeside { .. }\n            | Status::Blocked { .. }\n            | Status::Done"],
+  new_idle_proves_the_turn: ["status", "| Status::Blocked { .. }\n                        | Status::Done", "| Status::Idle | Status::Blocked { .. }\n                        | Status::Done"],
   tab_is_free_once_taken: ["input", "report.status == Status::Working {\n                if link", "true {\n                if link"],
   old_report_confirms_the_turn: ["input","if confirmed || is_persons","if confirmed { let old=main(&self.session(id)?.records).cloned(); if let Some(r)=old{self.update(id,|s|s.confirmation(r,true,clock.awake_ms()))?;} return Ok(true); } if is_persons"],
   settling_frees_the_tab: ["held","self.slot = Slot::Dirty(key.clone());","self.slot = Slot::Free;"],
@@ -240,9 +240,11 @@ const rules = {
   // Hooks that onod gets to late.
   onod_looks_when_it_gets_to_the_hook: ["caller", "    let Caller(chain) = caller;\n    if chain.is_empty() {", "    let now = caller.0.first().filter(|a| a.process.is_running()).map(|a| Caller::of(a.process)).unwrap_or_default();\n    let Caller(chain) = &now;\n    if chain.is_empty() {"],
   a_late_hook_never_counts: ["input", "let credited = s.credited_by(prompt);", "let credited: Vec<Unresolved> = vec![];"],
-  a_turn_that_is_over_proves_nothing: ["input", "} else if has_ended {", "} else if false && has_ended {"],
-  a_job_that_ended_before_proves_the_turn: ["input", "|at| report.updated_at > at", "|_| true"],
-  a_hook_that_was_killed_counts: ["ipc", "Ok(None) | Err(_) => Patience::Gone,", "Ok(None) | Err(_) => Patience::GaveUp { at: u64::MAX },"],
+  a_late_hook_frees_the_tab: ["input", "self.update(id, |s| s.confirmation(report, false, clock.awake_ms()))?;\n            }\n        }\n        Ok(true)", "self.update(id, |s| { s.slot = Slot::Free; Ok(()) })?;\n            }\n        }\n        Ok(true)"],
+  a_turn_that_ran_proves_the_turn: ["input", "                    s.ran_unexplained = false;\n                }\n                // The agent has the message of the next attempt already.", "                }\n                // The agent has the message of the next attempt already."],
+  a_late_hook_is_linked: ["input", "self.update(id, |s| s.confirmation(report, false, clock.awake_ms()))?;\n            }\n        }\n        Ok(true)", "self.update(id, |s| s.confirmation(report, true, clock.awake_ms()))?;\n            }\n        }\n        Ok(true)"],
+  a_hook_that_was_killed_counts: ["ipc", "            _ => Patience::Gone,", "            _ => Patience::GaveUp,"],
+  every_late_hook_counts: ["daemon", "if !engine.late_hook(caller, harness, event, payload)? {", "if engine.hook(caller, harness, event, payload).is_err() {"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
@@ -296,7 +298,7 @@ if (isOfOno) {
     .replace(/^onod = .*$/m, 'onod = { package = "' + pkg + '", path = "../onod" }'));
   tree("crates/ono/src").forEach(path => copy(path));
   copy("crates/ono/examples/settle.rs", "crates/ono/examples/" + example + ".rs");
-} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook"].includes(model) ? model : model === "beside_shells" ? "resting" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook"].includes(model) ? model : model === "beside_shells" ? "resting" : model === "heard" ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",

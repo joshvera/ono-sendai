@@ -1,17 +1,13 @@
 //! What `ono` does without a daemon.
-use onod::{
-    config::HistoryExport,
-    ipc::{Patience, Receiver, Request},
-};
+use onod::{config::HistoryExport, ipc::Request};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Read, Write},
     os::unix::net::UnixListener,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicU32, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 fn ono(args: &[&str]) -> Output {
@@ -112,7 +108,7 @@ fn a_hook_without_onod_stays_silent_and_only_pi_is_told() {
 
 /// onod gets to it only after that, and has to know that the agent went on.
 #[test]
-fn a_hook_that_waits_no_longer_says_so_and_when() {
+fn a_hook_that_waits_no_longer_says_so() {
     // A socket's path must be short.
     let socket = PathBuf::from(format!("/tmp/ono-hook-{}.sock", std::process::id()));
     let listener = UnixListener::bind(&socket).unwrap();
@@ -125,21 +121,16 @@ fn a_hook_that_waits_no_longer_says_so_and_when() {
         .unwrap();
     let (stream, _) = listener.accept().unwrap();
     fs::remove_file(&socket).unwrap();
-    let mut said = Receiver::new(&stream);
-    let request = said.receive().unwrap();
-    assert!(matches!(request, Some(Request::Hook { .. })), "{request:?}");
-    let began = now();
-    assert_eq!(said.patience(), Patience::Waits);
+    let mut said = BufReader::new(&stream);
+    let mut request = String::new();
+    said.read_line(&mut request).unwrap();
+    let request: Request = serde_json::from_str(&request).unwrap();
+    assert!(matches!(request, Request::Hook { .. }), "{request:?}");
     let output = hook.wait_with_output().unwrap();
     assert!(output.status.success() && output.stdout.is_empty());
-    let Patience::GaveUp { at } = said.patience() else {
-        panic!("it left without a word");
-    };
-    assert!(began < at && at < now());
-}
-fn now() -> u64 {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    u64::try_from(now.as_nanos()).unwrap()
+    let mut last = String::new();
+    said.read_to_string(&mut last).unwrap();
+    assert_eq!(last, "{\"type\":\"gave_up\"}\n", "it left without a word");
 }
 
 #[test]

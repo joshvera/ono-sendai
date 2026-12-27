@@ -12,7 +12,7 @@ use std::{
     io::Write,
     os::unix::net::UnixStream,
     process::{Command, Stdio},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const HOOK: &str = "ONO_TEST_LATE_HOOK";
@@ -32,9 +32,7 @@ fn as_hook() {
     ipc::send(&stream, &request).unwrap();
     std::thread::sleep(Duration::from_millis(500));
     if std::env::var_os(GIVES_UP).is_some() {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let word = format!("{{\"type\":\"gave_up\",\"at\":{}}}\n", now.as_nanos());
-        (&stream).write_all(word.as_bytes()).unwrap();
+        (&stream).write_all(b"{\"type\":\"gave_up\"}\n").unwrap();
     }
 }
 

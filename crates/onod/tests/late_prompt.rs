@@ -1,67 +1,97 @@
 //! What a prompt still does whose hook had given up before onod got to it
-//! (specs/late-hook.spock). In here Rex counts instead of telling the time.
+//! (specs/late-hook.spock).
 mod common;
 use common::*;
 use ono_harnesses::event::*;
 use ono_rex::{RecordId, Status};
 use onod::delivery::{Receipt, Slot};
 
-/// onod has given up on "a", and its text may still be in the composer.
-fn held() -> Host {
+/// onod types "a", and no hook comes.
+fn typing() -> Host {
     let mut h = Host::new(Harness::Claude);
     h.report(Status::Idle);
     h.tab.swallows = true;
     assert_eq!(h.send("a"), busy(BusyState::Typing));
     h.tab.blind = true;
+    h
+}
+/// onod has given up on "a", and its text may still be in the composer.
+fn held() -> Host {
+    let mut h = typing();
     h.seconds(20);
     assert_eq!(h.s().receipt(&key()), Some(Receipt::Abandoned));
     h
 }
-fn now(h: &Host) -> u64 {
-    h.s().records()[&RecordId::Main].updated_at
+fn late(h: &mut Host, text: &str) -> bool {
+    h.log.late_prompt("s", text, &mut h.tab, &h.time).unwrap()
 }
-fn late(h: &mut Host, text: &str, gave_up_at: u64) -> bool {
-    h.log
-        .late_prompt("s", text, gave_up_at, &mut h.tab, &h.time)
-        .unwrap()
+fn is_submitted(h: &Host) -> bool {
+    matches!(h.s().slot(), Slot::Submitted { after: Some(_), .. })
 }
 
 #[test]
-fn a_turn_that_ended_after_the_hook_gave_up_frees_the_tab() {
+fn a_late_prompt_is_taken_and_a_tab_that_works_is_free() {
+    let mut h = held();
+    h.report(Status::Working);
+    assert!(late(&mut h, &typed_text("a")));
+    assert_eq!(h.s().receipt(&key()), Some(Receipt::Taken));
+    assert_eq!(*h.s().slot(), Slot::Free);
+    assert!(!h.s().awaiting_link());
+}
+
+/// It can be the end of a turn that the agent started by itself, or of a job, and the
+/// prompt's turn is still to come.
+#[test]
+fn no_end_of_a_turn_frees_the_tab_of_a_late_prompt() {
     for status in [Status::Done, Status::Error, Status::Resting] {
         let mut h = held();
-        let gave_up_at = now(&h);
         h.report(status.clone());
-        assert!(late(&mut h, &typed_text("a"), gave_up_at));
+        assert!(late(&mut h, &typed_text("a")));
         assert_eq!(h.s().receipt(&key()), Some(Receipt::Taken));
+        assert!(is_submitted(&h), "{status:?}: {:?}", h.s().slot());
+        assert!(!h.s().awaiting_link(), "{status:?}");
+        h.report(Status::Working);
         assert_eq!(*h.s().slot(), Slot::Free, "{status:?}");
     }
 }
 
-/// The agent may be about to work on it.
+/// At rest beside a job, the agent went on by itself while onod typed, and the hook that
+/// would have said so was late as well. That was not the turn of this prompt.
 #[test]
-fn a_turn_that_ended_before_does_not() {
-    let mut h = held();
-    h.report(Status::Done);
-    let gave_up_at = now(&h);
-    assert!(late(&mut h, &typed_text("a"), gave_up_at));
-    assert_eq!(h.s().receipt(&key()), Some(Receipt::Taken));
-    assert!(matches!(h.s().slot(), Slot::Submitted { .. }));
-    h.report(Status::Working);
-    assert_eq!(*h.s().slot(), Slot::Free);
+fn a_turn_that_ran_while_onod_typed_proves_nothing_to_a_late_prompt() {
+    for end in [Status::Resting, Status::Done] {
+        let mut h = Host::new(Harness::Claude);
+        h.report(Status::Idle);
+        h.report(Status::Working);
+        h.queue(RecordId::Named("shell".into()), Status::Working);
+        h.flush();
+        h.report(Status::Resting);
+        h.tab.swallows = true;
+        assert_eq!(h.send("a"), busy(BusyState::Typing));
+        h.tab.blind = true;
+        h.report(Status::Working);
+        h.report(end.clone());
+        // With a hook in time that turn would have been the prompt's.
+        assert!(late(&mut h, &typed_text("a")));
+        assert_eq!(h.s().receipt(&key()), Some(Receipt::Taken));
+        assert!(is_submitted(&h), "{end:?}: {:?}", h.s().slot());
+        h.report(Status::Working);
+        assert_eq!(*h.s().slot(), Slot::Free, "{end:?}");
+    }
 }
 
 #[test]
 fn it_counts_the_same_if_rex_answers_only_later() {
     let mut h = held();
-    let gave_up_at = now(&h);
     h.tab.timeout = true;
     h.queue(RecordId::Main, Status::Done);
-    assert!(late(&mut h, &typed_text("a"), gave_up_at));
+    assert!(late(&mut h, &typed_text("a")));
     assert!(matches!(h.s().slot(), Slot::Submitted { after: None, .. }));
     h.tab.timeout = false;
     h.flush();
     h.seconds(6);
+    assert!(is_submitted(&h), "{:?}", h.s().slot());
+    h.report(Status::Working);
     assert_eq!(*h.s().slot(), Slot::Free);
 }
 
@@ -69,21 +99,25 @@ fn it_counts_the_same_if_rex_answers_only_later() {
 fn a_prompt_that_onod_did_not_type_changes_nothing() {
     let mut h = held();
     let before = h.s().slot().clone();
-    assert!(!late(&mut h, "a person's", 0));
+    assert!(!late(&mut h, "a person's"));
     assert_eq!(*h.s().slot(), before);
     assert_eq!(h.s().receipt(&key()), Some(Receipt::Abandoned));
 }
 
-/// onod was at it when the hook gave up, and Rex answered after that.
+/// onod heard it in time and expects its turn. Whatever comes of that hook later changes
+/// nothing, or the next prompt's turn would be linked to this one.
 #[test]
-fn a_hook_can_give_up_while_onod_hears_it() {
-    let mut h = Host::new(Harness::Claude);
-    h.report(Status::Idle);
-    h.send("a");
-    let gave_up_at = now(&h);
+fn a_prompt_that_was_heard_in_time_is_not_heard_again() {
+    let mut h = typing();
+    assert!(h.hook(&typed_text("a")));
+    let before = h.s().slot().clone();
+    assert!(matches!(before, Slot::Submitted { after: Some(_), .. }));
+    assert!(h.s().awaiting_link());
     h.report(Status::Done);
-    h.hook(&typed_text("a"));
-    assert!(matches!(h.s().slot(), Slot::Submitted { .. }));
-    assert!(late(&mut h, &typed_text("a"), gave_up_at));
+    assert!(!late(&mut h, &typed_text("a")));
+    assert_eq!(*h.s().slot(), before);
+    assert!(h.s().awaiting_link());
+    h.report(Status::Working);
     assert_eq!(*h.s().slot(), Slot::Free);
+    assert!(!h.s().awaiting_link());
 }

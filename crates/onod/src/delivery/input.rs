@@ -1,7 +1,6 @@
 use crate::delivery::{
     held::LOOK_AGAIN_MS,
     marker::{is_closed, markers, openings},
-    status::tells_of_a_turn,
     *,
 };
 use ono_harnesses::{assignment_text, history::Markers};
@@ -146,9 +145,6 @@ impl Session {
             // It waits in Claude Code for the end of a turn that is not its own.
             let link = link && !self.queued;
             let has_run = std::mem::take(&mut self.ran_unexplained) && !self.queued;
-            let gave_up_at = self.gave_up_at.take();
-            let has_ended = gave_up_at.is_some_and(|at| report.updated_at > at)
-                && tells_of_a_turn(&report.status);
             let is_over = matches!(
                 report.status,
                 Status::Idle
@@ -162,8 +158,6 @@ impl Session {
                     let spot = self.spot.take();
                     self.link(key, turn, spot);
                 }
-                self.slot = Slot::Free;
-            } else if has_ended {
                 self.slot = Slot::Free;
             } else if has_run && is_over {
                 // That was its turn. Its text goes back to the composer, but not at once.
@@ -363,7 +357,6 @@ impl Log {
             let now = clock.awake_ms();
             s.entered_at = Some(now);
             s.ran_unexplained = false;
-            s.gave_up_at = None;
             if let Slot::Typing { due, enters, .. } = &mut s.slot {
                 *enters = 1;
                 *due = now.saturating_add(HOOK_MS);
@@ -497,14 +490,14 @@ impl Log {
         Ok(confirmed)
     }
 
-    /// A prompt whose hook has given up on onod by now, at this time on Rex's clock. It tells
-    /// of the past (specs/late-hook.spock), so it counts for what onod typed and for nothing
-    /// else: the turn that runs now can be a later one. Returns whether it counted.
+    /// A prompt whose hook had given up on onod when onod got to it. It tells of the past
+    /// (specs/late-hook.spock), so it counts for the text that onod typed and for nothing
+    /// else. No report says whose turn runs now or has ended, so the prompt is linked to
+    /// none, and its tab is free only once Rex says `working`. Returns whether it counted.
     pub fn late_prompt(
         &mut self,
         id: &str,
         prompt: &str,
-        gave_up_at: u64,
         tab: &mut impl Tab,
         clock: &impl Clock,
     ) -> io::Result<bool> {
@@ -513,16 +506,10 @@ impl Log {
             return Ok(false);
         }
         let credited = s.credited_by(prompt);
-        let current = match &s.slot {
-            Slot::Free => None,
-            // The hook can have given up while onod was at it.
-            Slot::Submitted { key, .. } => Some(key).filter(|key| s.texts_in(prompt).contains(key)),
-            _ => s.unsent().filter(|key| credited.contains(key)),
-        };
-        let current = current.cloned();
+        let current = s.unsent().filter(|key| credited.contains(key)).cloned();
         let ignored = s.ignored(prompt, &credited);
         self.note(ignored);
-        if credited.is_empty() && current.is_none() {
+        if credited.is_empty() {
             return Ok(false);
         }
         let is_current = current.is_some();
@@ -531,10 +518,12 @@ impl Log {
                 s.take(key);
             }
             match (current, &s.slot) {
-                (Some(key), Slot::Submitted { .. }) => {
-                    s.slot = Slot::Submitted { key, after: None };
+                (Some(key), _) => {
+                    s.submit(key);
+                    // A turn that ran while onod typed can be one that the agent started by
+                    // itself, and its own hook can have been late too.
+                    s.ran_unexplained = false;
                 }
-                (Some(key), _) => s.submit(key),
                 // The agent has the message of the next attempt already.
                 (None, Slot::Typing { key, .. })
                     if credited.iter().any(|taken| taken.message == key.message) =>
@@ -543,9 +532,6 @@ impl Log {
                     s.pasted = None;
                 }
                 _ => {}
-            }
-            if is_current {
-                s.gave_up_at = Some(gave_up_at);
             }
             Ok(())
         })?;

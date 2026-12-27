@@ -625,7 +625,16 @@ impl Session {
             return;
         };
         let working = report.status == Status::Working;
-        let proof = working || gap && tells_of_a_turn(&report.status);
+        let proof = working
+            || gap
+                && matches!(
+                    report.status,
+                    Status::Resting
+                        | Status::RestingBeside { .. }
+                        | Status::Blocked { .. }
+                        | Status::Done
+                        | Status::Error
+                );
         if let Slot::Submitted {
             after: Some(after), ..
         } = self.slot
@@ -772,19 +781,6 @@ impl Session {
         self.gate = next.gate_open;
         events.into_iter().try_for_each(|event| self.emit(event))
     }
-}
-
-/// Whether a turn has begun, if this is newer than its prompt. `idle` says nothing: Esc can
-/// have taken the prompt back.
-pub(super) fn tells_of_a_turn(status: &Status) -> bool {
-    matches!(
-        status,
-        Status::Resting
-            | Status::RestingBeside { .. }
-            | Status::Blocked { .. }
-            | Status::Done
-            | Status::Error
-    )
 }
 
 /// The table is an associated function of each adapter.

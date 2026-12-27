@@ -1912,7 +1912,6 @@ impl Engine {
         harness: Harness,
         event: &str,
         payload: &[u8],
-        gave_up_at: u64,
     ) -> io::Result<bool> {
         let Ok(parsed) = self.adapters.get(harness).parse(event, payload) else {
             return Ok(false);
@@ -1940,7 +1939,7 @@ impl Engine {
         let is_caught_up = self.catch_up(&id, CATCH_UP_MS)?;
         let mut count = |engine: &mut Self| {
             counted = engine.with_tab(&id, Purpose::Look, |log, tab, clock| {
-                log.late_prompt(&id, prompt, gave_up_at, tab, clock)
+                log.late_prompt(&id, prompt, tab, clock)
             })?;
             Ok(())
         };

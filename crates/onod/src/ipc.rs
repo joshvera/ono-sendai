@@ -10,12 +10,14 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::net::UnixStream,
+    os::{fd::AsRawFd, unix::net::UnixStream},
     path::{Path, PathBuf},
 };
 
 /// A prompt with everything pasted into it still has to fit.
 pub const MAX_MESSAGE: u64 = 16 * 1024 * 1024;
+/// More than `LastWord` takes.
+const LAST_WORD: usize = 64;
 /// Set in every tab that onod opens, so that its hooks find the right daemon.
 pub const SOCKET_VARIABLE: &str = "ONO_SOCKET";
 
@@ -85,10 +87,7 @@ pub enum Request {
 pub enum LastWord {
     /// It waits no longer, and the agent goes on without an answer. If it is killed instead,
     /// as with Esc, it says nothing and the agent does not go on.
-    GaveUp {
-        /// In nanoseconds since the epoch, as Rex dates what an agent reports.
-        at: u64,
-    },
+    GaveUp,
 }
 
 /// Whether `ono hook` still waits for its answer.
@@ -96,10 +95,8 @@ pub enum LastWord {
 pub enum Patience {
     Waits,
     /// The agent has gone on without one.
-    GaveUp {
-        at: u64,
-    },
-    /// Somebody killed it. An older one leaves without a word too.
+    GaveUp,
+    /// Somebody killed it, or it said something else. An older one leaves without a word too.
     Gone,
 }
 
@@ -303,31 +300,48 @@ impl<R: Read> Receiver<R> {
 
 impl Receiver<&UnixStream> {
     /// Whether `ono hook` still waits, after its request. Ask with the engine's lock held:
-    /// waiting for that is what takes long.
+    /// waiting for that is what takes long. So this looks once at what has come and waits
+    /// for nothing, whoever is at the other end. All but silence and the whole last word
+    /// counts as gone, and so does anything after either answer.
     pub fn patience(&mut self) -> Patience {
-        match self.is_ready() {
-            Ok(false) => Patience::Waits,
-            Ok(true) => match self.receive() {
-                Ok(Some(LastWord::GaveUp { at })) => Patience::GaveUp { at },
-                Ok(None) | Err(_) => Patience::Gone,
-            },
-            Err(_) => Patience::Gone,
+        let mut said = self.0.buffer().to_vec();
+        self.0.consume(said.len());
+        let mut more = [0; LAST_WORD];
+        match glance(self.0.get_ref(), &mut more) {
+            Ok(None) if said.is_empty() => return Patience::Waits,
+            Ok(None) => {}
+            // Nothing at the end of the stream.
+            Ok(Some(length)) => said.extend(more.iter().take(length)),
+            Err(_) => return Patience::Gone,
+        }
+        match said.strip_suffix(b"\n").map(serde_json::from_slice) {
+            Some(Ok(LastWord::GaveUp)) => Patience::GaveUp,
+            _ => Patience::Gone,
         }
     }
-    /// Whether there is something to receive, if only that the other end has gone. Does not
-    /// wait for it.
-    fn is_ready(&mut self) -> io::Result<bool> {
-        if !self.0.buffer().is_empty() {
-            return Ok(true);
+}
+
+/// What has come, up to this much of it: None if nothing has, and 0 bytes at the end of the
+/// stream. Does not wait, whatever the stream's own timeouts are.
+fn glance(stream: &UnixStream, room: &mut [u8]) -> io::Result<Option<usize>> {
+    loop {
+        // SAFETY: `room` is valid for writes of its length.
+        let got = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                room.as_mut_ptr().cast(),
+                room.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if let Ok(length) = usize::try_from(got) {
+            return Ok(Some(length));
         }
-        let stream = *self.0.get_ref();
-        stream.set_nonblocking(true)?;
-        let filled = self.0.fill_buf().map(|_| ());
-        stream.set_nonblocking(false)?;
-        match filled {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
-            Err(e) => Err(e),
+        let error = io::Error::last_os_error();
+        match error.kind() {
+            io::ErrorKind::WouldBlock => return Ok(None),
+            io::ErrorKind::Interrupted => {}
+            _ => return Err(error),
         }
     }
 }
@@ -343,4 +357,60 @@ pub fn default_state(home: &Path) -> PathBuf {
 
 pub fn socket(state: &Path) -> PathBuf {
     state.join("onod.sock")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn pair() -> (UnixStream, UnixStream) {
+        let (onod, hook) = UnixStream::pair().unwrap();
+        // What the daemon sets. Nothing here may wait that long.
+        onod.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        (onod, hook)
+    }
+    fn patience_after(said: &[u8], ends: bool) -> Patience {
+        let (onod, mut hook) = pair();
+        hook.write_all(said).unwrap();
+        if ends {
+            // Not by dropping it: a process that another test starts just now can have a copy.
+            hook.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+        let began = Instant::now();
+        let patience = Receiver::new(&onod).patience();
+        assert!(began.elapsed() < Duration::from_secs(2), "it waited");
+        patience
+    }
+
+    #[test]
+    fn a_hook_waits_until_it_says_its_last_word_or_ends() {
+        const WORD: &[u8] = b"{\"type\":\"gave_up\"}\n";
+        assert_eq!(patience_after(b"", false), Patience::Waits);
+        assert_eq!(patience_after(WORD, false), Patience::GaveUp);
+        assert_eq!(patience_after(WORD, true), Patience::GaveUp);
+        assert_eq!(patience_after(b"", true), Patience::Gone);
+    }
+
+    /// The engine's lock is held meanwhile, and anybody can be at the other end.
+    #[test]
+    fn half_a_word_or_another_one_counts_as_gone_and_is_not_waited_for() {
+        assert_eq!(patience_after(b"{\"type\":\"ga", false), Patience::Gone);
+        assert_eq!(patience_after(b"{\"type\":\"ga", true), Patience::Gone);
+        assert_eq!(
+            patience_after(b"{\"type\":\"status\"}\n", false),
+            Patience::Gone
+        );
+        assert_eq!(patience_after(&[b'x'; 4096], false), Patience::Gone);
+    }
+
+    #[test]
+    fn a_last_word_that_came_with_the_request_counts() {
+        let (onod, hook) = pair();
+        send(&hook, &Request::Status).unwrap();
+        send(&hook, &LastWord::GaveUp).unwrap();
+        let mut said = Receiver::new(&onod);
+        assert!(matches!(said.receive(), Ok(Some(Request::Status))));
+        assert_eq!(said.patience(), Patience::GaveUp);
+    }
 }
