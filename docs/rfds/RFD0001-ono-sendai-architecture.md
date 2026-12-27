@@ -418,9 +418,15 @@ set whatever the delivery state is, and closes the gate too ("Text that comes ba
   - If the connection has closed without that word, something killed the hook, such as Esc, and the text is back in the composer. Then nothing counts.
   - The attempt is `taken`. Its tab is `free` if Rex says `working`, as for a hook in time, and `submitted` until it does. No `done` frees it, whenever it came: it can be the end of a turn
     that the agent started by itself, with the prompt kept until then, or of a job in the background, and the prompt's turn is still to come. Nor does a turn that ran while `onod`
-    typed: the hook that would have said whose it was can be late as well. The prompt is linked to no turn.
+    typed: the hook that would have said whose it was can be late as well. The prompt is linked to no turn. The one exception is a gap ("After a gap" below), after which a newer
+    end of a turn frees the tab as it does for a hook in time, because the `working` can have been in the gap.
   - So if the turn is over before `onod` hears of its prompt, the tab stays `submitted` until the agent works again or a person decides. The message counts as delivered.
   - A hook that gives up while `onod` is at it was heard in time. It gets no answer and is not heard again.
+  - A late prompt counts only from the tab's own agent. One from a session in the background does not, since only a prompt in time proves that the session goes on there, and one
+    from Codex's shared daemon does not, since what its conversation is tied to can have changed. A late hook changes no tie.
+  - Only the attempt that has the tab is confirmed by what Rex says, so no other late prompt waits for Rex while `onod` holds its lock.
+  - Esc after the prompt's hook has ended, while another hook of Claude Code's still runs, takes the text back although it counts as `taken`. Nothing tells `onod` of that Esc, and a
+    hook in time has the same limit.
 - **Claude Code also prompts itself**, for example when a background subagent finishes. A prompt that starts with
   `<task-notification>` is nobody's: it confirms nothing, abandons nothing and frees nothing.
 - **`ono hook` passes the prompt on before it waits for anything**, because Esc kills a hook that is running.
@@ -1192,9 +1198,9 @@ with `launchctl bootstrap`. The agents are Rex's children and not `onod`'s, so a
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 649 models with Spock v0.18.0. Twenty-nine of them belong to
+`node tools/spock/check.mjs` runs 650 models with Spock v0.18.0. Twenty-nine of them belong to
 [RFD 0002](RFD0002-supervision-and-model-selection.md), sixty to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), sixty-four to [RFD 0005](RFD0005-role-timer-and-silence.md), forty-six to [RFD 0007](RFD0007-stuck-prompts.md), thirty to [RFD 0008](RFD0008-failure-causes.md)
-and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Forty-four are about `ono settle`, see [below](#ono-settle), twenty-nine about [a turn that rests beside its jobs](#what-the-models-check-about-a-rest), twenty-two about [sessions in the background](../research/2026-12-24-claude-in-the-background.md) and seventeen about [`ono restart`](RFD0010-restart.md). Of the other 225, thirty-one are searched in full and hold:
+and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Forty-four are about `ono settle`, see [below](#ono-settle), twenty-nine about [a turn that rests beside its jobs](#what-the-models-check-about-a-rest), twenty-two about [sessions in the background](../research/2026-12-24-claude-in-the-background.md) and seventeen about [`ono restart`](RFD0010-restart.md). Of the other 226, thirty-one are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -1221,7 +1227,7 @@ and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and a
 | `closing` | 787,999 | One tab with up to four turns that a person closes, brings back and moves between two Rex sessions, and whose program can end between turns, with late events, `onod` restarts and broken streams: an ended session has no open tab, except one that Rex keeps after its program exited; once `onod` has caught up, it knows where every open tab is and its current turn, and a resting one can take a prompt and has said `ready`; a turn that began in view and was cut off is stranded, and a tab at rest that was watched throughout is not; a program whose exit Rex sent since the last gap is not reported as a closed tab; and a tab that is gone is always noticed. A tab moves again only once `onod` has handled the last move, and what its agent reports during a move counts as lost until `onod` reads it, although Rex lost none. It takes for granted that `onod` waits longer than Rex keeps a tab or takes to move it, that a moving tab arrives within ten seconds in which Rex keeps answering, that it can tell when it has caught up, which is what `seq` is for, and that Rex's status events arrive in order with its others |
 | `many_closed` | 128,500 | Tabs that close together, among pauses, lost answers and events: only a tab that is gone ends, none ends after fewer answers in a row than it takes, and `onod` searches for one second at a time. It takes for granted that a tab on its way arrives before Rex has answered a few searches in a row |
 | `closed_tabs_end` | 128,500 | The same in time: every tab that is gone ends, however long each pause is |
-| `late_hook` | 1,193,546 | Two prompts, an Esc, a job that ends and a turn that the agent starts by itself, in front of which Claude Code can keep a prompt, while `onod` is busy at any time and a hook can give up while `onod` is at it: a hook counts for its own tab, what counts as taken is, no late `Stop` ends another turn, a tab that takes the next prompt has nothing of ours in its composer and expects no `working` of the prompt before, and `onod` frees no tab that shows rest while a turn is about to begin in it. It takes for granted that `onod` sees who connects before that process exits |
+| `late_hook` | 1,193,546 | Two prompts, an Esc, a job that ends and a turn that the agent starts by itself, in front of which Claude Code can keep a prompt, while `onod` is busy at any time and a hook can give up while `onod` is at it: a hook counts for its own tab, what counts as taken is, no late `Stop` ends another turn, a tab that takes the next prompt has nothing of ours in its composer and expects no `working` of the prompt before, and `onod` frees no tab that shows rest while a turn is about to begin in it. It has no gaps. It takes for granted that `onod` sees who connects before that process exits, and that Esc comes while the prompt's own hook still runs |
 | `a_prompt_counts` | 117,896 | The same without Esc, in time: what the agent has taken counts as taken, however late `onod` hears of it |
 | `a_tab_is_freed` | 44,322 | The same if the turn of a prompt still runs when `onod` hears of it: every tab gets free again |
 | `open_without_answer` | 278,932 | One open whose answer can be lost, while a person renames, moves, closes and brings back its tab, another tab has its label, and `onod` and Rex restart: after `failed` its tab is not there, not even hidden, and none appears later; `onod` follows no other tab and no placeholder; and an outcome never changes. It does not open the second tab itself: `failed` stands for it. It takes for granted the three assumptions named in section 2, that a person who settles an open is right, that Rex names a tab's program correctly and never uses a block id twice, that no line in the file is lost, and that `onod` can tell when a block is gone for good |
@@ -1230,7 +1236,7 @@ and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and a
 | `a_repeated_start_needs_no_refresh` | 3,579 | The same for Pi and `agy`, whose compactions `onod` always hears of in the end: without a count, at most one confirmed prompt in a row runs without the assignment |
 | `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 
-A hundred and sixty-six more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
+A hundred and sixty-seven more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
 
 | Rule removed | What breaks |
 |---|---|
@@ -1315,6 +1321,7 @@ A hundred and sixty-six more each remove one rule, or one assumption about the a
 | A hook is heard once | a free tab still expects the `working` of the prompt before, and would link the next prompt's turn to it |
 | The turn of a prompt still runs when `onod` hears of it | a tab stays `submitted` |
 | Claude Code keeps no prompt while Rex says `working` | a turn begins in a free tab, also after a hook in time |
+| Esc comes while the prompt's own hook runs | a prompt that Esc took back counts as taken, also after a hook in time |
 | A gap retires the turn's id | Esc stops another turn |
 | A lost reply is `uncertain` | the log says that nothing was sent |
 | An interrupted turn sets a hold | the next prompt joins the old one |

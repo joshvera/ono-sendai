@@ -61,6 +61,8 @@ const A_RUN_COUNTS: Bool;
 const HEARS_IT_TWICE: Bool;
 // The world: a turn can be over before onod hears of its prompt.
 const SHORT_TURNS: Bool;
+// The world: Esc comes while the prompt's own hook still runs. Another hook of Claude Code's can run longer.
+const ESC_KILLS_ITS_HOOK: Bool;
 const MOST: Int = 2 * PROMPTS + ESCAPES + JOBS + 2 * TURNS;
 
 type Prompt = 1..=PROMPTS;
@@ -276,7 +278,7 @@ impl State {
     // The hook dies, and the text goes back to the composer.
     action person_escapes(self) -> State {
         require let InHook(prompt) = self.agent;
-        require self.waits_with(prompt) && !self.at_a_hook() && self.escapes < ESCAPES;
+        require (self.waits_with(prompt) || !ESC_KILLS_ITS_HOOK) && !self.at_a_hook() && self.escapes < ESCAPES;
         Self {
             ..self,
             agent: Rests,
@@ -668,6 +670,7 @@ model late_hook {
     const A_RUN_COUNTS = false;
     const HEARS_IT_TWICE = false;
     const SHORT_TURNS = true;
+    const ESC_KILLS_ITS_HOOK = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -723,6 +726,14 @@ model a_kept_prompt_begins_in_a_free_tab {
     invariants = [State::no_turn_is_about_to_begin_in_a_free_tab];
     step_properties = [];
     expect = invariant(State::no_turn_is_about_to_begin_in_a_free_tab);
+}
+
+// A limit of every rule here, also for a hook in time: once the prompt's hook has ended, nothing tells onod of an Esc.
+model an_esc_after_its_hook_takes_the_prompt_back {
+    ..late_hook;
+    const ESC_KILLS_ITS_HOOK = false;
+    step_properties = [];
+    expect = invariant(State::what_counts_as_taken_is);
 }
 
 // As it was.
