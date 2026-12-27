@@ -97,10 +97,11 @@ It names the first of these that `ono-worker` can show from its state:
 
 | `reason` | What is so | Why it comes here |
 |---|---|---|
-| `vacant` | It is for the role, and nobody has it | There is no tab yet to say anything about |
-| `host_offline` | The recipient's host is offline | What was last heard of its tabs proves nothing |
-| `sending` | An attempt at it is out, and `onod` has not said that it typed nothing | It is on its way |
-| `turn` | The recipient is in a turn or asks a person. With `turnId` and `ahead`, as in `waitsBehind` | It is normal, and it ends by itself |
+| `vacant` | It is for the role, nobody has it, and no attempt at it is out | There is no tab yet to say anything about |
+| `host_offline` | The recipient's host is offline. With nobody in the role, that of the tab that the attempt names | What was last heard of its tabs proves nothing |
+| `sending` | An attempt at it is out, and `onod` has not said that it typed nothing, also if the role has been vacated meanwhile | It is on its way |
+| `turn` | The recipient is in a turn or asks a person. With `turnId` and `ahead`, as in `waitsBehind` | It is normal. A turn ends by itself, and a question waits until the person answers it |
+| `mail` | Another message has an attempt out to that tab that `onod` has not refused | It goes in first, and nobody has to act, although an older one can be unconfirmed or the tab held |
 | `unconfirmed` | A delivery into that tab is unconfirmed, and a person has to decide, or `onod` has not answered what was decided | A person has to act |
 | `tab_held` | `onod` reports that the tab is held. `hold` is `dirty`, `submitted` or `held` | A person can have to clear it |
 | `composer` | `onod` found text or a menu in the composer | A person has to look |
@@ -115,9 +116,10 @@ It names the first of these that `ono-worker` can show from its state:
 
 - **Why a tab is not ready**, if `onod` reports no hold: Rex does not answer, the tab is out of sight, or jobs or subagents run. `onod` says that with a refusal, and it is not stored. The answer is `refused` or `nothing_known`.
 - **Whether an unconfirmed tab has freed itself.** It can, after a turn, and the message stays for a person to decide. `ono-worker` then hears only that the tab is ready, and sends what is queued. So `unconfirmed` says that the question is open, not that `onod` was seen to hold the tab just now.
+- **Whether an attempt that the role left behind has been answered.** `ono-worker` keeps it in case the role comes back. Once `onod` has linked a turn to it, the answer is `vacant` again. If `onod` only said that it was delivered, it looks like one that is out, and the answer is `sending` for as long as the message stays queued, also after another session has taken the role.
 - **Text in a composer that `onod` has not looked at**, and anything that has happened and is still on its way, including a connection that has died without a word.
 
-[`specs/queued-reason.spock`](../../specs/queued-reason.spock) has one tab, a prompt, one that came before it and a signal. What it checks: a reason that is given is so, an offline host is named, the tab of the issue is named, and with `nothing_known` the prompt is the next to go in. Twelve models each drop one rule, and five show that the cases are reached. The shipped code is driven through two of the models, and eleven runs break one rule in it, each noticed. **Not modeled:** an agent that is starting, a `submitted` or `held` hold, a timer's message, a prompt to be delivered at once, a prompt to a worker, and a wake that is refused or given up on. Tests cover all of these but a timer's message and a refused wake.
+[`specs/queued-reason.spock`](../../specs/queued-reason.spock) has one tab, a prompt, one that came before it and a signal. What it checks: a reason that is given is so, an offline host is named, the tab of the issue is named, what is on its way or behind what is being typed is named, and with `nothing_known` the prompt is the next to go in. Fourteen models each drop one rule, and seven show that the cases are reached. The shipped code is driven through two of the models, and thirteen runs break one rule in it, each noticed. **Not modeled:** an agent that is starting, a `submitted` or `held` hold, a timer's message, a prompt to be delivered at once, a prompt to a worker, a wake that is refused or given up on, and an attempt of a role that was vacated that `onod` links to a turn or gives up on. Tests cover all of these but a timer's message, a refused wake and such an attempt that is given up on.
 
 ## 5. What the orchestrator is told to do
 
