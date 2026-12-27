@@ -1921,11 +1921,18 @@ impl Engine {
             return Ok(false);
         };
         // Not from a session in the background: there the prompt would have to prove, by
-        // coming in time, that it goes on in that process. And not from Codex's shared
-        // daemon: what its conversation is tied to can have changed since, and a late
-        // hook changes no tie.
-        let Ok(id) = caller::session_of(caller, &self.roots).map(str::to_owned) else {
-            return Ok(false);
+        // coming in time, that it goes on in that process. From Codex's shared daemon only
+        // the marker says whose it is. What its conversation is tied to can have changed
+        // since, so that is neither asked nor changed.
+        let id = match caller::session_of(caller, &self.roots) {
+            Ok(id) => id.to_owned(),
+            Err(Refusal::OtherCodex) if harness == Harness::Codex => {
+                match self.log.sent_by_hand_to(Harness::Codex, prompt)[..] {
+                    [id] => id.to_owned(),
+                    _ => return Ok(false),
+                }
+            }
+            Err(_) => return Ok(false),
         };
         if self.log.session(&id)?.harness() != harness {
             return Ok(false);

@@ -422,8 +422,8 @@ set whatever the delivery state is, and closes the gate too ("Text that comes ba
     end of a turn frees the tab as it does for a hook in time, because the `working` can have been in the gap.
   - So if the turn is over before `onod` hears of its prompt, the tab stays `submitted` until the agent works again or a person decides. The message counts as delivered.
   - A hook that gives up while `onod` is at it was heard in time. It gets no answer and is not heard again.
-  - A late prompt counts only from the tab's own agent. One from a session in the background does not, since only a prompt in time proves that the session goes on there, and one
-    from Codex's shared daemon does not, since what its conversation is tied to can have changed. A late hook changes no tie.
+  - A late prompt from a session in the background does not count, since only a prompt in time proves that the session goes on there. One from Codex's shared daemon counts by
+    its marker alone. What its conversation is tied to is neither asked nor changed, since the conversation can have gone on in another tab by then.
   - Only the attempt that has the tab is confirmed by what Rex says, so no other late prompt waits for Rex while `onod` holds its lock.
   - Esc after the prompt's hook has ended, while another hook of Claude Code's still runs, takes the text back although it counts as `taken`. Nothing tells `onod` of that Esc, and a
     hook in time has the same limit.
