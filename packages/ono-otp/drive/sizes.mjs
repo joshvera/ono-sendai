@@ -82,3 +82,11 @@ export const failures = {
   held_causes: { turns: 3, handovers: false, times: false },
   held_times: { turns: 3, handovers: false, times: true },
 };
+
+/** The driven models of specs/queued-reason.spock. */
+const queued = { hasTrouble: true, hasRoles: true, hasHolds: true, hasNews: true };
+
+export const reasons = {
+  queued_reason: queued,
+  queued_reason_in_a_held_tab: { ...queued, hasTrouble: false, hasRoles: false },
+};
