@@ -276,7 +276,7 @@ impl Driver {
                     closing: s.closing(),
                     waiting: s.absence_since().is_some(),
                     heard: s.block_closed(),
-                    quiet: s.quiet_since().map_or(0, |at| (h.time.0 - at) / 1000 + 1),
+                    quiet: s.quiet_ms().map_or(0, |gone| gone / 1000 + 1),
                     ended: s.ended(),
                     reason: match end {
                         None => 0,
@@ -620,7 +620,7 @@ impl Driver {
         let there = !h.tab.missing;
         let (closing, ended, heard) = (s.closing(), s.ended(), s.block_closed());
         let (waiting, working) = (s.absence_since().is_some(), s.turn().is_some());
-        let quiet = s.quiet_since().map_or(0, |at| (h.time.0 - at) / 1000 + 1);
+        let quiet = s.quiet_ms().map_or(0, |gone| gone / 1000 + 1);
         let at_rest = there && !closing && !ended && self.late == 0;
         let away = closing && !there && self.late == 0;
         let in_a_gap = waiting && !heard;
@@ -687,13 +687,19 @@ impl Driver {
                 h.seconds(1);
                 h.tab.timeout = false;
             }
-            "skip_a_second" if away && quiet != 0 => h.tick(2000),
+            "skip_a_second" if away && quiet != 0 && !(self.moving && quiet == 10) => h.tick(2000),
             // Just when the next read is due.
-            "second_answered_late" if away && quiet != 0 => {
+            "second_answered_late" if away && quiet != 0 && !(self.moving && quiet >= 9) => {
                 h.tab.seq += 1;
                 h.seconds(1);
                 h.tab.processed = h.tab.seq;
                 h.seconds(1);
+            }
+            "second_answered_too_late" if away && quiet != 0 => {
+                h.tab.seq += 1;
+                h.seconds(2);
+                h.tab.processed = h.tab.seq;
+                h.tick(0);
             }
             "reconnect" if !ended => {
                 h.log.gap("s").unwrap();

@@ -32,7 +32,8 @@ shrunk trace. Build errors and missing coverage do not satisfy `diverges`.
 | links | Confirmation before Working, missing or late reads and abandoned link searches from cancel.spock. The delivery fixture also checks Working before confirmation. |
 | composer | A Claude turn, Esc, interruption, late events and the one-shot wipe from composer.spock |
 | holds | Claude holds during paste, at restart and between turns, plus live changes and replacement snapshots from holds.spock |
-| closing | Live hide, reconnect, Undo, moves between two Rex sessions, late arrivals and exits, the ten seconds after `block_closed` read by read, and the two-minute wait from closing.spock |
+| closing | Live hide, reconnect, Undo, moves between two Rex sessions, late arrivals and exits, the ten seconds after `block_closed` answer by answer, with pauses and late events, and the two-minute wait from closing.spock |
+| many-closed | Two closed tabs, and how often onod goes through all of Rex for them, from `specs/many-closed.spock`: one search for both, none at the same moment, long pauses, lost answers and tabs that turn up elsewhere (`examples/many_closed.rs`) |
 | restart | What rest is before `ono restart` closes a tab, the hold meanwhile, and a conversation that Claude Code moved away, from drive/restart.spock (`examples/restart.rs`) |
 | open | An open without an answer from `specs/open.spock`: late requests, a key asked for again, placeholders, Undo, moves, the two-minute wait, a person settling, and restarts of onod and Rex |
 | names | One name for an agent and its tab, from `Tab` in `specs/adoption-and-rename.spock`: renames on both sides, writes without an answer, moved panes and windows, renames that a correction went over, two agents in one window, restarts, and files of an older onod |
@@ -104,8 +105,8 @@ machine and a clock whose awake counter pauses during sleep.
 Serialize operations per tab. Subscribe before reading, call `gap` on
 connection loss, reconcile, then replay buffered events with `held_change`
 for a found tab or `change` for a missing one. `BlockClosed` ends no session by
-itself: `tick` reads once a second and ends it when nothing has followed for
-ten. Dispatch a whole MuxEvent
+itself: `search` asks about all such tabs once a second, before `tick`, and ends
+one when nothing has followed for ten. Dispatch a whole MuxEvent
 before advancing the connection's sequence. Route live changes in order,
 including changes available to `Tab::pending` within a read budget. Schedule
 `tick` for Enter, retry, wipe and absence deadlines. A missing Rex reply

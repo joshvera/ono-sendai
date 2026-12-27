@@ -7,7 +7,7 @@ use crate::{
     decision::{Decisions, Restarts},
     delivery::{Adoption, Clock, Conversation, Injection, Place, Session, Sighting, Slot},
     ipc::{self, DaemonStatus, OpenTab, Placement, SessionView, StrayTab},
-    link::{self, Ask, Link, Listing, Opened, Purpose, Queue, Said, Target, View},
+    link::{self, Ask, Everywhere, Link, Listing, Opened, Purpose, Queue, Said, Target, View},
     log::Log,
     names::{self, Era, Label, Names, Seen},
     opens::{self, Mux, Now, Opens, Reply, Verdict},
@@ -468,6 +468,7 @@ impl Engine {
         let labels = self.link.as_ref().is_some_and(Link::asks_any);
         let asked = labels || self.connecting.is_some() || self.looking.is_some();
         let mut wait = Duration::from_millis(if asked { 20 } else { 200 });
+        self.search()?;
         for id in live {
             let session = self.log.session(&id)?;
             let typing = matches!(session.slot(), Slot::Typing { .. });
@@ -491,6 +492,22 @@ impl Engine {
         self.pump()?;
         self.write_notes();
         Ok((self.link.as_ref().map(Link::queue), wait))
+    }
+
+    /// Looks for the closed tabs. `tick` reads those that turn up.
+    fn search(&mut self) -> io::Result<()> {
+        // As in `tick`.
+        let is_out = |id: &&String| {
+            let session = self.log.session(id);
+            session.is_ok_and(Session::is_out_of_reach) && self.is_being_closed(id)
+        };
+        let except = self.tabs.values().filter(is_out).cloned().collect();
+        let Some(link) = &mut self.link else {
+            return Ok(());
+        };
+        let clock = &self.clock;
+        let mut rex = Everywhere { link, clock };
+        self.log.search(&self.boot, &except, &mut rex, clock)
     }
 
     fn tick(&mut self, id: &str) -> io::Result<()> {
@@ -824,10 +841,12 @@ impl Engine {
         self.learn(listing);
         self.look_wait = RETRY_MS;
         // Every session has been closing since the link broke or onod started.
+        self.log.search_at = 0;
+        self.search()?;
         for id in self.tabs.values().cloned().collect::<Vec<_>>() {
             let boot = self.boot.clone();
             self.with_tab(&id, Purpose::Recover, |log, tab, clock| {
-                log.reconcile(&id, &boot, tab, clock)
+                log.tick(&id, &boot, tab, clock)
             })?;
         }
         Ok(())
@@ -3175,6 +3194,37 @@ mod tests {
         assert!(waited < Duration::from_secs(20), "{waited:?}");
         assert_eq!(end(&engine), Some((EndReason::Normal, false, None)));
         assert_eq!(answer(&mut engine, &delete), HostResult::Ok);
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn tabs_that_close_together_end_together_and_one_that_moves_stays() {
+        let (mut engine, server, state) = connected();
+        talker(&mut engine, &state);
+        let ids = ["s", "t", "u", "v"];
+        for id in &ids[1..] {
+            let request = format!("open {id}");
+            let open = work(&mut engine, &command(id, &request, sleeper(&state))).run();
+            engine.complete(open).unwrap();
+        }
+        let tabs = ids.map(|id| engine.tab(id).unwrap().unwrap());
+        let driver = Arc::clone(engine.link.as_ref().unwrap().driver());
+        let start = Instant::now();
+        for tab in &tabs[..3] {
+            driver.close(tab).unwrap();
+        }
+        move_away(&server, tabs[3].session(), tabs[3].block());
+        let ended = |e: &Engine, id| e.log.session(id).is_ok_and(Session::ended);
+        until(&mut engine, "the end of all", |e| {
+            ids[..3].iter().all(|id| ended(e, id))
+        });
+        let waited = start.elapsed();
+        assert!(waited >= Duration::from_secs(10), "{waited:?}");
+        assert!(waited < Duration::from_secs(20), "{waited:?}");
+        assert!(!ended(&engine, "v"));
+        let moved = engine.tab("v").unwrap().unwrap();
+        assert_ne!(moved, tabs[3]);
+        assert_eq!(moved.block(), tabs[3].block());
     }
 
     #[test]

@@ -240,19 +240,17 @@ fn block_closed_ends_a_session_once_nothing_follows_for_ten_seconds() {
 #[test]
 fn whatever_interrupts_the_ten_seconds_starts_them_again() {
     type Interruption = (&'static str, fn(&mut Host));
-    let interruptions: [Interruption; 5] = [
+    let interruptions: [Interruption; 4] = [
         ("Rex does not answer", |h| {
             h.tab.timeout = true;
             h.seconds(1);
             h.tab.timeout = false;
         }),
-        ("onod does not ask", |h| h.tick(2000)),
         ("the events lag behind", |h| {
             h.tab.seq = 1;
-            h.seconds(1);
+            // They are still to be handled when the next read is due.
+            h.seconds(2);
             h.tab.processed = 1;
-            // The next read is due at this moment.
-            h.seconds(1);
         }),
         ("a report comes", |h| h.report(Status::Working)),
         ("it is closed again", |h| {
@@ -270,6 +268,21 @@ fn whatever_interrupts_the_ten_seconds_starts_them_again() {
         assert_eq!(end(&h), None, "{what}");
         h.seconds(2);
         assert!(h.s().ended(), "{what}");
+    }
+}
+/// With many closed tabs, or while others have the engine, each read can come late.
+#[test]
+fn a_long_pause_between_two_answers_counts_for_one_second() {
+    for pause in [2000, 6000, 600_000] {
+        let mut h = Host::new(Harness::Pi);
+        h.report(Status::Idle);
+        h.block_closes();
+        for _ in 0..10 {
+            h.tick(pause);
+            assert_eq!(end(&h), None, "{pause}");
+        }
+        h.tick(pause);
+        assert_eq!(end(&h), Some((EndReason::Normal, false)), "{pause}");
     }
 }
 #[test]
@@ -603,4 +616,26 @@ fn a_report_as_old_as_the_known_one_changes_nothing() {
             assert!(!h.s().gate_open());
         }
     }
+}
+
+/// Each write waits for the disk, and there can be many closed tabs.
+#[test]
+fn a_read_that_finds_no_tab_is_not_written_down() {
+    use std::os::unix::fs::MetadataExt;
+    let mut h = Host::new(Harness::Pi);
+    h.report(Status::Idle);
+    h.block_closes();
+    // Every write is a new file in place of the old one.
+    let files = |h: &Host| -> Vec<u64> {
+        let entries = std::fs::read_dir(&h.dir.0).unwrap();
+        entries
+            .map(|entry| entry.unwrap().metadata().unwrap().ino())
+            .collect()
+    };
+    let before = files(&h);
+    h.seconds(10);
+    assert_eq!(files(&h), before);
+    h.seconds(1);
+    assert!(h.s().ended());
+    assert_ne!(files(&h), before);
 }
