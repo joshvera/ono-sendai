@@ -54,16 +54,22 @@ impl Closing {
         Self { ..self, moving: false, late: 2 }
     }
     action hear_exit(self) -> Closing { require self.late == 2; self.end_session(3) }
+    fn one_more_answer(self) -> Closing {
+        if self.quiet == 10 { self.end_session(1) } else { Self { ..self, quiet: self.quiet + 1 } }
+    }
     // One read a second. A tab arrives sooner than in ten.
     action second(self) -> Closing {
         require self.away() && self.heard && !(self.moving && self.quiet == 10);
-        if self.quiet == 10 { self.end_session(1) } else { Self { ..self, quiet: self.quiet + 1 } }
+        self.one_more_answer()
     }
     action nine_seconds(self) -> Closing { require self.away() && self.heard && self.quiet == 1; Self { ..self, quiet: 10 } }
     action second_behind_the_stream(self) -> Closing { require self.late == 2 && self.heard; Self { ..self, quiet: 0 } }
     action second_without_an_answer(self) -> Closing { require self.away() && self.quiet != 0; Self { ..self, quiet: 0 } }
     // Another tab had the lock, or all stood still.
-    action skip_a_second(self) -> Closing { require self.quiet != 0; self.second() }
+    action skip_a_second(self) -> Closing {
+        require self.away() && self.quiet != 0 && !(self.moving && self.quiet == 10);
+        self.one_more_answer()
+    }
     // Its events are handled just when the next read is due, and that one is answered too.
     action second_answered_late(self) -> Closing {
         require self.away() && self.quiet != 0 && !(self.moving && self.quiet >= 9);
