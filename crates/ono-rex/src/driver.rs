@@ -1,6 +1,6 @@
 use crate::{
-    Agent, LabelError, Launch, MuxDriver, MuxEvent, OpenError, OpenedAs, Program, Records,
-    Reporters, Snapshot, TabId, TabRead, TabSnapshot, Tabs, WindowChange, WindowLabel,
+    Agent, CloseError, LabelError, Launch, MuxDriver, MuxEvent, OpenError, OpenedAs, Program,
+    Records, Reporters, Snapshot, TabId, TabRead, TabSnapshot, Tabs, WindowChange, WindowLabel,
     control::{Control, Result, invalid},
     wire::{self, Locations, Session, field, ids, tab},
 };
@@ -99,11 +99,23 @@ impl RexDriver {
         self.connected(|c| c.absent(targets))
     }
 
-    fn action(&self, target: &TabId, method: &str, mut args: Value) -> Result<()> {
-        let (session, block) = ids(target)?;
-        args["session_id"] = json!(session);
-        args["block_id"] = json!(block);
-        self.connected(|c| c.control.call(method, args).map(|_| ()))
+    fn action(&self, target: &TabId, method: &str, args: Value) -> Result<()> {
+        self.connected(|c| c.action(target, method, args))
+    }
+
+    /// Close also if the tab just moved. Classify the answer under the same
+    /// lock so a later stream error cannot turn a refusal into an unknown.
+    pub fn close_wherever(&self, target: &TabId) -> Result<(), CloseError> {
+        self.connected(|c| {
+            Ok(c.close_wherever(target).map_err(|error| {
+                if c.control.broken.is_some() {
+                    CloseError::Unanswered(error)
+                } else {
+                    CloseError::Refused(error)
+                }
+            }))
+        })
+        .map_err(CloseError::Unanswered)?
     }
 
     /// One write, whatever its parts are.
@@ -127,6 +139,27 @@ impl RexDriver {
 }
 
 impl Connection {
+    fn action(&mut self, target: &TabId, method: &str, mut args: Value) -> Result<()> {
+        let (session, block) = ids(target)?;
+        args["session_id"] = json!(session);
+        args["block_id"] = json!(block);
+        self.control.call(method, args).map(|_| ())
+    }
+
+    fn close_wherever(&mut self, target: &TabId) -> Result<()> {
+        match self.action(target, "block.close", json!({})) {
+            Err(gone)
+                if gone.kind() == io::ErrorKind::NotFound && self.control.broken.is_none() =>
+            {
+                match self.read(target)? {
+                    TabRead::Found { tab, .. } => self.action(&tab, "block.close", json!({})),
+                    TabRead::NotFound { .. } => Err(gone),
+                }
+            }
+            result => result,
+        }
+    }
+
     pub fn sessions(&mut self) -> Result<(u64, Vec<Session>)> {
         let reply = self
             .control
@@ -422,13 +455,13 @@ impl Connection {
         args: Value,
         window: impl FnOnce(&Value) -> Option<String>,
     ) -> Result<TabId, OpenError<io::Error>> {
-        if self.control.broken {
+        if self.control.broken.is_some() {
             return Err(OpenError::Refused(io::ErrorKind::NotConnected.into()));
         }
         let reply = match self.control.call(method, args) {
             Ok(reply) => reply.payload,
             // Rex opens all of a layout or nothing, so its refusal is final.
-            Err(e) if !self.control.broken => return Err(OpenError::Refused(e)),
+            Err(e) if self.control.broken.is_none() => return Err(OpenError::Refused(e)),
             Err(e) => return Err(OpenError::Unanswered(e)),
         };
         let window = window(&reply);
@@ -574,7 +607,7 @@ impl MuxDriver for RexDriver {
         self.connected(|c| {
             let reply = match c.control.call("session.set_window_label", args) {
                 Ok(reply) => reply.payload,
-                Err(e) if c.control.broken => return Ok(Err(LabelError::Unanswered(e))),
+                Err(e) if c.control.broken.is_some() => return Ok(Err(LabelError::Unanswered(e))),
                 Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
                     return Ok(Err(LabelError::BadLabel(e)));
                 }
@@ -631,15 +664,15 @@ impl Iterator for RexEvents {
         loop {
             let connection = self.0.as_ref()?;
             let result = lock(connection).and_then(|mut c| {
-                if c.control.broken {
-                    return Err(io::ErrorKind::NotConnected.into());
+                if let Some(error) = &c.control.broken {
+                    return Err(io::Error::new(error.kind(), error.to_string()));
                 }
                 let result = c
                     .control
                     .poll()
                     .and_then(|event| event.map(|e| c.translate(e)).transpose());
-                if result.is_err() {
-                    c.control.broken = true;
+                if let Err(error) = &result {
+                    c.control.broken = Some(io::Error::new(error.kind(), error.to_string()));
                 }
                 result
             });

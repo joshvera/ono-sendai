@@ -24,7 +24,8 @@ use ono_harnesses::{
     trust::TrustedWorkspace,
 };
 use ono_rex::{
-    Change, Launch, MuxDriver, OpenError, OpenedAs, Program, RexDriver, TabId, WindowChange,
+    Change, CloseError, Launch, MuxDriver, OpenError, OpenedAs, Program, RexDriver, TabId,
+    WindowChange,
 };
 use serde::Deserialize;
 use std::{
@@ -238,12 +239,22 @@ pub struct Work {
     call: Call,
 }
 enum Call {
-    Open { target: Target, launch: Launch },
-    Close { tab: TabId, erase: bool },
+    Open {
+        target: Target,
+        launch: Launch,
+    },
+    Close {
+        closer: Arc<link::Closer>,
+        tab: TabId,
+        erase: bool,
+    },
 }
 enum Answer {
     Open(Result<(Opened, Option<ProcessIdentity>), OpenError<io::Error>>),
-    Close { erase: bool, closed: io::Result<()> },
+    Close {
+        erase: bool,
+        closed: Result<(), CloseError>,
+    },
 }
 pub struct Finished {
     request: String,
@@ -267,9 +278,9 @@ impl Work {
                     (opened, root)
                 }))
             }
-            Call::Close { tab, erase } => Answer::Close {
+            Call::Close { closer, tab, erase } => Answer::Close {
                 erase,
-                closed: link::close(&driver, &tab),
+                closed: closer.close(&tab),
             },
         };
         Finished {
@@ -1062,6 +1073,9 @@ impl Engine {
 
     /// Handles every event that has arrived.
     fn pump(&mut self) -> io::Result<()> {
+        while let Some(error) = self.link.as_ref().and_then(Link::close_error) {
+            self.note(&format!("lost Rex close connection: {error}"));
+        }
         let opening = self.running.values().any(|r| r.opens);
         let watched = self.opens.watched();
         while let Some(link) = &mut self.link {
@@ -1396,7 +1410,17 @@ impl Engine {
                     return Ok(done(request, session, HostResult::Ok));
                 }
                 let tab = self.tab(session)?.ok_or(io::ErrorKind::NotFound)?;
-                (Call::Close { tab, erase: *erase }, false)
+                let Some(link) = &self.link else {
+                    return Ok(failed(NOT_CONNECTED.into()));
+                };
+                (
+                    Call::Close {
+                        closer: link.closer(),
+                        tab,
+                        erase: *erase,
+                    },
+                    false,
+                )
             }
             Action::Adopt { label } => {
                 return Ok(match self.adopt(session, label)? {
@@ -1408,14 +1432,10 @@ impl Engine {
         let Some(link) = &self.link else {
             return Ok(failed(NOT_CONNECTED.into()));
         };
-        let driver = match call {
-            Call::Open { .. } => link.driver(),
-            Call::Close { .. } => link.closer(),
-        };
         let work = Work {
             request: request.clone(),
             session: session.clone(),
-            driver: Arc::clone(driver),
+            driver: Arc::clone(link.driver()),
             call,
         };
         let running = Running {
@@ -1456,7 +1476,11 @@ impl Engine {
                 let ended = !self.known(&session) || self.log.session(&session)?.ended();
                 match closed {
                     Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    Err(CloseError::Unanswered(e)) => {
+                        self.note(&format!("no answer closing {session}: {e}"));
+                        return Ok(None);
+                    }
+                    Err(CloseError::Refused(e)) if e.kind() == io::ErrorKind::NotFound => {
                         // It may be moving, or hidden until somebody brings it back.
                         // Asked again, onod closes it wherever it is by then.
                         if !ended {
@@ -1464,7 +1488,7 @@ impl Engine {
                         }
                     }
                     // Closing twice does no harm, so only success is final.
-                    Err(e) => {
+                    Err(CloseError::Refused(e)) => {
                         let reason = format!("Rex did not close the tab: {e}");
                         let result = HostResult::Failed { reason };
                         return Ok(Some(report(&request, &session, result)));
@@ -3371,7 +3395,7 @@ mod tests {
         } = closing;
         let answer = Answer::Close {
             erase: false,
-            closed: Err(io::Error::other("no")),
+            closed: Err(CloseError::Refused(io::Error::other("no"))),
         };
         let finished = Finished {
             request,
@@ -3444,7 +3468,7 @@ mod tests {
             let driver = Arc::clone(engine.link.as_ref().unwrap().driver());
             move_away(&server, tab.session(), tab.block());
             // As if Rex had been asked between the two halves of the move.
-            let closed = Err(io::ErrorKind::NotFound.into());
+            let closed = Err(CloseError::Refused(io::ErrorKind::NotFound.into()));
             let finished = Finished {
                 request,
                 session,

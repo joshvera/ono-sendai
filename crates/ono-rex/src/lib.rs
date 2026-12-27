@@ -66,6 +66,15 @@ pub enum OpenError<E> {
     Unanswered(E),
 }
 
+/// The close connection can be replaced without losing the read stream.
+#[derive(Debug)]
+pub enum CloseError {
+    /// Rex answered. NotFound can also mean the tab is moving.
+    Refused(std::io::Error),
+    /// Discard this connection. Only the caller can decide to ask again.
+    Unanswered(std::io::Error),
+}
+
 impl<E: std::fmt::Display> std::fmt::Display for OpenError<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
