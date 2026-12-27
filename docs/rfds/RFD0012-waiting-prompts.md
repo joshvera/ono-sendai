@@ -1,8 +1,8 @@
 # RFD 0012: the orchestrator hears of prompts that wait behind a long turn
 
-- Status: Implemented. Checks with real agents are open (section 7)
+- Status: Implemented. Checks with real agents are open (section 8)
 - Date: 2026-12-25
-- Model: [`specs/waiting-prompts.spock`](../../specs/waiting-prompts.spock)
+- Models: [`specs/waiting-prompts.spock`](../../specs/waiting-prompts.spock) and, for section 4, [`specs/queued-reason.spock`](../../specs/queued-reason.spock)
 - Measurements: [2026-12-25-prompts-behind-long-turns.md](../research/2026-12-25-prompts-behind-long-turns.md)
 - Builds on [RFD 0005](RFD0005-role-timer-and-silence.md) (silence) and [RFD 0007](RFD0007-stuck-prompts.md) (stuck prompts), which says that waiting for a turn is not reported
 
@@ -13,6 +13,7 @@ A prompt to a busy worker waits until the turn ends. If the turn takes seven hou
 1. **A prompt that has waited behind a turn for 20 minutes is reported** to the project's orchestrator role, once: `[Supervision: waiting]`. The notice names every prompt that waits for this worker, also the younger ones.
 2. **A notice that a worker is silent or still busy names them too.**
 3. **`agents_prompt` says whether the prompt waits behind a turn**, and how many go in before it.
+4. **A queued submission says what it waits for**, also if that is no turn, in `agents_prompt` and `agents_submission`.
 
 No prompt's text is in any of this, only IDs. `onod` needs no change.
 
@@ -80,13 +81,51 @@ A wake that is out already has fixed words. If `onod` answers it with `Busy`, no
 
 `waitsBehind` is `null` if the prompt is on its way, or if something else than a turn holds it up. `turnId` is `null` if the worker asks something outside of a turn. `ahead` counts the prompts that go in first. It is what was true when the prompt was stored, and `agents_submission` does not have it.
 
-## 4. What the orchestrator is told to do
+## 4. What a queued submission waits for
+
+A prompt can be held up by more than a turn. On 27 December 2026 one to an idle orchestrator stayed queued for more than ten minutes, because an earlier prompt in its tab was unconfirmed. `agents_prompt` said `waitsBehind: null`, `agents_submission` said `queued`, and nothing said why ([issue 90](https://github.com/joshvera/ono-sendai/issues/90)).
+
+So the answers of `agents_prompt` and `agents_submission` have `waitsOn`:
+
+```json
+{ "submission": { "state": "queued" }, "waitsOn": { "reason": "unconfirmed" } }
+```
+
+It is `null` if the submission is not queued. It is read from the state when the answer is written, and stored nowhere. So there is nothing to upgrade or roll back. It works for a prompt to any session, also to the orchestrator and its role. `waitsBehind` is as before.
+
+It names the first of these that `ono-worker` can show from its state:
+
+| `reason` | What is so | Why it comes here |
+|---|---|---|
+| `vacant` | It is for the role, and nobody has it | There is no tab yet to say anything about |
+| `host_offline` | The recipient's host is offline | What was last heard of its tabs proves nothing |
+| `sending` | An attempt at it is out, and `onod` has not said that it typed nothing | It is on its way |
+| `turn` | The recipient is in a turn or asks a person. With `turnId` and `ahead`, as in `waitsBehind` | It is normal, and it ends by itself |
+| `unconfirmed` | A delivery into that tab is unconfirmed, and a person has to decide, or `onod` has not answered what was decided | A person has to act |
+| `tab_held` | `onod` reports that the tab is held. `hold` is `dirty`, `submitted` or `held` | A person can have to clear it |
+| `composer` | `onod` found text or a menu in the composer | A person has to look |
+| `starting` | The agent has not reported yet | It ends by itself |
+| `mail` | Something else goes into the tab first: another prompt, a timer's message or a wake | It ends when that is in |
+| `refused` | `onod` typed nothing when it was last asked, and will be asked again | The cause is not one of those above |
+| `nothing_known` | None of these. It is what goes in when the tab is ready | |
+
+**The prompt stays queued in every case, so do not send it again.** A `requestId` that is sent again changes nothing, and answers with what holds then.
+
+**What `ono-worker` cannot see:**
+
+- **Why a tab is not ready**, if `onod` reports no hold: Rex does not answer, the tab is out of sight, or jobs or subagents run. `onod` says that with a refusal, and it is not stored. The answer is `refused` or `nothing_known`.
+- **Whether an unconfirmed tab has freed itself.** It can, after a turn, and the message stays for a person to decide. `ono-worker` then hears only that the tab is ready, and sends what is queued. So `unconfirmed` says that the question is open, not that `onod` was seen to hold the tab just now.
+- **Text in a composer that `onod` has not looked at**, and anything that has happened and is still on its way, including a connection that has died without a word.
+
+[`specs/queued-reason.spock`](../../specs/queued-reason.spock) has one tab, a prompt, one that came before it and a signal. What it checks: a reason that is given is so, an offline host is named, the tab of the issue is named, and with `nothing_known` the prompt is the next to go in. Twelve models each drop one rule, and five show that the cases are reached. The shipped code is driven through two of the models, and eleven runs break one rule in it, each noticed. **Not modeled:** an agent that is starting, a `submitted` or `held` hold, a timer's message, a prompt to be delivered at once, a prompt to a worker, and a wake that is refused or given up on. Tests cover all of these but a timer's message and a refused wake.
+
+## 5. What the orchestrator is told to do
 
 > "silent": long job, loop or hang. Look once. To look again later, use projects_timer_set. […] "waiting": prompts wait on a long turn; agents_cancel stops the turn if urgent.
 
 Claude Code's limit of 10,000 characters left almost no room, so other sentences of the contract are shorter now. None of its instructions is gone.
 
-## 5. Versions and rollback
+## 6. Versions and rollback
 
 | | |
 |---|---|
@@ -99,7 +138,7 @@ Claude Code's limit of 10,000 characters left almost no room, so other sentences
 
 The last two were tried by giving the state from here to the code of `aa634e8` and back: with a notice unread, in flight, together with a completion, read, and refused, and with a prompt that a person decides about.
 
-## 6. What the model checks
+## 7. What the model checks
 
 Two prompts, one worker, and a role that two others, the worker itself or nobody can hold. A wake can have a silence and a signal of another worker beside the prompts. It is refused, answered late, or still open when the role changes hands.
 
@@ -122,7 +161,7 @@ Sixteen models each drop one rule, and a property breaks. Ten show that the inte
 
 **Not modeled:** the exact words and their length, a worker that asks a person or rests beside its background jobs, wakes that are given up on, projects and workers that are archived or moved, and prompts for the orchestrator itself. Tests cover these. The drive turns stuck prompts off, which `stuck-prompt.spock` has, and when a worker counts as silent is in `role-timer.spock`.
 
-## 7. What it does not do, and what is open
+## 8. What it does not do, and what is open
 
 - **It does not end the turn**, and delivers nothing earlier.
 - **The orchestrator's own queue is not reported.** Its reader would be the one who is busy.
