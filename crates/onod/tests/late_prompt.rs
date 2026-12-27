@@ -106,6 +106,26 @@ fn a_late_prompt_of_an_earlier_attempt_stops_the_next_one() {
     assert!(notes.contains(&earlier), "{notes:?}");
 }
 
+/// For anything it asks Rex, every tab waits behind it, so it asks only for the attempt
+/// that has the tab.
+#[test]
+fn only_a_late_prompt_of_the_attempt_that_has_the_tab_asks_rex() {
+    let asks = |h: &Host, text: &str| h.log.asks_rex_about("s", text).unwrap();
+    let h = held();
+    assert!(asks(&h, &typed_text("a")));
+    assert!(!asks(&h, "a person's"));
+
+    // The text of an earlier attempt is taken without a look at the tab.
+    let mut h = given_up();
+    let first = h.tab.pastes[0].clone();
+    h.settle(release());
+    h.clear(clear("a"));
+    h.seconds(3);
+    assert_eq!(h.deliver(&again("b", None)), busy(BusyState::Typing));
+    assert!(!asks(&h, &first));
+    assert!(asks(&h, &h.tab.pastes[1]));
+}
+
 #[test]
 fn it_counts_the_same_if_rex_answers_only_later() {
     let mut h = held();
