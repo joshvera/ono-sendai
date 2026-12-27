@@ -157,10 +157,10 @@ impl Session {
                     let spot = self.spot.take();
                     self.link(key, turn, spot);
                 }
-                self.slot = Slot::Free;
+                self.empty_slot();
             } else if has_run && is_over {
                 // That was its turn. Its text goes back to the composer, but not at once.
-                self.slot = Slot::Free;
+                self.empty_slot();
                 self.refused = true;
                 self.refused_look_at = now.saturating_add(LOOK_AGAIN_MS);
             } else {
@@ -500,8 +500,10 @@ impl Log {
     /// A prompt whose hook had given up on onod when onod got to it. It tells of the past
     /// (specs/late-hook.spock), so it counts for the text that onod typed and for nothing
     /// else. No report says whose turn runs now or has ended, so the prompt is linked to
-    /// none, and its tab is free only once Rex says `working`. After a gap a newer end of
-    /// a turn frees it too, as it does for a hook in time. Returns whether it counted.
+    /// none, and its tab is free once Rex says `working`. After a gap a newer end of a
+    /// turn frees it too, as it does for a hook in time. And what frees a held tab frees
+    /// this one: a turn that onod saw end since the last Enter, or a `read`, and then two
+    /// looks that find the agent at rest and the composer empty. Returns whether it counted.
     pub fn late_prompt(
         &mut self,
         id: &str,
@@ -521,13 +523,20 @@ impl Log {
             return Ok(false);
         }
         let is_current = current.is_some();
+        let quiet_until = clock.awake_ms().saturating_add(HOOK_MS);
         self.update(id, |s| {
             for key in &credited {
                 s.take(key);
             }
             match (current, &s.slot) {
                 (Some(key), _) => {
+                    // What would have freed the tab without this prompt still does: that it
+                    // came says more about the text, not less. onod looks first, as there,
+                    // and not before a turn that this prompt starts would show.
+                    let freeing = s.freeing;
                     s.submit(key);
+                    s.freeing = freeing;
+                    s.looks.next = quiet_until;
                     // A turn that ran while onod typed can be one that the agent started by
                     // itself, and its own hook can have been late too.
                     s.ran_unexplained = false;
@@ -692,7 +701,8 @@ impl Log {
             Slot::Typing { .. } => self.tend_typing(id, tab, clock),
             Slot::Unconfirmed(_) | Slot::Dirty(_) => self.tend_held(id, tab, clock),
             Slot::Free => self.tend_refusal(id, tab, clock),
-            Slot::Submitted { .. } => Ok(()),
+            // One whose prompt came late frees itself as a held one does.
+            Slot::Submitted { .. } => self.tend_held(id, tab, clock),
         }
     }
 
@@ -760,6 +770,8 @@ impl Log {
                     if presses {
                         s.entered_at = Some(clock.awake_ms());
                         s.ran_unexplained = false;
+                        // A turn from before this Enter was not the one of this text.
+                        s.freeing = Freeing::default();
                     }
                     if let Slot::Typing {
                         due,

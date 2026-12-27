@@ -80,6 +80,94 @@ fn a_turn_that_ran_while_onod_typed_proves_nothing_to_a_late_prompt() {
     }
 }
 
+/// Issue 90, with a hook that gave up. The turn was over when onod heard of its prompt, and
+/// an agent that waits for mail starts no other. onod saw that turn end after its last
+/// Enter, so the tab frees itself as a held one does.
+#[test]
+fn a_late_prompt_whose_turn_onod_saw_end_frees_the_tab_after_two_looks() {
+    for (gave_up, restarts) in [(false, false), (true, false), (false, true)] {
+        let what = format!("gave up: {gave_up}, restarts: {restarts}");
+        let mut h = Host::new(Harness::Claude);
+        h.report(Status::Idle);
+        assert_eq!(h.send("a"), busy(BusyState::Typing));
+        h.report(Status::Working);
+        h.report(Status::Done);
+        if gave_up {
+            h.seconds(10);
+            assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()), "{what}");
+        }
+        assert!(late(&mut h, &typed_text("a")));
+        assert_eq!(h.s().receipt(&key()), Some(Receipt::Taken));
+        assert!(is_submitted(&h), "{what}: {:?}", h.s().slot());
+        if restarts {
+            h = h.reopen();
+            h.read();
+            assert!(is_submitted(&h), "{what}: {:?}", h.s().slot());
+            h.seconds(2);
+        } else {
+            h.seconds(4);
+            assert!(
+                is_submitted(&h),
+                "{what}: a turn that it starts would show first"
+            );
+            h.seconds(1);
+            assert!(is_submitted(&h), "{what}: one look is not enough");
+            h.seconds(1);
+        }
+        assert_eq!(*h.s().slot(), Slot::Free, "{what}");
+        assert!(h.s().gate_open(), "{what}");
+        assert_eq!(h.log.unresolved().count(), 0, "{what}");
+        assert_eq!(h.send("b"), busy(BusyState::Typing), "{what}");
+    }
+}
+
+/// Without a turn that onod saw end with `done`, or with text in the composer, it stays
+/// as it is until the agent works or a person decides.
+#[test]
+fn a_late_prompt_frees_no_tab_without_such_a_turn_or_with_text_in_the_composer() {
+    for end in [None, Some(Status::Error), Some(Status::Idle)] {
+        let mut h = Host::new(Harness::Claude);
+        h.report(Status::Idle);
+        assert_eq!(h.send("a"), busy(BusyState::Typing));
+        if let Some(end) = &end {
+            h.report(Status::Working);
+            h.report(end.clone());
+        }
+        assert!(late(&mut h, &typed_text("a")));
+        h.seconds(100);
+        assert!(is_submitted(&h), "{end:?}: {:?}", h.s().slot());
+    }
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    h.report(Status::Working);
+    h.report(Status::Done);
+    assert!(late(&mut h, &typed_text("a")));
+    h.tab.composer = "a draft".into();
+    h.seconds(100);
+    assert!(is_submitted(&h), "{:?}", h.s().slot());
+    h.tab.composer.clear();
+    h.seconds(4);
+    assert_eq!(*h.s().slot(), Slot::Free);
+}
+
+/// A person said `read` while the text was still there. That answer outlasts the prompt
+/// that comes late, as a turn does.
+#[test]
+fn a_read_outlasts_a_late_prompt() {
+    let mut h = given_up();
+    assert!(h.settle(settle()).is_some());
+    assert_eq!(h.s().slot(), &Slot::Dirty(key()));
+    assert!(late(&mut h, &typed_text("a")));
+    assert!(is_submitted(&h), "{:?}", h.s().slot());
+    h.seconds(100);
+    assert!(is_submitted(&h), "its text is still in the composer");
+    h.tab.composer.clear();
+    h.seconds(4);
+    assert_eq!(*h.s().slot(), Slot::Free);
+    assert!(h.s().gate_open());
+}
+
 /// The agent has the message already when its next attempt is between its two Enters.
 #[test]
 fn a_late_prompt_of_an_earlier_attempt_stops_the_next_one() {

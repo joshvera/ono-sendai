@@ -416,6 +416,48 @@ fn only_a_turn_that_ends_with_done_frees_the_tab() {
         assert_eq!(h.s().slot(), &Slot::Free);
     }
 }
+/// Issue 90. The agent took the prompt, no hook came for it, and its turn was over when
+/// onod gave up. An agent that waits for mail starts no other turn.
+#[test]
+fn a_turn_that_was_over_when_onod_gave_up_frees_the_tab() {
+    for harness in ALL {
+        let mut h = ready(harness);
+        assert_eq!(h.send("a"), busy(BusyState::Typing));
+        turn(&mut h, Status::Done);
+        h.seconds(10);
+        assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()), "{harness:?}");
+        h.seconds(1);
+        assert!(!h.s().gate_open(), "one look is not enough");
+        h.seconds(1);
+        assert!(is_ready(&h), "{harness:?}");
+        assert_eq!(h.log.unresolved().collect::<Vec<_>>(), [&key()]);
+        assert_eq!(h.send("b"), busy(BusyState::Typing));
+        assert_eq!((pastes(&h), h.tab.deletions), (2, 0), "{harness:?}");
+    }
+}
+#[test]
+fn a_turn_that_did_not_end_with_done_while_onod_waited_frees_nothing() {
+    for end in [Status::Error, Status::Idle] {
+        let mut h = ready(Harness::Claude);
+        assert_eq!(h.send("a"), busy(BusyState::Typing));
+        turn(&mut h, end.clone());
+        h.seconds(100);
+        assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()), "{end:?}");
+    }
+}
+/// The first Enter was swallowed, and the agent ran a turn of its own before the second.
+#[test]
+fn a_turn_before_the_last_enter_frees_nothing() {
+    let mut h = typed(1);
+    turn(&mut h, Status::Done);
+    h.tick(5000);
+    assert_eq!((h.tab.enters, h.tab.composer.as_str()), (1, ""));
+    h.seconds(100);
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+    turn(&mut h, Status::Done);
+    h.seconds(3);
+    assert_eq!(h.s().slot(), &Slot::Free);
+}
 
 // Answering `read`
 
