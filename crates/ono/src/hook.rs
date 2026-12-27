@@ -6,7 +6,7 @@ use crate::{args::Args, config};
 use ono_harnesses::event::Harness;
 use onod::{
     config as names,
-    ipc::{self, Receiver, Request, Response},
+    ipc::{self, LastWord, Receiver, Request, Response},
 };
 use std::{
     io::{self, Read, Write},
@@ -18,6 +18,8 @@ use std::{
 
 /// onod answers within a second. The agent waits for this process.
 const TIMEOUT: Duration = Duration::from_secs(3);
+/// It has waited long enough by then.
+const LAST_WORD: Duration = Duration::from_millis(100);
 
 pub fn run(args: Args) -> ExitCode {
     let (harness, output) = answer(args);
@@ -68,10 +70,26 @@ fn ask(harness: Option<Harness>, mut args: Args) -> Result<Option<String>, Strin
         stream.set_read_timeout(Some(TIMEOUT))?;
         stream.set_write_timeout(Some(TIMEOUT))?;
         ipc::send(&stream, &request)?;
-        Receiver::new(&stream).receive()
+        let answer = Receiver::new(&stream).receive();
+        if let Err(error) = &answer
+            && matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            )
+        {
+            // If that fails, onod takes this process for killed, and the prompt for lost.
+            let _ = give_up(&stream);
+        }
+        answer
     };
     match exchange().map_err(|e| e.to_string())? {
         Some(Response::Hook { output }) => Ok(output),
         _ => Err("no answer".into()),
     }
+}
+
+/// The agent goes on as soon as this process exits.
+fn give_up(stream: &UnixStream) -> io::Result<()> {
+    stream.set_write_timeout(Some(LAST_WORD))?;
+    ipc::send(stream, &LastWord::GaveUp)
 }

@@ -127,6 +127,17 @@ impl Session {
         }
         self.stops.get(turn).copied()
     }
+    /// The agent has the text of the attempt that has the tab.
+    fn submit(&mut self, key: Unresolved) {
+        self.stop_looking();
+        if self.full {
+            self.injected = self.pasted.as_ref().map(|a| a.revision);
+            self.bare = 0;
+        } else if self.pasted.is_some() {
+            self.bare = self.bare.saturating_add(1);
+        }
+        self.slot = Slot::Submitted { key, after: None };
+    }
     fn confirmation(&mut self, report: Report, link: bool, now: u64) -> io::Result<()> {
         if let Slot::Submitted { key, after: None } = &self.slot {
             let key = key.clone();
@@ -437,14 +448,7 @@ impl Log {
                 s.take(key);
             }
             if let Some(key) = current {
-                s.stop_looking();
-                if s.full {
-                    s.injected = s.pasted.as_ref().map(|a| a.revision);
-                    s.bare = 0;
-                } else if s.pasted.is_some() {
-                    s.bare = s.bare.saturating_add(1);
-                }
-                s.slot = Slot::Submitted { key, after: None };
+                s.submit(key);
             } else if let Slot::Typing { key, .. } = &s.slot {
                 // The agent has this message already, or the person sent something else.
                 let earlier = credited.iter().any(|taken| taken.message == key.message);
@@ -483,6 +487,70 @@ impl Log {
             }
         }
         Ok(confirmed)
+    }
+
+    /// Whether a late prompt has the text of the attempt that has the tab. Only then does
+    /// `late_prompt` ask Rex anything.
+    pub fn asks_rex_about(&self, id: &str, prompt: &str) -> io::Result<bool> {
+        let s = self.session(id)?;
+        let has_its_text = |key: &Unresolved| s.credited_by(prompt).contains(key);
+        Ok(!s.ended && s.unsent().is_some_and(has_its_text))
+    }
+
+    /// A prompt whose hook had given up on onod when onod got to it. It tells of the past
+    /// (specs/late-hook.spock), so it counts for the text that onod typed and for nothing
+    /// else. No report says whose turn runs now or has ended, so the prompt is linked to
+    /// none, and its tab is free only once Rex says `working`. After a gap a newer end of
+    /// a turn frees it too, as it does for a hook in time. Returns whether it counted.
+    pub fn late_prompt(
+        &mut self,
+        id: &str,
+        prompt: &str,
+        tab: &mut impl Tab,
+        clock: &impl Clock,
+    ) -> io::Result<bool> {
+        let s = self.session(id)?;
+        if s.ended {
+            return Ok(false);
+        }
+        let credited = s.credited_by(prompt);
+        let current = s.unsent().filter(|key| credited.contains(key)).cloned();
+        let ignored = s.ignored(prompt, &credited);
+        self.note(ignored);
+        if credited.is_empty() {
+            return Ok(false);
+        }
+        let is_current = current.is_some();
+        self.update(id, |s| {
+            for key in &credited {
+                s.take(key);
+            }
+            match (current, &s.slot) {
+                (Some(key), _) => {
+                    s.submit(key);
+                    // A turn that ran while onod typed can be one that the agent started by
+                    // itself, and its own hook can have been late too.
+                    s.ran_unexplained = false;
+                }
+                // The agent has the message of the next attempt already.
+                (None, Slot::Typing { key, .. })
+                    if credited.iter().any(|taken| taken.message == key.message) =>
+                {
+                    s.abandon(Abandoned::EarlierTaken);
+                    s.pasted = None;
+                }
+                _ => {}
+            }
+            Ok(())
+        })?;
+        if is_current {
+            let deadline = clock.awake_ms().saturating_add(READ_MS);
+            // Without an answer `tick` asks again.
+            if let Ok(report) = self.checked_read(id, tab, clock, deadline)? {
+                self.update(id, |s| s.confirmation(report, false, clock.awake_ms()))?;
+            }
+        }
+        Ok(true)
     }
 
     /// Claude Code can be prompted while its turn is open, if it rests beside its jobs.

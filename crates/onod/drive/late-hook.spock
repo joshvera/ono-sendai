@@ -1,0 +1,198 @@
+// specs/late-hook.spock in two parts. `late_hook` is what a prompt proves whose hook onod hears in time or late, with the log and a simulated Rex.
+// `heard` is the daemon's own dispatch, `daemon::hear`, with a real engine and hooks of real processes over real connections.
+
+// `slot`: 1 typing, 2 submitted, 3 held. `hook`: 1 in time, 2 late. `ours`: the hook has the prompt that onod typed.
+// `over`: a `done` came after the hook. `works`: Rex says `working`. `ran`: the agent worked by itself while onod typed, and no hook told of it.
+// The tab rests beside a job from the start: only there does onod see that the agent went on.
+// `expects`: onod will link the prompt to the next `working`. What a hook in time proves of a turn that ran is drive/resting.spock.
+struct Late { slot: 0..=3, taken: Bool, hook: 0..=2, ours: Bool, over: Bool, works: Bool, ran: Bool, expects: Bool }
+
+impl Late {
+    action init() -> Late { Late { slot: 1, taken: false, hook: 0, ours: false, over: false, works: false, ran: false, expects: false } }
+    fn waits_for_it(self) -> Bool { self.slot == 1 || self.slot == 3 }
+    action hook_comes(self) -> Late {
+        require self.waits_for_it() && self.hook == 0 && !self.works;
+        Self { ..self, hook: 1, ours: true }
+    }
+    action a_persons_hook_comes(self) -> Late {
+        require self.slot == 3 && self.hook == 0 && !self.works;
+        Self { ..self, hook: 1 }
+    }
+    action onod_gives_up(self) -> Late { require self.slot == 1 && !self.ran; Self { ..self, slot: 3 } }
+    action hook_gives_up(self) -> Late { require self.hook == 1; Self { ..self, hook: 2 } }
+    // A turn of its own, from its beginning to its end.
+    action agent_works_by_itself(self) -> Late {
+        require self.slot == 1 && self.hook == 0 && !self.ran;
+        Self { ..self, ran: true }
+    }
+    // The turn, a turn of the agent's own, or a job of an earlier one.
+    action something_is_done(self) -> Late {
+        require self.slot == 3 && self.hook != 0 && !self.works;
+        Self { ..self, over: true }
+    }
+    // The agent went on when the hook gave up.
+    action turn_runs(self) -> Late {
+        require self.slot == 3 && self.hook == 2 && !self.over && !self.works;
+        Self { ..self, works: true }
+    }
+    action onod_hears(self) -> Late {
+        require self.hook == 2 || self.hook == 1 && self.ours && !self.ran;
+        let heard = Self { ..self, hook: 0, ours: false, over: false };
+        if !self.ours { heard }
+        else if self.works { Self { ..heard, taken: true, slot: 0, ran: false } }
+        else { Self { ..heard, taken: true, slot: 2, ran: false, expects: self.hook == 1 } }
+    }
+    action turn_starts(self) -> Late {
+        require self.slot == 2 && !self.works;
+        Self { ..self, slot: 0, works: true, expects: false }
+    }
+    action next(self) -> Late {
+        any {
+            self.hook_comes(), self.a_persons_hook_comes(), self.onod_gives_up(), self.hook_gives_up(), self.agent_works_by_itself(),
+            self.something_is_done(), self.turn_runs(), self.onod_hears(), self.turn_starts(),
+        }
+    }
+}
+model late_hook { init = Late::init; next = Late::next; deadlock = false; }
+
+// onod has given up on the prompt that it typed. `hook`: 1 waits, 2 gave up, 3 was killed. `kind`: 0 that prompt, 1 a person's, 2 a stop.
+// `known`: onod knows the conversation, which only a hook in time tells it. `answered`: the last hook got an answer.
+struct Heard { taken: Bool, submitted: Bool, hook: 0..=3, kind: 0..=2, known: Bool, answered: Bool }
+
+impl Heard {
+    action init() -> Heard { Heard { taken: false, submitted: false, hook: 0, kind: 0, known: false, answered: false } }
+    action our_prompt_comes(self) -> Heard { require self.hook == 0; Self { ..self, hook: 1, kind: 0 } }
+    action a_persons_prompt_comes(self) -> Heard { require self.hook == 0; Self { ..self, hook: 1, kind: 1 } }
+    action a_stop_comes(self) -> Heard { require self.hook == 0; Self { ..self, hook: 1, kind: 2 } }
+    action hook_gives_up(self) -> Heard { require self.hook == 1; Self { ..self, hook: 2 } }
+    action hook_is_killed(self) -> Heard { require self.hook == 1; Self { ..self, hook: 3 } }
+    action onod_hears(self) -> Heard {
+        require self.hook != 0;
+        let heard = Self { ..self, hook: 0, kind: 0, answered: self.hook == 1, known: self.known || self.hook == 1 };
+        if self.kind == 0 && self.hook != 3 { Self { ..heard, taken: true, submitted: true } } else { heard }
+    }
+    action next(self) -> Heard {
+        any {
+            self.our_prompt_comes(), self.a_persons_prompt_comes(), self.a_stop_comes(), self.hook_gives_up(), self.hook_is_killed(),
+            self.onod_hears(),
+        }
+    }
+}
+model heard { init = Heard::init; next = Heard::next; deadlock = false; }
+
+test late_hook_drive {
+    model = late_hook;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "late_hook", "--", "late_hook"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = ok;
+}
+
+test heard_drive {
+    model = heard;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "late_hook", "--", "heard"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = ok;
+}
+
+test a_late_hook_never_counts {
+    model = late_hook;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["late_hook", "a_late_hook_never_counts"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_late_hook_frees_the_tab {
+    model = late_hook;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["late_hook", "a_late_hook_frees_the_tab"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_turn_that_ran_proves_the_turn {
+    model = late_hook;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["late_hook", "a_turn_that_ran_proves_the_turn"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_late_hook_is_linked {
+    model = late_hook;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["late_hook", "a_late_hook_is_linked"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test onod_looks_when_it_gets_to_the_hook {
+    model = heard;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["heard", "onod_looks_when_it_gets_to_the_hook"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_hook_that_was_killed_counts {
+    model = heard;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["heard", "a_hook_that_was_killed_counts"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test every_late_hook_counts {
+    model = heard;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["heard", "every_late_hook_counts"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}

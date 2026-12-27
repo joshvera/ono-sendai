@@ -1,12 +1,12 @@
 //! Runs the engine: one thread for Rex and the deadlines, one per connection to
 //! the socket. The engine's lock puts everything in one order.
 use crate::{
-    caller,
-    engine::{Action, Engine, HostCommand, Next, Question, Settings, Told, new_id},
-    ipc::{self, Receiver, Request, Response},
+    caller::{self, Caller},
+    engine::{Action, Engine, HookAnswer, HostCommand, Next, Question, Settings, Told, new_id},
+    ipc::{self, Patience, Receiver, Request, Response},
     worker::{self, WorkerStatus},
 };
-use ono_harnesses::event::{Event, HostReport};
+use ono_harnesses::event::{Event, Harness, HostReport};
 use ono_rex::MuxDriver;
 use std::{
     collections::BTreeMap,
@@ -229,11 +229,39 @@ fn accept(shared: &Arc<Shared>, listener: &UnixListener) {
     }
 }
 
+/// What onod does with a hook once it gets to it, with the engine's lock held. `ono hook`
+/// can have waited for that longer than it does (specs/late-hook.spock), so this asks first,
+/// and once. One that still waits is heard in time, also if it gives up from here on: the
+/// agent goes on either way, and only the answer is lost. Returns the answer, if any.
+pub fn hear(
+    engine: &mut Engine,
+    said: &mut Receiver<&UnixStream>,
+    caller: &Caller,
+    harness: Harness,
+    event: &str,
+    payload: &[u8],
+) -> io::Result<Option<HookAnswer>> {
+    match said.patience() {
+        Patience::Waits => engine.hook(caller, harness, event, payload).map(Some),
+        Patience::GaveUp => {
+            if !engine.late_hook(caller, harness, event, payload)? {
+                engine.refuse(harness, event, "it had given up on onod");
+            }
+            Ok(None)
+        }
+        Patience::Gone => {
+            engine.refuse(harness, event, "it was gone before onod got to it");
+            Ok(None)
+        }
+    }
+}
+
 fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
     let caller = caller::connected(stream)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let Some(request) = Receiver::new(stream).receive()? else {
+    let mut said = Receiver::new(stream);
+    let Some(request) = said.receive()? else {
         return Ok(());
     };
     match request {
@@ -243,16 +271,20 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             payload,
         } => {
             let deadline = Instant::now() + UNKNOWN_TAB;
-            while shared.engine()?.may_know_soon(caller) {
+            while shared.engine()?.may_know_soon(&caller) {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     break;
                 }
                 shared.wait_for_change(left)?;
             }
+            let payload = payload.as_bytes();
             let answer = change(shared, |engine| {
-                engine.hook(caller, harness, &event, payload.as_bytes())
+                hear(engine, &mut said, &caller, harness, &event, payload)
             })?;
+            let Some(answer) = answer else {
+                return Ok(());
+            };
             let response = if answer.is_early {
                 // Pi takes an empty answer for a sign that onod has heard of a compaction.
                 Response::Error {
@@ -291,10 +323,10 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             ipc::send(stream, &response)
         }
         Request::RestartPlan { targets } => {
-            let sessions = restart::plan(shared, &targets, caller)?;
+            let sessions = restart::plan(shared, &targets, &caller)?;
             ipc::send(stream, &Response::RestartPlan { sessions })
         }
-        Request::Restart { approval } => restart::run(shared, stream, caller, &approval),
+        Request::Restart { approval } => restart::run(shared, stream, &caller, &approval),
         Request::Focus { session } => {
             let found = shared.engine()?.focusing(&session);
             let focused =
@@ -358,7 +390,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
         } => {
             let session = match session {
                 Some(session) => Ok(session),
-                None => shared.engine()?.agent_of(caller),
+                None => shared.engine()?.agent_of(&caller),
             };
             let adopted = match session {
                 Ok(session) => adopt(shared, stream, &session, name, emoji)?.map(|()| session),

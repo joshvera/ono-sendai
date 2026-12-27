@@ -43,11 +43,7 @@ impl Engine {
     }
 
     /// Why this machine cannot restart the session for this caller.
-    pub(crate) fn restart_refusal(
-        &self,
-        id: &str,
-        caller: Option<ProcessIdentity>,
-    ) -> Option<String> {
+    pub(crate) fn restart_refusal(&self, id: &str, caller: &Caller) -> Option<String> {
         let Ok(session) = self.log.session(id) else {
             return Some("there is no such session".into());
         };

@@ -1,7 +1,7 @@
 //! `ono restart` (RFD 0010). For each session: look, close, wait for the end, ask the worker
 //! to restore it, wait for the new one. Once a tab is closed this goes on by itself, whether
 //! or not `ono` is still there.
-use crate::process::ProcessIdentity;
+use crate::caller::Caller;
 use crate::{
     daemon::{Shared, WORKER_ANSWERS, change, gone, wait_for_hello},
     decision::MAX_WAIT_S,
@@ -34,7 +34,7 @@ const BETWEEN_TRIES: Duration = Duration::from_secs(5);
 pub(super) fn plan(
     shared: &Shared,
     targets: &Targets,
-    caller: Option<ProcessIdentity>,
+    caller: &Caller,
 ) -> io::Result<Vec<Candidate>> {
     let candidates = shared.engine()?.restart_candidates(targets);
     let mut plan = Vec::new();
@@ -61,7 +61,7 @@ pub(super) fn plan(
 pub(super) fn run(
     shared: &Shared,
     stream: &UnixStream,
-    caller: Option<ProcessIdentity>,
+    caller: &Caller,
     approval: &str,
 ) -> io::Result<()> {
     let approval = match change(shared, |engine| engine.start_restart(approval))? {
@@ -106,7 +106,7 @@ impl Drop for Hold<'_> {
 fn all(
     shared: &Shared,
     stream: &UnixStream,
-    caller: Option<ProcessIdentity>,
+    caller: &Caller,
     sessions: Vec<String>,
     wait: Duration,
 ) -> io::Result<()> {
@@ -132,7 +132,7 @@ fn all(
 fn one(
     shared: &Shared,
     stream: &UnixStream,
-    caller: Option<ProcessIdentity>,
+    caller: &Caller,
     session: &str,
     wait: Duration,
 ) -> io::Result<Outcome> {
@@ -200,7 +200,7 @@ fn may_restart(shared: &Shared, session: &str) -> io::Result<Result<(), (Holder,
 fn close(
     shared: &Shared,
     stream: &UnixStream,
-    caller: Option<ProcessIdentity>,
+    caller: &Caller,
     session: &str,
     wait: Duration,
     outcome: &mut Outcome,

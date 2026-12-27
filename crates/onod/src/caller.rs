@@ -9,26 +9,73 @@ use std::{
     io,
     os::{fd::AsRawFd, unix::net::UnixStream},
     path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// A shell, a runtime and a tool or two are typical. No agent's chain is this long.
 const MAX_ANCESTRY: usize = 64;
 
-/// The process that connected, unless its pid already names a later one.
-pub fn connected(stream: &UnixStream) -> io::Result<Option<ProcessIdentity>> {
+/// The process that connected and those above it, as they were then. It can be gone by the
+/// time that onod gets to what it said (specs/late-hook.spock). Empty if its pid already
+/// named a later process.
+#[derive(Debug, Clone, Default)]
+pub struct Caller(Vec<Ancestor>);
+
+#[derive(Debug, Clone)]
+struct Ancestor {
+    process: ProcessIdentity,
+    program: Option<PathBuf>,
+    has_terminal: Option<bool>,
+}
+
+impl Caller {
+    pub fn of(process: ProcessIdentity) -> Self {
+        let look = |process: ProcessIdentity| Ancestor {
+            process,
+            program: process.program(),
+            has_terminal: process.has_terminal(),
+        };
+        Self(ancestry(process).map(look).collect())
+    }
+    pub fn pid(&self) -> Option<u32> {
+        self.0.first().map(|own| own.process.pid)
+    }
+}
+
+/// Ask as soon as it has connected.
+///
+/// The kernel names the caller by a number, and that is the caller's only while it lives:
+/// later another process can have it, and then that is whom this has looked at. So this
+/// looks first and then asks whether the caller still holds its end of the connection. If
+/// it does, it has lived all the while, unless it gave its end to another process. No clock
+/// is asked, since one that was set back would turn away a caller that lives.
+pub fn connected(stream: &UnixStream) -> io::Result<Caller> {
     let (uid, pid) = credentials(stream)?;
     // SAFETY: geteuid has no preconditions.
     if uid != unsafe { libc::geteuid() } {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    Ok(still_the_process(pid, SystemTime::now()))
+    let caller = ProcessIdentity::of(pid).map(Caller::of);
+    let is_gone = has_hung_up(stream)?;
+    Ok(caller.filter(|_| !is_gone).unwrap_or_default())
 }
 
-fn still_the_process(pid: u32, connected_at: SystemTime) -> Option<ProcessIdentity> {
-    let process = ProcessIdentity::of(pid)?;
-    let connected_at = connected_at.duration_since(UNIX_EPOCH).ok()?;
-    (Duration::from_micros(process.started) <= connected_at).then_some(process)
+/// Whether the other end of the connection is closed. Does not wait.
+fn has_hung_up(stream: &UnixStream) -> io::Result<bool> {
+    let mut end = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLHUP,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: one pollfd that is valid for this call, which does not wait.
+        if unsafe { libc::poll(&mut end, 1, 0) } >= 0 {
+            return Ok(end.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 #[cfg(target_vendor = "apple")]
@@ -99,38 +146,30 @@ pub enum Refusal {
 
 /// Whether `caller` runs in the tab with this root process, or cannot be told apart from
 /// one that does.
-pub fn is_inside(caller: Option<ProcessIdentity>, root: ProcessIdentity) -> bool {
-    let Some(mut process) = caller else {
-        return true;
-    };
-    for _ in 0..MAX_ANCESTRY {
-        if process == root {
-            return true;
-        }
-        match process.parent() {
-            Some(parent) if parent.pid > 1 && parent != process => process = parent,
-            _ => return false,
-        }
-    }
-    true
+pub fn is_inside(caller: &Caller, root: ProcessIdentity) -> bool {
+    let Caller(chain) = caller;
+    let is_cut_off = chain.len() == MAX_ANCESTRY;
+    chain.is_empty() || is_cut_off || chain.iter().any(|a| a.process == root)
 }
 
 /// The session of the nearest tab above `caller`, if the tab's own agent sent the hook.
-pub fn session_of(caller: Option<ProcessIdentity>, roots: &Roots) -> Result<&str, Refusal> {
-    let mut process = caller.ok_or(Refusal::Unidentified)?;
+pub fn session_of<'a>(caller: &Caller, roots: &'a Roots) -> Result<&'a str, Refusal> {
+    let Caller(chain) = caller;
+    if chain.is_empty() {
+        return Err(Refusal::Unidentified);
+    }
     let mut programs = Vec::new();
-    for _ in 0..MAX_ANCESTRY {
-        programs.push(process.program());
-        if let Some((session, _)) = roots.iter().find(|(_, root)| **root == process) {
+    for Ancestor {
+        process, program, ..
+    } in chain
+    {
+        programs.push(program.clone());
+        if let Some((session, _)) = roots.iter().find(|(_, root)| *root == process) {
             return if is_nested(&programs) {
                 Err(refused(&programs, Refusal::Nested))
             } else {
                 Ok(session)
             };
-        }
-        match process.parent() {
-            Some(parent) if parent.pid > 1 && parent != process => process = parent,
-            _ => break,
         }
     }
     Err(refused(&programs, Refusal::NoTab))
@@ -142,23 +181,25 @@ pub fn session_of(caller: Option<ProcessIdentity>, roots: &Roots) -> Result<&str
 ///
 /// This proves nothing about where it belongs. It leaves out most agents that another one
 /// started: `claude -p` in a tool, also one whose shell is gone or was replaced.
-pub fn hosted_agent(caller: Option<ProcessIdentity>) -> Option<ProcessIdentity> {
-    let agent = ancestry(caller?.parent()?).find(|p| !is_shell(&p.program()))?;
-    let above = daemon_of(agent)?.parent()?;
-    let is_below_another = ancestry(above).any(|process| daemon_of(process).is_some());
-    (!is_below_another).then_some(agent)
+pub fn hosted_agent(caller: &Caller) -> Option<ProcessIdentity> {
+    let above_hook = caller.0.get(1..)?;
+    let at = above_hook.iter().position(|a| !is_shell(&a.program))?;
+    let from_agent = above_hook.get(at..)?;
+    let above = daemon_of(from_agent)?;
+    let is_below_another = (0..above.len()).any(|i| daemon_of(&above[i..]).is_some());
+    (!is_below_another).then_some(from_agent.first()?.process)
 }
 
-/// The daemon of an agent that looks like its session: its host and the daemon run the same
-/// program, and only the host gave it a terminal.
-fn daemon_of(agent: ProcessIdentity) -> Option<ProcessIdentity> {
-    let host = agent.parent()?;
-    let daemon = host.parent()?;
-    let programs = [agent, host, daemon].map(ProcessIdentity::program);
-    let [own, host_runs, daemon_runs] = programs.each_ref().map(name);
+/// What is above the daemon of an agent that looks like its session: its host and the daemon
+/// run the same program, and only the host gave it a terminal. `chain` begins with the agent.
+fn daemon_of(chain: &[Ancestor]) -> Option<&[Ancestor]> {
+    let [agent, host, daemon, above @ ..] = chain else {
+        return None;
+    };
+    let [own, host_runs, daemon_runs] = [agent, host, daemon].map(|a| name(&a.program));
     let is_one_program = own.is_some() && own == host_runs && own == daemon_runs;
-    let is_hosted = agent.has_terminal()? && !host.has_terminal()? && !daemon.has_terminal()?;
-    (is_one_program && is_hosted).then_some(daemon)
+    let is_hosted = agent.has_terminal? && !host.has_terminal? && !daemon.has_terminal?;
+    (is_one_program && is_hosted).then_some(above)
 }
 
 /// The process and those above it.
@@ -212,7 +253,10 @@ fn is_shell(program: &Option<PathBuf>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::{Child, Command};
+    use std::{
+        process::{Child, Command},
+        time::Duration,
+    };
 
     /// `sh`, standing in for a tab's root, starts `sleep`, standing in for a hook.
     struct Pane(Child, ProcessIdentity);
@@ -253,10 +297,10 @@ mod tests {
     #[test]
     fn what_runs_in_a_tab_or_cannot_be_told_is_inside_it_and_nothing_else() {
         let (pane, other) = (Pane::start(), Pane::start());
-        assert!(is_inside(Some(pane.tool()), pane.root()));
-        assert!(is_inside(Some(pane.root()), pane.root()));
-        assert!(is_inside(None, pane.root()));
-        assert!(!is_inside(Some(other.tool()), pane.root()));
+        assert!(is_inside(&Caller::of(pane.tool()), pane.root()));
+        assert!(is_inside(&Caller::of(pane.root()), pane.root()));
+        assert!(is_inside(&Caller::default(), pane.root()));
+        assert!(!is_inside(&Caller::of(other.tool()), pane.root()));
     }
 
     impl Drop for Pane {
@@ -272,25 +316,82 @@ mod tests {
     fn a_hook_belongs_to_the_tab_it_descends_from_and_to_no_other() {
         let (mine, other) = (Pane::start(), Pane::start());
         let roots = Roots::from([("mine".into(), mine.root())]);
-        assert_eq!(session_of(Some(mine.1), &roots), Ok("mine"));
-        assert_eq!(session_of(Some(other.1), &roots), Err(Refusal::NoTab));
-        assert_eq!(session_of(None, &roots), Err(Refusal::Unidentified));
+        let caller = Caller::of(mine.1);
+        assert_eq!(session_of(&caller, &roots), Ok("mine"));
+        let others = Caller::of(other.1);
+        assert_eq!(session_of(&others, &roots), Err(Refusal::NoTab));
+        let unknown = Caller::default();
+        assert_eq!(session_of(&unknown, &roots), Err(Refusal::Unidentified));
         let reused = ProcessIdentity {
             started: mine.root().started + 1,
             ..mine.root()
         };
         let roots = Roots::from([("mine".into(), reused)]);
-        assert_eq!(session_of(Some(mine.1), &roots), Err(Refusal::NoTab));
+        assert_eq!(session_of(&caller, &roots), Err(Refusal::NoTab));
     }
 
     #[test]
-    fn a_pid_that_names_a_later_process_is_no_caller() {
+    fn a_hook_still_belongs_to_its_tab_once_its_process_is_gone() {
         let pane = Pane::start();
-        let started = UNIX_EPOCH + Duration::from_micros(pane.root().started);
-        let second = Duration::from_secs(1);
-        let pid = pane.root().pid;
-        assert_eq!(still_the_process(pid, started + second), Some(pane.root()));
-        assert_eq!(still_the_process(pid, started - second), None);
+        let root = pane.root();
+        let caller = Caller::of(pane.tool());
+        drop(pane);
+        assert!(!root.is_running());
+        let roots = Roots::from([("mine".into(), root)]);
+        assert_eq!(session_of(&caller, &roots), Ok("mine"));
+    }
+
+    const CALLER: &str = "ONO_TEST_CALLER";
+
+    /// Stands in for a caller, in a process of its own: it connects, says something and
+    /// hangs up when it is told to, but lives on. As a test it does nothing.
+    #[test]
+    fn as_caller() {
+        use std::io::Write;
+        let Ok(socket) = std::env::var(CALLER) else {
+            return;
+        };
+        let mut stream = UnixStream::connect(socket).unwrap();
+        stream.write_all(b"said before it went").unwrap();
+        let mut told = String::new();
+        std::io::stdin().read_line(&mut told).unwrap();
+        drop(stream);
+        std::io::stdin().read_line(&mut told).unwrap();
+    }
+
+    /// Its number can name a later process by then. Here it does not, and still nobody is
+    /// looked at.
+    #[test]
+    fn a_caller_that_has_hung_up_is_nobody() {
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixListener,
+            process::Stdio,
+        };
+        // A socket's path must be short.
+        let socket = PathBuf::from(format!("/tmp/ono-caller-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut caller = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "caller::tests::as_caller"])
+            .env(CALLER, &socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        std::fs::remove_file(&socket).unwrap();
+        assert_eq!(connected(&stream).unwrap().pid(), Some(caller.id()));
+        let mut told = caller.stdin.take().unwrap();
+        writeln!(told, "hang up").unwrap();
+        // Until it has.
+        let mut said = vec![];
+        stream.read_to_end(&mut said).unwrap();
+        assert!(ProcessIdentity::of(caller.id()).is_some_and(|c| c.is_running()));
+        // macOS does not even say who it was.
+        let now = connected(&stream).ok().and_then(|caller| caller.pid());
+        assert_eq!(now, None);
+        drop(told);
+        assert!(caller.wait().unwrap().success());
     }
 
     #[test]

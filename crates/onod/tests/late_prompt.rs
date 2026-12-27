@@ -1,0 +1,170 @@
+//! What a prompt still does whose hook had given up before onod got to it
+//! (specs/late-hook.spock).
+mod common;
+use common::*;
+use ono_harnesses::event::*;
+use ono_rex::{RecordId, Status};
+use onod::delivery::{Abandoned, Note, Receipt, Slot};
+
+/// onod types "a", and no hook comes.
+fn typing() -> Host {
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    h.tab.swallows = true;
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    h.tab.blind = true;
+    h
+}
+/// onod has given up on "a", and its text may still be in the composer.
+fn held() -> Host {
+    let mut h = typing();
+    h.seconds(20);
+    assert_eq!(h.s().receipt(&key()), Some(Receipt::Abandoned));
+    h
+}
+fn late(h: &mut Host, text: &str) -> bool {
+    h.log.late_prompt("s", text, &mut h.tab, &h.time).unwrap()
+}
+fn is_submitted(h: &Host) -> bool {
+    matches!(h.s().slot(), Slot::Submitted { after: Some(_), .. })
+}
+
+#[test]
+fn a_late_prompt_is_taken_and_a_tab_that_works_is_free() {
+    let mut h = held();
+    h.report(Status::Working);
+    assert!(late(&mut h, &typed_text("a")));
+    assert_eq!(h.s().receipt(&key()), Some(Receipt::Taken));
+    assert_eq!(*h.s().slot(), Slot::Free);
+    assert!(!h.s().awaiting_link());
+}
+
+/// It can be the end of a turn that the agent started by itself, or of a job, and the
+/// prompt's turn is still to come.
+#[test]
+fn no_end_of_a_turn_frees_the_tab_of_a_late_prompt() {
+    for status in [Status::Done, Status::Error, Status::Resting] {
+        let mut h = held();
+        h.report(status.clone());
+        assert!(late(&mut h, &typed_text("a")));
+        assert_eq!(h.s().receipt(&key()), Some(Receipt::Taken));
+        assert!(is_submitted(&h), "{status:?}: {:?}", h.s().slot());
+        assert!(!h.s().awaiting_link(), "{status:?}");
+        h.report(Status::Working);
+        assert_eq!(*h.s().slot(), Slot::Free, "{status:?}");
+    }
+}
+
+/// At rest beside a job, the agent went on by itself while onod typed, and the hook that
+/// would have said so was late as well. That was not the turn of this prompt.
+#[test]
+fn a_turn_that_ran_while_onod_typed_proves_nothing_to_a_late_prompt() {
+    for end in [Status::Resting, Status::Done] {
+        let mut h = Host::new(Harness::Claude);
+        h.report(Status::Idle);
+        h.report(Status::Working);
+        h.queue(RecordId::Named("shell".into()), Status::Working);
+        h.flush();
+        h.report(Status::Resting);
+        h.tab.swallows = true;
+        assert_eq!(h.send("a"), busy(BusyState::Typing));
+        h.tab.blind = true;
+        h.report(Status::Working);
+        h.report(end.clone());
+        // With a hook in time that turn would have been the prompt's.
+        assert!(late(&mut h, &typed_text("a")));
+        assert_eq!(h.s().receipt(&key()), Some(Receipt::Taken));
+        assert!(is_submitted(&h), "{end:?}: {:?}", h.s().slot());
+        h.report(Status::Working);
+        assert_eq!(*h.s().slot(), Slot::Free, "{end:?}");
+    }
+}
+
+/// The agent has the message already when its next attempt is between its two Enters.
+#[test]
+fn a_late_prompt_of_an_earlier_attempt_stops_the_next_one() {
+    let mut h = given_up();
+    let first = h.tab.pastes[0].clone();
+    h.settle(release());
+    h.clear(clear("a"));
+    h.seconds(3);
+    h.log.drain_notes();
+    assert_eq!(h.deliver(&again("b", None)), busy(BusyState::Typing));
+    assert!(late(&mut h, &first));
+    h.tick(5000);
+    assert_eq!(h.tab.enters, 0);
+    assert_eq!(h.s().receipt(&key()), Some(Receipt::Taken));
+    let earlier = Note::Abandoned {
+        key: Unresolved {
+            attempt: "b".into(),
+            ..key()
+        },
+        enters: 1,
+        why: Abandoned::EarlierTaken,
+    };
+    let notes = h.log.drain_notes();
+    assert!(notes.contains(&earlier), "{notes:?}");
+}
+
+/// For anything it asks Rex, every tab waits behind it, so it is to ask only for the
+/// attempt that has the tab. This says which prompts those are. That the engine waits for
+/// no other is not measured: no test has a Rex that lags.
+#[test]
+fn only_a_late_prompt_of_the_attempt_that_has_the_tab_asks_rex() {
+    let asks = |h: &Host, text: &str| h.log.asks_rex_about("s", text).unwrap();
+    let h = held();
+    assert!(asks(&h, &typed_text("a")));
+    assert!(!asks(&h, "a person's"));
+
+    // The text of an earlier attempt is taken without a look at the tab.
+    let mut h = given_up();
+    let first = h.tab.pastes[0].clone();
+    h.settle(release());
+    h.clear(clear("a"));
+    h.seconds(3);
+    assert_eq!(h.deliver(&again("b", None)), busy(BusyState::Typing));
+    assert!(!asks(&h, &first));
+    assert!(asks(&h, &h.tab.pastes[1]));
+}
+
+#[test]
+fn it_counts_the_same_if_rex_answers_only_later() {
+    let mut h = held();
+    h.tab.timeout = true;
+    h.queue(RecordId::Main, Status::Done);
+    assert!(late(&mut h, &typed_text("a")));
+    assert!(matches!(h.s().slot(), Slot::Submitted { after: None, .. }));
+    h.tab.timeout = false;
+    h.flush();
+    h.seconds(6);
+    assert!(is_submitted(&h), "{:?}", h.s().slot());
+    h.report(Status::Working);
+    assert_eq!(*h.s().slot(), Slot::Free);
+}
+
+#[test]
+fn a_prompt_that_onod_did_not_type_changes_nothing() {
+    let mut h = held();
+    let before = h.s().slot().clone();
+    assert!(!late(&mut h, "a person's"));
+    assert_eq!(*h.s().slot(), before);
+    assert_eq!(h.s().receipt(&key()), Some(Receipt::Abandoned));
+}
+
+/// onod heard it in time and expects its turn. Whatever comes of that hook later changes
+/// nothing, or the next prompt's turn would be linked to this one.
+#[test]
+fn a_prompt_that_was_heard_in_time_is_not_heard_again() {
+    let mut h = typing();
+    assert!(h.hook(&typed_text("a")));
+    let before = h.s().slot().clone();
+    assert!(matches!(before, Slot::Submitted { after: Some(_), .. }));
+    assert!(h.s().awaiting_link());
+    h.report(Status::Done);
+    assert!(!late(&mut h, &typed_text("a")));
+    assert_eq!(*h.s().slot(), before);
+    assert!(h.s().awaiting_link());
+    h.report(Status::Working);
+    assert_eq!(*h.s().slot(), Slot::Free);
+    assert!(!h.s().awaiting_link());
+}
