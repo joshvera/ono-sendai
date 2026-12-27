@@ -83,7 +83,7 @@ A wake that is out already has fixed words. If `onod` answers it with `Busy`, no
 
 ## 4. What a queued submission waits for
 
-A prompt can be held up by more than a turn. On 27 December 2026 one to an idle orchestrator stayed queued for more than ten minutes, because an earlier prompt in its tab was unconfirmed. `agents_prompt` said `waitsBehind: null`, `agents_submission` said `queued`, and nothing said why ([issue 90](https://github.com/joshvera/ono-sendai/issues/90)).
+A prompt can be held up by more than a turn. On 27 December 2026 one to an idle orchestrator stayed queued for more than ten minutes. `agents_prompt` said `waitsBehind: null`, `agents_submission` said `queued`, and nothing said why ([issue 90](https://github.com/joshvera/ono-sendai/issues/90)). The likely cause is an earlier prompt in that tab that `onod` gave up on when its turn was already over ([RFD 0001](RFD0001-ono-sendai-architecture.md), "A held tab frees itself"). The answers of that day cannot confirm it.
 
 So the answers of `agents_prompt` and `agents_submission` have `waitsOn`:
 
