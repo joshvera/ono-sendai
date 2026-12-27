@@ -234,13 +234,15 @@ Object.assign(mutations, {
   // queued-reason.spock
   a_delivered_prompt_still_waits: ["queued", 'if (state.submissions.get(message)?.status !== "queued") return null;', ""],
   a_vacant_role_is_not_said: ["queued", 'if (!session) return { reason: "vacant" };', 'if (!session) return { reason: "nothing_known" };'],
+  a_vacant_role_outranks_an_attempt: ["queued", "?? sent.find(({ turn }) => turn === null)?.key.session", ""],
   an_offline_host_is_not_said: ["queued", 'if (state.hosts.get(session.host)?.online !== true) return { reason: "host_offline" };', ""],
-  a_refused_attempt_is_on_its_way: ["queued", 'refused !== true)) return { reason: "sending" };', 'true)) return { reason: "sending" };'],
+  a_refused_attempt_is_on_its_way: ["queued", "const sent = attempts.filter(({ refused }) => refused !== true);", "const sent = attempts;"],
   a_turn_is_not_said: ["queued", 'if (behind) return', 'if (false) return'],
   an_unconfirmed_delivery_is_not_said: ["queued", "state.unresolved.some(({ key }) => key.session === session.id)", "false"],
   an_unanswered_decision_is_not_said: ["queued", "state.pendingSettles.some(key => key.session === session.id)", "false"],
   a_hold_is_not_said: ["queued", "if (hold) return", "if (false) return"],
   a_composer_is_not_said: ["queued", 'if (state.refusals.has(session.id)) return { reason: "composer" };', ""],
+  mail_being_typed_is_behind_the_holds: ["queued", 'if (isBehindTyped(state, session.id, message)) return { reason: "mail" };', ""],
   mail_that_goes_first_is_not_said: ["queued", "if (isBehindMail(state, session.id, message, now)) return", "if (false) return"],
   a_wake_is_not_taken_for_mail: ["queued", 'nextFor(new Draft(state, { now, inputId: "", mailboxLimit: 0 }), session)?.message !== message', 'state.mailbox.find(({ source, target }) => source.type === "prompt" && recipient(state, target) === session)?.message !== message'],
 });
