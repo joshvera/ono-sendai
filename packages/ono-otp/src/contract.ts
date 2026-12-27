@@ -193,6 +193,18 @@ export type SubmissionStatus =
 /** turn is null if the worker asks something outside of one. ahead: how many other prompts it gets first. */
 export type WaitsBehind = { turn: string | null; ahead: number };
 
+/**
+ * What a queued submission waits for, as far as ono-worker knows: the first of these that holds. A new value is no new
+ * state. RFD 0012 says what each means and what ono-worker cannot see.
+ */
+export type WaitsOn =
+  | {
+      reason: "vacant" | "host_offline" | "sending" | "unconfirmed" | "composer" | "starting" | "mail" | "refused"
+        | "nothing_known";
+    }
+  | ({ reason: "turn" } & WaitsBehind)
+  | { reason: "tab_held"; hold: ActiveHold["state"] };
+
 export type CancelResult =
   // Delivered without a known turn. Press nothing. A later cancel may find a link.
   | { status: "not_linked" }
@@ -330,7 +342,9 @@ export type Queries = {
   agents_get: Operation<Agent, Session>;
   agents_history: Operation<Agent & Page & { turnId?: string; from?: HistoryEnd; format?: "messages" }, HistoryPage>;
   agents_models: Operation<{ agentId?: string; harness?: Harness; host?: string }, readonly { id: string; provider: string }[]>;
-  agents_submission: Operation<Agent & { submissionId: string; waitMs?: number }, Submission & { record?: string }>;
+  agents_submission: Operation<Agent & { submissionId: string; waitMs?: number }, Submission & {
+    record?: string; waitsOn: WaitsOn | null;
+  }>;
   agents_supervisions: Operation<MonitorFilter, readonly Supervision[]>;
   agents_adoptable: Operation<void, readonly Adoptable[]>;
 };
@@ -366,7 +380,7 @@ export type Commands = {
   agents_configure: Operation<Agent & { modelId?: string; provider?: string; thinkingLevel?: string }, Session>;
   agents_prompt: Operation<Agent & {
     digest: string; quiet?: boolean; requestId: string; text: string; delivery?: DeliveryMode;
-  }, { submission: Submission; duplicate: boolean; waitsBehind: WaitsBehind | null }>;
+  }, { submission: Submission; duplicate: boolean; waitsBehind: WaitsBehind | null; waitsOn: WaitsOn | null }>;
   agents_cancel: Operation<Agent & { submissionId?: string }, CancelResult>;
   agents_delete: Operation<Agent & { mode: "archive" | "erase"; projectId?: string }, void>;
   agents_wake: Operation<Agent, Session>;

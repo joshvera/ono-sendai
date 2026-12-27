@@ -8,6 +8,7 @@
     "./request": "./src/request.ts",
     "./upgrade": "./src/upgrade.ts",
     "./queries": "./src/queries.ts",
+    "./queued": "./src/queued.ts",
     "./restart": "./src/restart.ts",
     "./label": "./src/label.ts"
   },

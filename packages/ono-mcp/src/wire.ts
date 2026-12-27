@@ -1,4 +1,4 @@
-import type { Effort, Harness, Project, Session, Submission } from "ono-otp/contract";
+import type { Effort, Harness, Project, Session, Submission, WaitsOn } from "ono-otp/contract";
 import { sessionStatus, SILENT_AFTER_MINUTES } from "ono-otp/queries";
 
 export const HARNESSES = ["claude-code", "codex", "agy", "pi"] as const;
@@ -69,6 +69,10 @@ export function wireProject(project: Project, members: readonly Session[]) {
     orchestrator: holder ? wireRef(holder) : "vacant",
     sessions: members.map(wireRef),
   };
+}
+
+export function wireWaitsOn(waits: WaitsOn | null) {
+  return waits?.reason === "turn" ? { reason: waits.reason, turnId: waits.turn, ahead: waits.ahead } : waits;
 }
 
 export function wireSubmission(host: string, agentId: string, submission: Submission) {

@@ -10,6 +10,7 @@ import { pruneTurns } from "#otp/outcomes";
 import { restart } from "#otp/restart";
 import { submission } from "#otp/queries";
 import * as projects from "#otp/projects";
+import { waitsOn } from "#otp/queued";
 import * as stuck from "#otp/stuck";
 import * as timers from "#otp/timers";
 import * as waiting from "#otp/waiting";
@@ -40,6 +41,7 @@ export const transition: Transition = (state, input, context) => {
     draft.response = {
       submission: found.value, duplicate: submission(state, agentId, requestId).ok,
       waitsBehind: waiting.waitsBehind(draft.next, submissionKey(agentId, requestId)),
+      waitsOn: waitsOn(draft.next, agentId, requestId, context.now),
     };
   }
   schedule(draft, input.type === "alarm");
