@@ -252,6 +252,8 @@ const rules = {
   a_late_prompt_forgets_the_turn: ["input", "s.freeing = freeing;", "();"],
   a_late_prompt_is_never_looked_at: ["input", "Slot::Submitted { .. } => self.tend_held(id, tab, clock),", "Slot::Submitted { .. } => Ok(()),"],
   any_end_of_a_turn_frees_the_tab: ["status", "std::mem::take(&mut self.freeing.worked) && *outcome == Outcome::Completed", "std::mem::take(&mut self.freeing.worked)"],
+  giving_up_forgets_the_work_before: ["mod", "worked: self.freeing.worked || still_works,", "worked: still_works,"],
+  the_next_attempt_keeps_the_turn: ["input", "// What freed the tab of the attempt before says nothing about this one.\n            s.freeing = Freeing::default();", "();"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
