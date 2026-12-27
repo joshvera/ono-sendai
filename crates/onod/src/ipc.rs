@@ -79,6 +79,30 @@ pub enum Request {
     Status,
 }
 
+/// What `ono hook` can still say after its request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LastWord {
+    /// It waits no longer, and the agent goes on without an answer. If it is killed instead,
+    /// as with Esc, it says nothing and the agent does not go on.
+    GaveUp {
+        /// In nanoseconds since the epoch, as Rex dates what an agent reports.
+        at: u64,
+    },
+}
+
+/// Whether `ono hook` still waits for its answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Patience {
+    Waits,
+    /// The agent has gone on without one.
+    GaveUp {
+        at: u64,
+    },
+    /// Somebody killed it. An older one leaves without a word too.
+    Gone,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Targets {
@@ -274,6 +298,37 @@ impl<R: Read> Receiver<R> {
             ));
         }
         Ok(Some(serde_json::from_slice(&line)?))
+    }
+}
+
+impl Receiver<&UnixStream> {
+    /// Whether `ono hook` still waits, after its request. Ask with the engine's lock held:
+    /// waiting for that is what takes long.
+    pub fn patience(&mut self) -> Patience {
+        match self.is_ready() {
+            Ok(false) => Patience::Waits,
+            Ok(true) => match self.receive() {
+                Ok(Some(LastWord::GaveUp { at })) => Patience::GaveUp { at },
+                Ok(None) | Err(_) => Patience::Gone,
+            },
+            Err(_) => Patience::Gone,
+        }
+    }
+    /// Whether there is something to receive, if only that the other end has gone. Does not
+    /// wait for it.
+    fn is_ready(&mut self) -> io::Result<bool> {
+        if !self.0.buffer().is_empty() {
+            return Ok(true);
+        }
+        let stream = *self.0.get_ref();
+        stream.set_nonblocking(true)?;
+        let filled = self.0.fill_buf().map(|_| ());
+        stream.set_nonblocking(false)?;
+        match filled {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 

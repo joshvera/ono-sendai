@@ -11,7 +11,7 @@ use ono_harnesses::{Claude, HarnessAdapter, Moment, event::*};
 use ono_rex::{Change, RecordId, Report, Status};
 use onod::{
     background::{Background, Heard, Sender, latest},
-    caller::{self, Roots},
+    caller::{self, Caller, Roots},
     delivery::{Conversation, Place, Session, Slot},
     names::Names,
     process::ProcessIdentity,
@@ -196,7 +196,7 @@ impl<'a> Driver<'a> {
 
     /// As `Engine::hook` does it, without the payload's way there and Rex's events.
     fn hook(&mut self, agent: &str, conversation: &str, event: &str, more: &str) {
-        let caller = Some(self.process(&format!("{agent}'s hook")));
+        let caller = Caller::of(self.process(&format!("{agent}'s hook")));
         let field = match event {
             "SessionStart" => "source",
             "UserPromptSubmit" => "prompt",
@@ -219,11 +219,11 @@ impl<'a> Driver<'a> {
             let own = ProcessIdentity::of(self.family.pid("own")).unwrap();
             roots.insert("s".into(), own);
         }
-        let found = match caller::session_of(caller, &roots) {
+        let found = match caller::session_of(&caller, &roots) {
             Ok(id) => Some((id.to_owned(), Sender::Tab)),
             Err(_) => {
                 let heard = Heard {
-                    caller,
+                    caller: &caller,
                     origin: hook.origin(),
                     conversation,
                     prompt,

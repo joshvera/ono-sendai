@@ -197,7 +197,7 @@ impl Engine {
     // ─── ono adopt ───────────────────────────────────────────────────────────
 
     /// The agent in whose tab `caller` runs.
-    pub(crate) fn agent_of(&self, caller: Option<ProcessIdentity>) -> Result<String, String> {
+    pub(crate) fn agent_of(&self, caller: &Caller) -> Result<String, String> {
         caller::session_of(caller, &self.roots)
             .map(str::to_owned)
             .map_err(|refusal| {

@@ -5,7 +5,7 @@
 //! hold up the read with which a hook confirms the prompt. Tabs are closed over a
 //! third: Rex answers a close only once the program has ended, and a connection has
 //! one call at a time (`specs/slow-close.spock`).
-use crate::delivery::{Clock, Tab};
+use crate::delivery::{Clock, Search, Tab};
 use crate::names::Write;
 use crate::process::ProcessIdentity;
 use ono_harnesses::{Screen, event::Harness};
@@ -777,6 +777,27 @@ impl<C: Clock> Tab for View<'_, C> {
     }
     fn ctrl_c(&mut self) -> bool {
         self.key(KEY_WAIT, |driver, tab| driver.ctrl_c(tab))
+    }
+}
+
+/// Rex as `Log::search` sees it.
+pub struct Everywhere<'a, C> {
+    pub link: &'a mut Link,
+    pub clock: &'a C,
+}
+
+impl<C: Clock> Search for Everywhere<'_, C> {
+    fn absent(&mut self, tabs: &[TabId], deadline_ms: u64) -> Option<(u64, Vec<TabId>)> {
+        let wait = Duration::from_millis(deadline_ms.saturating_sub(self.clock.awake_ms()));
+        if !self.link.reads.idle() {
+            return None;
+        }
+        let tabs = tabs.to_vec();
+        let search = move |driver: &RexDriver| driver.absent(&tabs);
+        self.link.reads.call(wait, search)?.ok()
+    }
+    fn processed(&self, tab: &TabId) -> u64 {
+        self.link.processed(tab.block())
     }
 }
 

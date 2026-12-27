@@ -999,6 +999,36 @@ fn a_key_gives_its_tab_whatever_a_person_did_to_it() {
     assert!(matches!(read, TabRead::NotFound { .. }), "hidden: {read:?}");
 }
 
+/// One answer for all of them, whatever has become of each.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn one_search_tells_which_tabs_are_in_no_session() {
+    let server = Server::start();
+    let driver = RexDriver::new(&server.socket);
+    let _events = driver.events().unwrap();
+    let open = |group| driver.open(group, None, &shell("exec sleep 60")).unwrap();
+    let (stays, closes, moves, hidden) = (open("a"), open("b"), open("c"), open("d"));
+    driver.close(&closes).unwrap();
+    let (to, _) = ids(&stays).unwrap();
+    let (session, _) = ids(&moves).unwrap();
+    let mut app = person(&server, &moves);
+    let window = window_of(&mut app, &moves);
+    let args = json!({"session_id":session,"window_id":window,"to_session_id":to});
+    app.call("session.transfer_window", args).unwrap();
+    let mut app = person(&server, &hidden);
+    let (session, block) = ids(&hidden).unwrap();
+    let args = json!({"session_id":session,"block_id":block,"undoable":true});
+    app.call("block.close", args).unwrap();
+
+    let all = [stays, closes.clone(), moves, hidden.clone()];
+    let (seq, absent) = driver.absent(&all).unwrap();
+    assert_eq!(absent, [closes.clone(), hidden]);
+    let TabRead::NotFound { seq: later } = driver.program_status_records(&closes).unwrap() else {
+        panic!("a closed tab is found")
+    };
+    assert!(seq <= later);
+}
+
 /// While it moves, a tab can be in no session. The events have to tell.
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]

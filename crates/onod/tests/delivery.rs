@@ -2,6 +2,7 @@ mod common;
 use common::*;
 use ono_harnesses::{Moment, event::*};
 use ono_rex::*;
+use onod::caller::Caller;
 use onod::config::{Config, HarnessConfig};
 use onod::decision::{Decisions, Restarts};
 use onod::delivery::Place;
@@ -865,7 +866,12 @@ fn onod_log_tells_of_an_abandoned_attempt_and_of_its_late_hook() {
     });
     let hook = serde_json::to_vec(&hook).unwrap();
     engine
-        .hook(Some(agent), Harness::Claude, "UserPromptSubmit", &hook)
+        .hook(
+            &Caller::of(agent),
+            Harness::Claude,
+            "UserPromptSubmit",
+            &hook,
+        )
         .unwrap();
     let log = std::fs::read_to_string(state.0.join("onod.log")).unwrap();
     for line in [

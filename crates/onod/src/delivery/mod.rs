@@ -56,6 +56,15 @@ pub trait Tab {
     fn ctrl_c(&mut self) -> bool;
 }
 
+/// Looks for tabs in all of Rex's sessions at once.
+pub trait Search {
+    /// Which of these tabs are in none, and the `seq` that this answer includes. None on a
+    /// timeout or a broken stream, as in `Tab::read`.
+    fn absent(&mut self, tabs: &[TabId], deadline_ms: u64) -> Option<(u64, Vec<TabId>)>;
+    /// As `Tab::processed_seq`, for this tab.
+    fn processed(&self, tab: &TabId) -> u64;
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Slot {
     Free,
@@ -181,10 +190,11 @@ struct Emptying {
 struct Closed {
     quiet: Option<Quiet>,
 }
-/// Rex has answered a read every second, and none found the tab.
+/// Rex has answered some reads in a row, and none found the tab.
 #[derive(Debug, Clone, Copy)]
 struct Quiet {
-    since_ms: u64,
+    /// What the pauses between them add up to.
+    gone_ms: u64,
     /// When the last of these reads began.
     asked_ms: u64,
 }
@@ -375,6 +385,9 @@ pub struct Session {
     closed: Option<Closed>,
     #[serde(skip)]
     missing: Option<Missing>,
+    /// Whether a search for all closed tabs looks for this one, and no read of its own.
+    #[serde(skip)]
+    searched: bool,
     #[serde(skip)]
     retry_at: u64,
     /// Its turn has not begun. Where the prompt is was seen at the hook.
@@ -391,6 +404,10 @@ pub struct Session {
     /// hook of Claude Code's has refused the prompt, and it waits for no other one then.
     #[serde(skip)]
     ran_unexplained: bool,
+    /// When the hook of the prompt in `Slot::Submitted` gave up on onod, if it did, on Rex's
+    /// clock. A turn that ended after that was the prompt's.
+    #[serde(skip)]
+    gave_up_at: Option<u64>,
     #[serde(skip)]
     doubt: Option<Doubt>,
     /// When a read may settle that doubt, on the awake clock.
@@ -474,11 +491,13 @@ impl Session {
             absence: None,
             closed: None,
             missing: None,
+            searched: false,
             retry_at: 0,
             expecting: None,
             sent: None,
             went_on: false,
             ran_unexplained: false,
+            gave_up_at: None,
             doubt: None,
             doubt_due: None,
             heard: None,
@@ -649,13 +668,17 @@ impl Session {
     pub fn absence_since(&self) -> Option<u64> {
         self.absence
     }
+    /// Whether only `Log::search` looks for the tab, since Rex has let go of it.
+    pub fn is_searched(&self) -> bool {
+        self.closing && self.searched
+    }
     /// Whether `block_closed` was the last event about the tab. It may be moving.
     pub fn block_closed(&self) -> bool {
         self.closed.is_some()
     }
-    /// Since when nothing has followed `block_closed`, on the awake clock.
-    pub fn quiet_since(&self) -> Option<u64> {
-        Some(self.closed?.quiet?.since_ms)
+    /// How long nothing has followed `block_closed`, as far as Rex's answers tell.
+    pub fn quiet_ms(&self) -> Option<u64> {
+        Some(self.closed?.quiet?.gone_ms)
     }
     fn is_at(&self, tab: &TabId) -> bool {
         self.place.as_ref().is_none_or(|place| place.tab == tab.0)

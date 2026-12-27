@@ -93,6 +93,12 @@ impl RexDriver {
         f(&mut connection)
     }
 
+    /// Which of these tabs are in no session, with the `seq` of that answer. For each it
+    /// says as much as a `TabRead::NotFound`.
+    pub fn absent(&self, targets: &[TabId]) -> Result<(u64, Vec<TabId>)> {
+        self.connected(|c| c.absent(targets))
+    }
+
     fn action(&self, target: &TabId, method: &str, mut args: Value) -> Result<()> {
         let (session, block) = ids(target)?;
         args["session_id"] = json!(session);
@@ -202,6 +208,25 @@ impl Connection {
             }
         }
         Ok((last, None))
+    }
+
+    /// Which of these tabs no session has, and the last event before that was known, as
+    /// `find` says it of one. One search is enough for all of them.
+    fn absent(&mut self, targets: &[TabId]) -> Result<(u64, Vec<TabId>)> {
+        let mut absent = targets.to_vec();
+        let (mut last, sessions) = self.sessions()?;
+        for session in sessions {
+            let (seq, tabs) = match self.blocks(&session.session_id) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    last = last.max(self.sessions()?.0);
+                    continue;
+                }
+                other => other?,
+            };
+            last = last.max(seq);
+            absent.retain(|target| !tabs.keys().any(|tab| tab.block() == target.block()));
+        }
+        Ok((last, absent))
     }
 
     fn window(&mut self, target: &TabId) -> Result<Option<WindowLabel>> {

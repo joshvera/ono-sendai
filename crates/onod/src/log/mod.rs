@@ -21,6 +21,8 @@ pub struct Log {
     poisoned: bool,
     reports: Vec<HostReport>,
     notes: Vec<Note>,
+    /// When to search for the closed tabs again, on the awake clock.
+    pub(crate) search_at: u64,
 }
 
 impl Log {
@@ -36,6 +38,7 @@ impl Log {
             poisoned: false,
             reports: vec![],
             notes: vec![],
+            search_at: 0,
         };
         for entry in fs::read_dir(&log.path)? {
             let file = entry?.path();
@@ -156,6 +159,20 @@ impl Log {
     pub(crate) fn remember(&mut self, id: &str, f: impl FnOnce(&mut Session)) -> io::Result<()> {
         self.session(id)?;
         self.sessions.get_mut(id).map(f);
+        Ok(())
+    }
+    /// As `update` if that ends the session, and as `remember` if not.
+    pub(crate) fn end_or_remember(
+        &mut self,
+        id: &str,
+        f: impl FnOnce(&mut Session) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut state = self.session(id)?.clone();
+        f(&mut state)?;
+        if state.ended() {
+            return self.publish(state);
+        }
+        self.sessions.insert(id.into(), state);
         Ok(())
     }
     /// Takes in something about the tab's name. Most of it changes nothing in the file.

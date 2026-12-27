@@ -4,7 +4,7 @@
 //!
 //! The engine asks this about every hook, and so does `drive/background.spock`.
 use crate::{
-    caller::{self, Refusal, Roots},
+    caller::{self, Caller, Refusal, Roots},
     delivery::{Moved, Session},
     log::{Log, replace},
     process::ProcessIdentity,
@@ -23,7 +23,7 @@ const MOST_BYTES: u64 = 1 << 20;
 
 /// A hook of Claude Code that no tab's own agent sent.
 pub struct Heard<'a> {
-    pub caller: Option<ProcessIdentity>,
+    pub caller: &'a Caller,
     pub origin: Option<Origin>,
     pub conversation: &'a str,
     pub prompt: Option<&'a str>,
