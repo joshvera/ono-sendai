@@ -1,0 +1,145 @@
+// Two tabs that Rex lets go of, and how often onod goes through all of Rex for them (specs/many-closed.spock).
+// `quiet`: how many answers in a row have not found the tab. `back`: it is in another session, and the event is still to come.
+// `asked`: onod has searched at this very moment. `searches`: how often it did in the last step, and `about` how many tabs at most.
+struct Closed { closed: Bool, back: Bool, quiet: 0..=10, ended: Bool }
+
+fn most(a: Int, b: Int) -> Int { if a > b { a } else { b } }
+
+impl Closed {
+    fn followed(self) -> Int { if self.closed { 1 } else { 0 } }
+    fn answered(self) -> Closed {
+        if !self.closed { self }
+        else if self.back { Self { ..self, closed: false, back: false, quiet: 0 } }
+        else if self.quiet == 10 { Self { ..self, closed: false, quiet: 0, ended: true } }
+        else { Self { ..self, quiet: self.quiet + 1 } }
+    }
+    fn unanswered(self) -> Closed { Self { ..self, quiet: 0 } }
+    // The searches of nine seconds, until the one that ends it.
+    fn left(self) -> Int { if !self.closed { 0 } else if self.quiet >= 2 { 11 - self.quiet } else { 9 } }
+    fn nine(self) -> Closed {
+        if !self.closed { self }
+        else if self.quiet >= 2 { Self { ..self, closed: false, quiet: 0, ended: true } }
+        else { Self { ..self, quiet: self.quiet + 9 } }
+    }
+}
+
+struct Many { a: Closed, b: Closed, asked: Bool, searches: 0..=9, about: 0..=2 }
+
+impl Many {
+    action init() -> Many {
+        let open = Closed { closed: false, back: false, quiet: 0, ended: false };
+        Many { a: open, b: open, asked: false, searches: 0, about: 0 }
+    }
+    fn followed(self) -> Int { self.a.followed() + self.b.followed() }
+    fn still(self) -> Many { Self { ..self, searches: 0, about: 0 } }
+    // One search for both, and at one moment only one.
+    fn looks(self) -> Many {
+        if self.followed() == 0 || self.asked { self.still() }
+        else { Self { a: self.a.answered(), b: self.b.answered(), asked: true, searches: 1, about: self.followed() } }
+    }
+    fn later(self) -> Many { Self { ..self, asked: false } }
+    action close_a(self) -> Many {
+        require !self.a.closed && !self.a.ended;
+        Self { ..self.still(), a: Closed { ..self.a, closed: true } }
+    }
+    action close_b(self) -> Many {
+        require !self.b.closed && !self.b.ended;
+        Self { ..self.still(), b: Closed { ..self.b, closed: true } }
+    }
+    action return_a(self) -> Many {
+        require self.a.closed && !self.a.back;
+        Self { ..self.still(), a: Closed { ..self.a, back: true } }
+    }
+    action return_b(self) -> Many {
+        require self.b.closed && !self.b.back;
+        Self { ..self.still(), b: Closed { ..self.b, back: true } }
+    }
+    action look(self) -> Many { self.looks() }
+    action second(self) -> Many { self.later().looks() }
+    // Another connection had the lock. It counts for one second.
+    action long_pause(self) -> Many { self.later().looks() }
+    action nine_seconds(self) -> Many {
+        require !self.a.back && !self.b.back;
+        let left = most(self.a.left(), self.b.left());
+        Self { a: self.a.nine(), b: self.b.nine(), asked: left == 9, searches: left, about: self.followed() }
+    }
+    action second_without_an_answer(self) -> Many {
+        let any_followed = self.followed() > 0;
+        Self {
+            a: self.a.unanswered(), b: self.b.unanswered(), asked: any_followed,
+            searches: if any_followed { 1 } else { 0 }, about: self.followed(),
+        }
+    }
+    action next(self) -> Many {
+        any {
+            self.close_a(), self.close_b(), self.return_a(), self.return_b(), self.look(), self.second(), self.long_pause(),
+            self.nine_seconds(), self.second_without_an_answer(),
+        }
+    }
+}
+model many_closed { init = Many::init; next = Many::next; }
+
+test many_closed_drive {
+    model = many_closed;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "many_closed", "--", "many_closed"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = ok;
+}
+
+test a_tab_is_searched_for_alone {
+    model = many_closed;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["many_closed", "a_tab_is_searched_for_alone"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test searches_know_no_pause {
+    model = many_closed;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["many_closed", "searches_know_no_pause"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_tab_that_turns_up_is_not_read {
+    model = many_closed;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["many_closed", "a_tab_that_turns_up_is_not_read"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test one_answer_speaks_for_all {
+    model = many_closed;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["many_closed", "one_answer_speaks_for_all"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}

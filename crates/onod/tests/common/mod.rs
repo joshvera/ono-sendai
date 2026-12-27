@@ -2,13 +2,17 @@
 use ono_harnesses::{Screen, event::*};
 use ono_rex::*;
 use onod::{
-    delivery::{Clock, Place, Session, Slot, Tab},
+    delivery::{Clock, Place, Search, Session, Slot, Tab},
     log::Log,
     names::Names,
     process::ProcessIdentity,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::VecDeque, fs, path::PathBuf};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    fs,
+    path::PathBuf,
+};
 
 pub struct Directory(pub PathBuf);
 impl Directory {
@@ -135,6 +139,16 @@ impl Rex {
             report,
             reporter: self.reporter,
         });
+    }
+}
+/// There is one tab.
+impl Search for Rex {
+    fn absent(&mut self, tabs: &[TabId], _: u64) -> Option<(u64, Vec<TabId>)> {
+        let absent = if self.missing { tabs.to_vec() } else { vec![] };
+        (!self.timeout).then_some((self.seq, absent))
+    }
+    fn processed(&self, _: &TabId) -> u64 {
+        self.processed
     }
 }
 impl Tab for Rex {
@@ -366,6 +380,9 @@ impl Host {
     }
     pub fn tick(&mut self, ms: u64) {
         self.time.0 += ms;
+        self.log
+            .search("boot", &BTreeSet::new(), &mut self.tab, &self.time)
+            .unwrap();
         self.log
             .tick("s", "boot", &mut self.tab, &self.time)
             .unwrap()

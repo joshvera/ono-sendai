@@ -33,7 +33,7 @@ const rules = {
   a_later_stop_wipes_held_text: ["input", "if s.hold.is_none() {", "if true {"],
   undo_before_the_event_is_handled: ["status", "Change::Hidden | Change::Returned => self.hide(Abandoned::OutOfSight)", "Change::Hidden | Change::Returned => Ok(())"],
   unchanged_tab_is_not_ready_again: ["status", "s.reopen(records, clock)", "if s.records==records{s.closing=false;s.read_since_connect=true;Ok(())}else{s.reopen(records, clock)}"],
-  wait_goes_on_after_a_gap: ["status", "self.absence = None;\n        self.closed = None;\n        self.missing = None;\n        self.retry_at", "self.closed = None;\n        self.missing = None;\n        self.retry_at"],
+  wait_goes_on_after_a_gap: ["status", "self.absence = None;\n        self.closed = None;\n        self.missing = None;\n        self.searched", "self.closed = None;\n        self.missing = None;\n        self.searched"],
   wiping_after_a_later_turn_began: ["input", "let wiped = s.wipe == Some(at)\n                && read\n                    == Ok(Report {\n                        status: Status::Idle,\n                        updated_at: at,\n                    })", "let wiped = read.is_ok()"],
   any_turn_lifts_the_hold: ["input", "if self.session(id)?.ended\n            || matches!", "if matches!(moment,Moment::AgentPrompt){self.update(id,|s|{s.hold=None;s.refresh()})?;} if self.session(id)?.ended || matches!"],
   wiping_on_old_reports: ["input", "if s.records == records", "if true"],
@@ -77,15 +77,15 @@ const rules = {
   reconnect_does_not_wait: ["status", "if !self.read_since_connect {\n            if self.boot", "if false {\n            if self.boot"],
   wait_goes_on_after_a_return: ["status", "s.absence = None;", "();"],
   wait_ends_behind_the_stream: ["status", "if processed < seq {", "if processed < seq && self.closed.is_some() {"],
-  block_closed_ends_the_session: ["status", "self.closed = Some(Closed::default());\n                Ok(())", "self.observe(Observation::Live(Change::BlockClosed), clock)"],
-  missing_after_block_closed_is_gone: ["status", "asked_ms.saturating_sub(since_ms) >= MOVE_MS", "true"],
+  block_closed_ends_the_session: ["status", "self.closed = Some(Closed::default());\n                self.searched = true;\n                Ok(())", "self.observe(Observation::Live(Change::BlockClosed), clock)"],
+  missing_after_block_closed_is_gone: ["status", "quiet.gone_ms >= MOVE_MS", "true"],
   moved_tab_is_looked_for_where_it_was: ["status", "place.tab = tab.0;", "drop((place, tab));"],
-  short_wait_goes_on_after_a_move: ["status", "self.closed = None;\n        self.missing = None;\n        self.retry_at", "self.missing = None;\n        self.retry_at"],
+  short_wait_goes_on_after_a_move: ["status", "self.closed = None;\n        self.missing = None;\n        self.searched", "self.missing = None;\n        self.searched"],
   short_wait_ends_behind_the_stream: ["status", "if processed < seq {", "if processed < seq && self.closed.is_none() {"],
   unanswered_second_counts: ["status", "(read.is_none() || s.missing.take().is_some())", "s.missing.take().is_some()"],
   late_second_counts: ["status", "(read.is_none() || s.missing.take().is_some())", "read.is_none()"],
-  answer_counts_when_the_next_is_due: ["status", "< 2 * POLL_MS", "<= 2 * POLL_MS"],
-  skipped_second_counts: ["status", "closed.quiet.filter(in_time)", "closed.quiet.filter(|q| in_time(q) || true)"],
+  a_long_pause_starts_over: ["status", "match closed.quiet {", "match closed.quiet.filter(|q| asked_ms.saturating_sub(q.asked_ms) < 2 * POLL_MS) {"],
+  a_standstill_counts_whole: ["status", ".min(POLL_MS)", ""],
   missing_after_a_gap_is_not_stranded: ["table", "!matches!(state.turn, Turn::Closed) || !was_read(state.tab)", "!matches!(state.turn, Turn::Closed)"],
   a_lost_answer_counts_as_failed: ["opens", "OpenError::Refused(error) =>", "OpenError::Refused(error) | OpenError::Unanswered(error) =>"],
   open_is_not_written_down: ["opens", "self.requests.start(request, session, plan)", "Ok(drop((request, session, plan)))"],
@@ -231,6 +231,11 @@ const rules = {
   a_refused_text_is_typed_over: ["input", "self.refused = true;\n                self.refused_look_at", "self.refused_look_at"],
   a_person_gets_the_turn_of_a_prompt: ["input", "s.expecting = None;", "s.expecting = s.expecting.take().filter(|_| !by_itself);"],
   a_draft_outlasts_the_work_after_it: ["status", "Lifecycle::Continued { .. } => {\n                    self.sees_work();", "Lifecycle::Continued { .. } => {"],
+  // Many closed tabs.
+  a_tab_is_searched_for_alone: ["input", "now >= s.retry_at && !s.searched", "now >= s.retry_at"],
+  searches_know_no_pause: ["status", "self.search_at = now.saturating_add(POLL_MS);", "self.search_at = now;"],
+  a_tab_that_turns_up_is_not_read: ["status", "(s.searched, s.retry_at) = (false, now);", "(s.searched, s.retry_at) = (true, now);"],
+  one_answer_speaks_for_all: ["status", "if !absent.contains(tab)", "if absent.is_empty()"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
@@ -284,7 +289,7 @@ if (isOfOno) {
     .replace(/^onod = .*$/m, 'onod = { package = "' + pkg + '", path = "../onod" }'));
   tree("crates/ono/src").forEach(path => copy(path));
   copy("crates/ono/examples/settle.rs", "crates/ono/examples/" + example + ".rs");
-} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting"].includes(model) ? model : model === "beside_shells" ? "resting" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed"].includes(model) ? model : model === "beside_shells" ? "resting" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",

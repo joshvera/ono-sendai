@@ -246,7 +246,10 @@ impl Session {
         self.read_since_connect = false;
         // No hook waits for an answer from a daemon that has gone.
         self.approval = false;
-        self.hide(why)
+        self.hide(why)?;
+        // Many may have closed meanwhile.
+        self.searched = true;
+        Ok(())
     }
     fn hide(&mut self, why: Abandoned) -> io::Result<()> {
         self.closing = true;
@@ -254,6 +257,7 @@ impl Session {
         self.absence = None;
         self.closed = None;
         self.missing = None;
+        self.searched = false;
         self.retry_at = 0;
         // The next turn can come and go unseen, and a hook does not say of which one it is.
         self.unexplained = None;
@@ -702,6 +706,7 @@ impl Session {
                 self.hide(Abandoned::OutOfSight)?;
                 self.absence = absence;
                 self.closed = Some(Closed::default());
+                self.searched = true;
                 Ok(())
             }
             change => self.observe(Observation::Live(change), clock),
@@ -723,13 +728,22 @@ impl Session {
         }
         self.missing = None;
         if let Some(closed) = &mut self.closed {
-            // It was due a second after the last read, and the next one a second later.
-            let in_time = |quiet: &Quiet| now.saturating_sub(quiet.asked_ms) < 2 * POLL_MS;
-            let since_ms = closed.quiet.filter(in_time).map_or(now, |q| q.since_ms);
-            if asked_ms.saturating_sub(since_ms) >= MOVE_MS {
+            let quiet = match closed.quiet {
+                // The tab may have been on its way until its events were handled.
+                None => Quiet {
+                    gone_ms: 0,
+                    asked_ms: now,
+                },
+                // All of Rex may have stood still in a longer pause.
+                Some(last) => Quiet {
+                    gone_ms: last.gone_ms + asked_ms.saturating_sub(last.asked_ms).min(POLL_MS),
+                    asked_ms: asked_ms.max(last.asked_ms),
+                },
+            };
+            if quiet.gone_ms >= MOVE_MS {
                 return self.observe(Observation::Live(Change::BlockClosed), clock);
             }
-            closed.quiet = Some(Quiet { since_ms, asked_ms });
+            closed.quiet = Some(quiet);
         }
         if !self.read_since_connect {
             if self.boot != boot {
@@ -847,9 +861,77 @@ impl Log {
             return Ok(());
         }
         let asked_ms = clock.awake_ms();
-        let read = tab.read(asked_ms.saturating_add(500));
-        let processed = tab.processed_seq();
-        self.update(id, |s| {
+        let read = tab.read(asked_ms.saturating_add(input::READ_MS));
+        self.take_in(id, boot, asked_ms, read, tab.processed_seq(), clock)
+    }
+    /// Asks about all tabs that Rex has let go of at once, and once a second at most: each
+    /// search holds up everybody else (specs/many-closed.spock). A tab that turns up gets a
+    /// read of its own with the next `tick`.
+    pub fn search(
+        &mut self,
+        boot: &str,
+        except: &BTreeSet<String>,
+        rex: &mut impl Search,
+        clock: &impl Clock,
+    ) -> io::Result<()> {
+        let now = clock.awake_ms();
+        let is_searched = |s: &&Session| s.is_searched() && !except.contains(&s.id);
+        let searched = self.sessions().filter(is_searched);
+        let tab = |s: &Session| Some((s.id.clone(), TabId(s.place.as_ref()?.tab.clone())));
+        for (id, tab) in searched.filter_map(tab).collect::<Vec<_>>() {
+            self.catch_up_missing(&id, boot, rex.processed(&tab), clock)?;
+        }
+        let is_due = |s: &Session| now >= s.retry_at;
+        if now < self.search_at || !self.sessions().filter(is_searched).any(is_due) {
+            return Ok(());
+        }
+        self.search_at = now.saturating_add(POLL_MS);
+        let searched = self.sessions().filter(is_searched);
+        let (ids, tabs): (Vec<_>, Vec<_>) = searched.filter_map(tab).unzip();
+        let answer = rex.absent(&tabs, now.saturating_add(input::READ_MS));
+        for (id, tab) in ids.iter().zip(&tabs) {
+            let read = match &answer {
+                Some((_, absent)) if !absent.contains(tab) => {
+                    self.remember(id, |s| {
+                        (s.searched, s.retry_at) = (false, now);
+                        s.missing = None;
+                        s.closed = s.closed.map(|_| Closed::default());
+                    })?;
+                    continue;
+                }
+                Some((seq, _)) => Some(TabRead::NotFound { seq: *seq }),
+                None => None,
+            };
+            self.take_in(id, boot, now, read, rex.processed(tab), clock)?;
+        }
+        Ok(())
+    }
+    /// The events up to the last read can have been handled by now.
+    pub(super) fn catch_up_missing(
+        &mut self,
+        id: &str,
+        boot: &str,
+        processed: u64,
+        clock: &impl Clock,
+    ) -> io::Result<()> {
+        let missing = self.session(id)?.missing;
+        if missing.is_none_or(|missing| processed < missing.seq) {
+            return Ok(());
+        }
+        self.end_or_remember(id, |s| s.take_missing(boot, processed, clock))
+    }
+    /// The answer to a read that began at `asked_ms`. One that found no tab is only written
+    /// down if that ends the session.
+    fn take_in(
+        &mut self,
+        id: &str,
+        boot: &str,
+        asked_ms: u64,
+        read: Option<TabRead>,
+        processed: u64,
+        clock: &impl Clock,
+    ) -> io::Result<()> {
+        self.remember(id, |s| {
             let pause = if s.closed.is_some() {
                 POLL_MS
             } else {
@@ -862,46 +944,47 @@ impl Log {
             {
                 closed.quiet = None;
             }
-            match read {
-                Some(TabRead::Found {
-                    tab,
-                    mut records,
-                    reporters,
-                    ..
-                }) => {
-                    let others = s.take_out_others(&mut records, &reporters);
-                    for (id, r) in &mut records {
-                        if let Some(old) = s.records.get(id)
-                            && old.updated_at >= r.updated_at
-                            && !harness::is_same(r, old)
-                        {
-                            *r = old.clone()
-                        }
+        })?;
+        match read {
+            Some(TabRead::Found {
+                tab,
+                mut records,
+                reporters,
+                ..
+            }) => self.update(id, |s| {
+                let others = s.take_out_others(&mut records, &reporters);
+                for (id, r) in &mut records {
+                    if let Some(old) = s.records.get(id)
+                        && old.updated_at >= r.updated_at
+                        && !harness::is_same(r, old)
+                    {
+                        *r = old.clone()
                     }
-                    if let Some(place) = &mut s.place {
-                        place.tab = tab.0;
-                    }
-                    s.absence = None;
-                    s.closed = None;
-                    if s.loses_sight(&records, &others) {
-                        s.displaced.extend(others);
-                        let known = s.records.keys();
-                        let missing = known.filter(|id| !records.contains_key(id));
-                        s.displaced.extend(missing.cloned());
-                        return Ok(());
-                    }
-                    s.displaced = others;
-                    s.unavailable = false;
-                    s.boot = boot.into();
-                    s.reopen(records, clock)
                 }
-                Some(TabRead::NotFound { seq }) => {
-                    s.missing = Some(Missing { asked_ms, seq });
-                    s.take_missing(boot, processed, clock)
+                if let Some(place) = &mut s.place {
+                    place.tab = tab.0;
                 }
-                None => Ok(()),
-            }
-        })
+                s.absence = None;
+                s.closed = None;
+                if s.loses_sight(&records, &others) {
+                    s.displaced.extend(others);
+                    let known = s.records.keys();
+                    let missing = known.filter(|id| !records.contains_key(id));
+                    s.displaced.extend(missing.cloned());
+                    return Ok(());
+                }
+                s.displaced = others;
+                s.unavailable = false;
+                s.boot = boot.into();
+                s.reopen(records, clock)
+            }),
+            Some(TabRead::NotFound { seq }) => self.end_or_remember(id, |s| {
+                s.searched = true;
+                s.missing = Some(Missing { asked_ms, seq });
+                s.take_missing(boot, processed, clock)
+            }),
+            None => Ok(()),
+        }
     }
     pub fn detail(&mut self, id: &str, moment: Moment) -> io::Result<()> {
         if !matches!(

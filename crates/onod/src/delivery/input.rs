@@ -553,12 +553,9 @@ impl Log {
             return Ok(());
         }
         if s.closing {
-            let retry_at = s.retry_at;
-            let processed = tab.processed_seq();
-            if s.missing.is_some_and(|missing| processed >= missing.seq) {
-                self.update(id, |s| s.take_missing(boot, processed, clock))?;
-            }
-            if now >= retry_at {
+            let is_due = now >= s.retry_at && !s.searched;
+            self.catch_up_missing(id, boot, tab.processed_seq(), clock)?;
+            if is_due {
                 return self.reconcile(id, boot, tab, clock);
             }
             return Ok(());

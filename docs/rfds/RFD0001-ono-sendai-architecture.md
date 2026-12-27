@@ -321,9 +321,13 @@ So a tab that has left Rex's lists is **`closing`**, not ended:
 - **`block_closed` ends it if nothing follows for ten seconds**, with the reason `normal`. A tab whose last event is `block_closed` is either gone or on its way to another
   session. It is not hidden for Undo: Rex does not move a hidden tab, and one that is hidden after a move
   has arrived first, so `block_created` came later.
-  - `onod` reads once a second, on the connection its events come on, and handles every event up to the `seq` of each answer. A read that is not answered before the next is
-    due starts the ten seconds again. When they are over, `onod` sends one more read. If the tab is in no session and no other event about it has come up to that answer,
-    it is `ended`.
+  - `onod` searches once a second, on the connection its events come on, and handles every event up to the `seq` of each answer. If no answer comes, or its events are still not
+    handled when the next search is due, the ten seconds start again. The tab is `ended` if it is in no session, and no other event about it has come, in at least eleven answers in a row.
+  - **A long pause between two answers counts as one second.** Somebody else may have kept `onod` busy, and then the pause must not start the wait over, or on a busy machine
+    it never ends. Or all may have stood still, Rex too, and then nothing can have arrived.
+  - **One search is about all closed tabs, and there is one a second at most.** Going through all of Rex's sessions takes up to 0.2 seconds on a busy machine, and nobody else gets a turn
+    meanwhile. On 27 December 2026 somebody closed 32 tabs at once and `onod` searched for each by itself: no session ended for two hours, and hooks gave up before `onod` heard them. A tab
+    that turns up is read by itself, up to a second later. After a reconnect one search comes first too, and an answer that ends nothing is not written down.
   - A `block_created` ends the wait, and the tab is read in its new place. A `child_exited` ends the session at once, with its own reason.
   - **One list proves nothing.** While a tab moves, it is in no session's list, and `block_closed` is the last event about it.
   - **Neither does an ended process.** Rex keeps the tab of a program that failed at once, and such a tab can be moved too. And its `child_exited` may still be on its way, so
@@ -1177,9 +1181,9 @@ with `launchctl bootstrap`. The agents are Rex's children and not `onod`'s, so a
 
 ## 7. What the models check
 
-`node tools/spock/check.mjs` runs 625 models with Spock v0.18.0. Twenty-nine of them belong to
+`node tools/spock/check.mjs` runs 633 models with Spock v0.18.0. Twenty-nine of them belong to
 [RFD 0002](RFD0002-supervision-and-model-selection.md), sixty to [RFD 0003](RFD0003-tab-adoption-and-rename-sync.md), forty-three to [RFD 0004](RFD0004-wake-batching.md), sixty-four to [RFD 0005](RFD0005-role-timer-and-silence.md), forty-six to [RFD 0007](RFD0007-stuck-prompts.md), thirty to [RFD 0008](RFD0008-failure-causes.md)
-and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Forty-four are about `ono settle`, see [below](#ono-settle), twenty-nine about [a turn that rests beside its jobs](#what-the-models-check-about-a-rest), twenty-two about [sessions in the background](../research/2026-12-24-claude-in-the-background.md) and seventeen about [`ono restart`](RFD0010-restart.md). Of the other 201, twenty-six are searched in full and hold:
+and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and are described there. Forty-four are about `ono settle`, see [below](#ono-settle), twenty-nine about [a turn that rests beside its jobs](#what-the-models-check-about-a-rest), twenty-two about [sessions in the background](../research/2026-12-24-claude-in-the-background.md) and seventeen about [`ono restart`](RFD0010-restart.md). Of the other 209, twenty-eight are searched in full and hold:
 
 | Model | States | Shows |
 |---|--:|---|
@@ -1204,13 +1208,15 @@ and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and a
 | `cancel` | 1,747 | One message and up to four turns, for agents that report `working` before their prompt hook or after it, with Esc, other prompts, late reads and gaps: a message is only ever linked to the turn it started, a cancel stops that turn or nothing, and without a gap or a late read a running message is linked. It leaves out how the link reaches `ono-worker` |
 | `holds` | 82 | Up to four holds in one tab, with broken connections: whenever `ono-worker` is connected and has heard everything, it shows the hold there is, or none |
 | `closing` | 787,999 | One tab with up to four turns that a person closes, brings back and moves between two Rex sessions, and whose program can end between turns, with late events, `onod` restarts and broken streams: an ended session has no open tab, except one that Rex keeps after its program exited; once `onod` has caught up, it knows where every open tab is and its current turn, and a resting one can take a prompt and has said `ready`; a turn that began in view and was cut off is stranded, and a tab at rest that was watched throughout is not; a program whose exit Rex sent since the last gap is not reported as a closed tab; and a tab that is gone is always noticed. A tab moves again only once `onod` has handled the last move, and what its agent reports during a move counts as lost until `onod` reads it, although Rex lost none. It takes for granted that `onod` waits longer than Rex keeps a tab or takes to move it, that a moving tab arrives within ten seconds in which Rex keeps answering, that it can tell when it has caught up, which is what `seq` is for, and that Rex's status events arrive in order with its others |
+| `many_closed` | 128,500 | Tabs that close together, among pauses, lost answers and events: only a tab that is gone ends, none ends after fewer answers in a row than it takes, and `onod` searches for one second at a time. It takes for granted that a tab on its way arrives before Rex has answered a few searches in a row |
+| `closed_tabs_end` | 128,500 | The same in time: every tab that is gone ends, however long each pause is |
 | `open_without_answer` | 278,932 | One open whose answer can be lost, while a person renames, moves, closes and brings back its tab, another tab has its label, and `onod` and Rex restart: after `failed` its tab is not there, not even hidden, and none appears later; `onod` follows no other tab and no placeholder; and an outcome never changes. It does not open the second tab itself: `failed` stands for it. It takes for granted the three assumptions named in section 2, that a person who settles an open is right, that Rex names a tab's program correctly and never uses a block id twice, that no line in the file is lost, and that `onod` can tell when a block is gone for good |
 | `lost_answers_are_settled` | 6,094 | The same in time and without restarts: every lost answer is settled. That needs a repeated request to be answered at some point, each placeholder to write its id or go away, and `onod` to look at a tab while it is shown, even if a person keeps hiding it |
 | `assignment` | 3,621,666 | One conversation with two revisions of the assignment, compactions, clears, lost hooks, lost and late answers, failed attempts, Esc, use in another tab and `onod` restarts: at most fifty confirmed prompts run after the conversation has lost the assignment, however many hooks are lost; none does unless `onod` never heard of a compaction or the prompt's own hook got no answer; and after a hook that got no answer the next prompt has it, unless there was a compaction before that `onod` never heard of. A rewind counts as such a compaction. It leaves out how `agy` finds the assignment in its transcript |
 | `a_repeated_start_needs_no_refresh` | 3,579 | The same for Pi and `agy`, whose compactions `onod` always hears of in the end: without a count, at most one confirmed prompt in a row runs without the assignment |
 | `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 
-A hundred and forty-nine more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
+A hundred and fifty-four more each remove one rule, or one assumption about the agents or the person, and must fail in the stated way:
 
 | Rule removed | What breaks |
 |---|---|
@@ -1281,6 +1287,11 @@ A hundred and forty-nine more each remove one rule, or one assumption about the 
 | Events up to the read are handled before Esc | the same |
 | Esc only while the agent works | it answers a question |
 | A stop is written down before the key | Esc is pressed twice |
+| A long pause between two answers does not start the wait over | a tab that is gone never ends |
+| It counts as one second | a tab ends that is on its way to another session |
+| An answer that does not come starts the wait over | the same |
+| One search is about all closed tabs | a hook waits as long as there are tabs |
+| There is one search a second at most | the same |
 | A gap retires the turn's id | Esc stops another turn |
 | A lost reply is `uncertain` | the log says that nothing was sent |
 | An interrupted turn sets a hold | the next prompt joins the old one |
@@ -1360,7 +1371,7 @@ A hundred and forty-nine more each remove one rule, or one assumption about the 
 | Explicit placement wins | the request is ignored |
 | The project's default comes before its name | the default is ignored |
 
-The last twenty-six are witnesses. Twenty show that the case is reached at all: a prompt is typed without the assignment, a tab frees itself while its message still waits for a person, a `read` frees the tab at once, a person is asked again after a `resend`, a `resend` is taken without a `clear`, a late prompt settles a message that waits for a person, a late prompt stops a `resend` that is not typed yet, a request that Rex carries out after `failed` opens nothing, a trusted answer is used after the four minutes, a hidden tab is followed once it is back, a message is cancelled, a second hold is shown, a closed tab comes back, a moved one goes on, an Esc is sent, a notice names an
+The last twenty-seven are witnesses. Twenty-one show that the case is reached at all: a tab ends after an answer that did not come, a prompt is typed without the assignment, a tab frees itself while its message still waits for a person, a `read` frees the tab at once, a person is asked again after a `resend`, a `resend` is taken without a `clear`, a late prompt settles a message that waits for a person, a late prompt stops a `resend` that is not typed yet, a request that Rex carries out after `failed` opens nothing, a trusted answer is used after the four minutes, a hidden tab is followed once it is back, a message is cancelled, a second hold is shown, a closed tab comes back, a moved one goes on, an Esc is sent, a notice names an
 earlier turn while another runs, a tab `onod` emptied is
 prompted again, an orchestrator does end
 with mail waiting, a session spawned, readied and then promoted does receive it, and a message that

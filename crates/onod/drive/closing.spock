@@ -1,6 +1,6 @@
 // One tab that a person closes, brings back or moves between two Rex sessions (specs/closing.spock).
 // `late`: an event on its way. 1 that the tab has arrived, 2 that it has and its program failed, 3 one about another tab.
-// `heard`: `block_closed` was the last event. `quiet`: how many answered reads in a row, a second apart, have found no tab since.
+// `heard`: `block_closed` was the last event. `quiet`: how many answered reads in a row have found no tab since. Each counts for a second at most.
 // `reason`: 1 closed, 2 missing after a gap, 3 the program's exit. `waiting` also means not read since the gap.
 struct Closing {
     there: Bool, moving: Bool, home: 0..=1, known_home: 0..=1, late: 0..=3, working: Bool,
@@ -54,16 +54,29 @@ impl Closing {
         Self { ..self, moving: false, late: 2 }
     }
     action hear_exit(self) -> Closing { require self.late == 2; self.end_session(3) }
+    fn one_more_answer(self) -> Closing {
+        if self.quiet == 10 { self.end_session(1) } else { Self { ..self, quiet: self.quiet + 1 } }
+    }
     // One read a second. A tab arrives sooner than in ten.
     action second(self) -> Closing {
         require self.away() && self.heard && !(self.moving && self.quiet == 10);
-        if self.quiet == 10 { self.end_session(1) } else { Self { ..self, quiet: self.quiet + 1 } }
+        self.one_more_answer()
     }
     action nine_seconds(self) -> Closing { require self.away() && self.heard && self.quiet == 1; Self { ..self, quiet: 10 } }
     action second_behind_the_stream(self) -> Closing { require self.late == 2 && self.heard; Self { ..self, quiet: 0 } }
     action second_without_an_answer(self) -> Closing { require self.away() && self.quiet != 0; Self { ..self, quiet: 0 } }
-    action skip_a_second(self) -> Closing { require self.away() && self.quiet != 0; Self { ..self, quiet: 1 } }
-    action second_answered_late(self) -> Closing { require self.away() && self.quiet != 0; Self { ..self, quiet: 1 } }
+    // Another tab had the lock, or all stood still.
+    action skip_a_second(self) -> Closing {
+        require self.away() && self.quiet != 0 && !(self.moving && self.quiet == 10);
+        self.one_more_answer()
+    }
+    // Its events are handled just when the next read is due, and that one is answered too.
+    action second_answered_late(self) -> Closing {
+        require self.away() && self.quiet != 0 && !(self.moving && self.quiet >= 9);
+        if self.quiet >= 9 { self.end_session(1) } else { Self { ..self, quiet: self.quiet + 2 } }
+    }
+    // They are handled only after that.
+    action second_answered_too_late(self) -> Closing { require self.away() && self.quiet != 0; Self { ..self, quiet: 1 } }
     action reconnect(self) -> Closing {
         require !self.ended;
         Self { ..self.gap(), there: false, moving: false, late: 0, waiting: true }
@@ -80,7 +93,7 @@ impl Closing {
     action ten_seconds(self) -> Closing {
         any {
             self.handle_block_closed(), self.person_moves(), self.second(), self.nine_seconds(), self.second_behind_the_stream(),
-            self.second_without_an_answer(), self.skip_a_second(), self.second_answered_late(), self.tab_arrives(), self.hear_arrival(), self.read_finds_the_tab(),
+            self.second_without_an_answer(), self.skip_a_second(), self.second_answered_late(), self.second_answered_too_late(), self.tab_arrives(), self.hear_arrival(), self.read_finds_the_tab(),
             self.fails_out_of_sight(), self.hear_exit(),
         }
     }
@@ -89,7 +102,7 @@ impl Closing {
             self.turn_starts(), self.turn_ends(), self.program_exits(), self.handle_window_event(), self.read_finds_the_tab(),
             self.return_working(), self.person_undoes(), self.handle_block_closed(), self.person_moves(), self.tab_arrives(),
             self.hear_arrival(), self.fails_out_of_sight(), self.hear_exit(), self.second(), self.nine_seconds(),
-            self.second_behind_the_stream(), self.second_without_an_answer(), self.skip_a_second(), self.second_answered_late(), self.reconnect(),
+            self.second_behind_the_stream(), self.second_without_an_answer(), self.skip_a_second(), self.second_answered_late(), self.second_answered_too_late(), self.reconnect(),
             self.reconnect_after_a_move(), self.break_stream(), self.behind(), self.catch_up(), self.wait_runs_out(), self.delivery(),
         }
     }
@@ -370,12 +383,12 @@ test late_second_counts {
     expect = diverges;
 }
 
-test skipped_second_counts {
+test a_standstill_counts_whole {
     model = ten_seconds;
     mode = drive;
     runtime = node;
     entry = "drive/mutant.mjs";
-    args = ["closing", "skipped_second_counts"];
+    args = ["closing", "a_standstill_counts_whole"];
     coverage = strict;
     disabled_every = 4;
     seeds = 64;
@@ -383,12 +396,12 @@ test skipped_second_counts {
     expect = diverges;
 }
 
-test answer_counts_when_the_next_is_due {
+test a_long_pause_starts_over {
     model = ten_seconds;
     mode = drive;
     runtime = node;
     entry = "drive/mutant.mjs";
-    args = ["closing", "answer_counts_when_the_next_is_due"];
+    args = ["closing", "a_long_pause_starts_over"];
     coverage = strict;
     disabled_every = 4;
     seeds = 64;
