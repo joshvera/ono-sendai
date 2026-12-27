@@ -1,0 +1,458 @@
+// RFD 0001: a late prompt from the daemon that Codex tabs share counts by its marker alone.
+//
+// Codex runs the hooks of every tab that a person opened in one daemon. No process leads from such a hook to its tab, so `onod` goes by
+// what the hook says. A prompt with the marker of an attempt is for the tab that `onod` is sending that attempt, if that is one tab. If
+// two tabs are being sent it, it is for neither. A hook in time with such a prompt also ties its conversation to the tab, and hooks
+// without a marker go by the tie. A resume ends the tie, since the conversation may go on in another tab from then on.
+//
+// A hook that has given up tells of the past (specs/late-hook.spock). The agent has the text, so the prompt has to count, or the
+// attempt stays unconfirmed and a person is asked what became of a message that was delivered. But its conversation can have gone on
+// in another tab since, and `onod` can have heard of that already. So a late prompt counts by its marker alone, and what its
+// conversation is tied to is neither asked nor changed. No other late hook does anything. So a late resume ends no tie either, and a
+// tie that it should have ended lasts until a hook in time ends it (`a_tie_outlasts_a_late_resume`).
+//
+// Two tabs with a Codex each, and two conversations. `onod` types a text into each tab once. As the worker is, each text has a marker
+// of its own. A person resumes in a tab the conversation that it is not in. Each hook is heard in time, at once, or gives up and is
+// heard later, in any order. `tab` is where a hook ran, which `onod` cannot see: it sees the marker, and knows which tab it is
+// sending that. `after` is how much `onod` had heard in time of its conversation when the hook ran, so a late hook with less than
+// `heard` has been overtaken.
+//
+// The worker can also give two tabs the same message and attempt, and then both texts have one marker (`one_attempt_for_both_tabs`).
+// There the marker takes one thing for granted, in time as well as late: an attempt is not settled while the hook of its prompt is
+// on its way. It can be settled by a person, by what its transcript shows, or because its tab ends. If the other tab is still being
+// sent the same marker then, the marker names that one alone, and the prompt counts for a tab whose agent does not have it
+// (`a_marker_names_the_tab_that_is_left`). With an attempt of its own for each tab nothing is taken for granted.
+//
+// What a prompt proves about turns is in specs/late-hook.spock. Ties are modeled only as far as a late hook could change them: whether
+// a tie that was made in time is right when a hook goes by it is not. crates/onod/drive/late-hook.spock drives the engine with it.
+
+const RESUMES: Int;
+const MOST: Int = RESUMES + 2;
+
+type Late =
+    | CountsNever
+    | CountsByItsMarker
+    // By its marker, unless its conversation is tied to another tab.
+    | AsksTheTie
+
+// The rules.
+const LATE_PROMPT: Late;
+const A_MARKER_OF_TWO_NAMES_NEITHER: Bool;
+const A_LATE_PROMPT_TIES: Bool;
+const A_LATE_RESUME_UNTIES: Bool;
+// The world: the worker gives both tabs the same message and attempt.
+const ONE_ATTEMPT_FOR_BOTH: Bool;
+// What the marker of such an attempt takes for granted: it is not settled while the hook of its prompt is on its way.
+const SETTLED_ONLY_AFTER_ITS_HOOK: Bool;
+
+type Tab =
+    | Left
+    | Right
+
+type Conv =
+    | Red
+    | Blue
+
+// `Prompt`: one with the marker of the text that onod typed into its tab.
+type Kind =
+    | Prompt
+    | Resume
+
+struct Hook {
+    tab: Tab,
+    conv: Conv,
+    kind: Kind,
+    after: 0..=MOST,
+}
+
+struct State {
+    // The conversation that goes on in each tab.
+    conv: Map<Tab, Conv>,
+    // The agents that have their text.
+    has: Set<Tab>,
+    // Hooks that gave up, and that onod has not got to.
+    late: Set<Hook>,
+    // The tabs that are being sent their text: typed, and not seen taken.
+    sent: Set<Tab>,
+    settled: Set<Tab>,
+    // The attempts that onod counts as taken.
+    taken: Set<Tab>,
+    tie: Map<Conv, Option<Tab>>,
+    // How many hooks in time have told onod where a conversation is, or that it may be elsewhere.
+    heard: Map<Conv, 0..=MOST>,
+    resumes: 0..=RESUMES,
+    // History.
+    missed: Bool,
+    stale: Bool,
+    counted_late: Bool,
+    against: Bool,
+    outlasted: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            conv: {t -> if t == Left { Red } else { Blue } for t: Tab},
+            has: {},
+            late: {},
+            sent: {},
+            settled: {},
+            taken: {},
+            tie: {c -> None for c: Conv},
+            heard: {c -> 0 for c: Conv},
+            resumes: 0,
+            missed: false,
+            stale: false,
+            counted_late: false,
+            against: false,
+            outlasted: false,
+        }
+    }
+
+    fn other(self, tab: Tab) -> Tab {
+        if tab == Left { Right } else { Left }
+    }
+
+    // Whether this tab is being sent the marker that the hook's prompt has.
+    fn is_sent_it(self, h: Hook, tab: Tab) -> Bool {
+        tab in self.sent && (ONE_ATTEMPT_FOR_BOTH || tab == h.tab)
+    }
+
+    // The tab that the marker names: the one that is being sent it, if that is one.
+    fn named(self, h: Hook) -> Option<Tab> {
+        let left = self.is_sent_it(h, Left);
+        let right = self.is_sent_it(h, Right);
+        if left && right {
+            if A_MARKER_OF_TWO_NAMES_NEITHER { None } else { Some(Left) }
+        } else if left {
+            Some(Left)
+        } else if right {
+            Some(Right)
+        } else {
+            None
+        }
+    }
+
+    // onod has heard something newer of its conversation, in time.
+    fn is_overtaken(self, h: Hook) -> Bool {
+        h.after < self.heard[h.conv]
+    }
+
+    fn counts(self, tab: Tab) -> State {
+        State {
+            ..self,
+            taken: self.taken | {tab},
+            sent: self.sent - {tab},
+        }
+    }
+
+    // A conversation has one tab, and a tab one conversation.
+    fn ties(self, conv: Conv, tab: Tab) -> State {
+        State {
+            ..self,
+            tie:
+                {
+                    c -> if c == conv {
+                        Some(tab)
+                    } else if self.tie[c] == Some(tab) {
+                        None
+                    } else {
+                        self.tie[c]
+                    } for c: Conv
+                },
+        }
+    }
+
+    fn knows_more_of(self, conv: Conv) -> State {
+        State {
+            ..self,
+            heard: self.heard.update(conv, self.heard[conv] + 1),
+        }
+    }
+
+    // A hook that still waits. Its prompt is the agent's newest word, so it also says where the conversation is.
+    fn hears(self, h: Hook) -> State {
+        match h.kind {
+            // Perhaps in another tab. It belongs to none until a marker decides.
+            Resume => State {
+                ..self.knows_more_of(h.conv),
+                tie: self.tie.update(h.conv, None),
+            },
+            Prompt => match self.named(h) {
+                Some(tab) => self.counts(tab).ties(h.conv, tab).knows_more_of(h.conv),
+                None => self,
+            },
+        }
+    }
+
+    // Whose a late prompt is.
+    fn late_prompt_is_for(self, h: Hook) -> Option<Tab> {
+        match LATE_PROMPT {
+            CountsNever => None,
+            CountsByItsMarker => self.named(h),
+            AsksTheTie => match self.named(h) {
+                Some(tab) => if self.tie[h.conv] == Some(self.other(tab)) {
+                    None
+                } else {
+                    Some(tab)
+                },
+                None => None,
+            },
+        }
+    }
+
+    // A hook that had given up.
+    fn hears_late(self, h: Hook) -> State {
+        let rest = State {
+            ..self,
+            late: self.late - {h},
+        };
+        match h.kind {
+            Resume => if A_LATE_RESUME_UNTIES {
+                State {
+                    ..rest,
+                    tie: rest.tie.update(h.conv, None),
+                    stale: rest.stale || rest.tie[h.conv] != None && rest.is_overtaken(h),
+                }
+            } else {
+                State {
+                    ..rest,
+                    outlasted: rest.outlasted || rest.tie[h.conv] == Some(rest.other(h.tab)),
+                }
+            },
+            Prompt => {
+                let who = rest.late_prompt_is_for(h);
+                let is_named_alone = rest.is_sent_it(h, h.tab)
+                && !rest.is_sent_it(h, rest.other(h.tab));
+                let heard = State {
+                    ..rest,
+                    missed: rest.missed || is_named_alone && who != Some(h.tab),
+                };
+                match who {
+                    None => heard,
+                    Some(tab) => {
+                        let counted = State {
+                            ..heard.counts(tab),
+                            counted_late: true,
+                            against: heard.against || heard.tie[h.conv] == Some(heard.other(tab)),
+                        };
+                        if A_LATE_PROMPT_TIES {
+                            State {
+                                ..counted.ties(h.conv, tab),
+                                stale: counted.stale || counted.is_overtaken(h),
+                            }
+                        } else {
+                            counted
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    // ─── The world ─────────────────────────────────────────────────────────
+
+    action agent_takes_it(self, tab: Tab, in_time: Bool) -> State {
+        require tab in self.sent && !(tab in self.has);
+        let h = Hook { tab, conv: self.conv[tab], kind: Prompt, after: self.heard[self.conv[tab]] };
+        let has = State {
+            ..self,
+            has: self.has | {tab},
+        };
+        if in_time {
+            has.hears(h)
+        } else {
+            State {
+                ..has,
+                late: has.late | {h},
+            }
+        }
+    }
+
+    // The conversation of the other tab, or the one that this tab was in before.
+    action person_resumes(self, tab: Tab, in_time: Bool) -> State {
+        require self.resumes < RESUMES;
+        let conv = if self.conv[tab] == Red { Blue } else { Red };
+        let h = Hook { tab, conv, kind: Resume, after: self.heard[conv] };
+        let resumed = State {
+            ..self,
+            conv: self.conv.update(tab, conv),
+            resumes: self.resumes + 1,
+        };
+        if in_time {
+            resumed.hears(h)
+        } else {
+            State {
+                ..resumed,
+                late: resumed.late | {h},
+            }
+        }
+    }
+
+    // By a person, by what its transcript shows, or because its tab ends.
+    action attempt_is_settled(self, tab: Tab) -> State {
+        require tab in self.sent;
+        require !SETTLED_ONLY_AFTER_ITS_HOOK
+        || !(
+            exists h in self.late {
+                h.kind == Prompt && h.tab == tab
+            }
+        );
+        State {
+            ..self,
+            sent: self.sent - {tab},
+            settled: self.settled | {tab},
+        }
+    }
+
+    // ─── onod ──────────────────────────────────────────────────────────────
+
+    action onod_types(self, tab: Tab) -> State {
+        require !(tab in self.sent | self.taken | self.settled | self.has);
+        State {
+            ..self,
+            sent: self.sent | {tab},
+        }
+    }
+
+    action onod_hears(self) -> State {
+        let h = one_of(self.late);
+        self.hears_late(h)
+    }
+
+    action next(self) -> State {
+        any {
+            self.onod_hears(),
+            any tab: Tab {
+                self.onod_types(tab),
+                self.attempt_is_settled(tab),
+                any in_time: Bool {
+                    self.agent_takes_it(tab, in_time),
+                    self.person_resumes(tab, in_time),
+                },
+            },
+        }
+    }
+
+    // ─── What holds ────────────────────────────────────────────────────────
+
+    // Or a message counts as delivered that its agent never took.
+    fn what_counts_was_taken(self) -> Bool {
+        all tab in self.taken {
+            tab in self.has
+        }
+    }
+
+    // Or the agent has the text while the attempt stays unconfirmed.
+    fn a_prompt_that_its_marker_names_counts(self) -> Bool {
+        !self.missed
+    }
+
+    // Or a hook from the past undoes what onod has heard since: that the conversation may go on elsewhere, or where it is.
+    fn no_late_hook_changes_what_was_heard_in_time(self) -> Bool {
+        !self.stale
+    }
+
+    // Witnesses.
+    fn no_late_prompt_counts(self) -> Bool {
+        !self.counted_late
+    }
+
+    fn no_late_prompt_counts_against_the_tie(self) -> Bool {
+        !self.against
+    }
+
+    fn no_tie_outlasts_a_late_resume(self) -> Bool {
+        !self.outlasted
+    }
+}
+
+// As the worker is: an attempt of its own for each tab.
+model shared_daemon {
+    const RESUMES = 2;
+    const LATE_PROMPT = CountsByItsMarker;
+    const A_MARKER_OF_TWO_NAMES_NEITHER = true;
+    const A_LATE_PROMPT_TIES = false;
+    const A_LATE_RESUME_UNTIES = false;
+    const ONE_ATTEMPT_FOR_BOTH = false;
+    const SETTLED_ONLY_AFTER_ITS_HOOK = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::what_counts_was_taken,
+        State::a_prompt_that_its_marker_names_counts,
+        State::no_late_hook_changes_what_was_heard_in_time,
+    ];
+    deadlock = false;
+}
+
+model one_attempt_for_both_tabs {
+    ..shared_daemon;
+    const ONE_ATTEMPT_FOR_BOTH = true;
+    const SETTLED_ONLY_AFTER_ITS_HOOK = true;
+}
+
+// ─── Negative controls: drop one rule, break the property it protects ────────
+
+// As it was for a day, so that no late hook would change a tie.
+model a_late_prompt_of_the_daemon_never_counts {
+    ..shared_daemon;
+    const LATE_PROMPT = CountsNever;
+    expect = invariant(State::a_prompt_that_its_marker_names_counts);
+}
+
+// By then its conversation is tied to the other tab: it has gone on there since, or it came from there and onod has not heard so.
+model a_late_prompt_asks_the_tie {
+    ..shared_daemon;
+    const LATE_PROMPT = AsksTheTie;
+    expect = invariant(State::a_prompt_that_its_marker_names_counts);
+}
+
+// As it was at first. onod has heard since that the conversation was resumed, and ties it to the tab that it may have left.
+model a_late_prompt_ties {
+    ..shared_daemon;
+    const A_LATE_PROMPT_TIES = true;
+    expect = invariant(State::no_late_hook_changes_what_was_heard_in_time);
+}
+
+// A marker has decided since, and the tie that it made is gone.
+model a_late_resume_ends_a_tie {
+    ..shared_daemon;
+    const A_LATE_RESUME_UNTIES = true;
+    expect = invariant(State::no_late_hook_changes_what_was_heard_in_time);
+}
+
+// The prompt of one tab counts for the other, late as in time.
+model a_marker_of_two_tabs_counts_for_one {
+    ..one_attempt_for_both_tabs;
+    const A_MARKER_OF_TWO_NAMES_NEITHER = false;
+    expect = invariant(State::what_counts_was_taken);
+}
+
+// ─── What the marker of one attempt for both takes for granted ───────────────
+
+model a_marker_names_the_tab_that_is_left {
+    ..one_attempt_for_both_tabs;
+    const SETTLED_ONLY_AFTER_ITS_HOOK = false;
+    expect = invariant(State::what_counts_was_taken);
+}
+
+// ─── Witnesses ───────────────────────────────────────────────────────────────
+
+model a_late_prompt_of_the_daemon_counts {
+    ..shared_daemon;
+    invariants = [State::no_late_prompt_counts];
+    expect = invariant(State::no_late_prompt_counts);
+}
+
+model a_late_prompt_counts_against_the_tie {
+    ..shared_daemon;
+    invariants = [State::no_late_prompt_counts_against_the_tie];
+    expect = invariant(State::no_late_prompt_counts_against_the_tie);
+}
+
+model a_tie_outlasts_a_late_resume {
+    ..shared_daemon;
+    invariants = [State::no_tie_outlasts_a_late_resume];
+    expect = invariant(State::no_tie_outlasts_a_late_resume);
+}
