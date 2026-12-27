@@ -43,7 +43,7 @@ enum End {
 }
 
 /// Sends this hook while onod is busy, and returns once its process is gone.
-fn late(machine: &Machine, event: &str, prompt: &str, end: End) {
+fn late(machine: &Machine, harness: Harness, event: &str, prompt: &str, end: End) {
     let payload = serde_json::json!({
         "hook_event_name": event,
         "session_id": "0c5b2f0e-6a55-4f57-9d5c-1f0f4b3f9a11",
@@ -52,7 +52,7 @@ fn late(machine: &Machine, event: &str, prompt: &str, end: End) {
         "prompt": prompt,
     });
     let request = ipc::Request::Hook {
-        harness: Harness::Claude,
+        harness,
         event: event.into(),
         payload: payload.to_string(),
     };
@@ -104,7 +104,14 @@ fn receipt(machine: &Machine) -> Option<Receipt> {
 #[test]
 fn the_hook_of_a_prompt_counts_although_its_process_is_gone() {
     let machine = machine();
-    late(&machine, "UserPromptSubmit", &typed_text("a"), End::GivesUp);
+    let ours = typed_text("a");
+    late(
+        &machine,
+        Harness::Claude,
+        "UserPromptSubmit",
+        &ours,
+        End::GivesUp,
+    );
     let deadline = Instant::now() + LIMIT;
     while receipt(&machine) != Some(Receipt::Taken) {
         let journal = machine.journal();
@@ -118,15 +125,22 @@ fn the_hook_of_a_prompt_counts_although_its_process_is_gone() {
 fn no_other_hook_counts_once_its_process_is_gone() {
     let ours = typed_text("a");
     let cases = [
-        ("UserPromptSubmit", "a person's", End::GivesUp),
-        ("Stop", "", End::GivesUp),
+        (
+            Harness::Claude,
+            "UserPromptSubmit",
+            "a person's",
+            End::GivesUp,
+        ),
+        (Harness::Claude, "Stop", "", End::GivesUp),
         // Esc kills it, and the text is back in the composer.
-        ("UserPromptSubmit", &ours, End::Killed),
+        (Harness::Claude, "UserPromptSubmit", &ours, End::Killed),
+        // Another agent in the tab was given the text.
+        (Harness::Codex, "UserPromptSubmit", &ours, End::GivesUp),
     ];
     let machine = machine();
-    for (event, prompt, end) in cases {
+    for (harness, event, prompt, end) in cases {
         let before = machine.journal().len();
-        late(&machine, event, prompt, end);
+        late(&machine, harness, event, prompt, end);
         let refused = format!("refused a {event} hook");
         let deadline = Instant::now() + LIMIT;
         while !machine.journal()[before..].contains(&refused) {

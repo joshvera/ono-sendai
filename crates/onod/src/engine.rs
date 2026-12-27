@@ -1921,22 +1921,20 @@ impl Engine {
             return Ok(false);
         };
         // Not from a session in the background: there the prompt would have to prove, by
-        // coming in time, that it goes on in that process.
-        let (id, shared) = match caller::session_of(caller, &self.roots) {
-            Ok(id) => (id.to_owned(), false),
-            Err(Refusal::OtherCodex) if harness == Harness::Codex => {
-                match self.tied_to(event, payload)? {
-                    Some(id) => (id, true),
-                    None => return Ok(false),
-                }
-            }
-            Err(_) => return Ok(false),
+        // coming in time, that it goes on in that process. And not from Codex's shared
+        // daemon: what its conversation is tied to can have changed since, and a late
+        // hook changes no tie.
+        let Ok(id) = caller::session_of(caller, &self.roots).map(str::to_owned) else {
+            return Ok(false);
         };
         if self.log.session(&id)?.harness() != harness {
             return Ok(false);
         }
         let mut counted = false;
-        let is_caught_up = self.catch_up(&id, CATCH_UP_MS)?;
+        // Only the attempt that has the tab is confirmed by what Rex says. For anything
+        // else the lock is not held while Rex catches up.
+        let is_caught_up =
+            self.log.asks_rex_about(&id, prompt)? && self.catch_up(&id, CATCH_UP_MS)?;
         let mut count = |engine: &mut Self| {
             counted = engine.with_tab(&id, Purpose::Look, |log, tab, clock| {
                 log.late_prompt(&id, prompt, tab, clock)
@@ -1947,9 +1945,6 @@ impl Engine {
             count(self)?;
         } else {
             self.without_rex(count)?;
-        }
-        if shared && counted {
-            self.tie(&parsed.conversation.id, &id)?;
         }
         Ok(counted)
     }

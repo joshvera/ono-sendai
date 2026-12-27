@@ -129,7 +129,6 @@ impl Session {
     }
     /// The agent has the text of the attempt that has the tab.
     fn submit(&mut self, key: Unresolved) {
-        self.expecting = None;
         self.stop_looking();
         if self.full {
             self.injected = self.pasted.as_ref().map(|a| a.revision);
@@ -490,10 +489,19 @@ impl Log {
         Ok(confirmed)
     }
 
+    /// Whether a late prompt has the text of the attempt that has the tab. Only then does
+    /// `late_prompt` ask Rex anything.
+    pub fn asks_rex_about(&self, id: &str, prompt: &str) -> io::Result<bool> {
+        let s = self.session(id)?;
+        let has_its_text = |key: &Unresolved| s.credited_by(prompt).contains(key);
+        Ok(!s.ended && s.unsent().is_some_and(has_its_text))
+    }
+
     /// A prompt whose hook had given up on onod when onod got to it. It tells of the past
     /// (specs/late-hook.spock), so it counts for the text that onod typed and for nothing
     /// else. No report says whose turn runs now or has ended, so the prompt is linked to
-    /// none, and its tab is free only once Rex says `working`. Returns whether it counted.
+    /// none, and its tab is free only once Rex says `working`. After a gap a newer end of
+    /// a turn frees it too, as it does for a hook in time. Returns whether it counted.
     pub fn late_prompt(
         &mut self,
         id: &str,

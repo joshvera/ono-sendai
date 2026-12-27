@@ -4,7 +4,7 @@ mod common;
 use common::*;
 use ono_harnesses::event::*;
 use ono_rex::{RecordId, Status};
-use onod::delivery::{Receipt, Slot};
+use onod::delivery::{Abandoned, Note, Receipt, Slot};
 
 /// onod types "a", and no hook comes.
 fn typing() -> Host {
@@ -78,6 +78,32 @@ fn a_turn_that_ran_while_onod_typed_proves_nothing_to_a_late_prompt() {
         h.report(Status::Working);
         assert_eq!(*h.s().slot(), Slot::Free, "{end:?}");
     }
+}
+
+/// The agent has the message already when its next attempt is between its two Enters.
+#[test]
+fn a_late_prompt_of_an_earlier_attempt_stops_the_next_one() {
+    let mut h = given_up();
+    let first = h.tab.pastes[0].clone();
+    h.settle(release());
+    h.clear(clear("a"));
+    h.seconds(3);
+    h.log.drain_notes();
+    assert_eq!(h.deliver(&again("b", None)), busy(BusyState::Typing));
+    assert!(late(&mut h, &first));
+    h.tick(5000);
+    assert_eq!(h.tab.enters, 0);
+    assert_eq!(h.s().receipt(&key()), Some(Receipt::Taken));
+    let earlier = Note::Abandoned {
+        key: Unresolved {
+            attempt: "b".into(),
+            ..key()
+        },
+        enters: 1,
+        why: Abandoned::EarlierTaken,
+    };
+    let notes = h.log.drain_notes();
+    assert!(notes.contains(&earlier), "{notes:?}");
 }
 
 #[test]
