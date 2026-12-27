@@ -392,6 +392,17 @@ test("agents_prompt says whether the prompt waits behind a turn, and how many go
   assert.equal(asked("offline"), null);
 });
 
+test("a prompt to the role waits behind the turn of its new holder, whatever was typed into the tab of the old one", () => {
+  const account = working();
+  const { orchestrator, worker, turn, projectId } = account;
+  assert.ok(account.prompt(orchestrator, "role"));
+  assert.equal(account.response.waitsBehind, null, "it is being typed into the holder's tab");
+  assert.deepEqual(account.state.inFlight.map(({ key }) => key.session), [orchestrator]);
+  account.promote(projectId, worker);
+  assert.ok(account.prompt(orchestrator, "role"));
+  assert.deepEqual(account.response.waitsBehind, { turn, ahead: 0 });
+});
+
 // ─── When it goes away ───────────────────────────────────────────────────────
 
 test("a prompt that is delivered or cancelled just before the notice is not told", () => {
