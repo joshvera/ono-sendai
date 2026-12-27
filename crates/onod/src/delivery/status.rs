@@ -548,9 +548,10 @@ impl Session {
         }
         self.refresh()
     }
-    /// The agent works. The end of that opens the gate as usual, and can free a held tab.
+    /// The agent works. The end of that opens the gate as usual, and can free a held tab,
+    /// also one that onod gives up on only when that end has come.
     fn sees_work(&mut self) {
-        self.freeing.worked = self.is_held();
+        self.freeing.worked = self.is_held() || self.has_entered();
         self.refused = false;
     }
     /// An agent that has come to rest is reported as such after a while. Its `Stop` hook

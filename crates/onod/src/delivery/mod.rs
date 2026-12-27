@@ -157,7 +157,8 @@ struct Turn {
 /// What may free a tab that is held, without a clear.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Freeing {
-    /// A turn is running that onod saw in the held tab.
+    /// A turn is running that onod saw work in the held tab, or after the last Enter of an
+    /// attempt that it may still give up on.
     worked: bool,
     /// Such a turn has ended with `done`.
     turned: bool,
@@ -744,7 +745,8 @@ impl Session {
     pub fn is_refused(&self) -> bool {
         self.refused
     }
-    /// Whether a held tab is free as soon as its composer is empty.
+    /// Whether a tab that is held, or whose prompt came late, is free as soon as its agent
+    /// rests and its composer is empty.
     pub fn frees_itself(&self) -> bool {
         self.freeing.turned || self.freeing.read
     }
@@ -755,7 +757,8 @@ impl Session {
             || self.emptying.is_some()
             || self.looks.settles
             || self.looks_for_cause()
-            || self.looks.first_good.is_some()
+            // A first look says nothing once the tab has been freed in another way.
+            || (self.waits_for_looks() && self.looks.first_good.is_some())
     }
     pub fn links(&self) -> impl Iterator<Item = HostReport> + '_ {
         self.links.iter().map(|(key, turn)| HostReport::TurnLinked {
@@ -829,9 +832,14 @@ impl Session {
             });
             self.slot = Slot::Unconfirmed(key);
             self.looks = Looks::default();
+            // A turn that has ended since the last Enter frees the tab as one that ends
+            // from now on does. Otherwise an agent that waits for mail stays held. So
+            // does one that worked since then and rests beside its jobs now.
+            let still_works = self.turn.is_some() && !has_stopped(&self.records, self.doubt);
             self.freeing = Freeing {
-                worked: self.turn.is_some() && !has_stopped(&self.records, self.doubt),
-                ..Freeing::default()
+                worked: self.freeing.worked || still_works,
+                turned: self.freeing.turned,
+                read: false,
             };
         }
     }
@@ -844,6 +852,14 @@ impl Session {
     }
     fn is_held(&self) -> bool {
         matches!(self.slot, Slot::Unconfirmed(_) | Slot::Dirty(_))
+    }
+    /// The text is typed and its last Enter is sent, and no prompt has come for it yet.
+    fn has_entered(&self) -> bool {
+        matches!(self.slot, Slot::Typing { due, .. } if due != u64::MAX)
+    }
+    /// Whether looks at the tab can free it: a held one, and one whose prompt came late.
+    fn waits_for_looks(&self) -> bool {
+        self.is_held() || matches!(self.slot, Slot::Submitted { after: Some(_), .. })
     }
     fn busy(&self) -> Option<BusyState> {
         if self.closing {
