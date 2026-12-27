@@ -832,9 +832,11 @@ impl Session {
             self.slot = Slot::Unconfirmed(key);
             self.looks = Looks::default();
             // A turn that has ended since the last Enter frees the tab as one that ends
-            // from now on does. Otherwise an agent that waits for mail stays held.
+            // from now on does. Otherwise an agent that waits for mail stays held. So
+            // does one that worked since then and rests beside its jobs now.
+            let still_works = self.turn.is_some() && !has_stopped(&self.records, self.doubt);
             self.freeing = Freeing {
-                worked: self.turn.is_some() && !has_stopped(&self.records, self.doubt),
+                worked: self.freeing.worked || still_works,
                 turned: self.freeing.turned,
                 read: false,
             };
@@ -857,12 +859,6 @@ impl Session {
     /// Whether looks at the tab can free it: a held one, and one whose prompt came late.
     fn waits_for_looks(&self) -> bool {
         self.is_held() || matches!(self.slot, Slot::Submitted { after: Some(_), .. })
-    }
-    /// The attempt is done with the tab, and so is whatever could have freed it.
-    fn empty_slot(&mut self) {
-        self.slot = Slot::Free;
-        self.freeing = Freeing::default();
-        self.looks = Looks::default();
     }
     fn busy(&self) -> Option<BusyState> {
         if self.closing {

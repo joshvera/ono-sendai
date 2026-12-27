@@ -610,6 +610,55 @@ fn given_up_beside_a_shell() -> Host {
     h
 }
 
+/// Issue 90, beside a job. onod saw the agent work after its Enter. When it gave up, that
+/// turn rested beside a shell, and it was over only later.
+#[test]
+fn a_turn_that_rested_beside_a_job_when_onod_gave_up_frees_the_tab_once_it_is_over() {
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    h.report(Status::Working);
+    h.queue(shell(), Status::Working);
+    h.flush();
+    h.report(Status::Resting);
+    h.seconds(20);
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+    h.seconds(100);
+    assert_eq!(
+        h.s().slot(),
+        &Slot::Unconfirmed(key()),
+        "its turn is not over while the shell runs"
+    );
+    let ended = Change::Removed {
+        record: shell(),
+        why: Removal::Cleared,
+    };
+    h.tab.records.remove(&shell());
+    h.log.change("s", ended, &h.time).unwrap();
+    h.report(Status::Done);
+    h.seconds(3);
+    assert_eq!(h.s().slot(), &Slot::Free);
+    assert_eq!(h.send("b"), busy(BusyState::Typing));
+}
+
+/// The agent rested beside the shell before onod typed, and did nothing since.
+#[test]
+fn the_end_of_a_job_from_before_the_enter_frees_nothing() {
+    let (mut h, _) = beside_a_shell();
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    h.seconds(20);
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+    let ended = Change::Removed {
+        record: shell(),
+        why: Removal::Cleared,
+    };
+    h.tab.records.remove(&shell());
+    h.log.change("s", ended, &h.time).unwrap();
+    h.report(Status::Done);
+    h.seconds(100);
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+}
+
 #[test]
 fn a_clear_at_rest_does_not_settle_a_prompt_that_was_given_up() {
     let mut h = given_up_beside_a_shell();

@@ -642,7 +642,7 @@ impl Session {
             && proof
             && report.updated_at > after
         {
-            self.empty_slot()
+            self.slot = Slot::Free
         }
         if working {
             self.wipe = None

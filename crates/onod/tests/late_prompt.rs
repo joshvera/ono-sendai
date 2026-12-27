@@ -3,7 +3,7 @@
 mod common;
 use common::*;
 use ono_harnesses::event::*;
-use ono_rex::{RecordId, Status};
+use ono_rex::{Change, RecordId, Removal, Status};
 use onod::delivery::{Abandoned, Note, Receipt, Slot};
 
 /// onod types "a", and no hook comes.
@@ -166,6 +166,79 @@ fn a_read_outlasts_a_late_prompt() {
     h.seconds(4);
     assert_eq!(*h.s().slot(), Slot::Free);
     assert!(h.s().gate_open());
+}
+
+/// The prompt comes late while the agent rests beside a shell, in the turn that onod saw
+/// work since its Enter. The tab is free once that turn is over.
+#[test]
+fn a_late_prompt_beside_a_job_frees_the_tab_once_the_turn_is_over() {
+    let shell = || RecordId::Named("shell".into());
+    let mut h = Host::new(Harness::Claude);
+    h.report(Status::Idle);
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    h.report(Status::Working);
+    h.queue(shell(), Status::Working);
+    h.flush();
+    h.report(Status::Resting);
+    assert!(late(&mut h, &typed_text("a")));
+    h.seconds(100);
+    assert!(is_submitted(&h), "{:?}", h.s().slot());
+    let ended = Change::Removed {
+        record: shell(),
+        why: Removal::Cleared,
+    };
+    h.tab.records.remove(&shell());
+    h.log.change("s", ended, &h.time).unwrap();
+    h.report(Status::Done);
+    h.seconds(3);
+    assert_eq!(*h.s().slot(), Slot::Free);
+}
+
+/// A `read` that still waits for its second look is given when the prompt comes, and kept.
+#[test]
+fn a_read_between_its_looks_outlasts_a_late_prompt() {
+    let mut h = given_up();
+    h.tab.composer.clear();
+    assert_eq!(h.settle(settle()), None);
+    assert!(late(&mut h, &typed_text("a")));
+    assert!(is_submitted(&h), "{:?}", h.s().slot());
+    h.seconds(4);
+    assert!(is_submitted(&h), "a turn that it starts would show first");
+    h.seconds(3);
+    assert_eq!(*h.s().slot(), Slot::Free);
+    let given = HostReport::Settled {
+        key: key(),
+        gate_open: false,
+    };
+    let answers = h.log.drain_reports();
+    let times = answers.iter().filter(|a| **a == given).count();
+    assert_eq!(times, 1, "the answer is given once: {answers:?}");
+}
+
+/// What freed the tab of one attempt says nothing about the next one, whichever way the
+/// tab got free.
+#[test]
+fn the_next_attempt_starts_without_the_turn_of_the_one_before() {
+    for by_a_clear in [false, true] {
+        let what = format!("by a clear: {by_a_clear}");
+        let mut h = Host::new(Harness::Claude);
+        h.report(Status::Idle);
+        assert_eq!(h.send("a"), busy(BusyState::Typing));
+        h.report(Status::Working);
+        h.report(Status::Done);
+        assert!(late(&mut h, &typed_text("a")));
+        assert!(is_submitted(&h), "{what}: {:?}", h.s().slot());
+        if by_a_clear {
+            h.clear(clear("a"));
+        } else {
+            h.report(Status::Working);
+            h.report(Status::Done);
+        }
+        assert_eq!(*h.s().slot(), Slot::Free, "{what}");
+        assert_eq!(h.send("b"), busy(BusyState::Typing), "{what}");
+        h.seconds(100);
+        assert_eq!(h.s().slot(), &Slot::Unconfirmed(key_of("b")), "{what}");
+    }
 }
 
 /// The agent has the message already when its next attempt is between its two Enters.
