@@ -2,6 +2,7 @@
 import { project, projects } from "ono-otp/queries";
 import type {
   Adoptable, Commands, ContractError, HistoryPage, Host, Otp, Project, Queries, Result, Session, State, Submission, Supervision,
+  WaitsOn,
 } from "ono-otp/contract";
 
 type Handlers<T extends Record<keyof T, { args: unknown; value: unknown }>> = {
@@ -38,6 +39,8 @@ export class Stub implements Otp {
   readonly unresolved: State["unresolved"] = [];
   revision = 0;
   mailboxLimit = 32;
+  /** Of every queued submission. The real one tells why from the state. */
+  waitsOn: WaitsOn | null = null;
   pageSize = 100;
   readonly calls: { name: string; args: unknown }[] = [];
   // Consulted before the handler, to refuse one call or to throw as a lost connection does.
@@ -120,7 +123,8 @@ export class Stub implements Otp {
     agents_models: () => ok([{ id: "opus", provider: "anthropic" }]),
     agents_submission: ({ agentId, submissionId }) => {
       const found = this.submissions.get(JSON.stringify([agentId, submissionId]));
-      return found ? ok(found) : missing("submission", submissionId);
+      if (!found) return missing("submission", submissionId);
+      return ok({ ...found, waitsOn: found.status === "queued" ? this.waitsOn : null });
     },
     agents_supervisions: ({ supervisor, worker }) => ok([...this.supervisions.values()].filter((one) =>
       (worker === undefined || one.worker === worker)
@@ -209,16 +213,17 @@ export class Stub implements Otp {
         const ahead = [...this.submissions.values()].filter(({ status }) => status === "queued").indexOf(submission);
         return found.activeTurn === null || ahead < 0 ? null : { turn: found.activeTurn, ahead };
       };
-      if (replay) return ok({ submission: replay, duplicate: true, waitsBehind: waitsBehind(replay) });
+      const waitsOn = (submission: Submission) => submission.status === "queued" ? this.waitsOn : null;
+      if (replay) return ok({ submission: replay, duplicate: true, waitsBehind: waitsBehind(replay), waitsOn: waitsOn(replay) });
       const meta = { id: requestId, agentId, requestId, delivery: delivery ?? "followUp", createdAt: 1, updatedAt: 1 };
       if (delivery === "turn" && !found.ready) {
-        return ok({ duplicate: false, submission: { ...meta, status: "busy", state: "working" }, waitsBehind: null });
+        return ok({ duplicate: false, submission: { ...meta, status: "busy", state: "working" }, waitsBehind: null, waitsOn: null });
       }
       const queued = [...this.submissions.values()].filter(({ status }) => status === "queued").length;
       if (queued >= this.mailboxLimit) return no({ code: "mailbox_full", target: { session: agentId } });
       const submission: Submission = { ...meta, status: "queued" };
       this.submissions.set(key, submission);
-      return ok({ submission, duplicate: false, waitsBehind: waitsBehind(submission) });
+      return ok({ submission, duplicate: false, waitsBehind: waitsBehind(submission), waitsOn: waitsOn(submission) });
     },
     agents_cancel: ({ agentId, submissionId }) => {
       const turn = this.sessions.get(agentId)?.activeTurn;

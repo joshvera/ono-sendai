@@ -8,7 +8,9 @@ import { projectId } from "#src/projects";
 import { agentId, array, boolean, describe, either, id, integer, key, nullable, object, oneOf, string } from "#src/schema";
 import { signalDelivery, signals, SIGNALS_NOTE, wireSupervision } from "#src/supervision";
 import { define } from "#src/tool";
-import { address, EFFORTS, fromHarness, HARNESSES, parseAddress, toHarness, wireAgent, wireSubmission } from "#src/wire";
+import {
+  address, EFFORTS, fromHarness, HARNESSES, parseAddress, toHarness, wireAgent, wireSubmission, wireWaitsOn,
+} from "#src/wire";
 
 const text = string({ min: 1, max: 100_000 });
 const name = string({ min: 1, max: 80 });
@@ -134,13 +136,13 @@ export const agentTools = [
   define({
     name: "agents_prompt",
     description:
-      "Send a prompt to a managed agent. quiet silences only its linked plain completion. followUp (default) and steer wait until the agent is ready, turn is delivered now or refused as busy, interrupt asks the current turn to stop and goes ahead of other waiting prompts. If waitsBehind is not null, the prompt waits for that turn of the agent to end, and ahead other prompts go in before it. If it is null for a queued prompt, no turn is known to hold it up.",
+      "Send a prompt to a managed agent. quiet silences only its linked plain completion. followUp (default) and steer wait until the agent is ready, turn is delivered now or refused as busy, interrupt asks the current turn to stop and goes ahead of other waiting prompts. If waitsBehind is not null, the prompt waits for that turn of the agent to end, and ahead other prompts go in before it. waitsOn says why a queued prompt is not delivered yet, as agents_submission does. Do not send it again for any reason.",
     family: "agents",
     effect: "write",
     input: object({ agentId, requestId: key, text }, { quiet: boolean, delivery: oneOf(["followUp", "steer", "turn", "interrupt"]) }),
     async run(account, { delivery = "followUp", requestId, ...args }) {
       const session = await account.session(args.agentId);
-      const { submission, duplicate, waitsBehind } = await account.command("agents_prompt", await withDigest({
+      const { submission, duplicate, waitsBehind, waitsOn } = await account.command("agents_prompt", await withDigest({
         agentId: session.id, requestId, text: args.text, delivery, quiet: args.quiet ?? false,
       }));
       if (submission.status === "busy") {
@@ -149,12 +151,13 @@ export const agentTools = [
       return {
         duplicate, submission: wireSubmission(session.host, args.agentId, submission),
         waitsBehind: waitsBehind && { turnId: waitsBehind.turn, ahead: waitsBehind.ahead },
+        waitsOn: wireWaitsOn(waitsOn),
       };
     },
   }),
   define({
     name: "agents_submission",
-    description: "Poll or long-poll (waitMs up to 30000) the status of a prompt submission. completed means the turn ended normally. The task or its subagents may still be unfinished.",
+    description: "Poll or long-poll (waitMs up to 30000) the status of a prompt submission. completed means the turn ended normally. The task or its subagents may still be unfinished. waitsOn is null unless the state is queued. Then its reason is the first that is known: vacant (nobody has the role), host_offline, sending, turn (with turnId and ahead), unconfirmed (an earlier delivery into that tab; a person decides), tab_held (a person looks at the tab), composer (text in it), starting, mail (something else goes first), refused (the tab did not take it, and is asked again when ready) or nothing_known. The prompt stays queued: do not send it again.",
     family: "agents",
     effect: "read",
     input: object({ agentId, submissionId: id }, { waitMs: integer(0, 30_000) }),
@@ -163,7 +166,10 @@ export const agentTools = [
       const submission = await account.query("agents_submission", {
         ...args, agentId: session.id, submissionId: submissionOn(session.host, args.submissionId),
       });
-      return { submission: wireSubmission(session.host, args.agentId, submission), record: submission.record };
+      return {
+        submission: wireSubmission(session.host, args.agentId, submission), record: submission.record,
+        waitsOn: wireWaitsOn(submission.waitsOn),
+      };
     },
   }),
   define({
