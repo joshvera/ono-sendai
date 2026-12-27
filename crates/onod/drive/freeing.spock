@@ -7,9 +7,9 @@
 // `enters`: how many were sent. `agent`: 0 rests, 1 works, 2 rests beside a job with its turn still open. `second`: onod
 // has typed B, once the tab was free again.
 //
-// A turn begins only after the last Enter here, and no Enter is sent while one is open, so every open turn counts. One
-// that ran before the last Enter is the whole `a_turn` of the first attempt and then `second_enter`. What a prompt proves
-// that comes in time is drive/late-hook.spock.
+// No paste and no Enter comes while a turn is open here, so no turn spans one. A turn before the last Enter is
+// `agent_works` and `turn_ends_with_done` after `paste_unsent`, and then `second_enter`. What a prompt proves that comes
+// in time is drive/late-hook.spock.
 struct Tab { slot: 0..=3, text: Bool, frees: Bool, taken: Bool, enters: 0..=3, agent: 0..=2, second: Bool }
 
 impl Tab {
