@@ -231,6 +231,18 @@ Object.assign(mutations, {
   a_step_sends_every_assignment: ["draft", 'this.effects.findIndex(sent => sent.type === "assign" && sent.session === id)', "-1"],
   a_moved_orchestrator_keeps_its_role: ["projects", 'draft.assign(id, assignmentFor(project, "worker"));', 'draft.assign(id, assignmentFor(project, vacates && project ? "orchestrator" : "worker"));'],
   a_connection_brings_no_assignment: ["host", 'draft.effects.push({ type: "assign", session: id, assignment });', ""],
+  // queued-reason.spock
+  a_delivered_prompt_still_waits: ["queued", 'if (state.submissions.get(message)?.status !== "queued") return null;', ""],
+  a_vacant_role_is_not_said: ["queued", 'if (!session) return { reason: "vacant" };', 'if (!session) return { reason: "nothing_known" };'],
+  an_offline_host_is_not_said: ["queued", 'if (state.hosts.get(session.host)?.online !== true) return { reason: "host_offline" };', ""],
+  a_refused_attempt_is_on_its_way: ["queued", 'refused !== true)) return { reason: "sending" };', 'true)) return { reason: "sending" };'],
+  a_turn_is_not_said: ["queued", 'if (behind) return', 'if (false) return'],
+  an_unconfirmed_delivery_is_not_said: ["queued", "state.unresolved.some(({ key }) => key.session === session.id)", "false"],
+  an_unanswered_decision_is_not_said: ["queued", "state.pendingSettles.some(key => key.session === session.id)", "false"],
+  a_hold_is_not_said: ["queued", "if (hold) return", "if (false) return"],
+  a_composer_is_not_said: ["queued", 'if (state.refusals.has(session.id)) return { reason: "composer" };', ""],
+  mail_that_goes_first_is_not_said: ["queued", "if (isBehindMail(state, session.id, message, now)) return", "if (false) return"],
+  a_wake_is_not_taken_for_mail: ["queued", 'nextFor(new Draft(state, { now, inputId: "", mailboxLimit: 0 }), session)?.message !== message', 'state.mailbox.find(({ source, target }) => source.type === "prompt" && recipient(state, target) === session)?.message !== message'],
 });
 
 export function breakRule(name) {
