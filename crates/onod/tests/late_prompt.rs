@@ -215,6 +215,38 @@ fn a_read_between_its_looks_outlasts_a_late_prompt() {
     assert_eq!(times, 1, "the answer is given once: {answers:?}");
 }
 
+/// onod ticks often while a second look is due. A first look that something else has
+/// overtaken asks for that no longer.
+#[test]
+fn a_tab_that_is_freed_between_its_two_looks_is_in_no_hurry() {
+    for by_a_clear in [false, true] {
+        let what = format!("by a clear: {by_a_clear}");
+        let mut h = Host::new(Harness::Claude);
+        h.report(Status::Idle);
+        assert_eq!(h.send("a"), busy(BusyState::Typing));
+        h.report(Status::Working);
+        h.report(Status::Done);
+        assert!(late(&mut h, &typed_text("a")));
+        assert!(
+            !h.s().is_urgent(),
+            "{what}: the first look is five seconds away"
+        );
+        h.tick(5000);
+        assert!(is_submitted(&h), "{what}: {:?}", h.s().slot());
+        assert!(
+            h.s().is_urgent(),
+            "{what}: the second look is due in a second"
+        );
+        if by_a_clear {
+            h.clear(clear("a"));
+        } else {
+            h.report(Status::Working);
+        }
+        assert_eq!(*h.s().slot(), Slot::Free, "{what}");
+        assert!(!h.s().is_urgent(), "{what}");
+    }
+}
+
 /// What freed the tab of one attempt says nothing about the next one, whichever way the
 /// tab got free.
 #[test]

@@ -757,7 +757,8 @@ impl Session {
             || self.emptying.is_some()
             || self.looks.settles
             || self.looks_for_cause()
-            || self.looks.first_good.is_some()
+            // A first look says nothing once the tab has been freed in another way.
+            || (self.waits_for_looks() && self.looks.first_good.is_some())
     }
     pub fn links(&self) -> impl Iterator<Item = HostReport> + '_ {
         self.links.iter().map(|(key, turn)| HostReport::TurnLinked {
