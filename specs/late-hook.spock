@@ -10,19 +10,35 @@
 // things can have ended it. If it gave up, the agent went on and has the prompt. If Esc killed it, the text went back to the composer.
 // So `ono hook` says that it gives up, and one that ended without a word does not count.
 //
-// Its turn can be over when `onod` hears it. A `done` from after the hook gave up proves that. Before that a job in the background can
-// have ended, and the turn is still to come.
+// It counts for the text and for nothing else. Which turn runs when `onod` hears it, or has ended, no report of Rex can tell:
+//
+// - A `done` from after the hook gave up can be the end of a turn that the agent started by itself, and Claude Code has kept the
+//   prompt until then. It can be the end of a job in the background. Either way the prompt's turn is still to come.
+// - A turn that ran while `onod` typed can be one that the agent started by itself, whose own hook was late as well.
+//
+// So a late hook frees the tab when Rex says `working`, as one in time does, and until then the tab is `submitted`. The price: if the
+// turn is over when `onod` hears of its prompt, the tab stays `submitted` until the agent works again or a person decides
+// (`a_short_turn_holds_the_tab`). The message counts as delivered all the same.
+//
+// `onod` asks whether the hook still waits when it gets to it, and then hears it as one in time, whatever happens meanwhile. One that
+// gives up while `onod` is at it gets no answer and is not heard a second time.
 //
 // Late hooks can come in any order. `shown` and `at` are the last report of Rex and its time, `worked_at` the time of the last `working`.
-// `taken` is what `onod` counts as taken, `received` what the agent has. `stray`, `mistaken` and `late` are history.
+// `taken` is what `onod` counts as taken, `begun` the prompts whose turns have begun. `ran`: the agent has worked since `onod` typed, and no
+// hook has said why. `expecting`: the next `working` after this time is the turn of the prompt that `onod` will link to it. `stray`,
+// `mistaken` and `late` are history.
 //
-// Every hook here connects, and `onod` sees who that is before it exits. Hooks that never come are in specs/delivery.spock. No job ends
-// in the instant between a hook that gives up and the turn that this begins.
+// Every hook here connects, and `onod` sees who that is before it exits. Hooks that never come are in specs/delivery.spock, and so is
+// an Esc between `onod`'s look at a hook and its answer. What a hook in time proves beyond `working` is in specs/resting.spock, and
+// so is the prompt that Claude Code keeps while `onod` is told `working`: the tab is free then, and its turn begins in a free tab
+// (`a_kept_prompt_begins_in_a_free_tab`).
 
 const PROMPTS: Int;
 const ESCAPES: Int;
-// Jobs in the background, of turns before.
+// Jobs in the background, of turns before, that end.
 const JOBS: Int;
+// Turns that the agent starts by itself, when something of its own has ended.
+const TURNS: Int;
 
 type Late =
     | CountsNever
@@ -39,16 +55,24 @@ const LOOKS_AT_ONCE: Bool;
 const LATE_HOOK: Late;
 const HOOK_SAYS_WHY: Bool;
 const TURN_IS_OVER: Proof;
-const MOST: Int = 2 * PROMPTS + ESCAPES + JOBS;
+// A turn that ran while onod typed, and is over, was the prompt's, also for a late hook.
+const A_RUN_COUNTS: Bool;
+// A hook that gives up while onod is at it is heard again, as a late one.
+const HEARS_IT_TWICE: Bool;
+// The world: a turn can be over before onod hears of its prompt.
+const SHORT_TURNS: Bool;
+const MOST: Int = 2 * PROMPTS + ESCAPES + JOBS + 2 * TURNS;
 
 type Prompt = 1..=PROMPTS;
 
 type Time = 0..=MOST;
 
+// `InHook`: its turn is about to begin.
 type Agent =
     | Rests
     | InHook(Prompt)
     | Works(Prompt)
+    | WorksAlone
 
 type Status =
     | Idle
@@ -62,8 +86,10 @@ type Slot =
     | Submitted { prompt: Prompt, after: Time }
 
 type Event =
-    | Prompted
-    | Stopped
+    | Prompted(Prompt)
+    | Stopped(Prompt)
+    // The agent gives itself a prompt.
+    | Itself
 
 // What the hook's number leads to.
 type Caller =
@@ -73,57 +99,86 @@ type Caller =
 
 struct Hook {
     event: Event,
-    prompt: Prompt,
     came: Time,
     gave_up: Option<Time>,
     caller: Caller,
+    // onod is at it, and has not answered.
+    heard: Bool,
 }
 
 struct State {
     agent: Agent,
+    // Claude Code keeps it until the turn is over that the agent started by itself.
+    kept: Option<Prompt>,
     // Our text is in the composer.
     text: Bool,
     shown: Status,
     at: Time,
     worked_at: Time,
     slot: Slot,
+    ran: Bool,
+    expecting: Option<Time>,
     prompts: 0..=PROMPTS,
     escapes: 0..=ESCAPES,
     jobs: 0..=JOBS,
+    turns: 0..=TURNS,
     hooks: Set<Hook>,
     busy: Bool,
     stray: Bool,
     mistaken: Bool,
     late: Bool,
     taken: Set<Prompt>,
-    received: Set<Prompt>,
+    begun: Set<Prompt>,
 }
 
 impl State {
     action init() -> State {
         State {
             agent: Rests,
+            kept: None,
             text: false,
             shown: Idle,
             at: 0,
             worked_at: 0,
             slot: Free,
+            ran: false,
+            expecting: None,
             prompts: 0,
             escapes: 0,
             jobs: JOBS,
+            turns: TURNS,
             hooks: {},
             busy: false,
             stray: false,
             mistaken: false,
             late: false,
             taken: {},
-            received: {},
+            begun: {},
         }
     }
 
     fn agent_waits(self) -> Bool {
         exists h in self.hooks {
             h.caller == Runs
+        }
+    }
+
+    fn waits_with(self, prompt: Prompt) -> Bool {
+        exists h in self.hooks {
+            h.caller == Runs && h.event == Prompted(prompt)
+        }
+    }
+
+    fn at_a_hook(self) -> Bool {
+        exists h in self.hooks {
+            h.heard
+        }
+    }
+
+    fn types(self) -> Bool {
+        match self.slot {
+            Typing(_) => true,
+            _ => false,
         }
     }
 
@@ -134,14 +189,15 @@ impl State {
             shown: status,
             at,
             worked_at: if status == Working { at } else { self.worked_at },
+            ran: self.ran || status == Working && self.types(),
         }
     }
 
-    fn calls(self, event: Event, prompt: Prompt) -> State {
+    fn calls(self, event: Event) -> State {
         State {
             ..self,
             hooks:
-                self.hooks | {Hook { event, prompt, came: self.at, gave_up: None, caller: Runs }},
+                self.hooks | {Hook { event, came: self.at, gave_up: None, caller: Runs, heard: false }},
         }
     }
 
@@ -154,7 +210,18 @@ impl State {
             ..self,
             text: false,
             agent: InHook(prompt),
-        }.calls(Prompted, prompt)
+        }.calls(Prompted(prompt))
+    }
+
+    // Its hook comes at once, and the turn that runs goes on.
+    action agent_keeps_it(self) -> State {
+        require self.text && self.agent == WorksAlone && self.kept == None;
+        require let Typing(prompt) = self.slot;
+        Self {
+            ..self,
+            text: false,
+            kept: Some(prompt),
+        }.calls(Prompted(prompt))
     }
 
     action turn_starts(self) -> State {
@@ -163,22 +230,53 @@ impl State {
         Self {
             ..self,
             agent: Works(prompt),
-            received: self.received | {prompt},
+            begun: self.begun | {prompt},
         }.reports(Working)
+    }
+
+    fn is_unheard(self, prompt: Prompt) -> Bool {
+        exists h in self.hooks {
+            h.event == Prompted(prompt)
+        }
     }
 
     action turn_ends(self) -> State {
         require let Works(prompt) = self.agent;
+        require SHORT_TURNS || !self.is_unheard(prompt);
         Self {
             ..self,
             agent: Rests,
-        }.calls(Stopped, prompt).reports(Done)
+        }.calls(Stopped(prompt)).reports(Done)
+    }
+
+    // A job has ended, or a monitor has news, and the agent goes on by itself.
+    action agent_starts_a_turn(self) -> State {
+        require self.turns > 0 && self.agent == Rests && !self.agent_waits();
+        Self {
+            ..self,
+            agent: WorksAlone,
+            turns: self.turns - 1,
+        }.calls(Itself).reports(Working)
+    }
+
+    // What Claude Code kept comes next.
+    action own_turn_ends(self) -> State {
+        require self.agent == WorksAlone;
+        Self {
+            ..self,
+            agent:
+                match self.kept {
+                    Some(prompt) => InHook(prompt),
+                    None => Rests,
+                },
+            kept: None,
+        }.reports(Done)
     }
 
     // The hook dies, and the text goes back to the composer.
     action person_escapes(self) -> State {
-        require let InHook(_) = self.agent;
-        require self.agent_waits() && self.escapes < ESCAPES;
+        require let InHook(prompt) = self.agent;
+        require self.waits_with(prompt) && !self.at_a_hook() && self.escapes < ESCAPES;
         Self {
             ..self,
             agent: Rests,
@@ -198,32 +296,29 @@ impl State {
         }.reports(Idle)
     }
 
-    // And says so.
+    // And says so, when nothing is about to start in the tab (specs/delivery.spock).
     action person_clears(self) -> State {
-        require self.escapes > 0 && self.text && !self.busy;
+        require self.escapes > 0 && self.text && !self.busy && !self.at_a_hook() && !self.is_about_to_begin();
         Self {
             ..self,
             text: false,
             slot: Free,
+            expecting: None,
         }
     }
 
     action job_ends(self) -> State {
         require self.jobs > 0 && self.shown != Working;
-        // An assumption about time.
-        require match self.agent {
-            InHook(_) => self.agent_waits(),
-            _ => true,
-        };
         Self {
             ..self,
             jobs: self.jobs - 1,
         }.reports(Done)
     }
 
+    // It waits for the engine, or for what the engine does with it.
     action client_gives_up(self) -> State {
         let h = one_of(self.hooks);
-        require h.caller == Runs && self.busy;
+        require h.caller == Runs && (self.busy || h.heard);
         Self {
             ..self,
             hooks:
@@ -255,7 +350,7 @@ impl State {
     // ─── onod ──────────────────────────────────────────────────────────────
 
     action engine_gets_busy(self) -> State {
-        require !self.busy;
+        require !self.busy && !self.at_a_hook();
         Self {
             ..self,
             busy: true,
@@ -271,11 +366,13 @@ impl State {
     }
 
     action onod_types(self) -> State {
-        require !self.busy && self.slot == Free && self.shown != Working && self.prompts < PROMPTS;
+        require !self.busy && !self.at_a_hook();
+        require self.slot == Free && self.shown != Working && self.prompts < PROMPTS;
         let prompt = self.prompts + 1;
         Self {
             ..self,
             slot: Typing(prompt),
+            ran: false,
             text: true,
             prompts: prompt,
         }
@@ -284,19 +381,73 @@ impl State {
     // The composer is empty, the agent rests, and no hook has come in time.
     action onod_gives_up(self) -> State {
         require let Typing(prompt) = self.slot;
-        require !self.busy && !self.text && self.agent == Rests;
+        require !self.busy && !self.at_a_hook() && !self.text && self.agent == Rests;
         Self {
             ..self,
             slot: Held(prompt),
         }
     }
 
-    action onod_sees_the_turn(self) -> State {
-        require let Submitted { after,.. } = self.slot;
-        require !self.busy && self.worked_at > after;
-        Self {
+    // Every `working` up to now, from the stream or at a read.
+    fn caught_up(self) -> State {
+        State {
             ..self,
-            slot: Free,
+            slot:
+                match self.slot {
+                    Submitted { prompt, after } => {
+                        if self.worked_at > after {
+                            Free
+                        } else {
+                            Submitted { prompt, after }
+                        }
+                    },
+                    other => other,
+                },
+            expecting:
+                match self.expecting {
+                    Some(after) => {
+                        if self.worked_at > after {
+                            None
+                        } else {
+                            Some(after)
+                        }
+                    },
+                    None => None,
+                },
+        }
+    }
+
+    action onod_sees_the_turn(self) -> State {
+        require !self.busy && !self.at_a_hook() && self.caught_up() != self;
+        self.caught_up()
+    }
+
+    fn has_the_tab(self, prompt: Prompt) -> Bool {
+        self.slot == Typing(prompt) || self.slot == Held(prompt)
+    }
+
+    fn hears_in_time(self, prompt: Prompt) -> State {
+        if !self.has_the_tab(prompt) {
+            State {
+                ..self,
+                ran: false,
+            }
+        } else if self.shown == Working {
+            State {
+                ..self,
+                slot: Free,
+                ran: false,
+                expecting: None,
+                taken: self.taken | {prompt},
+            }
+        } else {
+            State {
+                ..self,
+                slot: Submitted { prompt, after: self.at },
+                ran: false,
+                expecting: Some(self.at),
+                taken: self.taken | {prompt},
+            }
         }
     }
 
@@ -309,32 +460,36 @@ impl State {
                     None => false,
                 }
             },
-            SinceItCame => h.caller != Runs && self.shown == Done && self.at > h.came,
+            SinceItCame => self.shown == Done && self.at > h.came,
         }
     }
 
-    fn hears_prompt(self, h: Hook) -> State {
-        if self.slot != Typing(h.prompt) && self.slot != Held(h.prompt) {
+    fn hears_late(self, h: Hook, prompt: Prompt) -> State {
+        let again = match self.slot {
+            Submitted { prompt: submitted,.. } => HEARS_IT_TWICE && submitted == prompt,
+            _ => false,
+        };
+        if !self.has_the_tab(prompt) && !again {
             self
-        } else if self.shown == Working || self.turn_is_over(h) {
-            State {
-                ..self,
-                slot: Free,
-                taken: self.taken | {h.prompt},
-            }
         } else {
+            let has_run = A_RUN_COUNTS && self.ran && self.shown != Working;
+            let is_free = self.shown == Working || self.turn_is_over(h) || has_run;
             State {
                 ..self,
-                slot: Submitted { prompt: h.prompt, after: self.at },
-                taken: self.taken | {h.prompt},
+                slot: if is_free { Free } else { Submitted { prompt, after: self.at } },
+                ran: false,
+                // A second look leaves what the first one expects.
+                expecting: if again { self.expecting } else { None },
+                taken: self.taken | {prompt},
             }
         }
     }
 
     // It ends whatever turn runs.
-    fn hears_stop(self, h: Hook) -> State {
+    fn hears_stop(self, prompt: Prompt) -> State {
         let is_anothers = match self.agent {
-            Works(prompt) => prompt != h.prompt,
+            Works(other) => other != prompt,
+            WorksAlone => true,
             _ => false,
         };
         State {
@@ -343,45 +498,89 @@ impl State {
         }
     }
 
+    fn hears(self, h: Hook, is_late: Bool) -> State {
+        match h.event {
+            Prompted(prompt) => if is_late { self.hears_late(h, prompt) } else { self.hears_in_time(prompt) },
+            Stopped(prompt) => self.hears_stop(prompt),
+            // It says why the agent works.
+            Itself => State {
+                ..self,
+                ran: false,
+            },
+        }
+    }
+
     action onod_hears(self) -> State {
-        require !self.busy;
+        require !self.busy && !self.at_a_hook();
         let h = one_of(self.hooks);
+        let rest = self.hooks - {h};
+        if h.caller == Runs {
+            Self {
+                ..self,
+                hooks:
+                    rest | {
+                        Hook {
+                            ..h,
+                            heard: true,
+                        },
+                    },
+            }.caught_up().hears(h, false)
+        } else {
+            let gave_up = !HOOK_SAYS_WHY || h.gave_up != None;
+            let counts = match LATE_HOOK {
+                CountsNever => false,
+                CountsForItsPrompt => {
+                    match h.event {
+                        Prompted(_) => gave_up,
+                        _ => false,
+                    }
+                },
+                CountsAlways => gave_up,
+            };
+            if !counts || !LOOKS_AT_ONCE && h.caller == Exited {
+                Self {
+                    ..self,
+                    hooks: rest,
+                }
+            } else if !LOOKS_AT_ONCE && h.caller == Reused {
+                Self {
+                    ..self,
+                    hooks: rest,
+                    stray: true,
+                }
+            } else {
+                Self {
+                    ..self,
+                    hooks: rest,
+                    late: true,
+                }.caught_up().hears(h, true)
+            }
+        }
+    }
+
+    // The answer, if anybody still waits for one.
+    action onod_answers(self) -> State {
+        let h = one_of(self.hooks);
+        require h.heard;
         let now = Self {
             ..self,
             hooks: self.hooks - {h},
         };
-        let is_late = h.caller != Runs;
-        let gave_up = !HOOK_SAYS_WHY || h.gave_up != None;
-        let counts = !is_late
-        || match LATE_HOOK {
-            CountsNever => false,
-            CountsForItsPrompt => h.event == Prompted && gave_up,
-            CountsAlways => gave_up,
-        };
-        if !counts || !LOOKS_AT_ONCE && h.caller == Exited {
-            now
-        } else if !LOOKS_AT_ONCE && h.caller == Reused {
-            Self {
-                ..now,
-                stray: true,
-            }
+        if HEARS_IT_TWICE && h.gave_up != None {
+            now.caught_up().hears(h, true)
         } else {
-            let now = Self {
-                ..now,
-                late: self.late || is_late,
-            };
-            match h.event {
-                Prompted => now.hears_prompt(h),
-                Stopped => now.hears_stop(h),
-            }
+            now
         }
     }
 
     action next(self) -> State {
         any {
             self.agent_takes_it(),
+            self.agent_keeps_it(),
             self.turn_starts(),
             self.turn_ends(),
+            self.agent_starts_a_turn(),
+            self.own_turn_ends(),
             self.person_escapes(),
             self.person_clears(),
             self.job_ends(),
@@ -393,6 +592,7 @@ impl State {
             self.onod_gives_up(),
             self.onod_sees_the_turn(),
             self.onod_hears(),
+            self.onod_answers(),
         }
     }
 
@@ -404,19 +604,29 @@ impl State {
         !self.mistaken
     }
 
-    // An on-time hook is part of taking it.
+    // A hook in time is part of taking it, and what Claude Code keeps it has.
     fn what_counts_as_taken_is(self) -> Bool {
         all p in self.taken {
-            p in self.received || self.agent == InHook(p)
+            p in self.begun || self.agent == InHook(p) || self.kept == Some(p)
         }
     }
 
-    // The next prompt would be pasted into the turn that is about to begin.
-    fn no_turn_is_about_to_begin_in_a_free_tab(self) -> Bool {
+    fn is_about_to_begin(self) -> Bool {
         match self.agent {
-            InHook(_) => self.slot != Free,
-            _ => true,
+            InHook(_) => true,
+            _ => false,
         }
+    }
+
+    // The next prompt would be pasted into the turn that is about to begin. onod is told of that turn only when it says
+    // `working`, so this is about a tab that shows none.
+    fn onod_frees_no_tab_before_its_turn(self, next: State) -> Bool {
+        !(self.slot != Free && next.slot == Free && next.shown != Working && next.is_about_to_begin())
+    }
+
+    // It holds for no rule: see `a_kept_prompt_begins_in_a_free_tab`.
+    fn no_turn_is_about_to_begin_in_a_free_tab(self) -> Bool {
+        self.is_about_to_begin() ==> self.slot != Free
     }
 
     // The next prompt would be pasted behind it.
@@ -424,8 +634,20 @@ impl State {
         self.slot == Free ==> !self.text
     }
 
+    // The `working` of the next prompt would be linked to the one before.
+    fn a_free_tab_expects_no_turn(self) -> Bool {
+        self.slot == Free ==> self.expecting == None
+    }
+
     fn a_tab_gets_free_again() -> Temporal {
         leads_to(fn(s: State) { s.slot != Free }, fn(s: State) { s.slot == Free })
+    }
+
+    fn what_the_agent_has_counts() -> Temporal {
+        leads_to(
+            fn(s: State) { exists p in s.begun { !(p in s.taken) } },
+            fn(s: State) { all p in s.begun { p in s.taken } }
+        )
     }
 
     // Witness.
@@ -438,44 +660,76 @@ model late_hook {
     const PROMPTS = 2;
     const ESCAPES = 1;
     const JOBS = 1;
+    const TURNS = 1;
     const LOOKS_AT_ONCE = true;
     const LATE_HOOK = CountsForItsPrompt;
     const HOOK_SAYS_WHY = true;
-    const TURN_IS_OVER = SinceItGaveUp;
+    const TURN_IS_OVER = OnlyWorking;
+    const A_RUN_COUNTS = false;
+    const HEARS_IT_TWICE = false;
+    const SHORT_TURNS = true;
     init = State::init;
     next = State::next;
     invariants = [
         State::a_hook_counts_for_its_own_tab,
         State::a_stop_ends_its_own_turn,
         State::a_free_tab_has_no_text_of_ours,
-        State::no_turn_is_about_to_begin_in_a_free_tab,
+        State::a_free_tab_expects_no_turn,
         State::what_counts_as_taken_is,
     ];
+    step_properties = [State::onod_frees_no_tab_before_its_turn];
     deadlock = false;
 }
 
 // Only a person can say what became of a text that Esc brought back.
-model a_tab_is_freed {
+model a_prompt_counts {
     ..late_hook;
     const ESCAPES = 0;
     invariants = [];
-    properties = [State::a_tab_gets_free_again];
+    step_properties = [];
+    properties = [State::what_the_agent_has_counts];
     fairness = [
         weakly_fair(fn(s: State) { s.agent_takes_it() }),
+        weakly_fair(fn(s: State) { s.agent_keeps_it() }),
         weakly_fair(fn(s: State) { s.turn_starts() }),
         weakly_fair(fn(s: State) { s.turn_ends() }),
+        weakly_fair(fn(s: State) { s.own_turn_ends() }),
         weakly_fair(fn(s: State) { s.engine_is_free() }),
+        weakly_fair(fn(s: State) { s.onod_answers() }),
         // The engine is free again and again, and a hook that waits gets its turn.
         strongly_fair(fn(s: State) { s.onod_hears() }),
         strongly_fair(fn(s: State) { s.onod_sees_the_turn() }),
     ];
 }
 
+// If the turn of a prompt still runs when onod hears of it.
+model a_tab_is_freed {
+    ..a_prompt_counts;
+    const SHORT_TURNS = false;
+    properties = [State::a_tab_gets_free_again];
+}
+
+// The limit of this rule. A `done` does not say whose turn is over.
+model a_short_turn_holds_the_tab {
+    ..a_prompt_counts;
+    properties = [State::a_tab_gets_free_again];
+    expect = property(State::a_tab_gets_free_again);
+}
+
+// The limit of every rule here, also for a hook in time (specs/resting.spock).
+model a_kept_prompt_begins_in_a_free_tab {
+    ..late_hook;
+    const JOBS = 0;
+    invariants = [State::no_turn_is_about_to_begin_in_a_free_tab];
+    step_properties = [];
+    expect = invariant(State::no_turn_is_about_to_begin_in_a_free_tab);
+}
+
 // As it was.
 model onod_looks_when_it_gets_to_the_hook {
-    ..a_tab_is_freed;
+    ..a_prompt_counts;
     const LOOKS_AT_ONCE = false;
-    expect = property(State::a_tab_gets_free_again);
+    expect = property(State::what_the_agent_has_counts);
 }
 
 model a_later_process_speaks_for_the_hook {
@@ -485,9 +739,9 @@ model a_later_process_speaks_for_the_hook {
 }
 
 model a_late_hook_never_counts {
-    ..a_tab_is_freed;
+    ..a_prompt_counts;
     const LATE_HOOK = CountsNever;
-    expect = property(State::a_tab_gets_free_again);
+    expect = property(State::what_the_agent_has_counts);
 }
 
 model a_late_stop_counts {
@@ -496,26 +750,55 @@ model a_late_stop_counts {
     expect = invariant(State::a_stop_ends_its_own_turn);
 }
 
-model a_turn_that_is_over_proves_nothing {
-    ..a_tab_is_freed;
-    const TURN_IS_OVER = OnlyWorking;
-    expect = property(State::a_tab_gets_free_again);
-}
-
-model a_job_that_ended_before_proves_the_turn {
-    ..late_hook;
-    const TURN_IS_OVER = SinceItCame;
-    expect = invariant(State::no_turn_is_about_to_begin_in_a_free_tab);
-}
-
 model a_hook_that_was_killed_counts {
     ..late_hook;
     const HOOK_SAYS_WHY = false;
     expect = invariant(State::what_counts_as_taken_is);
 }
 
+// Claude Code kept the prompt, and the turn that is over was not its own.
+model the_end_of_another_turn_proves_the_turn {
+    ..late_hook;
+    const JOBS = 0;
+    const TURN_IS_OVER = SinceItGaveUp;
+    expect = step_property(State::onod_frees_no_tab_before_its_turn);
+}
+
+// Nothing says how soon the turn begins after its hook has given up: another hook can still run.
+model the_end_of_a_job_proves_the_turn {
+    ..late_hook;
+    const TURNS = 0;
+    const TURN_IS_OVER = SinceItGaveUp;
+    expect = step_property(State::onod_frees_no_tab_before_its_turn);
+}
+
+model a_job_that_ended_before_proves_the_turn {
+    ..late_hook;
+    const TURNS = 0;
+    const TURN_IS_OVER = SinceItCame;
+    expect = step_property(State::onod_frees_no_tab_before_its_turn);
+}
+
+// The hook of the turn that ran was late too, and counts for nothing.
+model a_turn_that_ran_proves_the_turn {
+    ..late_hook;
+    const JOBS = 0;
+    const A_RUN_COUNTS = true;
+    expect = step_property(State::onod_frees_no_tab_before_its_turn);
+}
+
+// The first look expects the prompt's `working`, and the second frees the tab without one.
+model a_hook_is_heard_twice {
+    ..late_hook;
+    const HEARS_IT_TWICE = true;
+    const TURN_IS_OVER = SinceItGaveUp;
+    step_properties = [];
+    expect = invariant(State::a_free_tab_expects_no_turn);
+}
+
 model a_late_hook_counts {
     ..late_hook;
     invariants = [State::no_late_hook_counts];
+    step_properties = [];
     expect = invariant(State::no_late_hook_counts);
 }
