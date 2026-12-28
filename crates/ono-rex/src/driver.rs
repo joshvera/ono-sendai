@@ -656,6 +656,9 @@ impl MuxDriver for RexDriver {
     fn ctrl_c(&self, t: &TabId) -> Result<()> {
         self.key(t, "key_c", "ctrl", 99)
     }
+    fn dismiss_banner(&self, t: &TabId) -> Result<()> {
+        self.input(t, vec![json!({"key":"0"})])
+    }
 }
 
 impl Iterator for RexEvents {

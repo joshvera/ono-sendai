@@ -319,8 +319,37 @@ impl Log {
         text.push('\n');
         text.push_str(&closing);
         // Nothing may come between this look and the write.
+        let mut stays = stays;
         let is_empty = if stays {
-            self.sees_empty_composer(id, tab, clock)
+            let screen = tab.screen(clock.awake_ms().saturating_add(READ_MS));
+            let dismiss_banner = s.harness == Harness::Agy
+                && s.dismiss_attempts == 0
+                && screen.as_ref().is_some_and(Screen::shows_agy_feedback);
+            if dismiss_banner {
+                let ok = tab.dismiss_banner();
+                let s = self.session(id)?;
+                stays = s.program_busy().is_none()
+                    && s.hold.is_none()
+                    && !s.closing
+                    && !s.ended
+                    && matches!(s.slot, Slot::Typing { .. });
+                self.remember(id, |s| {
+                    s.dismiss_attempts = if stays {
+                        s.dismiss_attempts.saturating_add(1)
+                    } else {
+                        0
+                    };
+                })?;
+                if !ok {
+                    Some(false)
+                } else if stays {
+                    self.sees_empty_composer(id, tab, clock)
+                } else {
+                    None
+                }
+            } else {
+                screen.map(|sc| sc.is_empty_composer(s.harness))
+            }
         } else {
             None
         };
@@ -333,6 +362,9 @@ impl Log {
                 s.freeing = Freeing::default();
                 s.pasted = None;
                 s.refused = stays;
+                if !stays {
+                    s.dismiss_attempts = 0;
+                }
                 s.refused_look_at = refused_look_at;
                 s.unavailable = read.is_err() && !s.closing;
                 s.refresh()?;
@@ -355,6 +387,7 @@ impl Log {
         self.update(id, |s| {
             s.full = full;
             s.text = Some(Typed::new(&text, &closing));
+            s.dismiss_attempts = 0;
             let now = clock.awake_ms();
             s.entered_at = Some(now);
             s.ran_unexplained = false;

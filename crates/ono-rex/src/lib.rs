@@ -342,6 +342,9 @@ pub trait MuxDriver {
     /// Ok confirms Ctrl+C. On error it may have been sent. Retain the hold
     /// and never retry since a second Ctrl+C can quit the harness.
     fn ctrl_c(&self, tab: &TabId) -> Result<(), Self::Error>;
+    /// Sends raw `"0"` (no Enter) to dismiss `agy`'s post-turn feedback banner.
+    /// Ok confirms the write only; on error it may have been sent.
+    fn dismiss_banner(&self, tab: &TabId) -> Result<(), Self::Error>;
 
     /// Subscribe before reconciling. Preserve report and exit order across the stream.
     /// A disconnect or sequence gap invalidates outstanding reads and absence timers.

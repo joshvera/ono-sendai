@@ -1078,3 +1078,139 @@ fn a_session_that_onod_follows_to_the_background_is_not_resumed() {
     h.log.goes_on_in_its_tab("s").unwrap();
     assert_eq!(h.s().resume_refusal(), None);
 }
+
+#[test]
+fn agy_feedback_banner_auto_dismisses_and_delivers() {
+    let mut h = Host::new(Harness::Agy);
+    h.tab.harness = Some(Harness::Agy);
+    h.tab.banner = true;
+    h.report(Status::Done);
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    assert_eq!(h.tab.dismisses, 1);
+    assert!(!h.tab.banner);
+    assert_eq!(h.tab.pastes.len(), 1);
+}
+
+#[test]
+fn agy_feedback_banner_concurrent_dismissal_leaks_zero_and_fails_closed() {
+    let mut h = Host::new(Harness::Agy);
+    h.tab.harness = Some(Harness::Agy);
+    h.tab.banner = true;
+    h.tab.dismiss_leaks_zero = true;
+    h.report(Status::Done);
+    assert_eq!(h.send("a"), busy(BusyState::Composer));
+    assert_eq!(h.tab.dismisses, 1);
+    assert_eq!(h.tab.composer, "0");
+    assert!(h.tab.pastes.is_empty());
+}
+
+#[test]
+fn agy_feedback_banner_failed_dismiss_never_pastes_inline() {
+    let mut h = Host::new(Harness::Agy);
+    h.tab.harness = Some(Harness::Agy);
+    h.tab.banner = true;
+    h.tab.dismiss_fails = true;
+    h.report(Status::Done);
+    assert_eq!(h.send("a"), busy(BusyState::Composer));
+    assert_eq!(h.tab.dismisses, 1);
+    assert!(h.tab.pastes.is_empty());
+}
+
+#[test]
+fn agy_feedback_banner_tend_refusal_retries_at_most_once_and_resets_on_empty() {
+    let mut h = Host::new(Harness::Agy);
+    h.tab.harness = Some(Harness::Agy);
+    h.tab.banner = true;
+    h.tab.dismiss_sticky = true;
+    h.report(Status::Done);
+    // 1st attempt in deliver()
+    assert_eq!(h.send("a"), busy(BusyState::Composer));
+    assert_eq!(h.tab.dismisses, 1);
+    // 2nd (and final) attempt in tend_refusal()
+    h.tick(2000);
+    assert_eq!(h.tab.dismisses, 2);
+    // Subsequent polls never spam "0".
+    h.tick(2000);
+    h.tick(2000);
+    assert_eq!(h.tab.dismisses, 2);
+    assert!(h.s().is_refused());
+    // When the banner finally clears to empty, refusal lifts and counter resets.
+    h.tab.banner = false;
+    h.tick(2000);
+    assert!(!h.s().is_refused());
+    // A new banner in the next cycle may auto-dismiss again.
+    h.tab.banner = true;
+    h.tab.dismiss_sticky = false;
+    assert_eq!(h.send("b"), busy(BusyState::Typing));
+    assert_eq!(h.tab.dismisses, 3);
+}
+
+#[test]
+fn agy_feedback_banner_unrest_never_dismisses_and_draft_never_dismisses() {
+    let mut h = Host::new(Harness::Agy);
+    h.tab.harness = Some(Harness::Agy);
+    h.tab.banner = true;
+    h.report(Status::Done);
+    assert_eq!(unrest(&mut h), Some(Unrest::Composer));
+    assert_eq!(h.tab.dismisses, 0);
+    assert!(h.tab.banner);
+
+    h.tab.banner = false;
+    h.tab.composer = "How's the CLI experience so far? Help us improve:".into();
+    assert_eq!(h.send("a"), busy(BusyState::Composer));
+    assert_eq!(h.tab.dismisses, 0);
+    assert!(h.tab.pastes.is_empty());
+}
+
+#[test]
+fn non_agy_harness_never_dismisses_feedback_banner() {
+    for harness in [Harness::Claude, Harness::Codex, Harness::Pi] {
+        let mut h = Host::new(harness);
+        h.tab.harness = Some(harness);
+        h.tab.banner = true;
+        h.report(Status::Idle);
+        assert_eq!(h.send("a"), busy(BusyState::Composer), "{harness:?}");
+        assert_eq!(h.tab.dismisses, 0, "{harness:?}");
+        assert!(h.tab.banner, "{harness:?}");
+        assert!(h.tab.pastes.is_empty(), "{harness:?}");
+    }
+}
+
+#[test]
+fn agy_feedback_banner_work_during_checked_read_never_dismisses() {
+    let mut h = Host::new(Harness::Agy);
+    h.tab.harness = Some(Harness::Agy);
+    h.tab.banner = true;
+    h.report(Status::Done);
+    // Work queued before deliver() passes the early busy() check and flips `stays` to false
+    // inside checked_read(), without calling dismiss_banner(). Note: mutating Log inside
+    // Tab::dismiss_banner() is impossible under deliver(&mut self, ...) without a production seam.
+    h.queue(RecordId::Main, Status::Working);
+    assert_eq!(h.send("a"), busy(BusyState::Working));
+    assert!(h.tab.pastes.is_empty());
+    assert!(!h.s().is_refused());
+    assert_eq!(h.tab.dismisses, 0);
+    assert!(h.tab.banner);
+    // After returning to Done, the next deliver() auto-dismisses again.
+    h.report(Status::Done);
+    assert_eq!(h.send("b"), busy(BusyState::Typing));
+    assert_eq!(h.tab.dismisses, 1);
+    assert!(!h.tab.banner);
+    assert_eq!(h.tab.pastes.len(), 1);
+}
+
+#[test]
+fn agy_feedback_banner_check_text_never_dismisses() {
+    let mut h = Host::new(Harness::Agy);
+    h.tab.harness = Some(Harness::Agy);
+    h.report(Status::Done);
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    assert_eq!(h.tab.dismisses, 0);
+    // Banner appears after paste before check_text runs at HOOK_MS (5000 ms).
+    h.tab.banner = true;
+    h.tick(5000);
+    assert_eq!(h.tab.enters, 0);
+    assert_eq!(h.s().slot(), &Slot::Unconfirmed(key()));
+    assert_eq!(h.tab.dismisses, 0);
+    assert!(h.tab.banner);
+}

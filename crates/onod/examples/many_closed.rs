@@ -85,6 +85,9 @@ impl Tab for One<'_> {
     fn ctrl_c(&mut self) -> bool {
         false
     }
+    fn dismiss_banner(&mut self) -> bool {
+        false
+    }
 }
 
 struct Driver {

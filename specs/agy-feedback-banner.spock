@@ -1,0 +1,609 @@
+// Option A: auto-dismiss `agy`'s post-turn feedback banner with raw `"0"` (no Enter),
+// then re-read the screen and still gate pasting on `is_empty_composer(Harness::Agy)`.
+//
+// Live capture from `agy` 1.6.4 (`🧭 spock`, block `760d17`):
+//   The banner completely replaces the `> ` composer box and both horizontal rules:
+//
+//     \x1b[2C\x1b[0m\x1b[38;2;238;232;213mWaiting for supervision updates.\x1b[0m\r\n
+//     \r\n
+//      \x1b[0m\x1b[1mHow's the CLI experience so far? Help us improve:\x1b[0m\r\n
+//      \x1b[0m\x1b[38;2;38;139;210m[1] Good  [2] Fine  [3] Bad  [0] Skip\x1b[0m\r\n
+//     \r\n
+//     \x1b[0m\x1b[38;2;131;148;150m? for shortcuts\x1b[38C\x1b[0m\x1b[38;2;203;75;22mauto\x1b[0m\x1b[38;2;131;148;150m · Gemini Helium · high\x1b[0m\r\n
+//
+// `Tab::dismiss_banner(&mut self) -> bool` contract (for `crates/onod/src/link.rs`):
+//   - Sends raw `"0"` (no Enter) synchronously using `KEY_WAIT` (500 ms, same as `escape`/`ctrl_c`
+//     at `link.rs:838-842`), so `link.keys.idle()` holds on the immediately following `screen()`
+//     re-read (`link.rs:819`).
+//   - Returns `false` on timeout or failed/uncertain write (where `"0"` may or may not have landed).
+//     On `false`, `onod` never pastes inline and fails closed to `BusyState::Composer` (when
+//     `stays` still holds) or a non-composer refusal (when `!stays`).
+//
+// `tend_refusal` retry policy (`crates/onod/src/delivery/held.rs`):
+//   - `MAX_DISMISS = 2` per refusal cycle: at most 1 `"0"` write inside `deliver()`, plus at most
+//     1 retry in `tend_refusal()` after `LOOK_AGAIN_MS` backoff if the banner is still visible.
+//   - A delayed redraw after `deliver()`'s `"0"` clears to `Empty` before the next `tend_refusal`
+//     poll without sending a second `"0"`.
+//   - If the banner persists after `MAX_DISMISS` writes, `onod` stops sending `"0"` (no 2 s spam)
+//     and waits for a person or `Empty`. The per-cycle dismiss counter resets wherever `s.refused`
+//     clears (`tend_refusal_clear`, `status.rs:289` `end`, and `status.rs:555` `sees_work`).
+//
+// `Screen::shows_agy_feedback(&self) -> bool` matcher design (`crates/ono-harnesses/src/composer.rs`):
+//   - Requires `!self.is_empty_composer(Harness::Agy)`.
+//   - Skips trailing blank rows produced by `Screen::parse`, then anchors strictly to the last
+//     non-blank footer row. Scans upward with **no** intervening horizontal rule (`RULE`) or `>`
+//     composer row between the footer and the banner.
+//   - Matches two consecutive rows:
+//     1. Heading row: full trimmed text `How's the CLI experience so far? Help us improve:`,
+//        with bold (`SGR 1`).
+//     2. Options row: trimmed text `[1] Good  [2] Fine  [3] Bad  [0] Skip`, drawn in a single
+//        non-`None` foreground colour (scheme-independent check mirroring `is_agy_hint`).
+//   - `Style::after` (`composer.rs:341-346`): add `bold: bool` set by SGR `1` and cleared by
+//     SGR `""`/`"0"` **and** SGR `"22"` (which resets both `bold` and `dim`).
+//   - Cursor expectation: does NOT require `self.cursor.is_some()` (handles hidden cursor on
+//     the banner as well as a cursor positioned on a banner row).
+//   - `NO_COLOR` and narrow-width line wrapping fail closed (no false match, no auto-dismiss).
+//
+// `check_text` (`input.rs`, post-paste from `tend_typing`) and `unrest` (`rest.rs`):
+//   - Neither ever auto-dismisses.
+//   - `check_text` returns `Check::Changed` on non-`Empty` (including `FeedbackBanner`).
+//   - `unrest` returns `Some(Unrest::Composer)` on non-`Empty` (including `FeedbackBanner`).
+//
+// Races, UX, and crash recovery:
+//   - Pre-dismiss TOCTOU: matches `specs/composer.spock`'s `read -> write` limit (Rex has no
+//     atomic compare-and-send). `onod` sends `"0"` immediately after `screen()` with no
+//     intervening I/O. If the banner becomes `Empty` before `"0"` arrives, `"0"` leaks into the
+//     composer (`LeakedZero`), the mandatory re-read sees `LeakedZero`, and `onod` fails closed
+//     to `BusyState::Composer` (`s.slot = Free`, `s.refused = true`) — stalling until a person
+//     deletes the stray `0` (auto-backspace is out of scope for Option A). If the banner turns
+//     into `Draft` or `Menu` before `"0"` arrives, that is the same residual TOCTOU risk.
+//   - Crash/restart between `Slot::Typing` reservation and refusal rollback safely recovers as
+//     `Slot::Unconfirmed`.
+//
+// Drive-test mapping (for follow-up `crates/onod/drive/*.spock` + `mutant.mjs`):
+//   - `deliver_read` / `deliver_dismiss` / `deliver_reread` / `deliver_paste` /
+//     `deliver_refuse_composer` / `deliver_refuse_other` -> `Log::deliver`
+//   - `tend_refusal_read` / `tend_refusal_dismiss` / `tend_refusal_clear` -> `Log::tend_refusal`
+//   - `check_text` -> `Log::check_text`
+//   - `unrest` -> `Log::unrest`
+
+const REQUIRE_AGY: Bool;
+const REQUIRE_STAYS: Bool;
+const REQUIRE_BANNER_MATCH: Bool;
+const MAX_DISMISS: Int;
+const REQUIRE_REREAD: Bool;
+const GATE_PASTE_ON_EMPTY: Bool;
+const FAIL_CLOSED_ON_UNREAD: Bool;
+const DISMISS_IN_CHECK_TEXT: Bool;
+const DISMISS_IN_UNREST: Bool;
+
+type Harness =
+    | Agy
+    | Other
+
+type ScreenState =
+    | Empty
+    | FeedbackBanner
+    | Draft
+    | LeakedZero
+    | Menu
+    | Unreadable
+
+type Phase =
+    | Idle
+    | ReadFirst
+    | DismissSent
+    | ReadAfter
+    | Pasted
+    | RefusedComposer
+    | RefusedOther
+    | CheckedChanged
+
+type UnrestOutcome =
+    | UnrestUnchecked
+    | UnrestNone
+    | UnrestComposer
+
+struct State {
+    harness: Harness,
+    // Whether `stays` holds in `input.rs` (read ok, program rests, no hold, not closing/ended).
+    stays: Bool,
+    // Actual screen in the tab right now.
+    tab: ScreenState,
+    // Most recent snapshot read by `onod`.
+    seen: ScreenState,
+    phase: Phase,
+    // Whether `s.refused` is set (`BusyState::Composer`). False for `!stays` refusals.
+    refused: Bool,
+    // Total raw `"0"` writes sent during this refusal cycle.
+    dismiss_sent: Int,
+    // Audit bits captured whenever `"0"` was sent.
+    dismiss_saw_banner: Bool,
+    dismiss_when_stays: Bool,
+    dismiss_in_forbidden_path: Bool,
+    // Whether the last `dismiss_banner` returned `true` (synchronous KEY_WAIT ok).
+    dismiss_ok: Bool,
+    // True once a fresh `screen()` read completed after the most recent `"0"` write.
+    reread_after_dismiss: Bool,
+    // Actual screen at the moment `tab.send(...)` pasted the prompt.
+    pasted_into: ScreenState,
+    did_paste: Bool,
+    // Last `rest.rs` `unrest` result observed for the current screen.
+    last_unrest: UnrestOutcome,
+    // Whether `unrest` observed `FeedbackBanner`.
+    saw_unrest_on_banner: Bool,
+}
+
+fn is_empty_composer(screen: ScreenState) -> Bool {
+    screen == Empty
+}
+
+fn shows_agy_feedback(screen: ScreenState) -> Bool {
+    screen == FeedbackBanner
+}
+
+fn after_dismiss_key(tab: ScreenState, ok: Bool) -> ScreenState {
+    if !ok {
+        // Timeout/uncertain write: `"0"` may or may not have landed.
+        tab
+    } else {
+        match tab {
+            FeedbackBanner => Empty,
+            Empty => LeakedZero,
+            other => other,
+        }
+    }
+}
+
+fn can_send_dismiss(s: State) -> Bool {
+    (!REQUIRE_AGY || s.harness == Agy)
+        && (!REQUIRE_STAYS || s.stays)
+        && (!REQUIRE_BANNER_MATCH || shows_agy_feedback(s.seen))
+        && (MAX_DISMISS == 0 || s.dismiss_sent < MAX_DISMISS)
+}
+
+fn apply_dismiss(s: State, ok: Bool, next_tab: ScreenState, next_phase: Phase) -> State {
+    State {
+        ..s,
+        tab: next_tab,
+        phase: next_phase,
+        dismiss_sent: s.dismiss_sent + 1,
+        dismiss_saw_banner: s.seen == FeedbackBanner,
+        dismiss_when_stays: s.stays,
+        dismiss_ok: ok,
+        reread_after_dismiss: false,
+    }
+}
+
+impl State {
+    action init() -> State {
+        any harness: Harness {
+            any stays: Bool {
+                any tab: ScreenState {
+                    require tab != LeakedZero;
+                    State {
+                        harness,
+                        stays,
+                        tab,
+                        seen: Unreadable,
+                        phase: Idle,
+                        refused: false,
+                        dismiss_sent: 0,
+                        dismiss_saw_banner: false,
+                        dismiss_when_stays: false,
+                        dismiss_in_forbidden_path: false,
+                        dismiss_ok: true,
+                        reread_after_dismiss: false,
+                        pasted_into: Empty,
+                        did_paste: false,
+                        last_unrest: UnrestUnchecked,
+                        saw_unrest_on_banner: false,
+                    }
+                }
+            }
+        }
+    }
+
+    // `Log::deliver`: initial `stays` check + `screen()` read.
+    action deliver_read(self) -> State {
+        require self.phase == Idle;
+        State {
+            ..self,
+            seen: self.tab,
+            phase: ReadFirst,
+        }
+    }
+
+    // Environment race: `stays` flips `true -> false` mid-attempt (hold, working, closing, ended).
+    action stays_flips_false(self) -> State {
+        require self.stays;
+        require self.phase == ReadFirst
+            || self.phase == DismissSent
+            || self.phase == ReadAfter;
+        State {
+            ..self,
+            stays: false,
+        }
+    }
+
+    // Environment race: banner disappears or is replaced between `deliver_read` and `deliver_dismiss`.
+    action banner_race_before_dismiss(self) -> State {
+        require self.phase == ReadFirst && self.tab == FeedbackBanner;
+        any outcome: ScreenState {
+            require outcome == Empty || outcome == Draft || outcome == Menu;
+            State {
+                ..self,
+                tab: outcome,
+            }
+        }
+    }
+
+    // `Log::deliver`: send raw `"0"` via `Tab::dismiss_banner()` (at most once inside `deliver()`).
+    action deliver_dismiss(self) -> State {
+        require self.phase == ReadFirst;
+        require self.dismiss_sent == 0;
+        require can_send_dismiss(self);
+        any ok: Bool {
+            any landed: Bool {
+                // On `ok == true`, `"0"` landed. On `ok == false`, write is uncertain:
+                // `"0"` may or may not have landed on the tab.
+                let next_tab = if ok || landed {
+                    after_dismiss_key(self.tab, true)
+                } else {
+                    self.tab
+                };
+                apply_dismiss(self, ok, next_tab, DismissSent)
+            }
+        }
+    }
+
+    // Environment race after `"0"` before re-read: delayed redraw, user draft, or unreadable screen.
+    action race_after_dismiss(self) -> State {
+        require self.phase == DismissSent;
+        any outcome: ScreenState {
+            require outcome == Empty
+                || outcome == Draft
+                || outcome == FeedbackBanner
+                || outcome == Unreadable;
+            State {
+                ..self,
+                tab: outcome,
+            }
+        }
+    }
+
+    // `Log::deliver`: mandatory `screen()` re-read after `deliver_dismiss`.
+    action deliver_reread(self) -> State {
+        require self.phase == DismissSent;
+        State {
+            ..self,
+            seen: self.tab,
+            phase: ReadAfter,
+            reread_after_dismiss: true,
+        }
+    }
+
+    // `Log::deliver`: paste into the composer (`Tab::send`).
+    action deliver_paste(self) -> State {
+        require self.phase == ReadFirst
+            || self.phase == ReadAfter
+            || (!REQUIRE_REREAD && self.phase == DismissSent);
+        require self.stays || !REQUIRE_STAYS;
+        require self.dismiss_sent == 0 || self.dismiss_ok;
+        let bypass_stale = !REQUIRE_REREAD && self.phase == DismissSent;
+        let check_ok = if !GATE_PASTE_ON_EMPTY || bypass_stale {
+            true
+        } else {
+            if self.seen == Unreadable && !FAIL_CLOSED_ON_UNREAD {
+                true
+            } else {
+                is_empty_composer(self.seen)
+            }
+        };
+        require check_ok;
+        State {
+            ..self,
+            phase: Pasted,
+            pasted_into: self.tab,
+            did_paste: true,
+        }
+    }
+
+    // `Log::deliver`: fail closed with `BusyState::Composer` (`s.refused = true`, `s.slot = Free`).
+    action deliver_refuse_composer(self) -> State {
+        require self.phase == ReadFirst || self.phase == ReadAfter;
+        require self.stays;
+        require !is_empty_composer(self.seen);
+        State {
+            ..self,
+            phase: RefusedComposer,
+            refused: true,
+        }
+    }
+
+    // `Log::deliver`: `!stays` refusal (`s.refused = false`, `s.slot = Free`).
+    action deliver_refuse_other(self) -> State {
+        require self.phase == ReadFirst || self.phase == ReadAfter;
+        require !self.stays;
+        State {
+            ..self,
+            phase: RefusedOther,
+            refused: false,
+        }
+    }
+
+    // `Log::tend_refusal`: poll a refused tab (delayed redraw may have cleared banner to `Empty`).
+    action tend_refusal_clear(self) -> State {
+        require self.phase == RefusedComposer && self.refused;
+        require self.stays;
+        require is_empty_composer(self.tab);
+        State {
+            ..self,
+            seen: self.tab,
+            phase: Idle,
+            refused: false,
+            dismiss_sent: 0,
+        }
+    }
+
+    // `Log::tend_refusal`: bounded retry if banner is still visible (`dismiss_sent < MAX_DISMISS`).
+    action tend_refusal_dismiss(self) -> State {
+        require self.phase == RefusedComposer && self.refused;
+        require self.stays;
+        require self.tab == FeedbackBanner;
+        let seen_now = State { ..self, seen: self.tab };
+        require can_send_dismiss(seen_now);
+        any ok: Bool {
+            let next_tab = after_dismiss_key(self.tab, ok);
+            apply_dismiss(seen_now, ok, next_tab, RefusedComposer)
+        }
+    }
+
+    // Environment race: banner appears after paste before `check_text` runs.
+    action banner_appears_after_paste(self) -> State {
+        require self.phase == Pasted && self.tab == Empty;
+        State {
+            ..self,
+            tab: FeedbackBanner,
+            last_unrest: UnrestUnchecked,
+        }
+    }
+
+    // `Log::check_text`: post-paste check from `tend_typing`. Never auto-dismisses; fails closed to `Changed`.
+    action check_text(self) -> State {
+        require self.phase == Pasted;
+        if DISMISS_IN_CHECK_TEXT && self.tab == FeedbackBanner {
+            let seen_now = State { ..self, seen: self.tab };
+            let next = apply_dismiss(seen_now, true, Empty, self.phase);
+            State {
+                ..next,
+                dismiss_in_forbidden_path: true,
+            }
+        } else {
+            State {
+                ..self,
+                phase: CheckedChanged,
+            }
+        }
+    }
+
+    // `Log::unrest` (`rest.rs`): never auto-dismisses; returns `Unrest::Composer` for any non-`Empty` screen.
+    action unrest(self) -> State {
+        require self.phase == Idle || self.phase == RefusedComposer;
+        if DISMISS_IN_UNREST && self.tab == FeedbackBanner {
+            let seen_now = State { ..self, seen: self.tab };
+            let next = apply_dismiss(seen_now, true, Empty, self.phase);
+            State {
+                ..next,
+                dismiss_in_forbidden_path: true,
+                last_unrest: UnrestNone,
+            }
+        } else {
+            let outcome = if is_empty_composer(self.tab) {
+                UnrestNone
+            } else {
+                UnrestComposer
+            };
+            State {
+                ..self,
+                last_unrest: outcome,
+                saw_unrest_on_banner: self.saw_unrest_on_banner
+                    || (self.tab == FeedbackBanner && outcome == UnrestComposer),
+            }
+        }
+    }
+
+    action done(self) -> State {
+        require self.phase == Pasted
+            || self.phase == RefusedComposer
+            || self.phase == RefusedOther
+            || self.phase == CheckedChanged;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.deliver_read(),
+            self.stays_flips_false(),
+            self.banner_race_before_dismiss(),
+            self.deliver_dismiss(),
+            self.race_after_dismiss(),
+            self.deliver_reread(),
+            self.deliver_paste(),
+            self.deliver_refuse_composer(),
+            self.deliver_refuse_other(),
+            self.tend_refusal_clear(),
+            self.tend_refusal_dismiss(),
+            self.banner_appears_after_paste(),
+            self.check_text(),
+            self.unrest(),
+            self.done(),
+        }
+    }
+
+    // --- Safety invariants ---
+
+    fn dismiss_only_for_agy(self) -> Bool {
+        self.dismiss_sent > 0 ==> self.harness == Agy
+    }
+
+    fn dismiss_only_when_stays(self) -> Bool {
+        self.dismiss_sent > 0 ==> self.dismiss_when_stays
+    }
+
+    fn dismiss_only_on_banner(self) -> Bool {
+        self.dismiss_sent > 0 ==> self.dismiss_saw_banner
+    }
+
+    fn bounded_dismiss_attempts(self) -> Bool {
+        self.dismiss_sent <= 2
+    }
+
+    fn paste_only_after_reread(self) -> Bool {
+        (self.did_paste && self.dismiss_sent > 0) ==> self.reread_after_dismiss
+    }
+
+    fn paste_only_into_empty(self) -> Bool {
+        self.did_paste ==> self.pasted_into == Empty
+    }
+
+    fn not_stays_never_sets_refused(self) -> Bool {
+        self.phase == RefusedOther ==> !self.refused
+    }
+
+    fn no_dismiss_in_check_text_or_unrest(self) -> Bool {
+        !self.dismiss_in_forbidden_path
+    }
+
+    fn banner_is_composer_unrest(self) -> Bool {
+        self.tab == FeedbackBanner ==> self.last_unrest != UnrestNone
+    }
+
+    // --- Witnesses (expected counterexamples proving reachable outcomes) ---
+
+    fn witness_never_dismissed_and_pasted(self) -> Bool {
+        !(self.did_paste && self.dismiss_sent == 1)
+    }
+
+    fn witness_concurrent_dismiss_never_fails_closed_on_leaked_zero(self) -> Bool {
+        !(self.phase == RefusedComposer && self.seen == LeakedZero)
+    }
+
+    fn witness_unrest_never_reports_composer_on_banner(self) -> Bool {
+        !self.saw_unrest_on_banner
+    }
+
+    fn witness_tend_refusal_never_retries_once(self) -> Bool {
+        !(self.phase == RefusedComposer && self.dismiss_sent == 2)
+    }
+}
+
+model agy_feedback_banner {
+    const REQUIRE_AGY = true;
+    const REQUIRE_STAYS = true;
+    const REQUIRE_BANNER_MATCH = true;
+    const MAX_DISMISS = 2;
+    const REQUIRE_REREAD = true;
+    const GATE_PASTE_ON_EMPTY = true;
+    const FAIL_CLOSED_ON_UNREAD = true;
+    const DISMISS_IN_CHECK_TEXT = false;
+    const DISMISS_IN_UNREST = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::dismiss_only_for_agy,
+        State::dismiss_only_when_stays,
+        State::dismiss_only_on_banner,
+        State::bounded_dismiss_attempts,
+        State::paste_only_after_reread,
+        State::paste_only_into_empty,
+        State::not_stays_never_sets_refused,
+        State::no_dismiss_in_check_text_or_unrest,
+        State::banner_is_composer_unrest,
+    ];
+    deadlock = false;
+}
+
+// Negative models proving each guard is load-bearing.
+
+model dismiss_without_agy_guard {
+    ..agy_feedback_banner;
+    const REQUIRE_AGY = false;
+    expect = invariant(State::dismiss_only_for_agy);
+}
+
+model dismiss_without_stays_guard {
+    ..agy_feedback_banner;
+    const REQUIRE_STAYS = false;
+    expect = invariant(State::dismiss_only_when_stays);
+}
+
+model dismiss_without_banner_match {
+    ..agy_feedback_banner;
+    const REQUIRE_BANNER_MATCH = false;
+    expect = invariant(State::dismiss_only_on_banner);
+}
+
+model dismiss_may_loop {
+    ..agy_feedback_banner;
+    const MAX_DISMISS = 0;
+    expect = invariant(State::bounded_dismiss_attempts);
+}
+
+model paste_without_reread {
+    ..agy_feedback_banner;
+    const REQUIRE_REREAD = false;
+    expect = invariant(State::paste_only_after_reread);
+}
+
+model paste_without_empty_check {
+    ..agy_feedback_banner;
+    const GATE_PASTE_ON_EMPTY = false;
+    expect = invariant(State::paste_only_into_empty);
+}
+
+model paste_on_unreadable_screen {
+    ..agy_feedback_banner;
+    const FAIL_CLOSED_ON_UNREAD = false;
+    expect = invariant(State::paste_only_into_empty);
+}
+
+model check_text_auto_dismisses {
+    ..agy_feedback_banner;
+    const DISMISS_IN_CHECK_TEXT = true;
+    invariants = [State::no_dismiss_in_check_text_or_unrest];
+    expect = invariant(State::no_dismiss_in_check_text_or_unrest);
+}
+
+model unrest_auto_dismisses {
+    ..agy_feedback_banner;
+    const DISMISS_IN_UNREST = true;
+    invariants = [State::no_dismiss_in_check_text_or_unrest];
+    expect = invariant(State::no_dismiss_in_check_text_or_unrest);
+}
+
+// Witness models proving key reachable scenarios.
+
+model can_auto_dismiss_and_paste {
+    ..agy_feedback_banner;
+    invariants = [State::witness_never_dismissed_and_pasted];
+    expect = invariant(State::witness_never_dismissed_and_pasted);
+}
+
+model concurrent_dismissal_leaks_zero_and_fails_closed {
+    ..agy_feedback_banner;
+    invariants = [State::witness_concurrent_dismiss_never_fails_closed_on_leaked_zero];
+    expect = invariant(State::witness_concurrent_dismiss_never_fails_closed_on_leaked_zero);
+}
+
+model unrest_reports_composer_on_banner {
+    ..agy_feedback_banner;
+    invariants = [State::witness_unrest_never_reports_composer_on_banner];
+    expect = invariant(State::witness_unrest_never_reports_composer_on_banner);
+}
+
+model tend_refusal_retries_at_most_once {
+    ..agy_feedback_banner;
+    invariants = [State::witness_tend_refusal_never_retries_once];
+    expect = invariant(State::witness_tend_refusal_never_retries_once);
+}

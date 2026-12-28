@@ -287,6 +287,7 @@ impl Session {
         self.native = None;
         self.slot = Slot::Free;
         self.refused = false;
+        self.dismiss_attempts = 0;
         self.hold = None;
         self.absence = None;
         self.closed = None;
@@ -553,6 +554,7 @@ impl Session {
     fn sees_work(&mut self) {
         self.freeing.worked = self.is_held() || self.has_entered();
         self.refused = false;
+        self.dismiss_attempts = 0;
     }
     /// An agent that has come to rest is reported as such after a while. Its `Stop` hook
     /// says when that began, unless it was lost or onod has started again since.
