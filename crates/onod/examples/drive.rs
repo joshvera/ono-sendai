@@ -341,7 +341,9 @@ impl Driver {
         }
         if action.starts_with("AgyBanner::") {
             match a {
-                "deliver_dismiss_ok" if h.tab.banner && !h.s().is_refused() && h.tab.dismisses < 3 => {
+                "deliver_dismiss_ok"
+                    if h.tab.banner && !h.s().is_refused() && h.tab.dismisses < 3 =>
+                {
                     h.tab.dismiss_sticky = false;
                     self.answer = answer(h.send("a"));
                     return (self, "took");
