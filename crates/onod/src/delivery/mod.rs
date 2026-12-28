@@ -54,6 +54,8 @@ pub trait Tab {
     fn delete_text(&mut self);
     fn escape(&mut self) -> bool;
     fn ctrl_c(&mut self) -> bool;
+    /// Sends raw `"0"` (no Enter) synchronously to dismiss `agy`'s feedback banner.
+    fn dismiss_banner(&mut self) -> bool;
 }
 
 /// Looks for tabs in all of Rex's sessions at once.
@@ -332,6 +334,9 @@ pub struct Session {
     /// When to look again after that.
     #[serde(skip)]
     refused_look_at: u64,
+    /// Per-refusal-cycle count of raw `"0"` writes sent to dismiss `agy`'s feedback banner.
+    #[serde(skip)]
+    dismiss_attempts: u8,
     /// What `send` wrote last.
     #[serde(skip)]
     text: Option<Typed>,
@@ -465,6 +470,7 @@ impl Session {
             emptying: None,
             refused: false,
             refused_look_at: 0,
+            dismiss_attempts: 0,
             text: None,
             entered_at: None,
             hold: None,

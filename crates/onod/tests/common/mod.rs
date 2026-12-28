@@ -96,6 +96,16 @@ pub struct Rex {
     pub hint: bool,
     /// A menu is open where the composer would be.
     pub menu: bool,
+    /// agy's post-turn feedback banner replaces the composer.
+    pub banner: bool,
+    /// How many raw `"0"` banner-dismiss writes were sent.
+    pub dismisses: usize,
+    /// When set, `dismiss_banner` returns `false` (failed/uncertain write).
+    pub dismiss_fails: bool,
+    /// Leave the banner visible after `dismiss_banner` (delayed redraw or dropped key).
+    pub dismiss_sticky: bool,
+    /// Simulate the banner vanishing to an empty composer before `dismiss_banner` lands (`LeakedZero`).
+    pub dismiss_leaks_zero: bool,
     /// The agent takes the Enter behind a paste for a part of it.
     pub swallows: bool,
     /// The agent does nothing on an Enter alone.
@@ -183,6 +193,16 @@ impl Tab for Rex {
         if self.menu {
             return Some(Screen::parse("Select a model\r\n1. Default\x1b[2;1H"));
         }
+        if self.banner {
+            return Some(Screen::parse(concat!(
+                "\x1b[2C\x1b[0m\x1b[38;2;238;232;213mWaiting for supervision updates.\x1b[0m\r\n",
+                "\r\n",
+                " \x1b[0m\x1b[1mHow's the CLI experience so far? Help us improve:\x1b[0m\r\n",
+                " \x1b[0m\x1b[38;2;38;139;210m[1] Good  [2] Fine  [3] Bad  [0] Skip\x1b[0m\r\n",
+                "\r\n",
+                "\x1b[0m\x1b[38;2;131;148;150m? for shortcuts\x1b[38C\x1b[0m\x1b[38;2;203;75;22mauto\x1b[0m\x1b[38;2;131;148;150m · Gemini Helium · high\x1b[0m\r\n",
+            )));
+        }
         let harness = self.harness.unwrap_or(Harness::Claude);
         let shown = drawn(harness, &self.above, &self.composer, self.hint);
         Some(Screen::parse(&shown))
@@ -220,6 +240,19 @@ impl Tab for Rex {
     fn ctrl_c(&mut self) -> bool {
         self.wipes += 1;
         !self.lost
+    }
+    fn dismiss_banner(&mut self) -> bool {
+        self.dismisses += 1;
+        if self.dismiss_fails {
+            return false;
+        }
+        if self.dismiss_leaks_zero {
+            self.banner = false;
+            self.composer = "0".into();
+        } else if self.banner && !self.dismiss_sticky {
+            self.banner = false;
+        }
+        true
     }
 }
 /// An attempt of its own message each, and "m" for "a".

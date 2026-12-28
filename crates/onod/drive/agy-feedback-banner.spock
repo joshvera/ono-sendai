@@ -1,0 +1,155 @@
+// Drives the real `onod` delivery + `tend_refusal` + `unrest` code for Option A
+// (`agy` feedback banner auto-dismiss with raw `"0"` + re-read).
+struct AgyBanner {
+    banner: Bool,
+    leaked_zero: Bool,
+    dismisses: 0..=2,
+    pastes: 0..=1,
+    refused: Bool,
+    // answer: 0 none, 2 Typing, 13 Composer
+    answer: 0..=13,
+    unrest_composer: Bool,
+}
+
+impl AgyBanner {
+    action init() -> AgyBanner {
+        AgyBanner {
+            banner: true,
+            leaked_zero: false,
+            dismisses: 0,
+            pastes: 0,
+            refused: false,
+            answer: 0,
+            unrest_composer: false,
+        }
+    }
+
+    action deliver_dismiss_ok(self) -> AgyBanner {
+        require self.banner && self.dismisses == 0;
+        Self { ..self, banner: false, dismisses: 1, pastes: 1, refused: false, answer: 2 }
+    }
+
+    action deliver_dismiss_fails(self) -> AgyBanner {
+        require self.banner && self.dismisses == 0;
+        Self { ..self, banner: true, dismisses: 1, pastes: 0, refused: true, answer: 13 }
+    }
+
+    action deliver_dismiss_leaks_zero(self) -> AgyBanner {
+        require self.banner && self.dismisses == 0;
+        Self { ..self, banner: false, leaked_zero: true, dismisses: 1, pastes: 0, refused: true, answer: 13 }
+    }
+
+    action deliver_dismiss_sticky(self) -> AgyBanner {
+        require self.banner && self.dismisses == 0;
+        Self { ..self, banner: true, dismisses: 1, pastes: 0, refused: true, answer: 13 }
+    }
+
+    action tend_refusal_tick(self) -> AgyBanner {
+        require self.refused && self.dismisses < 3;
+        if self.leaked_zero {
+            self
+        } else if self.banner {
+            if self.dismisses < 2 {
+                any cleared: Bool {
+                    Self { ..self, dismisses: 2, banner: !cleared }
+                }
+            } else {
+                self
+            }
+        } else {
+            Self { ..self, refused: false }
+        }
+    }
+
+    action banner_clears(self) -> AgyBanner {
+        require self.banner;
+        Self { ..self, banner: false }
+    }
+
+    action unrest_check(self) -> AgyBanner {
+        require self.banner;
+        Self { ..self, unrest_composer: true }
+    }
+
+    action next(self) -> AgyBanner {
+        any {
+            self.deliver_dismiss_ok(),
+            self.deliver_dismiss_fails(),
+            self.deliver_dismiss_leaks_zero(),
+            self.deliver_dismiss_sticky(),
+            self.tend_refusal_tick(),
+            self.banner_clears(),
+            self.unrest_check(),
+        }
+    }
+
+    fn bounded_dismisses(self) -> Bool {
+        self.dismisses <= 2
+    }
+
+    fn no_paste_on_leaked_zero(self) -> Bool {
+        self.leaked_zero ==> self.pastes == 0
+    }
+}
+
+model agy_banner {
+    init = AgyBanner::init;
+    next = AgyBanner::next;
+    invariants = [
+        AgyBanner::bounded_dismisses,
+        AgyBanner::no_paste_on_leaked_zero,
+    ];
+    deadlock = false;
+}
+
+test agy_banner_drive {
+    model = agy_banner;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "drive", "--", "agy_banner"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 12;
+    expect = ok;
+}
+
+test dismiss_loops_in_tend_refusal {
+    model = agy_banner;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["agy_banner", "dismiss_loops_in_tend_refusal"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 12;
+    expect = diverges;
+}
+
+test dismiss_ignores_failed_key {
+    model = agy_banner;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["agy_banner", "dismiss_ignores_failed_key"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 12;
+    expect = diverges;
+}
+
+test unrest_auto_dismisses_banner {
+    model = agy_banner;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["agy_banner", "unrest_auto_dismisses_banner"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 12;
+    expect = diverges;
+}

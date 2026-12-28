@@ -74,6 +74,15 @@ enum View {
         answer: u8,
         ready: bool,
     },
+    AgyBanner {
+        banner: bool,
+        leaked_zero: bool,
+        dismisses: usize,
+        pastes: usize,
+        refused: bool,
+        answer: u8,
+        unrest_composer: bool,
+    },
     Closing {
         there: bool,
         moving: bool,
@@ -149,11 +158,19 @@ impl Driver {
     fn new(model: &str) -> Self {
         let mut host = Host::new(if model == "delivery" || model == "links" {
             Harness::Pi
+        } else if model == "agy_banner" {
+            Harness::Agy
         } else {
             Harness::Claude
         });
+        if model == "agy_banner" {
+            host.tab.harness = Some(Harness::Agy);
+            host.tab.banner = true;
+        }
         host.report(if model == "stop" || model == "composer" {
             Status::Working
+        } else if model == "agy_banner" {
+            Status::Done
         } else {
             Status::Idle
         });
@@ -257,6 +274,15 @@ impl Driver {
                 answer,
                 ready,
             },
+            "agy_banner" => View::AgyBanner {
+                banner: h.tab.banner,
+                leaked_zero: h.tab.composer == "0",
+                dismisses: h.tab.dismisses,
+                pastes: h.tab.pastes.len(),
+                refused: s.is_refused(),
+                answer,
+                unrest_composer: self.late == 1,
+            },
             "closing" => {
                 let end = s.events().iter().find_map(|e| match &e.event {
                     Lifecycle::Ended {
@@ -312,6 +338,56 @@ impl Driver {
         let submitted = matches!(s.slot(), Slot::Submitted { .. });
         if action.starts_with("Tab::") {
             return self.deliver(a);
+        }
+        if action.starts_with("AgyBanner::") {
+            match a {
+                "deliver_dismiss_ok"
+                    if h.tab.banner && !h.s().is_refused() && h.tab.dismisses < 3 =>
+                {
+                    h.tab.dismiss_sticky = false;
+                    self.answer = answer(h.send("a"));
+                    return (self, "took");
+                }
+                "deliver_dismiss_fails" if h.tab.banner && h.tab.dismisses == 0 => {
+                    h.tab.dismiss_fails = true;
+                    h.tab.dismiss_sticky = false;
+                    self.answer = answer(h.send("a"));
+                    h.tab.dismiss_fails = false;
+                    return (self, "took");
+                }
+                "deliver_dismiss_leaks_zero" if h.tab.banner && h.tab.dismisses == 0 => {
+                    h.tab.dismiss_leaks_zero = true;
+                    self.answer = answer(h.send("a"));
+                    h.tab.dismiss_leaks_zero = false;
+                    return (self, "took");
+                }
+                "deliver_dismiss_sticky" if h.tab.banner && h.tab.dismisses == 0 => {
+                    h.tab.dismiss_sticky = true;
+                    self.answer = answer(h.send("a"));
+                    return (self, "took");
+                }
+                "tend_refusal_tick" if h.s().is_refused() && h.tab.dismisses < 3 => {
+                    h.tick(2000);
+                    return (self, "took");
+                }
+                "banner_clears" if h.tab.banner => {
+                    h.tab.banner = false;
+                    h.tab.dismiss_sticky = false;
+                    return (self, "took");
+                }
+                "unrest_check" if h.tab.banner => {
+                    let u = h.log.unrest("s", &mut h.tab, &h.time).unwrap();
+                    self.late = u8::from(matches!(
+                        u,
+                        Some(
+                            onod::delivery::Unrest::Composer
+                                | onod::delivery::Unrest::Busy(BusyState::Composer)
+                        )
+                    ));
+                    return (self, "took");
+                }
+                _ => return (self, "refused"),
+            }
         }
         if action.starts_with("Holds::") {
             h.log.drain_reports();

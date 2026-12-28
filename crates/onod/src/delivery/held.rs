@@ -12,6 +12,9 @@ const ROUNDS: u8 = 12;
 const ROUND_MS: u64 = 2500;
 /// Between two looks after the keys.
 const SETTLING_MS: u64 = 120;
+/// Maximum raw `"0"` writes per refusal cycle to dismiss `agy`'s feedback banner
+/// (1 in `deliver()`, at most 1 retry in `tend_refusal()` after `LOOK_AGAIN_MS`).
+pub(super) const MAX_DISMISS: u8 = 2;
 
 impl Session {
     /// Nothing of ours is left in the tab, so it can take the next prompt.
@@ -314,11 +317,34 @@ impl Log {
         if !waits(s) || now < s.refused_look_at {
             return Ok(());
         }
-        let good = self.rests(id, tab, clock)? && self.composer_is_empty(id, tab, clock);
-        if good && waits(self.session(id)?) {
+        let rested = self.rests(id, tab, clock)?;
+        let s = self.session(id)?;
+        if !rested || !waits(s) {
+            return self.remember(id, |s| {
+                s.refused_look_at = now.saturating_add(LOOK_AGAIN_MS);
+            });
+        }
+        let harness = s.harness();
+        let attempts = s.dismiss_attempts;
+        let screen = tab.screen(clock.awake_ms().saturating_add(READ_MS));
+        if screen
+            .as_ref()
+            .is_some_and(|sc| sc.is_empty_composer(harness))
+        {
             return self.update(id, |s| {
                 s.refused = false;
+                s.dismiss_attempts = 0;
                 s.refresh()
+            });
+        }
+        if harness == Harness::Agy
+            && attempts < MAX_DISMISS
+            && screen.as_ref().is_some_and(Screen::shows_agy_feedback)
+        {
+            let _ = tab.dismiss_banner();
+            return self.remember(id, |s| {
+                s.dismiss_attempts = s.dismiss_attempts.saturating_add(1);
+                s.refused_look_at = now.saturating_add(LOOK_AGAIN_MS);
             });
         }
         self.remember(id, |s| {

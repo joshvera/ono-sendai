@@ -841,6 +841,9 @@ impl<C: Clock> Tab for View<'_, C> {
     fn ctrl_c(&mut self) -> bool {
         self.key(KEY_WAIT, |driver, tab| driver.ctrl_c(tab))
     }
+    fn dismiss_banner(&mut self) -> bool {
+        self.key(KEY_WAIT, |driver, tab| driver.dismiss_banner(tab))
+    }
 }
 
 /// Rex as `Log::search` sees it.

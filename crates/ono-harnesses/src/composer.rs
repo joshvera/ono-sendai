@@ -18,6 +18,7 @@ enum Colour {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Style {
+    bold: bool,
     dim: bool,
     /// None is the terminal's own colour for text.
     colour: Option<Colour>,
@@ -187,6 +188,45 @@ impl Screen {
         column == start && hint.peek().is_some() && hint.all(|cell| cell.style.dim)
     }
 
+    /// Whether agy is showing its post-turn feedback banner in place of the composer box:
+    ///   `How's the CLI experience so far? Help us improve:` (bold, SGR 1)
+    ///   `[1] Good  [2] Fine  [3] Bad  [0] Skip` (uniform non-default foreground colour)
+    ///
+    /// Anchors strictly to the last non-blank footer row with no intervening horizontal rule
+    /// or `>` composer row, and requires `!is_empty_composer(Harness::Agy)`. Does not require
+    /// `self.cursor.is_some()`. `NO_COLOR` and narrow-width wrapping fail closed.
+    pub fn shows_agy_feedback(&self) -> bool {
+        const HEADING: &str = "How's the CLI experience so far? Help us improve:";
+        const OPTIONS: &str = "[1] Good  [2] Fine  [3] Bad  [0] Skip";
+        if self.is_empty_composer(Harness::Agy) {
+            return false;
+        }
+        let Some(footer) = (0..self.rows.len()).rev().find(|&r| !self.is_blank(r)) else {
+            return false;
+        };
+        let options_at = (0..footer).rev().find(|&r| !self.is_blank(r));
+        let Some(options_at) = options_at else {
+            return false;
+        };
+        let heading_at = options_at.checked_sub(1);
+        let Some(heading_at) = heading_at else {
+            return false;
+        };
+        // Reject if any horizontal rule or `>` composer row lies between the footer and options.
+        let has_barrier = (options_at + 1..footer).any(|r| self.is_rule(r) || self.is_agy_sign(r));
+        if has_barrier || self.is_rule(options_at) || self.is_agy_sign(options_at) {
+            return false;
+        }
+        is_styled_line(self.row(heading_at), HEADING, true, false)
+            && is_styled_line(self.row(options_at), OPTIONS, false, true)
+    }
+
+    fn is_agy_sign(&self, at: usize) -> bool {
+        let row = self.row(at);
+        row.first().is_some_and(|cell| cell.text == '>')
+            && row.get(1).is_none_or(|cell| cell.text.is_whitespace())
+    }
+
     /// Whether Codex says, just above its composer, that a background terminal runs. It reports
     /// `done` to Rex all the same, so this line is all there is to see of it.
     pub fn shows_background_terminals(&self) -> bool {
@@ -244,6 +284,34 @@ fn is_agy_hint(sign: Cell, rest: &[Cell]) -> bool {
         .map(|cell| cell.style.colour);
     let colour = colours.next().flatten();
     is_name && colour.is_some() && colour != sign.style.colour && colours.all(|c| c == colour)
+}
+
+/// Checks trimmed line text plus style requirements for agy's feedback banner rows.
+fn is_styled_line(row: &[Cell], expected: &str, require_bold: bool, require_colour: bool) -> bool {
+    let start = row.iter().position(|c| !c.text.is_whitespace());
+    let end = row.iter().rposition(|c| !c.text.is_whitespace());
+    let (Some(start), Some(end)) = (start, end) else {
+        return false;
+    };
+    let slice = &row[start..=end];
+    let text: String = slice.iter().map(|c| c.text).collect();
+    if text != expected {
+        return false;
+    }
+    let non_space: Vec<_> = slice.iter().filter(|c| !c.text.is_whitespace()).collect();
+    if require_bold && !non_space.iter().all(|c| c.style.bold) {
+        return false;
+    }
+    if require_colour {
+        let mut colours = non_space.iter().map(|c| c.style.colour);
+        let Some(first) = colours.next().flatten() else {
+            return false;
+        };
+        if !colours.all(|c| c == Some(first)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// What Claude Code's light themes give a suggestion instead of making it dim: in true
@@ -337,8 +405,13 @@ impl Style {
         while let Some(part) = parts.next() {
             match part {
                 "" | "0" => style = Self::default(),
+                "1" => style.bold = true,
                 "2" => style.dim = true,
-                "22" => style.dim = false,
+                // SGR 22 resets normal intensity (both bold and dim).
+                "22" => {
+                    style.bold = false;
+                    style.dim = false;
+                }
                 "38" => style.colour = colour(&mut parts),
                 "39" => style.colour = None,
                 // Of the background and of underlines. One of its numbers can be a 2.
@@ -718,5 +791,74 @@ mod tests {
         assert!(ruled(row, 3).is_empty_composer(Harness::Claude));
         let red = "❯ h\x1b[38;5;2mint\x1b[0m";
         assert!(!ruled(red, 3).is_empty_composer(Harness::Claude));
+    }
+
+    // Live capture from agy 1.6.4 (`🧭 spock`, block `760d17`).
+    const AGY_FEEDBACK_VT: &str = concat!(
+        "\x1b[2C\x1b[0m\x1b[38;2;238;232;213mWaiting for supervision updates.\x1b[0m\r\n",
+        "\r\n",
+        " \x1b[0m\x1b[1mHow's the CLI experience so far? Help us improve:\x1b[0m\r\n",
+        " \x1b[0m\x1b[38;2;38;139;210m[1] Good  [2] Fine  [3] Bad  [0] Skip\x1b[0m\r\n",
+        "\r\n",
+        "\x1b[0m\x1b[38;2;131;148;150m? for shortcuts\x1b[38C\x1b[0m\x1b[38;2;203;75;22mauto\x1b[0m\x1b[38;2;131;148;150m · Gemini Helium · high\x1b[0m\r\n",
+    );
+
+    #[test]
+    fn agy_feedback_banner_is_detected_strictly() {
+        let banner = Screen::parse(AGY_FEEDBACK_VT);
+        assert!(banner.shows_agy_feedback());
+        assert!(!banner.is_empty_composer(Harness::Agy));
+
+        // Trailing blank rows from Screen::parse still anchor to the footer row.
+        let with_trailing = format!("{AGY_FEEDBACK_VT}\r\n   \r\n");
+        assert!(Screen::parse(&with_trailing).shows_agy_feedback());
+
+        // Plain / NO_COLOR text cannot spoof the banner.
+        let no_color = concat!(
+            " How's the CLI experience so far? Help us improve:\r\n",
+            " [1] Good  [2] Fine  [3] Bad  [0] Skip\r\n",
+            "\r\n",
+            "? for shortcuts\r\n",
+        );
+        assert!(!Screen::parse(no_color).shows_agy_feedback());
+
+        // Heading without bold fails closed.
+        let unbold = AGY_FEEDBACK_VT.replace("\x1b[1m", "");
+        assert!(!Screen::parse(&unbold).shows_agy_feedback());
+
+        // SGR 22 clears both bold and dim.
+        let sgr22 = AGY_FEEDBACK_VT.replace("How's ", "How's \x1b[22m");
+        assert!(!Screen::parse(&sgr22).shows_agy_feedback());
+
+        // Options without uniform foreground colour fail closed.
+        let mixed_colour = AGY_FEEDBACK_VT.replace("[0] Skip", "\x1b[39m[0] Skip");
+        assert!(!Screen::parse(&mixed_colour).shows_agy_feedback());
+
+        // Truncated / narrow-width wrapping fails closed.
+        let truncated = AGY_FEEDBACK_VT.replace("Help us improve:", "Help us imp...");
+        assert!(!Screen::parse(&truncated).shows_agy_feedback());
+
+        // A horizontal rule or `>` composer row between options and footer fails closed.
+        let with_rule = AGY_FEEDBACK_VT.replace(
+            "\r\n\x1b[0m\x1b[38;2;131;148;150m? for shortcuts",
+            &format!("\r\n{RULER}\r\n\x1b[0m\x1b[38;2;131;148;150m? for shortcuts"),
+        );
+        assert!(!Screen::parse(&with_rule).shows_agy_feedback());
+        let with_sign = AGY_FEEDBACK_VT.replace(
+            "\r\n\x1b[0m\x1b[38;2;131;148;150m? for shortcuts",
+            "\r\n> draft\r\n\x1b[0m\x1b[38;2;131;148;150m? for shortcuts",
+        );
+        assert!(!Screen::parse(&with_sign).shows_agy_feedback());
+
+        // An empty composer never reports shows_agy_feedback.
+        assert!(!agy(AGY_HINT, 3).shows_agy_feedback());
+    }
+
+    #[test]
+    fn sgr_22_resets_both_bold_and_dim() {
+        let style = Style::default().after("1;2");
+        assert!(style.bold && style.dim);
+        let reset = style.after("22");
+        assert!(!reset.bold && !reset.dim);
     }
 }
