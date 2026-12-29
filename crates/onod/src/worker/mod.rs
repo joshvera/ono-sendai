@@ -13,6 +13,9 @@ pub mod link;
 mod outgoing;
 mod wire;
 
+#[doc(hidden)]
+pub use connection::drive_say_with;
+
 use crate::daemon::Shared;
 use connection::End;
 use link::{Approvals, Link};

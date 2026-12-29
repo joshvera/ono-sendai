@@ -21,6 +21,7 @@ const files = {
   decision: "crates/onod/src/decision.rs",
   deciding: "crates/onod/src/engine/deciding.rs",
   daemon: "crates/onod/src/daemon.rs",
+  connection: "crates/onod/src/worker/connection.rs",
   engine: "crates/onod/src/engine.rs",
   link: "crates/onod/src/link.rs",
   agy: "crates/ono-harnesses/src/agy.rs",
@@ -277,6 +278,8 @@ const rules = {
   wire_beats_early: ["engine", "let role = self.early.get(id).map(|a| a.role).or(open.role);", "let role = open.role.or_else(|| self.early.get(id).map(|a| a.role));"],
   orchestrator_guard_removed: ["engine", "(role == Some(Role::Orchestrator)).then_some(ORCHESTRATOR_AUTOCOMPACT_TOKENS);", "Some(ORCHESTRATOR_AUTOCOMPACT_TOKENS);"],
   non_orchestrator_leaks_env: ["agy", "None => command.env_remove(\"AGY_CLI_AUTO_COMPACT_OVERRIDE\"),", "None => command,"],
+  // WebSocket backpressure in say_with.
+  say_ignores_blocked: ["connection", "        if send(Some(text))? {\n            return Ok(true);\n        }", "        let _ = send(Some(text))?;"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
@@ -346,7 +349,7 @@ if (isOfOno) {
 } else if (["rex_answers", "close_answers", "key_breaks"].includes(model)) {
   copy("crates/onod/examples/rex_answers.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/rex_peer.rs");
-} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing", "orchestrator_autocompact"].includes(model) ? model : model === "launch_policy" ? "orchestrator_autocompact" : model === "beside_shells" ? "resting" : ["heard", "shared", "shared_same"].includes(model) ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing", "orchestrator_autocompact", "ws_backpressure"].includes(model) ? model : model === "launch_policy" ? "orchestrator_autocompact" : model === "beside_shells" ? "resting" : ["heard", "shared", "shared_same"].includes(model) ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
