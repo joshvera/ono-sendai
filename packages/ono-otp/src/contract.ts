@@ -1,7 +1,7 @@
 // Account-local domain interface. MCP owns external schemas and result formatting.
 import type {
   ActiveHold, Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, Effort, EndReason, Event, FailureCause,
-  FoundAgent, Harness, HistoryContent, HistoryEnd, HistoryRefusal, HostReport, Lifecycle, Outcome, Settle, Stop, StopResult, Unresolved,
+  FoundAgent, Harness, HistoryContent, HistoryEnd, HistoryRefusal, HostReport, Lifecycle, Outcome, Role, Settle, Stop, StopResult, Unresolved,
 } from "./generated/event";
 
 export type * from "./generated/event";
