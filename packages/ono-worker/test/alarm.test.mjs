@@ -113,7 +113,7 @@ test("a prompt behind a person's draft is reported once, and goes in when the dr
   assert.deepEqual(signals(boss), ["stuck"]);
   worker.deleteDraft();
   await eventually(() => worker.pasted.length === 1, "the prompt");
-  assert.deepEqual(await cloud.stored("stuck"), []);
+  await eventually(async () => (await cloud.stored("stuck")).length === 0, "the stuck entry to clear");
 });
 
 test("a prompt to a worker that is in a turn is never reported as stuck", async t => {
