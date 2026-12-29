@@ -9,6 +9,8 @@ export class Hub {
   now = START;
   /** Set to make every call fail. */
   error = null;
+  /** Set to make some calls fail: takes the arguments of a call, and returns what `gh` says, or null. */
+  refuse = () => null;
   calls = [];
   prs = new Map();
   #ids = 0;
@@ -27,7 +29,7 @@ export class Hub {
   jobsError = null;
   /** How many calls GitHub still allows this hour. Asking for that is free. */
   remaining = 4_000;
-  /** Optional rate-limit reset timestamp in epoch seconds, and GraphQL bucket overrides. */
+  /** When there are more again, in seconds since 1970, or null to leave it out. GraphQL has a count of its own. */
   reset = null;
   graphqlRemaining = 4_000;
   graphqlReset = null;
@@ -164,7 +166,8 @@ export class Hub {
 
   gh = async args => {
     this.calls.push(args);
-    if (this.error !== null) throw new Error(this.error);
+    const words = this.error ?? this.refuse(args);
+    if (words !== null) throw new Error(words);
     if (args[0] === "api") {
       if (args[1] === "graphql") return this.#graphql(args);
       if (args[1] === "rate_limit") {

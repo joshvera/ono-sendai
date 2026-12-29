@@ -1,4 +1,5 @@
 // What is news about one pull request, or a commit of the default branch. Pure: the caller delivers each wake and then settles it.
+import { PATIENCE_MS } from "#pr-watch/github";
 import type { BrokenCommit, Checks, Mergeable, OpenPr, Pr, ReviewState } from "#pr-watch/github";
 
 /** What can be news about a pull request, and so what a repository can mute. */
@@ -19,10 +20,12 @@ export type Snapshot = {
   outsiders: number;
   /** What was told about headSha and is not told again: the results of its checks, a conflict, and that it was closed. */
   announced: readonly string[];
+  /** Since when headSha has a failure that was not told, in ms since 1970. Missing if there is none. */
+  untoldSince?: number | undefined;
 };
 
 /** What a notice changes in the snapshot of its pull request once it is delivered, besides `announced`. */
-export type Settles = Partial<Pick<Snapshot, "state" | "mergeable" | "trusted" | "outsiders">>;
+export type Settles = Partial<Pick<Snapshot, "state" | "mergeable" | "trusted" | "outsiders" | "untoldSince">>;
 
 export type Notice = {
   /** Same news, same ID. For the log: a message has an ID of its own. */
@@ -56,13 +59,14 @@ const muting = (mute: ReadonlySet<Kind>, { snapshot, wakes }: Result): Result =>
 });
 
 /** `last` is null for a pull request that is new. */
-export function diff(repo: string, last: Snapshot | null, pr: Pr, mute: ReadonlySet<Kind> = new Set()): Result {
+export function diff(repo: string, last: Snapshot | null, pr: Pr, now: number, mute: ReadonlySet<Kind> = new Set()): Result {
   const short = pr.headSha.slice(0, 7);
   const wake = (kind: Kind, event: string, facts: string, settles: Settles): Wake => ({
     id: ["pr-watch", ...repo.split("/"), pr.number, short, event].join(":"),
     kind, event, facts: `${repo}#${pr.number} at ${short}: ${facts}`, note: NOTE, headSha: pr.headSha, settles,
   });
 
+  // That is final, whatever an older answer of GitHub's says.
   if (last?.state === "MERGED") return { snapshot: last, wakes: [] };
   const before = last ?? unseen(pr.headSha);
   if (pr.state !== "OPEN") {
@@ -70,7 +74,7 @@ export function diff(repo: string, last: Snapshot | null, pr: Pr, mute: Readonly
     // Nothing else about it matters any more.
     const facts = pr.state === "MERGED" ? "merged." : "closed without a merge.";
     const kind = pr.state === "MERGED" ? "merged" : "closed";
-    const end = wake(kind, kind, facts, { state: pr.state });
+    const end = wake(kind, kind, facts, { state: pr.state, untoldSince: undefined });
     // It was reopened since, and closed again as it was.
     if (before.headSha === pr.headSha && before.announced.includes(kind)) return { snapshot: settle(before, [end]), wakes: [] };
     return muting(mute, { snapshot: before, wakes: [end] });
@@ -84,19 +88,28 @@ export function diff(repo: string, last: Snapshot | null, pr: Pr, mute: Readonly
   const conflicts = mergeable === "CONFLICTING" && before.mergeable === "MERGEABLE" && !announced.includes("conflicting");
   // By the total, so that a change of trustedActors is no news.
   const grew = activity.trusted + activity.outsiders > before.trusted + before.outsiders;
+  const result = resultOf(pr, announced);
+  const news = result === null || announced.includes(result.event) ? null : result;
+  const isFailure = news?.kind === "checks-fail";
+  // Not later than now, should the clock have been put back.
+  const since = Math.min(now, (before.headSha === pr.headSha ? before.untoldSince : undefined) ?? now);
+  // Whoever knows that the head is red is told the rest at once, when the checks have settled. But some never end. What is muted waits for
+  // nothing: it is written down as it comes, so that none of it is news once it is not muted any more.
+  const waits = isFailure && isRed(announced) && !checks.isSettled && now - since < PATIENCE_MS && !mute.has("checks-fail");
   const snapshot: Snapshot = {
     state: "OPEN", headSha: pr.headSha, checksState: checks.state, reviewState,
     mergeable: conflicts ? before.mergeable : mergeable,
     trusted: grew ? before.trusted : activity.trusted,
     outsiders: grew ? before.outsiders : activity.outsiders,
     announced,
+    // It also stays until it is delivered.
+    ...(isFailure ? { untoldSince: since } : {}),
   };
 
   const wakes: Wake[] = [];
-  const result = resultOf(pr, announced);
-  if (result !== null && !announced.includes(result.event)) {
-    const { kind, event, facts } = result;
-    wakes.push(wake(kind, event, `${facts} Mergeable: ${MERGEABLE_TEXT[pr.mergeable]}.`, {}));
+  if (news !== null && !waits) {
+    const { kind, event, facts } = news;
+    wakes.push(wake(kind, event, `${facts} Mergeable: ${MERGEABLE_TEXT[pr.mergeable]}.`, isFailure ? { untoldSince: undefined } : {}));
   }
   if (conflicts) wakes.push(wake("conflicting", "conflicting", "conflicts with its base branch.", { mergeable }));
   if (grew) {
@@ -113,6 +126,10 @@ export function diff(repo: string, last: Snapshot | null, pr: Pr, mute: Readonly
   return muting(mute, { snapshot, wakes });
 }
 
+/** Whether the last word about the checks of a head was a failure. */
+const isRed = (announced: readonly string[]): boolean =>
+  announced.findLast(one => one.startsWith("checks-"))?.startsWith("checks-fail-") ?? false;
+
 /**
  * What the checks have to say, or null while that is nothing. After a failure, passing is news again. Where the base
  * branch requires checks, a pass waits for them, but not without a word: see `isLongOver`.
@@ -121,14 +138,9 @@ function resultOf({ checks, required }: OpenPr, announced: readonly string[]): {
   switch (checks.state) {
     case "pending": return null;
     case "fail": {
-      const previous = announced.filter(one => one.startsWith("checks-fail-"));
-      const event = `checks-fail-${checks.failing}`;
-      if (previous.includes(event)) return null;
-      if (previous.length >= 2) return null;
-      if (previous.length === 1 && checks.running > 0) return null;
       const running = checks.running > 0 ? `, ${checks.running} still running` : "";
       const facts = `checks failed (${checks.failed} failed, ${checks.passed} passed${running}).`;
-      return { kind: "checks-fail", event, facts };
+      return { kind: "checks-fail", event: `checks-fail-${checks.failing}`, facts };
     }
     case "pass": {
       const failure = announced.findLast(one => one.startsWith("checks-fail-"));
@@ -171,8 +183,8 @@ export function broken(repo: string, head: string, { sha, checks }: BrokenCommit
 }
 
 /** How things are, with nothing to tell. */
-export function baseline(repo: string, pr: Pr): Snapshot {
-  const { snapshot, wakes } = diff(repo, null, pr);
+export function baseline(repo: string, pr: Pr, now: number): Snapshot {
+  const { snapshot, wakes } = diff(repo, null, pr, now);
   const settled = settle(snapshot, wakes);
   return pr.state === "OPEN" ? { ...settled, mergeable: pr.mergeable } : settled;
 }

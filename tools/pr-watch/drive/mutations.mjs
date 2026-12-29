@@ -1,5 +1,5 @@
-// One broken rule each: [source file, expression that occurs once, replacement]. specs/pr-watch.spock, specs/pr-bundles.spock
-// and specs/run-watch.spock name them.
+// One broken rule each: [source file, expression that occurs once, replacement]. specs/pr-watch.spock, specs/pr-rate-limit.spock,
+// specs/pr-bundles.spock and specs/run-watch.spock name them.
 // The shipped source is patched as it loads. Nothing on disk changes, and a stale mutation is an error.
 import { registerHooks } from "node:module";
 
@@ -15,9 +15,24 @@ const mutations = {
   skipped_is_not_enough: ["github", "checks.map(check => check.context)", 'checks.filter(check => check.verdict === "passed").map(check => check.context)'],
   sends_what_is_muted: ["diff", "wakes: wakes.filter(wake => !mute.has(wake.kind)),", "wakes,"],
   forgets_what_was_muted: ["diff", "snapshot: settle(snapshot, wakes.filter(wake => mute.has(wake.kind))),", "snapshot,"],
-  sends_growing_failure_while_running: ["diff", "if (previous.length === 1 && checks.running > 0) return null;", ""],
-  sends_third_failure_on_one_head: ["diff", "if (previous.length >= 2) return null;", ""],
-  drops_settled_failure_growth: ["diff", "if (previous.length >= 2) return null;", "if (previous.length >= 1) return null;"],
+  tells_each_failure_while_others_run: ["diff", "!checks.isSettled &&", "!checks.isSettled && checks.running === 0 &&"],
+  tells_a_failure_before_the_summary: ["diff", "!checks.isSettled &&", "checks.running > 0 &&"],
+  waits_for_a_check_that_never_ends: ["diff", "now - since < PATIENCE_MS &&", ""],
+  forgets_since_when_it_waits: ["diff", "? before.untoldSince : undefined", "? undefined : undefined"],
+  never_starts_over: ["diff", "isFailure ? { untoldSince: undefined } : {}", "{}"],
+  counts_failures_before_the_pass: ["diff", 'announced.findLast(one => one.startsWith("checks-"))?.', 'announced.findLast(one => one.startsWith("checks-fail-"))?.'],
+  tells_a_failure_that_was_muted: ["diff", '&& !mute.has("checks-fail")', ""],
+  tells_one_failure_of_a_head: ["diff", "announced.includes(result.event) ? null", 'announced.some(one => one === result.event || (result.kind === "checks-fail" && one.startsWith("checks-fail-"))) ? null'],
+  tells_two_failures_of_a_head: ["diff", "announced.includes(result.event) ? null", 'announced.includes(result.event) || (result.kind === "checks-fail" && announced.filter(one => one.startsWith("checks-fail-")).length >= 2) ? null'],
+  revives_what_was_merged: ["diff", 'if (last?.state === "MERGED") return { snapshot: last, wakes: [] };', ""],
+
+  asks_the_others_at_once: ["watch", "pausedUntil = reset ?? now + PAUSE_MS;", "pausedUntil = reset ?? 0;"],
+  asks_before_the_hour_ends: ["watch", "const reset = await readReset(deps.gh, now);", "const reset = null;"],
+  always_waits_as_long: ["watch", "PAUSE_MS * 2 ** times", "PAUSE_MS * 2"],
+  starts_over_with_any_answer: ["watch", "refused.delete(key);", "for (const one of refused.values()) one.times = 0;"],
+  lets_no_other_go_first: ["watch", "PAUSE_MS * 2 ** times", "PAUSE_MS"],
+  waits_longer_and_longer: ["watch", "Math.min(LONGEST_WAIT_MS, PAUSE_MS * 2 ** times)", "PAUSE_MS * 2 ** times"],
+  takes_any_error_for_a_limit: ["github", "error instanceof Error && RATE_LIMIT.test(error.message);", "error instanceof Error;"],
 
   writes_it_down_afterwards: ["deliver", `      // Before it is sent. Otherwise a crash right after that would leave no trace of it.
       await deps.save(state);`, ""],

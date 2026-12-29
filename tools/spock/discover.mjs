@@ -33,6 +33,7 @@ export const drives = [
   "specs/host-watch.spock",
   "specs/one-copy.spock",
   "specs/pr-bundles.spock",
+  "specs/pr-rate-limit.spock",
   "specs/pr-watch.spock",
   "specs/queued-reason.spock",
   "specs/rex-answers.spock",

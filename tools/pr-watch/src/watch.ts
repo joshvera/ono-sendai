@@ -2,15 +2,17 @@ import type { Config, HostWatch, Repo } from "#pr-watch/config";
 import { deliverer, remember } from "#pr-watch/deliver";
 import type { DeliverDeps, Pending } from "#pr-watch/deliver";
 import { baseline, broken, diff } from "#pr-watch/diff";
-import { isRateLimitError, parseRetryAfter, RateLimited, readDefaultBranch, readPrs, readRateLimitReset } from "#pr-watch/github";
+import { isRateLimit, readDefaultBranch, readPrs, readReset } from "#pr-watch/github";
 import type { DefaultBranch, Gh, Pr } from "#pr-watch/github";
 import { SILENT_AFTER, silent } from "#pr-watch/heartbeat";
 import type { State } from "#pr-watch/state";
 
 /** Stands where a repository would. None can have this name. */
 const HOST_WATCH = "host-watch";
-const BASE_RATE_LIMIT_BACKOFF_MS = 120_000;
-const MAX_FALLBACK_BACKOFF_MS = 15 * 60_000;
+/** If GitHub has refused a read and it is not known until when, it is asked nothing for this long. */
+const PAUSE_MS = 5 * 60_000;
+/** What was refused waits twice as long, and twice as long again each time, but not longer than this. */
+const LONGEST_WAIT_MS = 40 * 60_000;
 
 export type Deps = DeliverDeps & {
   gh: Gh;
@@ -29,10 +31,10 @@ export function watcher(
   const troubles = new Map<string, string>();
   /** The heartbeat of host-watch at the last look, and whether it was too old then. */
   let lastBeat: { beat: number | null; wasOld: boolean } | undefined;
-  /** Until when GitHub calls are paused after a rate-limit response, in ms since 1970. */
-  let ghBlockedUntil = 0;
-  /** Consecutive rate-limit hits without a successful GitHub call in between. */
-  let rateLimitStreak = 0;
+  /** Until when GitHub is asked nothing, in ms since 1970. specs/pr-rate-limit.spock has the rules. */
+  let pausedUntil = 0;
+  /** What was refused since it was last answered: how often, and until when it waits. That is after the pause, so that the others go first. */
+  const refused = new Map<string, { times: number; until: number }>();
 
   function trouble(repo: string, error: unknown): void {
     const message = error instanceof Error ? error.message : "something was thrown that is no error";
@@ -40,23 +42,24 @@ export function watcher(
     troubles.set(repo, message);
   }
 
-  async function handleGhError(key: string, error: unknown): Promise<void> {
+  const mayRead = (key: string): boolean => deps.now() >= Math.max(pausedUntil, refused.get(key)?.until ?? 0);
+
+  function answered(key: string): void {
+    refused.delete(key);
+    troubles.delete(key);
+  }
+
+  async function failed(key: string, error: unknown): Promise<void> {
+    if (!isRateLimit(error)) return trouble(key, error);
     const now = deps.now();
-    const isRateLimited = error instanceof RateLimited || (error instanceof Error && isRateLimitError(error.message));
-    if (!isRateLimited) {
-      trouble(key, error);
-      return;
+    const reset = await readReset(deps.gh, now);
+    if (reset === null) {
+      const times = (refused.get(key)?.times ?? 0) + 1;
+      refused.set(key, { times, until: now + Math.min(LONGEST_WAIT_MS, PAUSE_MS * 2 ** times) });
     }
-    rateLimitStreak += 1;
-    let retryAt = error instanceof RateLimited ? error.retryAt : parseRetryAfter(error.message, now);
-    if (retryAt === null) retryAt = await readRateLimitReset(deps.gh, now);
-    if (retryAt === null || retryAt <= now) {
-      const backoff = Math.min(MAX_FALLBACK_BACKOFF_MS, BASE_RATE_LIMIT_BACKOFF_MS * 2 ** (rateLimitStreak - 1));
-      retryAt = now + backoff;
-    }
-    ghBlockedUntil = Math.max(ghBlockedUntil, retryAt);
-    const waitSeconds = Math.max(1, Math.ceil((ghBlockedUntil - now) / 1_000));
-    trouble("GitHub", new Error(`rate limit reached; pausing GitHub reads for ${waitSeconds}s`));
+    pausedUntil = reset ?? now + PAUSE_MS;
+    const next = new Date(Math.max(pausedUntil, refused.get(key)?.until ?? 0)).toISOString();
+    trouble(key, new Error(`GitHub's rate limit is reached. This is read again after ${next}, and nothing before ${new Date(pausedUntil).toISOString()}`));
   }
 
   // Each look adds what is news and has not been told. It is false if there was trouble.
@@ -97,19 +100,17 @@ export function watcher(
       state.told.delete(name);
       return true;
     }
-    if (deps.now() < ghBlockedUntil) return false;
     const key = `${name} default branch`;
+    if (!mayRead(key)) return false;
     const told = state.told.get(name);
     let branch: DefaultBranch | null;
     try {
       branch = await readDefaultBranch(deps.gh, name, new Set(told), deps.now());
     } catch (error) {
-      await handleGhError(key, error);
+      await failed(key, error);
       return false;
     }
-    rateLimitStreak = 0;
-    troubles.delete("GitHub");
-    troubles.delete(key);
+    answered(key);
     if (branch === null) return true;
     if (told === undefined) {
       remember(state, name, branch.broken.map(({ sha }) => sha));
@@ -124,8 +125,8 @@ export function watcher(
   }
 
   async function look(name: string, repo: Repo, pending: Pending[]): Promise<boolean> {
+    if (!mayRead(name)) return false;
     const now = deps.now();
-    if (now < ghBlockedUntil) return false;
     const known = state.repos.get(name);
     const wasOpen = [...known?.prs ?? []].filter(([, { state }]) => state === "OPEN").map(([number]) => number);
     let prs: Pr[];
@@ -133,16 +134,14 @@ export function watcher(
       const { trustedActors, passWhenRequired } = repo;
       prs = await readPrs(deps.gh, { repo: name, trustedActors, now, passWhenRequired }, wasOpen);
     } catch (error) {
-      await handleGhError(name, error);
+      await failed(name, error);
       return false;
     }
-    rateLimitStreak = 0;
-    troubles.delete("GitHub");
-    troubles.delete(name);
+    answered(name);
     const isBlind = lookAtRequired(name, prs);
     if (known === undefined) {
       const open = prs.filter(pr => pr.state === "OPEN");
-      state.repos.set(name, { baselinedAt: now, prs: new Map(open.map(pr => [pr.number, baseline(name, pr)])) });
+      state.repos.set(name, { baselinedAt: now, prs: new Map(open.map(pr => [pr.number, baseline(name, pr, now)])) });
       await deps.save(state);
       deps.say(`${name}: baseline of ${open.length} open pull requests, nobody is woken`);
       return !isBlind;
@@ -151,10 +150,10 @@ export function watcher(
       const last = known.prs.get(pr.number) ?? null;
       if (last === null && pr.createdAt < known.baselinedAt) {
         // It had ended before the baseline. If it is open now, somebody reopened it.
-        if (pr.state === "OPEN") known.prs.set(pr.number, baseline(name, pr));
+        if (pr.state === "OPEN") known.prs.set(pr.number, baseline(name, pr, now));
         continue;
       }
-      const { snapshot, wakes } = diff(name, last, pr, repo.mute);
+      const { snapshot, wakes } = diff(name, last, pr, now, repo.mute);
       known.prs.set(pr.number, snapshot);
       pending.push(...wakes.map((wake): Pending => ({ ...wake, repo: name, about: "pull", pr: pr.number })));
     }

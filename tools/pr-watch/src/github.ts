@@ -2,6 +2,7 @@
 // that a stranger can choose end here: what leaves this file is numbers, fixed words, SHAs and hashes.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import process from "node:process";
 import { fields, integer, json, list, matching, oneOf, text, time } from "#pr-watch/parse";
 import type { Parse } from "#pr-watch/parse";
 
@@ -13,6 +14,8 @@ export type ReviewState = (typeof REVIEW_STATES)[number];
 export type Checks = {
   state: "pending" | "pass" | "fail";
   passed: number; failed: number; running: number;
+  /** Whether nothing runs, and nothing has just ended that another check may have waited for. */
+  isSettled: boolean;
   /** Stands for the set of checks that failed. */
   failing: string;
   /** Whether the last of them ended so long ago that no other is about to begin. */
@@ -38,73 +41,39 @@ export type Pr = OpenPr | EndedPr;
 /** Runs `gh` and returns what it printed. */
 export type Gh = (args: readonly string[]) => Promise<string>;
 
-const MAX_RATE_LIMIT_WAIT_MS = 60 * 60_000;
-const RATE_LIMIT_RE = /rate limit|too many requests|http 429|\bretry-after\s*:/i;
+/** As GitHub words it, over REST and GraphQL. `gh` prints that sentence and the status. */
+const RATE_LIMIT = /\bAPI rate limit (?:already )?exceeded|\bsecondary rate limit\b|\babuse detection mechanism\b|\bHTTP 429\b/i;
 
-/** Whether an error text from `gh` indicates a GitHub primary or secondary rate limit. */
-export const isRateLimitError = (source: string): boolean => RATE_LIMIT_RE.test(source);
+/** Whether a call failed because GitHub was asked too much. Every other trouble, also another 403, is no reason to ask less. */
+export const isRateLimit = (error: unknown): boolean => error instanceof Error && RATE_LIMIT.test(error.message);
+
+/** The hour that GitHub counts by. */
+const LONGEST_RESET_MS = 60 * 60_000;
 
 /**
- * Parses `Retry-After` (delta seconds or HTTP-date) or `X-RateLimit-Reset` (Unix epoch seconds) from `gh` output.
- * Returns a timestamp in ms since 1970 (clamped to 1 hour ahead), or null if absent, invalid, or in the past.
+ * When the calls of the hour that are used up come back, in ms since 1970. Null if none are used up, or if that cannot be read. To ask costs
+ * no call. After a limit on too many calls at once, GitHub says how long to wait only in the header Retry-After, which `gh` does not print.
  */
-export function parseRetryAfter(source: string, now: number): number | null {
-  const clamp = (at: number) => Math.min(at, now + MAX_RATE_LIMIT_WAIT_MS);
-  const retryAfter = /\bretry-after\s*:\s*([^\r\n;)]+)/i.exec(source);
-  if (retryAfter !== null) {
-    const raw = retryAfter[1].trim();
-    if (/^\d+$/.test(raw)) {
-      const seconds = Number(raw);
-      if (Number.isSafeInteger(seconds)) return clamp(now + seconds * 1_000);
-    } else {
-      const parsed = Date.parse(raw);
-      if (!Number.isNaN(parsed) && parsed >= now) return clamp(parsed);
-    }
-  }
-  const reset = /\bx-ratelimit-reset\s*:\s*(\d+)/i.exec(source);
-  if (reset !== null) {
-    const epoch = Number(reset[1]);
-    if (Number.isSafeInteger(epoch) && epoch > 0 && epoch * 1_000 >= now) return clamp(epoch * 1_000);
-  }
-  return null;
-}
-
-/** `gh` failed because GitHub rate-limited the call. `retryAt` is in ms since 1970, if GitHub said when to try again. */
-export class RateLimited extends Error {
-  readonly retryAt: number | null;
-  constructor(message: string, retryAt: number | null) {
-    super(message);
-    this.retryAt = retryAt;
-  }
-}
-
-/** When an exhausted GitHub rate-limit bucket resets, in ms since 1970, or null if none is exhausted or unreadable. */
-export async function readRateLimitReset(run: Gh, now: number): Promise<number | null> {
+export async function readReset(run: Gh, now: number): Promise<number | null> {
   try {
-    const { resources } = fields(json(await run(["api", "rate_limit"]), "rate_limit"), "rate_limit");
-    const all = fields(resources, "resources");
-    let resetAt: number | null = null;
-    for (const key of ["core", "graphql"] as const) {
-      if (all[key] === undefined) continue;
-      const bucket = fields(all[key], key);
-      const remaining = integer(0)(bucket.remaining, `${key}.remaining`);
-      if (remaining > 0 || bucket.reset === undefined) continue;
-      const at = integer(1)(bucket.reset, `${key}.reset`) * 1_000;
-      if (at > now) resetAt = Math.max(resetAt ?? 0, Math.min(at, now + MAX_RATE_LIMIT_WAIT_MS));
-    }
-    return resetAt;
+    const resources = fields(fields(json(await run(["api", "rate_limit"]), "rate_limit"), "rate_limit").resources, "resources");
+    const resets = (["core", "graphql"] as const).flatMap(name => {
+      const { remaining, reset } = fields(resources[name], name);
+      return integer(0)(remaining, `${name}.remaining`) > 0 ? [] : [integer(0)(reset, `${name}.reset`) * 1_000];
+    });
+    const last = Math.max(0, ...resets);
+    return last > now ? Math.min(last, now + LONGEST_RESET_MS) : null;
   } catch {
     return null;
   }
 }
 
 export const gh: Gh = args => new Promise((resolve, reject) => {
-  execFile("gh", args, { maxBuffer: 64 * 1024 * 1024, timeout: 60_000 }, (error, stdout, stderr) => {
-    if (error === null) return resolve(stdout);
-    const message = `gh failed (${error.code ?? "stopped"}): ${stderr.trim().split("\n")[0] ?? ""}`;
-    const retryAt = parseRetryAfter(stderr, Date.now());
-    if (retryAt !== null || isRateLimitError(stderr)) return reject(new RateLimited(message, retryAt));
-    reject(new Error(message));
+  // With GH_DEBUG or DEBUG, stderr would begin with the whole exchange instead of the error. An empty GH_DEBUG turns off both.
+  const env = { ...process.env, GH_DEBUG: "" };
+  execFile("gh", args, { env, maxBuffer: 64 * 1024 * 1024, timeout: 60_000 }, (error, stdout, stderr) => {
+    if (error === null) resolve(stdout);
+    else reject(new Error(`gh failed (${error.code ?? "stopped"}): ${stderr.trim().split("\n")[0] ?? ""}`));
   });
 });
 
@@ -139,10 +108,13 @@ const check: Parse<Check> = (value, at) => {
   };
 };
 
-/** A job that waits for others has no check yet when the last of them ends. All green has to last this long. */
+/** A job that waits for others has no check yet when the last of them ends. It has to be quiet for this long. */
 const QUIET_MS = 30_000;
-/** A required check that has not reported this long after the last one ended is not expected any more. */
-const PATIENCE_MS = 30 * 60_000;
+/**
+ * A required check that has not reported this long after the last one ended is not expected any more. And a failure does not wait longer than
+ * this for the checks to settle.
+ */
+export const PATIENCE_MS = 30 * 60_000;
 
 /** One for each name. */
 function latestChecks(rollup: unknown, at: string): Check[] {
@@ -159,10 +131,11 @@ function summarize(checks: readonly Check[], now: number): Checks {
   const count = (verdict: Verdict) => checks.filter(one => one.verdict === verdict).length;
   const [passed, failed, running] = [count("passed"), count("failed"), count("running")];
   const isOver = (since: number) => checks.every(one => now - one.completedAt >= since);
+  const isSettled = running === 0 && isOver(QUIET_MS);
   return {
     // Without any check that passed there is nothing to call green: they may not have started.
-    state: failed > 0 ? "fail" : passed > 0 && running === 0 && isOver(QUIET_MS) ? "pass" : "pending",
-    passed, failed, running, isLongOver: isOver(PATIENCE_MS),
+    state: failed > 0 ? "fail" : passed > 0 && isSettled ? "pass" : "pending",
+    passed, failed, running, isSettled, isLongOver: isOver(PATIENCE_MS),
     failing: digest(checks.filter(one => one.verdict === "failed").map(one => one.name)),
   };
 }
@@ -269,7 +242,8 @@ async function askRequired(run: Gh, repo: string, found: readonly Found[]): Prom
       try {
         required = await readRequired(run, repo, base);
       } catch (error) {
-        if (error instanceof RateLimited || (error instanceof Error && isRateLimitError(error.message))) throw error;
+        // That says nothing about this branch. The whole look has to wait.
+        if (isRateLimit(error)) throw error;
         required = { unreadable: error instanceof Error ? error.message : "something was thrown that is no error" };
       }
       bases.set(base, required);

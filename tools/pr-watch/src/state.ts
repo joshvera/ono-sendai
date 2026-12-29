@@ -38,6 +38,8 @@ const snapshot: Parse<Snapshot> = (value, at) => {
     trusted: count(one.trusted, `${at}.trusted`),
     outsiders: count(one.outsiders, `${at}.outsiders`),
     announced: list(text)(one.announced, `${at}.announced`),
+    // A file from before there was this does not have it either.
+    ...(one.untoldSince === undefined ? {} : { untoldSince: count(one.untoldSince, `${at}.untoldSince`) }),
   };
 };
 

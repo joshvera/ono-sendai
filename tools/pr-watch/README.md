@@ -52,7 +52,7 @@ All open pull requests of a repository are watched, and those that were merged o
 | Event | When |
 |---|---|
 | `checks-pass` | Every check has passed or was skipped, for at least 30 seconds. Once for each head commit |
-| `checks-fail-<set>` | A check has failed. At most twice per head commit: once on the first failure (without waiting for the others), and once more when all checks have settled if additional checks failed |
+| `checks-fail-<set>` | A check has failed. The first failure is told without waiting for the others, [what else fails](#one-failure-after-another) once the checks have settled. Once for each head commit and set of failed checks |
 | `checks-pass-after-<set>` | They pass after a failure on the same commit |
 | `checks-missing`, `checks-missing-<set>` | Only with `passWhen`: a required check still has not reported, [half an hour after the others](#passing-only-with-the-required-checks). With the set if there was a failure before |
 | `checks-unverified`, `checks-unverified-<set>` | Only with `passWhen`: what is required [could not be read](#passing-only-with-the-required-checks), half an hour after the checks ended. With the set if there was a failure before |
@@ -60,7 +60,6 @@ All open pull requests of a repository are watched, and those that were merged o
 | `activity-<set>` | There are more comments or reviews than before |
 | `merged`, `closed` | It ended. Nothing else about it is told any more |
 
-- **Growing failures coalesce into at most two wakes per commit**: one on the first failure, and one more once all checks have finished if the failing set grew.
 - **Agents that share your GitHub login count as you**, so their comments wake the orchestrator too. The hourly cap limits what that can cost.
 - Inline comments count as the one review that they belong to. A single answer in a thread is a review of its own for GitHub.
 - Runs of one workflow and job name on the same commit count as one, the latest. If a push and a pull request both start it, look with `gh`.
@@ -84,6 +83,25 @@ Notice from pr-watch — verify live state with `gh` before acting.
 
 **It has nothing in it that a stranger can write**: no titles, branches, names of checks, logins or comments. An orchestrator reads a prompt as your
 words, and it can start other agents. What it then reads with `gh` is still a stranger's text.
+
+## One failure after another
+
+A broken push often fails in many jobs, one after the other. That is usually two wakes, not one for each job:
+
+1. The first failure is told at once.
+2. If other checks fail after it, that is told once all of them have settled: none runs, and none has ended in the last 30 seconds. A job that
+   sums up the others, such as `check` here, has no check until they have ended, so it is in there too.
+
+This only makes a failure come later, together with others. None is dropped, however many were told before:
+
+- **After a pass that was told, the next failure is told at once again**, also on the same commit.
+- A rerun that fails in other checks than before is told when it has settled, also if fewer fail. Only a set that was told already is not.
+- **No failure waits longer than half an hour.** Some checks never end, such as one that waits for an approval. What has failed by then is told
+  as it is, and what fails after that waits as long again.
+- A push, a merge or a close ends the wait. What had not been told about the old commit by then is not told any more.
+- While `checks-fail` is muted, nothing waits. All of it is written down as it comes, so none of it is told later.
+
+[The rules](../../specs/pr-watch.spock) are replayed against this code.
 
 ## Less news
 
@@ -244,6 +262,23 @@ update to the first version with run-watch, restart pr-watch once. Until then `a
 
 `state.json`, `wakes.jsonl` and `runs/` are beside the configuration. Without `state.json` the next look is a baseline again. If it cannot be read, pr-watch stops,
 because starting over would lose what happened meanwhile without a word.
+
+## When GitHub has been asked too much
+
+pr-watch, your agents and you share GitHub's limits. When a look at pull requests or at the default branch is refused because of one, the news comes later, but
+none is lost, because nothing is written down about a look that failed. The refusal is printed with the time of the next try. Host-watch and a message that is owed go on.
+
+- **The calls of the hour are used up**: nothing is read until the hour ends. `gh api rate_limit` says when that is, and costs nothing.
+- **Too many calls at once**: nothing is read for 5 minutes, and what was refused waits 10 minutes, then 20, then 40 each time, until it is
+  answered. The others are read in between, so one that is always refused does not stop them, and their answers do not shorten its wait.
+
+GitHub also says how long to wait, in the header `Retry-After`. **pr-watch does not know it**: `gh pr list` does not show the headers of an answer.
+So it can ask again before that time is over, but at most once in 5 minutes.
+
+Any other trouble, such as no network, a 404 or another 403, is no limit: the next look tries again. `run-watch` does not wait either, but
+[reads nothing](#run-watch-when-a-workflow-run-ends) while few calls are left. After a restart, the first look asks at once.
+
+[The rules](../../specs/pr-rate-limit.spock) are replayed against this code.
 
 ## Is it worth it?
 

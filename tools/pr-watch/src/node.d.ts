@@ -2,7 +2,7 @@
 declare module "node:child_process" {
   type Failure = Error & { code?: string | number | null };
   export function execFile(
-    file: string, args: readonly string[], options: { maxBuffer: number; timeout: number },
+    file: string, args: readonly string[], options: { env?: Record<string, string | undefined>; maxBuffer: number; timeout: number },
     done: (error: Failure | null, stdout: string, stderr: string) => void,
   ): void;
 }

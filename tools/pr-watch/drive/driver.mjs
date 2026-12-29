@@ -14,6 +14,8 @@ const SIZES = {
     mutable: ["Pass", "Unverified"], comments: 0, others: false, merge: false },
   failures: { heads: 1, required: ["Absent", "Running", "Passed", "Failed"], optional: ["Absent", "Running", "Passed", "Failed"],
     mutable: [], comments: 0, others: false, merge: false },
+  rounds: { heads: 1, required: ["Absent", "Running", "Passed", "Failed"], optional: ["Absent", "Running", "Passed", "Failed"],
+    mutable: ["Fail"], comments: 0, others: false, merge: false, moments: true, endless: true, fixedRules: true },
   muted_checks: { heads: 1, required: ["Absent", "Running", "Passed", "Failed"], optional: ["Absent", "Passed"],
     mutable: ["Fail", "PassAfter", "Missing", "Unverified"], comments: 0, others: false, merge: false },
   muted_others: { heads: 2, required: ["Absent", "Passed"], optional: ["Absent", "Passed"],
@@ -61,19 +63,23 @@ async function world() {
   await it.watcher.poll();
 
   const absent = () => ({ result: "Absent", completedAt: null });
-  let head = 1, comments = 0, conflicts = false, merged = false, isProtected = true, readable = true, looked = false;
+  let head = 1, endless = false, comments = 0, conflicts = false, merged = false, stale = false, isProtected = true, readable = true, looked = false;
   const checks = { required: absent(), optional: absent() };
   let sent = [], doubted = false;
   const history = {
     certain: [], muted_away: [], muted_comments: 0, muted_conflict: false, early: false, hasty: false, told_old: false, late_missing: false,
-    rushed_fail: false,
+    rushed_fail: false, ended: false, revived: false,
   };
+  /** Since when a look has left a failure untold, whatever the code has written down about that. */
+  let owedSince = null;
 
+  const isNew = ({ completedAt }) => completedAt !== null && hub.now - completedAt < MINUTE / 2;
   const isFresh = ({ completedAt }) => completedAt !== null && hub.now - completedAt < 30 * MINUTE;
-  const check = one => ({ result: one.result, is_fresh: isFresh(one) });
+  const check = one => ({ result: one.result, is_new: isNew(one), is_fresh: isFresh(one) });
+  const since = at => at === null || at === undefined ? "Never" : hub.now - at < 30 * MINUTE ? "Lately" : "HalfAnHour";
   const iso = at => new Date(at).toISOString();
   const report = () => hub.change(NUMBER, {
-    statusCheckRollup: Object.entries(checks).filter(([, { result }]) => result !== "Absent").map(([name, { result, completedAt }]) => ({
+    statusCheckRollup: Object.entries({ ...checks, endless: { result: endless ? "Running" : "Absent", completedAt: null } }).filter(([, { result }]) => result !== "Absent").map(([name, { result, completedAt }]) => ({
       __typename: "CheckRun", name, workflowName: "CI", status: result === "Running" ? "IN_PROGRESS" : "COMPLETED",
       conclusion: CONCLUSIONS[result], startedAt: iso((completedAt ?? hub.now) - MINUTE),
       completedAt: completedAt === null ? "0001-01-01T00:00:00Z" : iso(completedAt),
@@ -88,15 +94,17 @@ async function world() {
     return {
       known, announced: pr.announced.map(eventOf),
       failure: failure === undefined ? null : { Some: eventOf(failure).Fails },
+      is_red: pr.announced.findLast(name => name.startsWith("checks-"))?.startsWith("checks-fail-") ?? false,
+      untold: since(pr.untoldSince),
       seen_comments: pr.trusted + pr.outsiders, seen_conflicts: pr.mergeable === "CONFLICTING", seen_merged: pr.state === "MERGED",
     };
   }
 
   const snapshot = () => ({
-    head, required: check(checks.required), optional: check(checks.optional), comments, conflicts, merged,
+    head, required: check(checks.required), optional: check(checks.optional), endless, comments, conflicts, merged, stale,
     protected: isProtected, readable, waits: it.passWhenRequired,
     muted: Object.keys(KINDS).filter(kind => it.mute.includes(KINDS[kind])),
-    ...written(), sent, doubted, looked, ...history,
+    ...written(), sent, doubted, looked, ...history, owes: since(owedSince),
   });
 
   /** One poll, and what it shows of what has happened. */
@@ -109,8 +117,12 @@ async function world() {
     const passEvent = failure === null ? "Passes" : { PassesAfter: failure };
     const isOld = !isFresh(checks.required) && !isFresh(checks.optional);
     const hasRequired = checks.required.result === "Passed" || checks.required.result === "Skipped";
-    const failCount = told.filter(one => typeof one === "object" && "Fails" in one).length;
-    const hasRunning = checks.required.result === "Running" || checks.optional.result === "Running";
+    const isRed = before.known === head && before.is_red;
+    const all = Object.values(checks);
+    const isSettled = !endless && all.every(one => one.result !== "Running" && !isNew(one));
+    const hasWaited = before.known === head && since(owedSince) === "HalfAnHour";
+    /** What GitHub shows. */
+    const isOver = merged && !stale;
     const count = it.ono.prompts.length;
     const logged = it.log.length;
 
@@ -124,7 +136,7 @@ async function world() {
     if (lines.length !== sent.length) throw new Error("the log does not say what was sent");
     doubted = lines.some(line => line.includes("could not be read"));
     looked = true;
-    if (!merged && after.known !== before.known) history.certain = [];
+    if (!isOver && after.known !== before.known) history.certain = [];
 
     for (const [index, event] of sent.entries()) {
       const doubt = lines[index].includes("could not be read");
@@ -138,13 +150,19 @@ async function world() {
       history.hasty ||= (doubt || kindOf(event) === "Missing") && !isOld;
       history.told_old ||= wasMuted;
       history.late_missing ||= kindOf(event) === "Missing" && told.some(one => same(one, passEvent));
-      history.rushed_fail ||= kindOf(event) === "Fail" && failCount >= 1 && hasRunning;
+      history.rushed_fail ||= kindOf(event) === "Fail" && isRed && !isSettled && !hasWaited;
     }
+    const failed = Object.keys(checks).filter(name => checks[name].result === "Failed");
+    const isOwed = !wasMerged && !isOver && failed.length > 0
+      && !after.announced.some(one => same(one, { Fails: FAILING[digest(failed)] }));
+    owedSince = !isOwed ? null : before.known === head && owedSince !== null ? owedSince : hub.now;
+    history.revived ||= history.ended && sent.length > 0;
+    history.ended ||= after.seen_merged;
 
     // What is written down without a prompt was muted. A broken copy that writes nothing down shows as a divergence.
     const quiet = event => it.mute.includes(KINDS[kindOf(event)]) && !sent.some(one => same(one, event));
     const away = [];
-    if (!wasMerged && merged) {
+    if (!wasMerged && isOver) {
       if (quiet("IsMerged")) away.push("IsMerged");
     } else if (!wasMerged) {
       const known = after.known === before.known ? before.announced : [];
@@ -169,26 +187,31 @@ async function world() {
       push: () => !merged && head < size.heads && (() => {
         head += 1;
         Object.assign(checks, { required: absent(), optional: absent() });
+        endless = false;
         hub.push(NUMBER, head);
       }),
       set_required: () => setCheck("required"),
       set_optional: () => setCheck("optional"),
-      time_passes: () => (isFresh(checks.required) || isFresh(checks.optional)) && (() => { hub.now += 30 * MINUTE; }),
+      set_endless: () => size.endless && !merged && argument !== endless && (() => { endless = argument; report(); }),
+      a_moment_passes: () => (isNew(checks.required) || isNew(checks.optional)) && (() => { hub.now += MINUTE / 2; }),
+      time_passes: () => (isFresh(checks.required) || isFresh(checks.optional) || written().untold === "Lately" || since(owedSince) === "Lately")
+        && (() => { hub.now += 30 * MINUTE; }),
       comment: () => size.others && !merged && comments < size.comments && (() => { comments += 1; hub.comment(NUMBER, "joshvera"); }),
       set_conflicts: () => size.others && !merged && argument !== conflicts && (() => {
         conflicts = argument;
         hub.change(NUMBER, { mergeable: argument ? "CONFLICTING" : "MERGEABLE" });
       }),
       merge: () => size.merge && !merged && (() => { merged = true; hub.change(NUMBER, { state: "MERGED" }); }),
-      set_protected: () => argument !== isProtected && (() => {
+      set_stale: () => merged && argument !== stale && (() => { stale = argument; hub.change(NUMBER, { state: stale ? "OPEN" : "MERGED" }); }),
+      set_protected: () => !size.fixedRules && argument !== isProtected && (() => {
         isProtected = argument;
         hub.require("main", { rules: argument ? ["required"] : [] });
       }),
-      set_readable: () => argument !== readable && (() => {
+      set_readable: () => !size.fixedRules && argument !== readable && (() => {
         readable = argument;
         hub.branchError = argument ? null : "gh failed (1): HTTP 403";
       }),
-      set_waits: () => argument !== it.passWhenRequired && (() => { it.passWhenRequired = argument; it.restart(); }),
+      set_waits: () => !size.fixedRules && argument !== it.passWhenRequired && (() => { it.passWhenRequired = argument; it.restart(); }),
       mute: () => size.mutable.includes(argument) && !it.mute.includes(KINDS[argument]) && (() => { it.mute = [...it.mute, KINDS[argument]]; it.restart(); }),
       unmute: () => it.mute.includes(KINDS[argument]) && (() => { it.mute = it.mute.filter(one => one !== KINDS[argument]); it.restart(); }),
     }[action]?.();
@@ -200,8 +223,8 @@ async function world() {
     function setCheck(name) {
       return !merged && size[name].includes(argument) && argument !== checks[name].result && (() => {
         const hasEnded = argument !== "Absent" && argument !== "Running";
-        // Long enough ago that all green has lasted.
-        checks[name] = { result: argument, completedAt: hasEnded ? hub.now - MINUTE : null };
+        // Where the half minute after it does not matter, it is over.
+        checks[name] = { result: argument, completedAt: hasEnded ? hub.now - (size.moments ? 0 : MINUTE) : null };
         report();
       });
     }

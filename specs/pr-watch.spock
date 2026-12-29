@@ -4,10 +4,16 @@
 // required. `look` is one poll of pr-watch. Every other action is a change on GitHub or in the configuration. A prompt
 // that is sent arrives: what waits for an orchestrator is the business of tools/pr-watch/test/news.test.mjs.
 //
-// "Half an hour" is one bit for each check that has ended: whether it did so lately.
+// Time is two bits for each check that has ended: whether it did so less than half a minute ago, and less than half an hour ago.
+//
+// Failures. The first one is told at once. After that the orchestrator knows that the head is red, so what else fails waits until the checks
+// have settled, and is then told as one: nothing runs, and nothing ended in the last half minute, because a job that waits for others has no
+// check until they have ended. It does not wait longer than half an hour, because some checks never end. A pass that was told ends such a
+// round, and the next failure is told at once again. How many were told before does not matter: every set of failed checks that is still
+// there when they settle is told, unless that same set was. So a failure can come late or together with others, but is not lost.
 //
 // History, only to state properties: `certain`, `muted_away`, `muted_comments`, `muted_conflict`, `early`, `hasty`,
-// `told_old` and `late_missing`.
+// `told_old`, `late_missing`, `rushed_fail`, `owes`, `ended` and `revived`.
 //
 // The tests at the end replay the same model against the real code: tools/pr-watch/drive/driver.mjs.
 
@@ -15,6 +21,11 @@ const HEADS: Int;
 // Whether there are comments and conflicts, and whether the pull request can be merged.
 const HAS_OTHERS: Bool;
 const HAS_MERGE: Bool;
+// Whether checks can be seen in the half minute after they ended, whether there is a third check that never ends, and whether what the base
+// requires and the key change.
+const HAS_MOMENTS: Bool;
+const HAS_ENDLESS: Bool;
+const RULES_CHANGE: Bool;
 const COMMENTS: Int;
 // What the check that the base can require can be, and the other one.
 const REQUIRED: Set<Result>;
@@ -32,9 +43,17 @@ const WAITS_HALF_AN_HOUR: Bool;
 const MISSING_ONLY_BEFORE_A_PASS: Bool;
 const MUTED_IS_NOT_SENT: Bool;
 const MUTED_IS_WRITTEN_DOWN: Bool;
-const WAITS_FOR_SETTLED_FAILURE: Bool;
-const AT_MOST_TWO_FAILURES: Bool;
-const TELLS_SETTLED_FAILURE: Bool;
+const FAILURE_WAITS_FOR_RUNNING: Bool;
+const FAILURE_WAITS_FOR_QUIET: Bool;
+const FAILURE_WAITS_HALF_AN_HOUR_AT_MOST: Bool;
+const KNOWS_SINCE_WHEN_IT_WAITS: Bool;
+const STARTS_OVER_ONCE_TOLD: Bool;
+const A_PASS_ENDS_THE_ROUND: Bool;
+const MUTED_FAILURE_WAITS_FOR_NOTHING: Bool;
+const ONLY_GROWTH_IS_NEWS: Bool;
+// How many failures of one head are told, or 0 for all.
+const MOST_FAILURES: Int;
+const A_MERGE_IS_FINAL: Bool;
 
 type Result =
     | Absent
@@ -45,6 +64,8 @@ type Result =
 
 struct Check {
     result: Result,
+    // Whether it ended less than half a minute ago.
+    is_new: Bool,
     // Whether it ended less than half an hour ago.
     is_fresh: Bool,
 }
@@ -54,6 +75,12 @@ impl Check {
         self.result == Passed || self.result == Skipped || self.result == Failed
     }
 }
+
+// Since when a failure has not been told.
+type Since =
+    | Never
+    | Lately
+    | HalfAnHour
 
 type Failing =
     | OfRequired
@@ -100,9 +127,13 @@ struct World {
     head: 1..=HEADS,
     required: Check,
     optional: Check,
+    // Whether a third check runs, which never ends.
+    endless: Bool,
     comments: 0..=COMMENTS,
     conflicts: Bool,
     merged: Bool,
+    // Whether GitHub shows it as open all the same.
+    stale: Bool,
     // Whether the base branch requires the first check, and whether that can be asked.
     protected: Bool,
     readable: Bool,
@@ -113,6 +144,9 @@ struct World {
     known: 1..=HEADS,
     announced: Set<Event>,
     failure: Option<Failing>,
+    // Whether a failure is the last word about the checks, and since when there is one that was not told.
+    is_red: Bool,
+    untold: Since,
     seen_comments: 0..=COMMENTS,
     seen_conflicts: Bool,
     seen_merged: Bool,
@@ -131,18 +165,25 @@ struct World {
     told_old: Bool,
     late_missing: Bool,
     rushed_fail: Bool,
+    // The same as `untold`, but counted by whoever waits for the news.
+    owes: Since,
+    // Whether the merge was told or muted, and whether anything was sent after that.
+    ended: Bool,
+    revived: Bool,
 }
 
 impl World {
     action init() -> World {
-        let none = Check { result: Absent, is_fresh: false };
+        let none = Check { result: Absent, is_new: false, is_fresh: false };
         World {
             head: 1,
             required: none,
             optional: none,
+            endless: false,
             comments: 0,
             conflicts: false,
             merged: false,
+            stale: false,
             protected: true,
             readable: true,
             waits: true,
@@ -150,6 +191,8 @@ impl World {
             known: 1,
             announced: {},
             failure: None,
+            is_red: false,
+            untold: Never,
             seen_comments: 0,
             seen_conflicts: false,
             seen_merged: false,
@@ -165,6 +208,9 @@ impl World {
             told_old: false,
             late_missing: false,
             rushed_fail: false,
+            owes: Never,
+            ended: false,
+            revived: false,
         }
     }
 
@@ -176,28 +222,46 @@ impl World {
 
     action push(self) -> World {
         require !self.merged && self.head < HEADS;
-        let none = Check { result: Absent, is_fresh: false };
-        Self { ..self.changed(), head: self.head + 1, required: none, optional: none }
+        let none = Check { result: Absent, is_new: false, is_fresh: false };
+        Self { ..self.changed(), head: self.head + 1, required: none, optional: none, endless: false }
     }
 
     action set_required(self, result: Result) -> World {
         require !self.merged && result in REQUIRED && result != self.required.result;
         let ended = result != Absent && result != Running;
-        Self { ..self.changed(), required: Check { result: result, is_fresh: ended } }
+        Self { ..self.changed(), required: Check { result: result, is_new: ended && HAS_MOMENTS, is_fresh: ended } }
     }
 
     action set_optional(self, result: Result) -> World {
         require !self.merged && result in OPTIONAL && result != self.optional.result;
         let ended = result != Absent && result != Running;
-        Self { ..self.changed(), optional: Check { result: result, is_fresh: ended } }
+        Self { ..self.changed(), optional: Check { result: result, is_new: ended && HAS_MOMENTS, is_fresh: ended } }
     }
 
-    action time_passes(self) -> World {
-        require self.required.is_fresh || self.optional.is_fresh;
+    action set_endless(self, endless: Bool) -> World {
+        require HAS_ENDLESS && !self.merged && endless != self.endless;
+        Self { ..self.changed(), endless: endless }
+    }
+
+    // Half a minute.
+    action a_moment_passes(self) -> World {
+        require self.required.is_new || self.optional.is_new;
         Self {
             ..self.changed(),
-            required: Check { ..self.required, is_fresh: false },
-            optional: Check { ..self.optional, is_fresh: false },
+            required: Check { ..self.required, is_new: false },
+            optional: Check { ..self.optional, is_new: false },
+        }
+    }
+
+    // Half an hour.
+    action time_passes(self) -> World {
+        require self.required.is_fresh || self.optional.is_fresh || self.untold == Lately || self.owes == Lately;
+        Self {
+            ..self.changed(),
+            required: Check { ..self.required, is_new: false, is_fresh: false },
+            optional: Check { ..self.optional, is_new: false, is_fresh: false },
+            untold: if self.untold == Lately { HalfAnHour } else { self.untold },
+            owes: if self.owes == Lately { HalfAnHour } else { self.owes },
         }
     }
 
@@ -216,18 +280,24 @@ impl World {
         Self { ..self.changed(), merged: true }
     }
 
+    // An answer that is older than the merge.
+    action set_stale(self, stale: Bool) -> World {
+        require self.merged && stale != self.stale;
+        Self { ..self.changed(), stale: stale }
+    }
+
     action set_protected(self, protected: Bool) -> World {
-        require protected != self.protected;
+        require RULES_CHANGE && protected != self.protected;
         Self { ..self.changed(), protected: protected }
     }
 
     action set_readable(self, readable: Bool) -> World {
-        require readable != self.readable;
+        require RULES_CHANGE && readable != self.readable;
         Self { ..self.changed(), readable: readable }
     }
 
     action set_waits(self, waits: Bool) -> World {
-        require waits != self.waits;
+        require RULES_CHANGE && waits != self.waits;
         Self { ..self.changed(), waits: waits }
     }
 
@@ -248,7 +318,15 @@ impl World {
     }
 
     fn has_running(self) -> Bool {
-        self.required.result == Running || self.optional.result == Running
+        self.required.result == Running || self.optional.result == Running || self.endless
+    }
+
+    fn is_quiet(self) -> Bool {
+        !self.required.is_new && !self.optional.is_new
+    }
+
+    fn is_settled(self) -> Bool {
+        !self.has_running() && self.is_quiet()
     }
 
     fn failing_set(self) -> Failing {
@@ -267,11 +345,10 @@ impl World {
             + (if Fails(OfBoth) in self.announced { 1 } else { 0 })
     }
 
-    // Nothing failed, nothing runs, and at least one passed.
+    // Nothing failed, all have settled, and at least one passed.
     fn is_green(self) -> Bool {
         !self.has_failed()
-            && self.required.result != Running
-            && self.optional.result != Running
+            && self.is_settled()
             && (self.required.result == Passed || self.optional.result == Passed)
     }
 
@@ -301,9 +378,17 @@ impl World {
                 known: self.head,
                 announced: (if self.known == self.head { self.announced } else { {} }) | {e},
                 failure: if self.known == self.head { self.failure } else { None },
+                is_red: self.known == self.head && self.is_red,
+                untold: Never,
             },
-            Fails(failing) => Self { ..self, announced: self.announced | {e}, failure: Some(failing) },
-            _ => Self { ..self, announced: self.announced | {e} },
+            Fails(failing) => Self {
+                ..self,
+                announced: self.announced | {e},
+                failure: Some(failing),
+                is_red: true,
+                untold: if STARTS_OVER_ONCE_TOLD { Never } else { self.untold },
+            },
+            _ => Self { ..self, announced: self.announced | {e}, is_red: false },
         }
     }
 
@@ -323,7 +408,7 @@ impl World {
             hasty: self.hasty || ((doubt || kind(e) == Missing) && !self.is_old()),
             told_old: self.told_old || was_muted,
             late_missing: self.late_missing || (kind(e) == Missing && self.pass_event() in self.announced),
-            rushed_fail: self.rushed_fail || (kind(e) == Fail && self.fail_count() >= 1 && self.has_running()),
+            rushed_fail: self.rushed_fail || (kind(e) == Fail && self.is_red && !self.is_settled() && self.owes != HalfAnHour),
         }
     }
 
@@ -371,33 +456,57 @@ impl World {
         }
     }
 
-    fn judges_checks(self) -> World {
-        if self.has_failed() {
-            let failing = self.failing_set();
-            let count = self.fail_count();
-            if Fails(failing) in self.announced {
-                self
-            } else if count >= 2 && AT_MOST_TWO_FAILURES {
-                self
-            } else if count >= 1 && !TELLS_SETTLED_FAILURE {
-                self
-            } else if count >= 1 && self.has_running() && WAITS_FOR_SETTLED_FAILURE {
-                self
-            } else {
-                self.tells(Fails(failing), false)
+    fn is_told(self) -> Bool {
+        Fails(self.failing_set()) in self.announced
+    }
+
+    fn is_ignored(self) -> Bool {
+        (MOST_FAILURES > 0 && self.fail_count() >= MOST_FAILURES)
+            || (ONLY_GROWTH_IS_NEWS && self.is_red && self.failing_set() != OfBoth)
+    }
+
+    // Whether what else failed waits for the rest.
+    fn failure_waits(self) -> Bool {
+        let in_round = if A_PASS_ENDS_THE_ROUND { self.is_red } else { self.failure != None };
+        let is_muted = MUTED_FAILURE_WAITS_FOR_NOTHING && Fail in self.muted;
+        let is_long = FAILURE_WAITS_HALF_AN_HOUR_AT_MOST && KNOWS_SINCE_WHEN_IT_WAITS && self.untold == HalfAnHour;
+        let is_unsettled = (FAILURE_WAITS_FOR_RUNNING && self.has_running()) || (FAILURE_WAITS_FOR_QUIET && !self.is_quiet());
+        in_round && is_unsettled && !is_muted && !is_long
+    }
+
+    fn judges_failure(self) -> World {
+        let e = Fails(self.failing_set());
+        if self.is_told() || self.is_ignored() {
+            Self { ..self, untold: Never }
+        } else if self.failure_waits() {
+            Self {
+                ..self,
+                untold: if self.untold == Never || !KNOWS_SINCE_WHEN_IT_WAITS { Lately } else { self.untold },
+                // It is there while it is muted, so it is never news.
+                muted_away: if Fail in self.muted { self.muted_away | {(self.head, e)} } else { self.muted_away },
             }
-        } else if self.is_green() {
-            self.judges_pass()
         } else {
-            self
+            self.tells(e, false)
         }
+    }
+
+    fn judges_checks(self) -> World {
+        let done = if self.has_failed() {
+            self.judges_failure()
+        } else if self.is_green() {
+            Self { ..self, untold: Never }.judges_pass()
+        } else {
+            Self { ..self, untold: Never }
+        };
+        let is_owed = self.has_failed() && !done.is_told();
+        Self { ..done, owes: if !is_owed { Never } else if self.owes == Never { Lately } else { self.owes } }
     }
 
     fn turns_to_head(self) -> World {
         if self.known == self.head {
             self
         } else {
-            Self { ..self, known: self.head, announced: {}, failure: None, certain: {} }
+            Self { ..self, known: self.head, announced: {}, failure: None, is_red: false, untold: Never, owes: Never, certain: {} }
         }
     }
 
@@ -420,12 +529,13 @@ impl World {
 
     action look(self) -> World {
         let now = Self { ..self, sent: {}, doubted: false, looked: true };
-        if self.seen_merged {
+        if self.seen_merged && (A_MERGE_IS_FINAL || !self.stale) {
             now
-        } else if self.merged {
-            now.tells(IsMerged, false)
+        } else if self.merged && !self.stale {
+            Self { ..now.tells(IsMerged, false), owes: Never, ended: true }
         } else {
-            now.turns_to_head().judges_checks().judges_conflicts().judges_comments()
+            let done = now.turns_to_head().judges_checks().judges_conflicts().judges_comments();
+            Self { ..done, revived: self.revived || (self.ended && done.sent != {}) }
         }
     }
 
@@ -438,12 +548,19 @@ impl World {
             any result: Result {
                 self.set_optional(result)
             },
+            any endless: Bool {
+                self.set_endless(endless)
+            },
+            self.a_moment_passes(),
             self.time_passes(),
             self.comment(),
             any conflicts: Bool {
                 self.set_conflicts(conflicts)
             },
             self.merge(),
+            any stale: Bool {
+                self.set_stale(stale)
+            },
             any protected: Bool {
                 self.set_protected(protected)
             },
@@ -508,25 +625,29 @@ impl World {
         (self.looked && !self.merged && !self.waits && self.is_green()) ==> self.pass_event() in self.announced
     }
 
-    // Growing failures coalesce into at most two wakes per head.
-    fn at_most_two_failures_per_head(self) -> Bool {
-        self.fail_count() <= 2
-    }
-
-    // After the first failure, another failure wake waits until all checks have settled.
-    fn second_failure_waits_for_settled(self) -> Bool {
+    // Whoever has just heard of a failure is not woken for each one that follows.
+    fn growth_is_told_together(self) -> Bool {
         !self.rushed_fail
     }
 
-    // Once all checks have settled after a first failure, additional failures are told.
-    fn settled_failure_growth_is_told(self) -> Bool {
-        (self.looked && !self.merged && self.has_failed() && !self.has_running() && self.fail_count() < 2)
-            ==> Fails(self.failing_set()) in self.announced
+    // The first failure of a head, and the first after anything else was told about its checks, such as a pass.
+    fn the_first_failure_is_told_at_once(self) -> Bool {
+        (self.looked && !self.merged && self.has_failed() && !self.is_red) ==> self.is_told()
     }
 
-    // Once merged, nothing else is ever sent about the pull request.
+    // Once the checks have settled, what has failed was told, whatever was told before: more, less or something else, however often.
+    fn a_settled_failure_is_told(self) -> Bool {
+        (self.looked && !self.merged && self.has_failed() && self.is_settled()) ==> self.is_told()
+    }
+
+    // Nor does it wait for ever for a check that never ends.
+    fn no_failure_waits_longer_than_half_an_hour(self) -> Bool {
+        (self.looked && !self.merged) ==> self.owes != HalfAnHour
+    }
+
+    // Once merged, nothing else is ever sent about the pull request, also if GitHub shows it as open once more.
     fn nothing_after_merge(self) -> Bool {
-        self.seen_merged ==> (self.sent == {} || self.sent == {IsMerged})
+        !self.revived
     }
 }
 
@@ -535,6 +656,9 @@ model gate {
     const HEADS = 2;
     const HAS_OTHERS = false;
     const HAS_MERGE = false;
+    const HAS_MOMENTS = false;
+    const HAS_ENDLESS = false;
+    const RULES_CHANGE = true;
     const COMMENTS = 0;
     const REQUIRED = {Absent, Running, Passed, Skipped, Failed};
     const OPTIONAL = {Absent, Running, Passed};
@@ -549,9 +673,16 @@ model gate {
     const MISSING_ONLY_BEFORE_A_PASS = true;
     const MUTED_IS_NOT_SENT = true;
     const MUTED_IS_WRITTEN_DOWN = true;
-    const WAITS_FOR_SETTLED_FAILURE = true;
-    const AT_MOST_TWO_FAILURES = true;
-    const TELLS_SETTLED_FAILURE = true;
+    const FAILURE_WAITS_FOR_RUNNING = true;
+    const FAILURE_WAITS_FOR_QUIET = true;
+    const FAILURE_WAITS_HALF_AN_HOUR_AT_MOST = true;
+    const KNOWS_SINCE_WHEN_IT_WAITS = true;
+    const STARTS_OVER_ONCE_TOLD = true;
+    const A_PASS_ENDS_THE_ROUND = true;
+    const MUTED_FAILURE_WAITS_FOR_NOTHING = true;
+    const ONLY_GROWTH_IS_NEWS = false;
+    const MOST_FAILURES = 0;
+    const A_MERGE_IS_FINAL = true;
     init = World::init;
     next = World::next;
     invariants = [
@@ -563,9 +694,10 @@ model gate {
         World::a_certain_pass_is_told,
         World::never_silent_for_ever,
         World::without_waiting_a_pass_is_told_at_once,
-        World::at_most_two_failures_per_head,
-        World::second_failure_waits_for_settled,
-        World::settled_failure_growth_is_told,
+        World::growth_is_told_together,
+        World::the_first_failure_is_told_at_once,
+        World::a_settled_failure_is_told,
+        World::no_failure_waits_longer_than_half_an_hour,
         World::nothing_after_merge,
     ];
     deadlock = false;
@@ -578,6 +710,15 @@ model failures {
     const REQUIRED = {Absent, Running, Passed, Failed};
     const OPTIONAL = {Absent, Running, Passed, Failed};
     const MUTABLE = {};
+}
+
+// How failures wait for each other, by the half minute, beside a check that never ends. What is required has no part in it.
+model rounds {
+    ..failures;
+    const HAS_MOMENTS = true;
+    const HAS_ENDLESS = true;
+    const RULES_CHANGE = false;
+    const MUTABLE = {Fail};
 }
 
 // What `gate` does not mute. One head is enough here, because that one also pushes.
@@ -668,31 +809,87 @@ model forgets_what_was_muted {
     expect = invariant(World::nothing_old_is_told);
 }
 
-model sends_growing_failure_while_running {
-    ..failures;
-    const WAITS_FOR_SETTLED_FAILURE = false;
-    invariants = [World::second_failure_waits_for_settled];
-    expect = invariant(World::second_failure_waits_for_settled);
+model tells_each_failure_while_others_run {
+    ..rounds;
+    const FAILURE_WAITS_FOR_RUNNING = false;
+    invariants = [World::growth_is_told_together];
+    expect = invariant(World::growth_is_told_together);
 }
 
-model sends_third_failure_on_one_head {
-    ..failures;
-    const AT_MOST_TWO_FAILURES = false;
-    invariants = [World::at_most_two_failures_per_head];
-    expect = invariant(World::at_most_two_failures_per_head);
+model tells_a_failure_before_the_summary {
+    ..rounds;
+    const FAILURE_WAITS_FOR_QUIET = false;
+    invariants = [World::growth_is_told_together];
+    expect = invariant(World::growth_is_told_together);
 }
 
-model drops_settled_failure_growth {
-    ..failures;
-    const TELLS_SETTLED_FAILURE = false;
-    invariants = [World::settled_failure_growth_is_told];
-    expect = invariant(World::settled_failure_growth_is_told);
+model waits_for_a_check_that_never_ends {
+    ..rounds;
+    const FAILURE_WAITS_HALF_AN_HOUR_AT_MOST = false;
+    invariants = [World::no_failure_waits_longer_than_half_an_hour];
+    expect = invariant(World::no_failure_waits_longer_than_half_an_hour);
+}
+
+model forgets_since_when_it_waits {
+    ..rounds;
+    const KNOWS_SINCE_WHEN_IT_WAITS = false;
+    invariants = [World::no_failure_waits_longer_than_half_an_hour];
+    expect = invariant(World::no_failure_waits_longer_than_half_an_hour);
+}
+
+model never_starts_over {
+    ..rounds;
+    const STARTS_OVER_ONCE_TOLD = false;
+    invariants = [World::growth_is_told_together];
+    expect = invariant(World::growth_is_told_together);
+}
+
+model counts_failures_before_the_pass {
+    ..rounds;
+    const A_PASS_ENDS_THE_ROUND = false;
+    invariants = [World::the_first_failure_is_told_at_once];
+    expect = invariant(World::the_first_failure_is_told_at_once);
+}
+
+model tells_a_failure_that_was_muted {
+    ..rounds;
+    const MUTED_FAILURE_WAITS_FOR_NOTHING = false;
+    invariants = [World::nothing_old_is_told];
+    expect = invariant(World::nothing_old_is_told);
+}
+
+model tells_one_failure_of_a_head {
+    ..rounds;
+    const MOST_FAILURES = 1;
+    invariants = [World::a_settled_failure_is_told];
+    expect = invariant(World::a_settled_failure_is_told);
+}
+
+model tells_two_failures_of_a_head {
+    ..rounds;
+    const MOST_FAILURES = 2;
+    invariants = [World::a_settled_failure_is_told];
+    expect = invariant(World::a_settled_failure_is_told);
+}
+
+model takes_only_growth_for_news {
+    ..rounds;
+    const ONLY_GROWTH_IS_NEWS = true;
+    invariants = [World::a_settled_failure_is_told];
+    expect = invariant(World::a_settled_failure_is_told);
+}
+
+model revives_what_was_merged {
+    ..muted_others;
+    const A_MERGE_IS_FINAL = false;
+    invariants = [World::nothing_after_merge];
+    expect = invariant(World::nothing_after_merge);
 }
 
 // ─── The real code ─────────────────────────────────────────────────────────
 //
-// The four models above, replayed. The first argument of the driver is the model, so that it refuses what that one does.
-// Only the last one can take every action: the others do not merge.
+// The five models above, replayed. The first argument of the driver is the model, so that it refuses what that one does.
+// None can take every action: only `muted_others` merges, and only `rounds` has a check that never ends.
 
 test gate_drive {
     model = gate;
@@ -713,6 +910,12 @@ test failures_drive {
     args = ["failures"];
 }
 
+test rounds_drive {
+    ..gate_drive;
+    model = rounds;
+    args = ["rounds"];
+}
+
 test muted_checks_drive {
     ..gate_drive;
     model = muted_checks;
@@ -723,7 +926,6 @@ test muted_others_drive {
     ..gate_drive;
     model = muted_others;
     args = ["muted_others"];
-    coverage = strict;
 }
 
 // Copies of the code with one rule broken: tools/pr-watch/drive/mutations.mjs.
@@ -786,20 +988,62 @@ test forgets_what_was_muted {
     args = ["muted_checks", "forgets_what_was_muted"];
 }
 
-test sends_growing_failure_while_running {
+test tells_each_failure_while_others_run {
     ..does_not_wait_for_required;
-    model = failures;
-    args = ["failures", "sends_growing_failure_while_running"];
+    model = rounds;
+    args = ["rounds", "tells_each_failure_while_others_run"];
 }
 
-test sends_third_failure_on_one_head {
+test tells_a_failure_before_the_summary {
     ..does_not_wait_for_required;
-    model = failures;
-    args = ["failures", "sends_third_failure_on_one_head"];
+    model = rounds;
+    args = ["rounds", "tells_a_failure_before_the_summary"];
 }
 
-test drops_settled_failure_growth {
+test waits_for_a_check_that_never_ends {
     ..does_not_wait_for_required;
-    model = failures;
-    args = ["failures", "drops_settled_failure_growth"];
+    model = rounds;
+    args = ["rounds", "waits_for_a_check_that_never_ends"];
+}
+
+test forgets_since_when_it_waits {
+    ..does_not_wait_for_required;
+    model = rounds;
+    args = ["rounds", "forgets_since_when_it_waits"];
+}
+
+test never_starts_over {
+    ..does_not_wait_for_required;
+    model = rounds;
+    args = ["rounds", "never_starts_over"];
+}
+
+test counts_failures_before_the_pass {
+    ..does_not_wait_for_required;
+    model = rounds;
+    args = ["rounds", "counts_failures_before_the_pass"];
+}
+
+test tells_a_failure_that_was_muted {
+    ..does_not_wait_for_required;
+    model = rounds;
+    args = ["rounds", "tells_a_failure_that_was_muted"];
+}
+
+test tells_one_failure_of_a_head {
+    ..does_not_wait_for_required;
+    model = rounds;
+    args = ["rounds", "tells_one_failure_of_a_head"];
+}
+
+test tells_two_failures_of_a_head {
+    ..does_not_wait_for_required;
+    model = rounds;
+    args = ["rounds", "tells_two_failures_of_a_head"];
+}
+
+test revives_what_was_merged {
+    ..does_not_wait_for_required;
+    model = muted_others;
+    args = ["muted_others", "revives_what_was_merged"];
 }
