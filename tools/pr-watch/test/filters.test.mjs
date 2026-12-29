@@ -234,6 +234,7 @@ test("a pass that is held back after another failure is not held back without a 
   assert.deepEqual(kinds(await it.poll()), ["7 checks-fail"]);
   it.hub.checks(7, { a: "SUCCESS" });
   assert.deepEqual(await wait(), ["7 checks-missing"], "the failure is not the last word");
+  it.hub.push(7, 2);
   it.hub.checks(7, { b: "FAILURE" });
   assert.deepEqual(kinds(await it.poll()), ["7 checks-fail"]);
   it.hub.branchError = "gh failed (1): HTTP 403";

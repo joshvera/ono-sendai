@@ -63,6 +63,7 @@ export function diff(repo: string, last: Snapshot | null, pr: Pr, mute: Readonly
     kind, event, facts: `${repo}#${pr.number} at ${short}: ${facts}`, note: NOTE, headSha: pr.headSha, settles,
   });
 
+  if (last?.state === "MERGED") return { snapshot: last, wakes: [] };
   const before = last ?? unseen(pr.headSha);
   if (pr.state !== "OPEN") {
     if (last?.state === pr.state) return { snapshot: last, wakes: [] };
@@ -120,9 +121,14 @@ function resultOf({ checks, required }: OpenPr, announced: readonly string[]): {
   switch (checks.state) {
     case "pending": return null;
     case "fail": {
+      const previous = announced.filter(one => one.startsWith("checks-fail-"));
+      const event = `checks-fail-${checks.failing}`;
+      if (previous.includes(event)) return null;
+      if (previous.length >= 2) return null;
+      if (previous.length === 1 && checks.running > 0) return null;
       const running = checks.running > 0 ? `, ${checks.running} still running` : "";
       const facts = `checks failed (${checks.failed} failed, ${checks.passed} passed${running}).`;
-      return { kind: "checks-fail", event: `checks-fail-${checks.failing}`, facts };
+      return { kind: "checks-fail", event, facts };
     }
     case "pass": {
       const failure = announced.findLast(one => one.startsWith("checks-fail-"));

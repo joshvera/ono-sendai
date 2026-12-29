@@ -1,7 +1,8 @@
 // What counts as news, from gh's JSON to the prompt.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { MINUTE, REPO } from "./support/hub.mjs";
+import { isRateLimitError, parseRetryAfter } from "../src/github.ts";
+import { MINUTE, REPO, START } from "./support/hub.mjs";
 import { setup } from "./support/watch.mjs";
 
 const kinds = news => news.map(one => one.replace(/-[0-9a-f]{8}$/, ""));
@@ -200,6 +201,10 @@ test("merged and closed are news once, and then nothing else about it is", async
   assert.match(it.ono.prompts[0].text, /#7 at 1111111: merged\.\n.*#8 at 1111111: closed without a merge\.\n/);
   it.hub.comment(7, "stranger");
   assert.deepEqual(await it.poll(), []);
+  // Even a stale OPEN read from GitHub cannot revive an already-merged PR.
+  it.hub.change(7, { state: "OPEN", mergeable: "CONFLICTING" });
+  it.hub.checks(7, { a: "SUCCESS" });
+  assert.deepEqual(await it.poll(), []);
   it.hub.change(8, { state: "OPEN" });
   assert.deepEqual(await it.poll(), [], "reopened");
   it.hub.checks(8, { a: "SUCCESS" });
@@ -310,4 +315,70 @@ test("at the hourly cap news waits, and is then told as it is by then", async ()
   assert.deepEqual(await it.poll(), ["7 checks-pass"]);
   assert.match(it.ono.prompts.at(-1).text, /at 5555555/);
   assert.deepEqual(it.log.map(({ result }) => result), ["delivered", "delivered", "capped", "capped", "capped", "delivered"]);
+});
+
+test("Retry-After and X-RateLimit-Reset parsing boundaries", () => {
+  const now = START;
+  assert.equal(parseRetryAfter("HTTP 429\nRetry-After: 180", now), now + 180_000);
+  assert.equal(parseRetryAfter("retry-after: 0", now), now);
+  assert.equal(parseRetryAfter("Retry-After: 999999", now), now + 60 * MINUTE, "clamped to 1h");
+  assert.equal(parseRetryAfter("Retry-After: Thu, 24 Dec 2026 12:05:00 GMT", now), now + 5 * MINUTE);
+  assert.equal(parseRetryAfter("Retry-After: Thu, 24 Dec 2026 11:55:00 GMT", now), null, "past date");
+  const resetEpoch = Math.floor((now + 7 * MINUTE) / 1_000);
+  assert.equal(parseRetryAfter(`X-RateLimit-Reset: ${resetEpoch}`, now), resetEpoch * 1_000);
+  assert.equal(parseRetryAfter(`Retry-After: 120\nX-RateLimit-Reset: ${resetEpoch}`, now), now + 120_000, "Retry-After wins");
+  assert.equal(parseRetryAfter("Retry-After: not-a-date", now), null);
+  assert.equal(isRateLimitError("gh: API rate limit exceeded for user ID 1. (HTTP 403)"), true);
+  assert.equal(isRateLimitError("gh: Too Many Requests (HTTP 429)"), true);
+  assert.equal(isRateLimitError("gh: Resource not accessible (HTTP 403)"), false);
+});
+
+test("rate-limit responses pause GitHub polling until Retry-After or rate_limit reset", async () => {
+  const it = await watching({ defaultBranch: true });
+  it.hub.land(1);
+  it.hub.commitChecks(1, { a: "SUCCESS" });
+  await it.poll();
+
+  // Case 1: explicit Retry-After header pauses polls until it elapses.
+  it.hub.error = "gh failed (1): gh: Too Many Requests (HTTP 429)\nRetry-After: 180";
+  it.hub.calls = [];
+  await it.poll();
+  assert.equal(it.fine, false);
+  assert.equal(it.hub.calls.length, 1, "stops after first rate-limited call in the poll");
+  it.hub.calls = [];
+  await it.poll(); // +1m (still blocked)
+  await it.poll(); // +2m (still blocked)
+  assert.equal(it.hub.calls.length, 0, "does not hammer gh while blocked");
+  it.hub.error = null;
+  it.hub.checks(7, { a: "SUCCESS" });
+  assert.deepEqual(await it.poll(), ["7 checks-pass"], "resumes at +3m");
+  assert.equal(it.fine, true);
+
+  // Case 2: rate-limit error without Retry-After queries rate_limit for reset timestamp.
+  const resetAt = it.hub.now + 5 * MINUTE;
+  it.hub.graphqlRemaining = 0;
+  it.hub.graphqlReset = Math.floor(resetAt / 1_000);
+  const { gh } = it.hub;
+  let failOnce = true;
+  it.hub.gh = async args => {
+    if (args[1] !== "rate_limit" && failOnce) {
+      it.hub.calls.push(args);
+      throw new Error("gh failed (1): gh: API rate limit exceeded for user ID 1. (HTTP 403)");
+    }
+    return gh(args);
+  };
+  it.restart();
+  it.hub.calls = [];
+  await it.poll(); // +1m: hits rate limit, queries rate_limit (1 call + 1 rate_limit call)
+  assert.equal(it.fine, false);
+  assert.equal(it.hub.calls.length, 2);
+  it.hub.calls = [];
+  await it.poll(); // +2m
+  await it.poll(); // +3m
+  await it.poll(); // +4m
+  assert.equal(it.hub.calls.length, 0, "honors rate_limit reset");
+  failOnce = false;
+  it.hub.push(7, 2);
+  it.hub.checks(7, { a: "SUCCESS" });
+  assert.deepEqual(await it.poll(), ["7 checks-pass"], "resumes at reset");
 });

@@ -27,6 +27,10 @@ export class Hub {
   jobsError = null;
   /** How many calls GitHub still allows this hour. Asking for that is free. */
   remaining = 4_000;
+  /** Optional rate-limit reset timestamp in epoch seconds, and GraphQL bucket overrides. */
+  reset = null;
+  graphqlRemaining = 4_000;
+  graphqlReset = null;
   /** The calls that count, by path. */
   get runCalls() { return this.calls.map(([, path]) => path).filter(path => path.includes("/actions/runs/")); }
 
@@ -163,7 +167,11 @@ export class Hub {
     if (this.error !== null) throw new Error(this.error);
     if (args[0] === "api") {
       if (args[1] === "graphql") return this.#graphql(args);
-      if (args[1] === "rate_limit") return JSON.stringify({ resources: { core: { limit: 5_000, remaining: this.remaining } } });
+      if (args[1] === "rate_limit") {
+        const core = { limit: 5_000, remaining: this.remaining, ...(this.reset === null ? {} : { reset: this.reset }) };
+        const graphql = { limit: 5_000, remaining: this.graphqlRemaining, ...(this.graphqlReset === null ? {} : { reset: this.graphqlReset }) };
+        return JSON.stringify({ resources: { core, graphql } });
+      }
       return /^repos\/[^/]+\/[^/]+\/actions\//.test(args[1]) ? this.#run(args[1]) : this.#rest(args[1]);
     }
     const option = name => args[args.indexOf(name) + 1];

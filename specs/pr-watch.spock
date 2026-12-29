@@ -32,6 +32,9 @@ const WAITS_HALF_AN_HOUR: Bool;
 const MISSING_ONLY_BEFORE_A_PASS: Bool;
 const MUTED_IS_NOT_SENT: Bool;
 const MUTED_IS_WRITTEN_DOWN: Bool;
+const WAITS_FOR_SETTLED_FAILURE: Bool;
+const AT_MOST_TWO_FAILURES: Bool;
+const TELLS_SETTLED_FAILURE: Bool;
 
 type Result =
     | Absent
@@ -127,6 +130,7 @@ struct World {
     hasty: Bool,
     told_old: Bool,
     late_missing: Bool,
+    rushed_fail: Bool,
 }
 
 impl World {
@@ -160,6 +164,7 @@ impl World {
             hasty: false,
             told_old: false,
             late_missing: false,
+            rushed_fail: false,
         }
     }
 
@@ -242,6 +247,26 @@ impl World {
         self.required.result == Failed || self.optional.result == Failed
     }
 
+    fn has_running(self) -> Bool {
+        self.required.result == Running || self.optional.result == Running
+    }
+
+    fn failing_set(self) -> Failing {
+        if self.required.result != Failed {
+            OfOptional
+        } else if self.optional.result != Failed {
+            OfRequired
+        } else {
+            OfBoth
+        }
+    }
+
+    fn fail_count(self) -> Int {
+        (if Fails(OfRequired) in self.announced { 1 } else { 0 })
+            + (if Fails(OfOptional) in self.announced { 1 } else { 0 })
+            + (if Fails(OfBoth) in self.announced { 1 } else { 0 })
+    }
+
     // Nothing failed, nothing runs, and at least one passed.
     fn is_green(self) -> Bool {
         !self.has_failed()
@@ -298,6 +323,7 @@ impl World {
             hasty: self.hasty || ((doubt || kind(e) == Missing) && !self.is_old()),
             told_old: self.told_old || was_muted,
             late_missing: self.late_missing || (kind(e) == Missing && self.pass_event() in self.announced),
+            rushed_fail: self.rushed_fail || (kind(e) == Fail && self.fail_count() >= 1 && self.has_running()),
         }
     }
 
@@ -347,15 +373,19 @@ impl World {
 
     fn judges_checks(self) -> World {
         if self.has_failed() {
-            let failing =
-                if self.required.result != Failed {
-                    OfOptional
-                } else if self.optional.result != Failed {
-                    OfRequired
-                } else {
-                    OfBoth
-                };
-            if Fails(failing) in self.announced { self } else { self.tells(Fails(failing), false) }
+            let failing = self.failing_set();
+            let count = self.fail_count();
+            if Fails(failing) in self.announced {
+                self
+            } else if count >= 2 && AT_MOST_TWO_FAILURES {
+                self
+            } else if count >= 1 && !TELLS_SETTLED_FAILURE {
+                self
+            } else if count >= 1 && self.has_running() && WAITS_FOR_SETTLED_FAILURE {
+                self
+            } else {
+                self.tells(Fails(failing), false)
+            }
         } else if self.is_green() {
             self.judges_pass()
         } else {
@@ -477,6 +507,27 @@ impl World {
     fn without_waiting_a_pass_is_told_at_once(self) -> Bool {
         (self.looked && !self.merged && !self.waits && self.is_green()) ==> self.pass_event() in self.announced
     }
+
+    // Growing failures coalesce into at most two wakes per head.
+    fn at_most_two_failures_per_head(self) -> Bool {
+        self.fail_count() <= 2
+    }
+
+    // After the first failure, another failure wake waits until all checks have settled.
+    fn second_failure_waits_for_settled(self) -> Bool {
+        !self.rushed_fail
+    }
+
+    // Once all checks have settled after a first failure, additional failures are told.
+    fn settled_failure_growth_is_told(self) -> Bool {
+        (self.looked && !self.merged && self.has_failed() && !self.has_running() && self.fail_count() < 2)
+            ==> Fails(self.failing_set()) in self.announced
+    }
+
+    // Once merged, nothing else is ever sent about the pull request.
+    fn nothing_after_merge(self) -> Bool {
+        self.seen_merged ==> (self.sent == {} || self.sent == {IsMerged})
+    }
 }
 
 // The wait for the required check, over a push, with one check that can fail.
@@ -498,6 +549,9 @@ model gate {
     const MISSING_ONLY_BEFORE_A_PASS = true;
     const MUTED_IS_NOT_SENT = true;
     const MUTED_IS_WRITTEN_DOWN = true;
+    const WAITS_FOR_SETTLED_FAILURE = true;
+    const AT_MOST_TWO_FAILURES = true;
+    const TELLS_SETTLED_FAILURE = true;
     init = World::init;
     next = World::next;
     invariants = [
@@ -509,16 +563,20 @@ model gate {
         World::a_certain_pass_is_told,
         World::never_silent_for_ever,
         World::without_waiting_a_pass_is_told_at_once,
+        World::at_most_two_failures_per_head,
+        World::second_failure_waits_for_settled,
+        World::settled_failure_growth_is_told,
+        World::nothing_after_merge,
     ];
     deadlock = false;
 }
 
-// One failure after another, on one head.
+// One failure after another, on one head, including checks still running.
 model failures {
     ..gate;
     const HEADS = 1;
-    const REQUIRED = {Absent, Passed, Failed};
-    const OPTIONAL = {Absent, Passed, Failed};
+    const REQUIRED = {Absent, Running, Passed, Failed};
+    const OPTIONAL = {Absent, Running, Passed, Failed};
     const MUTABLE = {};
 }
 
@@ -608,6 +666,27 @@ model forgets_what_was_muted {
     const MUTED_IS_WRITTEN_DOWN = false;
     invariants = [World::nothing_old_is_told];
     expect = invariant(World::nothing_old_is_told);
+}
+
+model sends_growing_failure_while_running {
+    ..failures;
+    const WAITS_FOR_SETTLED_FAILURE = false;
+    invariants = [World::second_failure_waits_for_settled];
+    expect = invariant(World::second_failure_waits_for_settled);
+}
+
+model sends_third_failure_on_one_head {
+    ..failures;
+    const AT_MOST_TWO_FAILURES = false;
+    invariants = [World::at_most_two_failures_per_head];
+    expect = invariant(World::at_most_two_failures_per_head);
+}
+
+model drops_settled_failure_growth {
+    ..failures;
+    const TELLS_SETTLED_FAILURE = false;
+    invariants = [World::settled_failure_growth_is_told];
+    expect = invariant(World::settled_failure_growth_is_told);
 }
 
 // ─── The real code ─────────────────────────────────────────────────────────
@@ -705,4 +784,22 @@ test forgets_what_was_muted {
     ..does_not_wait_for_required;
     model = muted_checks;
     args = ["muted_checks", "forgets_what_was_muted"];
+}
+
+test sends_growing_failure_while_running {
+    ..does_not_wait_for_required;
+    model = failures;
+    args = ["failures", "sends_growing_failure_while_running"];
+}
+
+test sends_third_failure_on_one_head {
+    ..does_not_wait_for_required;
+    model = failures;
+    args = ["failures", "sends_third_failure_on_one_head"];
+}
+
+test drops_settled_failure_growth {
+    ..does_not_wait_for_required;
+    model = failures;
+    args = ["failures", "drops_settled_failure_growth"];
 }

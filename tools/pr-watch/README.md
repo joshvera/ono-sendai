@@ -52,7 +52,7 @@ All open pull requests of a repository are watched, and those that were merged o
 | Event | When |
 |---|---|
 | `checks-pass` | Every check has passed or was skipped, for at least 30 seconds. Once for each head commit |
-| `checks-fail-<set>` | A check has failed. Once for each head commit and set of failed checks, without waiting for the others |
+| `checks-fail-<set>` | A check has failed. At most twice per head commit: once on the first failure (without waiting for the others), and once more when all checks have settled if additional checks failed |
 | `checks-pass-after-<set>` | They pass after a failure on the same commit |
 | `checks-missing`, `checks-missing-<set>` | Only with `passWhen`: a required check still has not reported, [half an hour after the others](#passing-only-with-the-required-checks). With the set if there was a failure before |
 | `checks-unverified`, `checks-unverified-<set>` | Only with `passWhen`: what is required [could not be read](#passing-only-with-the-required-checks), half an hour after the checks ended. With the set if there was a failure before |
@@ -60,7 +60,7 @@ All open pull requests of a repository are watched, and those that were merged o
 | `activity-<set>` | There are more comments or reviews than before |
 | `merged`, `closed` | It ended. Nothing else about it is told any more |
 
-- **A growing failure is told more than once.** A job that sums up the others, such as `check` here, fails after them and makes a new set.
+- **Growing failures coalesce into at most two wakes per commit**: one on the first failure, and one more once all checks have finished if the failing set grew.
 - **Agents that share your GitHub login count as you**, so their comments wake the orchestrator too. The hourly cap limits what that can cost.
 - Inline comments count as the one review that they belong to. A single answer in a thread is a review of its own for GitHub.
 - Runs of one workflow and job name on the same commit count as one, the latest. If a push and a pull request both start it, look with `gh`.

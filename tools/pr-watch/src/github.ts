@@ -38,10 +38,73 @@ export type Pr = OpenPr | EndedPr;
 /** Runs `gh` and returns what it printed. */
 export type Gh = (args: readonly string[]) => Promise<string>;
 
+const MAX_RATE_LIMIT_WAIT_MS = 60 * 60_000;
+const RATE_LIMIT_RE = /rate limit|too many requests|http 429|\bretry-after\s*:/i;
+
+/** Whether an error text from `gh` indicates a GitHub primary or secondary rate limit. */
+export const isRateLimitError = (source: string): boolean => RATE_LIMIT_RE.test(source);
+
+/**
+ * Parses `Retry-After` (delta seconds or HTTP-date) or `X-RateLimit-Reset` (Unix epoch seconds) from `gh` output.
+ * Returns a timestamp in ms since 1970 (clamped to 1 hour ahead), or null if absent, invalid, or in the past.
+ */
+export function parseRetryAfter(source: string, now: number): number | null {
+  const clamp = (at: number) => Math.min(at, now + MAX_RATE_LIMIT_WAIT_MS);
+  const retryAfter = /\bretry-after\s*:\s*([^\r\n;)]+)/i.exec(source);
+  if (retryAfter !== null) {
+    const raw = retryAfter[1].trim();
+    if (/^\d+$/.test(raw)) {
+      const seconds = Number(raw);
+      if (Number.isSafeInteger(seconds)) return clamp(now + seconds * 1_000);
+    } else {
+      const parsed = Date.parse(raw);
+      if (!Number.isNaN(parsed) && parsed >= now) return clamp(parsed);
+    }
+  }
+  const reset = /\bx-ratelimit-reset\s*:\s*(\d+)/i.exec(source);
+  if (reset !== null) {
+    const epoch = Number(reset[1]);
+    if (Number.isSafeInteger(epoch) && epoch > 0 && epoch * 1_000 >= now) return clamp(epoch * 1_000);
+  }
+  return null;
+}
+
+/** `gh` failed because GitHub rate-limited the call. `retryAt` is in ms since 1970, if GitHub said when to try again. */
+export class RateLimited extends Error {
+  readonly retryAt: number | null;
+  constructor(message: string, retryAt: number | null) {
+    super(message);
+    this.retryAt = retryAt;
+  }
+}
+
+/** When an exhausted GitHub rate-limit bucket resets, in ms since 1970, or null if none is exhausted or unreadable. */
+export async function readRateLimitReset(run: Gh, now: number): Promise<number | null> {
+  try {
+    const { resources } = fields(json(await run(["api", "rate_limit"]), "rate_limit"), "rate_limit");
+    const all = fields(resources, "resources");
+    let resetAt: number | null = null;
+    for (const key of ["core", "graphql"] as const) {
+      if (all[key] === undefined) continue;
+      const bucket = fields(all[key], key);
+      const remaining = integer(0)(bucket.remaining, `${key}.remaining`);
+      if (remaining > 0 || bucket.reset === undefined) continue;
+      const at = integer(1)(bucket.reset, `${key}.reset`) * 1_000;
+      if (at > now) resetAt = Math.max(resetAt ?? 0, Math.min(at, now + MAX_RATE_LIMIT_WAIT_MS));
+    }
+    return resetAt;
+  } catch {
+    return null;
+  }
+}
+
 export const gh: Gh = args => new Promise((resolve, reject) => {
   execFile("gh", args, { maxBuffer: 64 * 1024 * 1024, timeout: 60_000 }, (error, stdout, stderr) => {
     if (error === null) return resolve(stdout);
-    reject(new Error(`gh failed (${error.code ?? "stopped"}): ${stderr.trim().split("\n")[0] ?? ""}`));
+    const message = `gh failed (${error.code ?? "stopped"}): ${stderr.trim().split("\n")[0] ?? ""}`;
+    const retryAt = parseRetryAfter(stderr, Date.now());
+    if (retryAt !== null || isRateLimitError(stderr)) return reject(new RateLimited(message, retryAt));
+    reject(new Error(message));
   });
 });
 
@@ -206,6 +269,7 @@ async function askRequired(run: Gh, repo: string, found: readonly Found[]): Prom
       try {
         required = await readRequired(run, repo, base);
       } catch (error) {
+        if (error instanceof RateLimited || (error instanceof Error && isRateLimitError(error.message))) throw error;
         required = { unreadable: error instanceof Error ? error.message : "something was thrown that is no error" };
       }
       bases.set(base, required);

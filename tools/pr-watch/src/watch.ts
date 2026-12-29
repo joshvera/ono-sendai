@@ -2,13 +2,15 @@ import type { Config, HostWatch, Repo } from "#pr-watch/config";
 import { deliverer, remember } from "#pr-watch/deliver";
 import type { DeliverDeps, Pending } from "#pr-watch/deliver";
 import { baseline, broken, diff } from "#pr-watch/diff";
-import { readDefaultBranch, readPrs } from "#pr-watch/github";
+import { isRateLimitError, parseRetryAfter, RateLimited, readDefaultBranch, readPrs, readRateLimitReset } from "#pr-watch/github";
 import type { DefaultBranch, Gh, Pr } from "#pr-watch/github";
 import { SILENT_AFTER, silent } from "#pr-watch/heartbeat";
 import type { State } from "#pr-watch/state";
 
 /** Stands where a repository would. None can have this name. */
 const HOST_WATCH = "host-watch";
+const BASE_RATE_LIMIT_BACKOFF_MS = 120_000;
+const MAX_FALLBACK_BACKOFF_MS = 15 * 60_000;
 
 export type Deps = DeliverDeps & {
   gh: Gh;
@@ -27,11 +29,34 @@ export function watcher(
   const troubles = new Map<string, string>();
   /** The heartbeat of host-watch at the last look, and whether it was too old then. */
   let lastBeat: { beat: number | null; wasOld: boolean } | undefined;
+  /** Until when GitHub calls are paused after a rate-limit response, in ms since 1970. */
+  let ghBlockedUntil = 0;
+  /** Consecutive rate-limit hits without a successful GitHub call in between. */
+  let rateLimitStreak = 0;
 
   function trouble(repo: string, error: unknown): void {
     const message = error instanceof Error ? error.message : "something was thrown that is no error";
     if (troubles.get(repo) !== message) deps.say(`${repo}: ${message}`);
     troubles.set(repo, message);
+  }
+
+  async function handleGhError(key: string, error: unknown): Promise<void> {
+    const now = deps.now();
+    const isRateLimited = error instanceof RateLimited || (error instanceof Error && isRateLimitError(error.message));
+    if (!isRateLimited) {
+      trouble(key, error);
+      return;
+    }
+    rateLimitStreak += 1;
+    let retryAt = error instanceof RateLimited ? error.retryAt : parseRetryAfter(error.message, now);
+    if (retryAt === null) retryAt = await readRateLimitReset(deps.gh, now);
+    if (retryAt === null || retryAt <= now) {
+      const backoff = Math.min(MAX_FALLBACK_BACKOFF_MS, BASE_RATE_LIMIT_BACKOFF_MS * 2 ** (rateLimitStreak - 1));
+      retryAt = now + backoff;
+    }
+    ghBlockedUntil = Math.max(ghBlockedUntil, retryAt);
+    const waitSeconds = Math.max(1, Math.ceil((ghBlockedUntil - now) / 1_000));
+    trouble("GitHub", new Error(`rate limit reached; pausing GitHub reads for ${waitSeconds}s`));
   }
 
   // Each look adds what is news and has not been told. It is false if there was trouble.
@@ -72,15 +97,18 @@ export function watcher(
       state.told.delete(name);
       return true;
     }
+    if (deps.now() < ghBlockedUntil) return false;
     const key = `${name} default branch`;
     const told = state.told.get(name);
     let branch: DefaultBranch | null;
     try {
       branch = await readDefaultBranch(deps.gh, name, new Set(told), deps.now());
     } catch (error) {
-      trouble(key, error);
+      await handleGhError(key, error);
       return false;
     }
+    rateLimitStreak = 0;
+    troubles.delete("GitHub");
     troubles.delete(key);
     if (branch === null) return true;
     if (told === undefined) {
@@ -97,6 +125,7 @@ export function watcher(
 
   async function look(name: string, repo: Repo, pending: Pending[]): Promise<boolean> {
     const now = deps.now();
+    if (now < ghBlockedUntil) return false;
     const known = state.repos.get(name);
     const wasOpen = [...known?.prs ?? []].filter(([, { state }]) => state === "OPEN").map(([number]) => number);
     let prs: Pr[];
@@ -104,9 +133,11 @@ export function watcher(
       const { trustedActors, passWhenRequired } = repo;
       prs = await readPrs(deps.gh, { repo: name, trustedActors, now, passWhenRequired }, wasOpen);
     } catch (error) {
-      trouble(name, error);
+      await handleGhError(name, error);
       return false;
     }
+    rateLimitStreak = 0;
+    troubles.delete("GitHub");
     troubles.delete(name);
     const isBlind = lookAtRequired(name, prs);
     if (known === undefined) {

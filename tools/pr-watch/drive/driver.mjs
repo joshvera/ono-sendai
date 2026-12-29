@@ -12,9 +12,9 @@ const [model, broken] = process.argv.slice(2);
 const SIZES = {
   gate: { heads: 2, required: ["Absent", "Running", "Passed", "Skipped", "Failed"], optional: ["Absent", "Running", "Passed"],
     mutable: ["Pass", "Unverified"], comments: 0, others: false, merge: false },
-  failures: { heads: 1, required: ["Absent", "Passed", "Failed"], optional: ["Absent", "Passed", "Failed"],
+  failures: { heads: 1, required: ["Absent", "Running", "Passed", "Failed"], optional: ["Absent", "Running", "Passed", "Failed"],
     mutable: [], comments: 0, others: false, merge: false },
-  muted_checks: { heads: 1, required: ["Absent", "Passed", "Failed"], optional: ["Absent", "Passed"],
+  muted_checks: { heads: 1, required: ["Absent", "Running", "Passed", "Failed"], optional: ["Absent", "Passed"],
     mutable: ["Fail", "PassAfter", "Missing", "Unverified"], comments: 0, others: false, merge: false },
   muted_others: { heads: 2, required: ["Absent", "Passed"], optional: ["Absent", "Passed"],
     mutable: ["Conflicting", "Activity", "Merged"], comments: 2, others: true, merge: true },
@@ -66,6 +66,7 @@ async function world() {
   let sent = [], doubted = false;
   const history = {
     certain: [], muted_away: [], muted_comments: 0, muted_conflict: false, early: false, hasty: false, told_old: false, late_missing: false,
+    rushed_fail: false,
   };
 
   const isFresh = ({ completedAt }) => completedAt !== null && hub.now - completedAt < 30 * MINUTE;
@@ -108,6 +109,8 @@ async function world() {
     const passEvent = failure === null ? "Passes" : { PassesAfter: failure };
     const isOld = !isFresh(checks.required) && !isFresh(checks.optional);
     const hasRequired = checks.required.result === "Passed" || checks.required.result === "Skipped";
+    const failCount = told.filter(one => typeof one === "object" && "Fails" in one).length;
+    const hasRunning = checks.required.result === "Running" || checks.optional.result === "Running";
     const count = it.ono.prompts.length;
     const logged = it.log.length;
 
@@ -135,6 +138,7 @@ async function world() {
       history.hasty ||= (doubt || kindOf(event) === "Missing") && !isOld;
       history.told_old ||= wasMuted;
       history.late_missing ||= kindOf(event) === "Missing" && told.some(one => same(one, passEvent));
+      history.rushed_fail ||= kindOf(event) === "Fail" && failCount >= 1 && hasRunning;
     }
 
     // What is written down without a prompt was muted. A broken copy that writes nothing down shows as a divergence.

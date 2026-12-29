@@ -15,6 +15,9 @@ const mutations = {
   skipped_is_not_enough: ["github", "checks.map(check => check.context)", 'checks.filter(check => check.verdict === "passed").map(check => check.context)'],
   sends_what_is_muted: ["diff", "wakes: wakes.filter(wake => !mute.has(wake.kind)),", "wakes,"],
   forgets_what_was_muted: ["diff", "snapshot: settle(snapshot, wakes.filter(wake => mute.has(wake.kind))),", "snapshot,"],
+  sends_growing_failure_while_running: ["diff", "if (previous.length === 1 && checks.running > 0) return null;", ""],
+  sends_third_failure_on_one_head: ["diff", "if (previous.length >= 2) return null;", ""],
+  drops_settled_failure_growth: ["diff", "if (previous.length >= 2) return null;", "if (previous.length >= 1) return null;"],
 
   writes_it_down_afterwards: ["deliver", `      // Before it is sent. Otherwise a crash right after that would leave no trace of it.
       await deps.save(state);`, ""],
