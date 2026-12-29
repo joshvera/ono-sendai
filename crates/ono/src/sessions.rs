@@ -86,6 +86,7 @@ pub fn open(mut args: Args) -> Outcome {
         effort: None,
         resumed_from,
         label: None,
+        role: None,
         program: Some(program),
         env,
     };
