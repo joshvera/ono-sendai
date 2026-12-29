@@ -132,21 +132,26 @@ export class Stub implements Otp {
   };
 
   readonly #commands: Handlers<Commands> = {
-    projects_create: ({ revision, sessions = [], ...fields }) => {
+    projects_create: ({ revision, sessions = [], workerRoles, ...fields }) => {
       const stale = this.#stale(revision);
       if (stale) return stale;
       this.revision += 1;
-      const project = this.project({ id: `project-${this.#next++}`, ...fields });
+      const roles = mergeRoles(undefined, workerRoles);
+      const base = { id: `project-${this.#next++}`, ...fields };
+      const project = this.project(roles ? { ...base, workerRoles: roles } : base);
       for (const id of sessions) this.#file(session({ ...this.sessions.get(id), id }), project.id);
       return ok(project);
     },
-    projects_update: ({ revision, projectId, ...fields }) => {
+    projects_update: ({ revision, projectId, workerRoles, ...fields }) => {
       const stale = this.#stale(revision);
       if (stale) return stale;
       const found = this.projects.get(projectId);
       if (!found) return missing("project", projectId);
       this.revision += 1;
-      return ok(this.project({ ...found, ...fields }));
+      const { workerRoles: existing, ...rest } = found;
+      const roles = mergeRoles(existing, workerRoles);
+      const next = { ...rest, ...fields };
+      return ok(this.project(roles ? { ...next, workerRoles: roles } : next));
     },
     projects_move: ({ revision, projectId, sessions }) => {
       const stale = this.#stale(revision);
@@ -270,4 +275,17 @@ export class Stub implements Otp {
     },
     elicitation_create: ({ mode }) => ok(mode === "url" ? { action: "decline" } : { action: "accept", content: { yes: true } }),
   };
+}
+
+function mergeRoles(
+  existing: Readonly<Record<string, string>> | undefined,
+  patch: Readonly<Record<string, string | null>> | undefined,
+): Record<string, string> | undefined {
+  if (patch === undefined) return existing ? { ...existing } : undefined;
+  const next: Record<string, string> = { ...(existing ?? {}) };
+  for (const [role, value] of Object.entries(patch)) {
+    if (value === null || value === "") delete next[role];
+    else next[role] = value;
+  }
+  return Object.keys(next).length ? next : undefined;
 }
