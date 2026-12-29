@@ -1,0 +1,196 @@
+// Models non-blocking WebSocket writes in `crates/onod/src/worker/connection.rs`
+// over `tungstenite-0.30.0` + `rustls-0.23.49`:
+//
+// 1. `say()` popped queued messages in a loop while ignoring `blocked: bool`
+//    (`WouldBlock`) returned by `Socket::write`.
+// 2. `rustls` defaults to `DEFAULT_BUFFER_LIMIT = 64 * 1024` (64 KiB) on
+//    `sendable_tls` / `sendable_plaintext`. When that buffer is full,
+//    `rustls::Stream::write` returns `Ok(0)` instead of `WouldBlock`.
+// 3. `tungstenite::protocol::frame::FrameSocket::write_out_buffer` maps `Ok(0)` to
+//    `Err(IoError::new(ConnectionReset, "Connection reset while sending"))`, so
+//    `onod` drops its own healthy WebSocket right after handshake (Cloudflare logs
+//    `outcome: "canceled"` with zero exceptions).
+//
+// Fix:
+// - Set `buffer_limit(None)` on the `rustls::ClientConnection` used for the socket
+//   so a large message or initial burst never hits the 64 KiB `Ok(0)` limit.
+// - In `say()`, stop popping immediately when `socket.write` reports `blocked: true`
+//   and wait for `POLLOUT` before attempting further writes.
+
+const INITIAL_QUEUED: Int = 4;
+const TLS_LIMIT: Int = 2; // Abstract rustls DEFAULT_BUFFER_LIMIT (64 KiB).
+const TCP_ROOM: Int = 1;  // Abstract kernel send buffer room before WouldBlock.
+
+const RESPECT_BLOCKED: Bool;
+const UNLIMITED_TLS_BUFFER: Bool;
+
+struct WsState {
+    queued: Int,
+    sent_order: Int,
+    ws_buf: Int,
+    tls_buf: Int,
+    tcp_free: Int,
+    blocked: Bool,
+    closed_by_false_reset: Bool,
+}
+
+impl WsState {
+    action init() -> WsState {
+        WsState {
+            queued: INITIAL_QUEUED,
+            sent_order: 0,
+            ws_buf: 0,
+            tls_buf: 0,
+            tcp_free: TCP_ROOM,
+            blocked: false,
+            closed_by_false_reset: false,
+        }
+    }
+
+    action say_step(self) -> WsState {
+        require !self.closed_by_false_reset;
+        require !self.blocked || !RESPECT_BLOCKED;
+        require self.queued > 0 || self.ws_buf > 0 || self.tls_buf > 0;
+
+        // If rustls hits its 64 KiB limit while TCP is full (WouldBlock),
+        // `writer().write()` returns Ok(0) which tungstenite turns into ConnectionReset.
+        if !UNLIMITED_TLS_BUFFER && self.tls_buf >= TLS_LIMIT && self.tcp_free == 0 && (self.queued > 0 || self.ws_buf > 0) {
+            WsState {
+                ..self,
+                closed_by_false_reset: true,
+            }
+        } else if RESPECT_BLOCKED && self.ws_buf > 0 {
+            // Fixed: flush buffered WS frames before popping a new message.
+            if self.tcp_free > 0 {
+                let drained = if self.ws_buf > self.tcp_free { self.tcp_free } else { self.ws_buf };
+                let rem_ws = self.ws_buf - drained;
+                WsState {
+                    ..self,
+                    ws_buf: rem_ws,
+                    sent_order: self.sent_order + drained,
+                    tcp_free: self.tcp_free - drained,
+                    blocked: rem_ws > 0 || self.tls_buf > 0,
+                }
+            } else {
+                WsState {
+                    ..self,
+                    blocked: true,
+                }
+            }
+        } else if RESPECT_BLOCKED && self.tls_buf > 0 {
+            // Fixed: flush pending TLS bytes before popping a new message.
+            if self.tcp_free > 0 {
+                let drained = if self.tls_buf > self.tcp_free { self.tcp_free } else { self.tls_buf };
+                let rem_tls = self.tls_buf - drained;
+                WsState {
+                    ..self,
+                    tls_buf: rem_tls,
+                    sent_order: self.sent_order + drained,
+                    tcp_free: self.tcp_free - drained,
+                    blocked: rem_tls > 0,
+                }
+            } else {
+                WsState {
+                    ..self,
+                    blocked: true,
+                }
+            }
+        } else if self.tcp_free > 0 && self.queued > 0 {
+            // Pop next message from `Outgoing::queue`; fits in kernel send buffer.
+            WsState {
+                ..self,
+                queued: self.queued - 1,
+                sent_order: self.sent_order + 1,
+                tcp_free: self.tcp_free - 1,
+                blocked: false,
+            }
+        } else if self.queued > 0 && !UNLIMITED_TLS_BUFFER && self.tls_buf < 4 {
+            // Buggy: `say()` ignores `blocked` and pushes into rustls until DEFAULT_BUFFER_LIMIT.
+            WsState {
+                ..self,
+                queued: self.queued - 1,
+                tls_buf: self.tls_buf + 1,
+                blocked: true,
+            }
+        } else if self.queued > 0 && RESPECT_BLOCKED {
+            WsState {
+                ..self,
+                queued: self.queued - 1,
+                ws_buf: self.ws_buf + 1,
+                blocked: true,
+            }
+        } else if self.queued > 0 {
+            WsState {
+                ..self,
+                queued: self.queued - 1,
+                tls_buf: if self.tls_buf < 4 { self.tls_buf + 1 } else { self.tls_buf },
+                blocked: true,
+            }
+        } else if self.tls_buf > 0 && self.tcp_free > 0 {
+            let drained = if self.tls_buf > self.tcp_free { self.tcp_free } else { self.tls_buf };
+            let rem_tls = self.tls_buf - drained;
+            WsState {
+                ..self,
+                tls_buf: rem_tls,
+                sent_order: self.sent_order + drained,
+                tcp_free: self.tcp_free - drained,
+                blocked: rem_tls > 0,
+            }
+        } else {
+            WsState {
+                ..self,
+                blocked: true,
+            }
+        }
+    }
+
+    action tcp_drain(self) -> WsState {
+        require !self.closed_by_false_reset;
+        require self.tcp_free < TCP_ROOM;
+        WsState {
+            ..self,
+            tcp_free: self.tcp_free + 1,
+            blocked: false,
+        }
+    }
+
+    action next(self) -> WsState {
+        any {
+            self.say_step(),
+            self.tcp_drain(),
+        }
+    }
+
+    fn no_false_reset(self) -> Bool {
+        !self.closed_by_false_reset
+    }
+
+    fn conserves_messages(self) -> Bool {
+        self.queued + self.ws_buf + self.tls_buf + self.sent_order == INITIAL_QUEUED
+    }
+}
+
+model ws_backpressure_fixed {
+    const RESPECT_BLOCKED = true;
+    const UNLIMITED_TLS_BUFFER = true;
+    init = WsState::init;
+    next = WsState::next;
+    invariants = [
+        WsState::no_false_reset,
+        WsState::conserves_messages,
+    ];
+    deadlock = false;
+}
+
+model repro_ignores_blocked_and_limited_tls {
+    ..ws_backpressure_fixed;
+    const RESPECT_BLOCKED = false;
+    const UNLIMITED_TLS_BUFFER = false;
+    expect = invariant(WsState::no_false_reset);
+}
+
+model respects_blocked_even_with_limited_tls {
+    ..ws_backpressure_fixed;
+    const RESPECT_BLOCKED = true;
+    const UNLIMITED_TLS_BUFFER = false;
+}

@@ -1,0 +1,173 @@
+// Spock drive test replaying `specs/ws-backpressure.spock` against the real
+// `onod::worker::drive_say_with` backpressure loop.
+
+const INITIAL_QUEUED: Int = 4;
+const TCP_ROOM: Int = 1;
+
+struct WsDrive {
+    queued: Int,
+    sent_order: Int,
+    ws_buf: Int,
+    tcp_free: Int,
+    blocked: Bool,
+    closed_by_false_reset: Bool,
+}
+
+impl WsDrive {
+    action init() -> WsDrive {
+        WsDrive {
+            queued: INITIAL_QUEUED,
+            sent_order: 0,
+            ws_buf: 0,
+            tcp_free: TCP_ROOM,
+            blocked: false,
+            closed_by_false_reset: false,
+        }
+    }
+
+    action say_step(self) -> WsDrive {
+        require !self.closed_by_false_reset;
+        require !self.blocked;
+        require self.queued > 0 || self.ws_buf > 0;
+
+        if self.ws_buf > 0 {
+            if self.tcp_free > 0 {
+                let drained = if self.ws_buf > self.tcp_free { self.tcp_free } else { self.ws_buf };
+                let rem_ws = self.ws_buf - drained;
+                let rem_tcp = self.tcp_free - drained;
+                if rem_ws > 0 {
+                    WsDrive {
+                        ..self,
+                        ws_buf: rem_ws,
+                        sent_order: self.sent_order + drained,
+                        tcp_free: rem_tcp,
+                        blocked: true,
+                    }
+                } else if self.queued > 0 {
+                    let fits = if self.queued > rem_tcp { rem_tcp } else { self.queued };
+                    let after_fit = self.queued - fits;
+                    if after_fit > 0 {
+                        WsDrive {
+                            ..self,
+                            queued: after_fit - 1,
+                            sent_order: self.sent_order + drained + fits,
+                            ws_buf: 1,
+                            tcp_free: rem_tcp - fits,
+                            blocked: true,
+                        }
+                    } else {
+                        WsDrive {
+                            ..self,
+                            queued: 0,
+                            sent_order: self.sent_order + drained + fits,
+                            ws_buf: 0,
+                            tcp_free: rem_tcp - fits,
+                            blocked: false,
+                        }
+                    }
+                } else {
+                    WsDrive {
+                        ..self,
+                        ws_buf: 0,
+                        sent_order: self.sent_order + drained,
+                        tcp_free: rem_tcp,
+                        blocked: false,
+                    }
+                }
+            } else {
+                WsDrive {
+                    ..self,
+                    blocked: true,
+                }
+            }
+        } else if self.tcp_free > 0 {
+            // One `say_with` call sends what fits in TCP, then buffers one more frame if
+            // more remain, returning `blocked = true` immediately without popping again.
+            let fits = if self.queued > self.tcp_free { self.tcp_free } else { self.queued };
+            let after_fit = self.queued - fits;
+            if after_fit > 0 {
+                WsDrive {
+                    ..self,
+                    queued: after_fit - 1,
+                    sent_order: self.sent_order + fits,
+                    ws_buf: 1,
+                    tcp_free: self.tcp_free - fits,
+                    blocked: true,
+                }
+            } else {
+                WsDrive {
+                    ..self,
+                    queued: 0,
+                    sent_order: self.sent_order + fits,
+                    tcp_free: self.tcp_free - fits,
+                    blocked: false,
+                }
+            }
+        } else {
+            WsDrive {
+                ..self,
+                queued: self.queued - 1,
+                ws_buf: self.ws_buf + 1,
+                blocked: true,
+            }
+        }
+    }
+
+    action tcp_drain(self) -> WsDrive {
+        require !self.closed_by_false_reset;
+        require self.tcp_free < TCP_ROOM;
+        WsDrive {
+            ..self,
+            tcp_free: self.tcp_free + 1,
+            blocked: false,
+        }
+    }
+
+    action next(self) -> WsDrive {
+        any {
+            self.say_step(),
+            self.tcp_drain(),
+        }
+    }
+
+    fn no_false_reset(self) -> Bool {
+        !self.closed_by_false_reset
+    }
+
+    fn conserves_messages(self) -> Bool {
+        self.queued + self.ws_buf + self.sent_order == INITIAL_QUEUED
+    }
+}
+
+model ws_backpressure_model {
+    init = WsDrive::init;
+    next = WsDrive::next;
+    invariants = [
+        WsDrive::no_false_reset,
+        WsDrive::conserves_messages,
+    ];
+    deadlock = false;
+}
+
+test ws_backpressure_drive {
+    model = ws_backpressure_model;
+    mode = drive;
+    runtime = rust;
+    entry = "ws_backpressure";
+    coverage = strict;
+    seeds = 32;
+    steps = 16;
+    expect = ok;
+}
+
+test say_ignores_blocked_mutant {
+    model = ws_backpressure_model;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["ws_backpressure", "say_ignores_blocked"];
+    coverage = strict;
+    seeds = 16;
+    steps = 8;
+    expect = diverges;
+}

@@ -3,6 +3,7 @@ use crate::{
     clock::SystemClock,
     config::Config,
     daemon::{Shared, carry_out, change},
+    decision::{Decisions, Restarts},
     delivery::Source,
     engine::{self, Engine, Told},
     history::last_written,
@@ -10,7 +11,7 @@ use crate::{
         WorkerStatus,
         activity::Activity,
         drain,
-        link::Link,
+        link::{Approvals, Link},
         outgoing::Outgoing,
         wire::{HostMessage, Own, Refusal, WorkerMessage},
     },
@@ -162,7 +163,7 @@ pub(super) fn connect(
         request.headers_mut().insert(name, value);
     }
     let waiting = tcp.try_clone().map_err(|e| e.to_string())?;
-    let (web, _) = tungstenite::client_tls(request, waiting).map_err(|error| match error {
+    let (mut web, _) = tungstenite::client_tls(request, waiting).map_err(|error| match error {
         HandshakeError::Failure(Error::Http(response)) => match response.status() {
             StatusCode::UNAUTHORIZED => "it does not know the token: link again".into(),
             StatusCode::FORBIDDEN => format!("the token is not for a host named {}", link.host),
@@ -171,6 +172,11 @@ pub(super) fn connect(
         HandshakeError::Failure(error) => format!("the handshake failed: {error}"),
         HandshakeError::Interrupted(_) => "the handshake took too long".into(),
     })?;
+    // Prevent rustls's 64 KiB default buffer limit from returning Ok(0), which
+    // tungstenite-0.30 misreports as "Connection reset while sending".
+    if let MaybeTlsStream::Rustls(tls) = web.get_mut() {
+        tls.conn.set_buffer_limit(None);
+    }
     tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
     Ok(Socket { web, tcp })
 }
@@ -591,14 +597,72 @@ fn look(activity: &mut Activity, at_work: Vec<(String, Source)>, state: &Path) -
 
 /// Whether something could not be sent yet. It is sent once there is room.
 fn say(connection: &Connection, socket: &mut Socket) -> Result<bool, String> {
+    say_with(connection, |text| match text {
+        Some(text) => socket.write(Message::text(text)),
+        None => socket.flush(),
+    })
+}
+
+/// Flushes buffered output before popping more messages, and stops as soon as a
+/// write reports `WouldBlock` (`true`) so `talk()` waits for `POLLOUT`.
+fn say_with(
+    connection: &Connection,
+    mut send: impl FnMut(Option<String>) -> Result<bool, String>,
+) -> Result<bool, String> {
+    if send(None)? {
+        return Ok(true);
+    }
     loop {
         // Not in the condition: that would keep the lock while the socket is written to.
         let next = connection.outgoing().next();
         let Some(message) = next else { break };
         let text = serde_json::to_string(&message).map_err(|e| e.to_string())?;
-        socket.write(Message::text(text))?;
+        if send(Some(text))? {
+            return Ok(true);
+        }
     }
-    socket.flush()
+    send(None)
+}
+
+/// Runs `say_with` on `messages` for the `ws-backpressure` Spock drive test.
+/// Returns `(blocked, sent_messages)`.
+#[doc(hidden)]
+pub fn drive_say_with(
+    state: &Path,
+    reports: Vec<HostReport>,
+    send: impl FnMut(Option<String>) -> Result<bool, String>,
+) -> Result<(bool, usize), String> {
+    let engine = Engine::open(engine::Settings {
+        state: state.to_owned(),
+        rex: state.join("no-rex.sock"),
+        placeholder: vec!["unused".into()],
+        approvals: Approvals::at(state.join("approval.json"), u32::MAX),
+        decisions: Decisions::at(state.join("settle.json"), u32::MAX),
+        restarts: Restarts::at(state.join("restart.json"), u32::MAX),
+    })
+    .map_err(|e| e.to_string())?;
+    let (shared, _woken) = Shared::new(engine, state.join("sock")).map_err(|e| e.to_string())?;
+    let mut outgoing = Outgoing::default();
+    {
+        let mut engine = shared.engine().map_err(|_| "engine lock".to_owned())?;
+        outgoing.greeted(&mut engine, &["recovery".into()]);
+        while outgoing.next().is_some() {}
+        for report in reports {
+            outgoing.add(engine.log(), HostMessage::Report(report));
+        }
+    }
+    let connection = Connection {
+        shared: Arc::new(shared),
+        open: AtomicBool::new(true),
+        outgoing: Mutex::new(outgoing),
+        waiting: Mutex::default(),
+    };
+    let blocked = say_with(&connection, send)?;
+    let mut remaining = 0;
+    while connection.outgoing().next().is_some() {
+        remaining += 1;
+    }
+    Ok((blocked, remaining))
 }
 
 /// Whether the socket is full. The WebSocket keeps what did not fit.
