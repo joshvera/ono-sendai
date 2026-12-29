@@ -1,4 +1,4 @@
-// RFD 0004: one wake for the waiting signals of many workers, with a limit, and fewer wakes from a worker that keeps failing.
+// RFD 0004: one wake for the waiting signals of many workers, with a limit, and fewer wakes from a worker that keeps failing or has just finished.
 //
 // Several workers, and two sessions that hold the orchestrator role in turn. `ono-otp.spock` covers lost and repeated events, and
 // `supervision-v2.spock` which turns of one worker signal and what a read strikes. So here every signal arrives once and in order. What is left:
@@ -9,11 +9,16 @@
 //   - Each line has its own reader, the role or a named session. A wake can have both.
 //   - A failure that repeats one the reader was told of wakes nobody until a window has ended.
 //   - A completion of a worker that was deleted is not told.
+//   - A plain completion wakes nobody until its window has ended, and comes along with any other wake. All else wakes at once. The window is that
+//     of the message in the mailbox: a completion that is put into one that waits already has what is left of its window.
+//
+// Most models have no clock, and a window just ends, so that it can end before or after anything else. Those with a clock have one reader, who
+// is `idle` or busy. They say when a window ends, who has to ask for an alarm, and how long an idle reader is left without news.
 //
 // History, only to state properties: `owed` is what a supervisor still has to learn. `known` is which waiting lines a session has in its own
 // conversation. `untold` says that a line was settled although its reader did not have it. `heard` is whom a run of failures was told to.
 // `twice` is what was given up on twice since a person decided. `since` is where a run really began, and `prompted` who may really have taken
-// a prompt.
+// a prompt. `came` is when each waiting line was stored, and `rings` how many alarms there were since the clock last moved.
 
 type Worker;
 
@@ -31,6 +36,10 @@ const HAS_SPLITS: Bool;
 const HAS_REPEATS: Bool;
 const HAS_NAMED: Bool;
 const HAS_DELETES: Bool;
+const HAS_QUESTIONS: Bool;
+const HAS_CLOCK: Bool;
+const HORIZON: Int;
+const WINDOW: Int;
 const BATCHES_WORKERS: Bool;
 const URGENT_FIRST: Bool;
 const WORKER_KEEPS_ITS_ORDER: Bool;
@@ -58,22 +67,49 @@ const WINDOWS_END: Bool;
 const DELETED_COMPLETIONS_ARE_DROPPED: Bool;
 const DELETED_FAILURES_ARE_KEPT: Bool;
 const DROPPED_ONLY_AT_THE_END: Bool;
+const COMPLETIONS_GATHER: Bool;
+const QUESTIONS_GO_AT_ONCE: Bool;
+const TROUBLE_GOES_AT_ONCE: Bool;
+const GATHERING_COMES_ALONG: Bool;
+const DUE_COMES_ALONG: Bool;
+const GATHERING_ENDS: Bool;
+const WINDOW_STAYS_PUT: Bool;
+const IDLE_ASKS_FOR_AN_ALARM: Bool;
+const BUSY_ASKS_FOR_NONE: Bool;
+const LAST: Int = HORIZON + WINDOW;
 
 type Event = 0..=EVENTS;
 
-// `Fail` is any failure that can come again: a turn that failed, was interrupted or has an unknown outcome, all alike.
+type Tick = 0..=LAST;
+
+// `Fail` is any failure that can come again: a turn that failed, was interrupted or has an unknown outcome, all alike. `Asked` is a completion
+// that says more than that the turn is over: it asked a question, or left subagents or background jobs.
 type Kind =
     | Block
     | Fail
+    | Asked
     | Plain
 
 struct Line {
     worker: Worker,
     n: Event,
     kind: Kind,
-    // The run of failures it belongs to, as `ono-otp` sees it, by its first one. Other lines have their own number.
+    // The run of failures it belongs to, as `ono-otp` sees it, by its first one. A completion has the first one of its message in the mailbox. A
+    // block has its own number.
     run: Event,
     since: Event,
+}
+
+// The completions of this message were stored less than 30 seconds ago, by the first of them. `from` is 0 without a clock.
+struct Gathering {
+    worker: Worker,
+    run: Event,
+    from: Tick,
+}
+
+struct Came {
+    line: Line,
+    at: Tick,
 }
 
 // `taken`: the agent has the text. `ono-otp` does not know that before the answer.
@@ -143,10 +179,18 @@ struct State {
     twice: Set<Try>,
     unresolved: Set<Unresolved>,
     windows: Set<Window>,
+    gathering: Set<Gathering>,
+    now: Tick,
+    // Their tabs are ready, and there was nothing to tell them. `looked`: something has just happened, and `dispatch` has looked again.
+    idle: Set<Reader>,
+    looked: Bool,
+    alarm: Option<Tick>,
     owed: Set<Line>,
     known: Set<Known>,
     heard: Set<Heard>,
     untold: Bool,
+    came: Set<Came>,
+    rings: 0..=2,
 }
 
 impl State {
@@ -171,10 +215,17 @@ impl State {
             twice: {},
             unresolved: {},
             windows: {},
+            gathering: {},
+            now: 0,
+            idle: {},
+            looked: false,
+            alarm: None,
             owed: {},
             known: {},
             heard: {},
             untold: false,
+            came: {},
+            rings: 0,
         }
     }
 
@@ -187,11 +238,33 @@ impl State {
     // It repeats a failure that its reader was told of a short while ago.
     fn is_held(self, l: Line) -> Bool {
         REPEATS_ARE_HELD
+        && l.kind == Fail
         && l.run != l.n
         && exists w in self.windows {
             w.worker == l.worker
             && (w.run == l.run || !WINDOW_IS_PER_RUN)
             && (self.is_for(l, w.reader) || !WINDOW_IS_PER_READER)
+        }
+    }
+
+    fn is_completion(l: Line) -> Bool {
+        l.kind == Plain || l.kind == Asked
+    }
+
+    fn may_wait(l: Line) -> Bool {
+        match l.kind {
+            Plain => COMPLETIONS_GATHER,
+            Asked => !QUESTIONS_GO_AT_ONCE,
+            Fail => !TROUBLE_GOES_AT_ONCE,
+            Block => !TROUBLE_GOES_AT_ONCE,
+        }
+    }
+
+    // It is worth no wake yet.
+    fn is_young(self, l: Line) -> Bool {
+        State::may_wait(l)
+        && exists g in self.gathering {
+            g.worker == l.worker && g.run == l.run
         }
     }
 
@@ -219,14 +292,15 @@ impl State {
         }
     }
 
-    // Blocks, failures, completions, and last what is held and not worth a wake.
+    // Blocks, failures, completions, and last what is held or young and not worth a wake.
     fn rank(self, lines: Set<Line>) -> Int {
         let ranks = {
             match l.kind {
                 Block => 0,
                 Fail => 1,
+                Asked => 2,
                 Plain => 2,
-            } for l in lines if !self.is_held(l)
+            } for l in lines if !self.is_held(l) && !self.is_young(l)
         };
         if ranks == {} { 3 } else { ranks.min() }
     }
@@ -241,7 +315,12 @@ impl State {
 
     // Lines that are told again have a wake of their own. The one with the more urgent line goes first.
     fn candidates(self, r: Reader) -> Set<Line> {
-        let mine = self.tellable(r);
+        let all_of_them = self.tellable(r);
+        let is_urgent = self.rank(all_of_them) < 2;
+        let mine = {
+            l for l in all_of_them if (GATHERING_COMES_ALONG || !self.is_young(l))
+            && (DUE_COMES_ALONG || !is_urgent || l.kind != Plain || self.is_young(l))
+        };
         let old = mine & self.once_told(r);
         let new = mine - old;
         if !SECOND_TRY_IS_ITS_OWN_WAKE {
@@ -258,15 +337,164 @@ impl State {
         !CUT_REACHES_THE_NEWS || self.rank(told) == self.rank(mine)
     }
 
+    // ─── The clock and the alarm ─────────────────────────────────────────────
+
+    fn has_news(self, r: Reader) -> Bool {
+        self.rank(self.candidates(r)) < 3
+    }
+
+    // The code sends a wake in the step that finds it. Here that is a step of its own, and nothing comes between.
+    fn is_about_to_send(self) -> Bool {
+        self.looked
+        && exists r in self.idle {
+            self.has_news(r)
+        }
+    }
+
+    // When the first window of a line that waits for this reader ends.
+    fn ends_for(self, r: Reader) -> Set<Tick> {
+        {
+            g.from + WINDOW for g in self.gathering if exists l in self.tellable(r) {
+                self.is_young(l) && l.worker == g.worker && l.run == g.run
+            }
+        }
+    }
+
+    // `dispatch`, after any input. An idle reader that is left with young completions needs an alarm. A busy one does not: when it is ready
+    // again, that is an input. The control asks by the state alone, also for what is due already.
+    fn looks(self) -> State {
+        if !HAS_CLOCK {
+            self
+        } else {
+            let wanted = {
+                at for r in self.idle,
+                at in self.ends_for(r) if IDLE_ASKS_FOR_AN_ALARM && !self.has_news(r)
+            } | {c.at + WINDOW for c in self.came if !BUSY_ASKS_FOR_NONE && c.line.kind == Plain};
+            let asked = match self.alarm {
+                Some(at) => wanted | {at},
+                None => wanted,
+            };
+            State {
+                ..self,
+                looked: self.idle != {},
+                alarm: if asked == {} { None } else { Some(asked.min()) },
+            }
+        }
+    }
+
+    // An alarm comes in time, and what is due for an idle reader is sent at once.
+    action time_passes(self) -> State {
+        require HAS_CLOCK && self.now < HORIZON && !self.is_about_to_send();
+        require match self.alarm {
+            Some(at) => at > self.now,
+            None => true,
+        };
+        let now = self.now + 1;
+        Self {
+            ..self,
+            now,
+            looked: false,
+            rings: 0,
+            gathering: {g for g in self.gathering if g.from + WINDOW > now},
+        }
+    }
+
+    // The clock does not go on before the alarm has come. So if handling it asks for another one that is due already, it comes again for ever.
+    action alarm_comes(self) -> State {
+        require HAS_CLOCK && self.rings < 2 && !self.is_about_to_send();
+        require let Some(at) = self.alarm;
+        require at <= self.now;
+        let now = State {
+            ..self,
+            alarm: None,
+            rings: self.rings + 1,
+        };
+        now.looks()
+    }
+
+    // The session's turn ends, and nothing is worth a wake. If something is, `wake_opens` is that step.
+    action reader_rests(self, r: Reader) -> State {
+        require HAS_CLOCK
+        && self.holder == Some(r)
+        && !(r in self.idle)
+        && self.open[r] == None
+        && !self.has_news(r);
+        let now = State {
+            ..self,
+            idle: self.idle | {r},
+        };
+        now.looks()
+    }
+
+    // Without a clock.
+    action gathering_ends(self, g: Gathering) -> State {
+        require !HAS_CLOCK && GATHERING_ENDS && g in self.gathering;
+        Self {
+            ..self,
+            gathering: self.gathering - {g},
+        }
+    }
+
     // ─── Workers ─────────────────────────────────────────────────────────────
 
     fn can_signal(self, w: Worker) -> Bool {
-        !(w in self.blocked) && !(w in self.ended) && self.count[w] < EVENTS
+        !(w in self.blocked)
+        && !(w in self.ended)
+        && self.count[w] < EVENTS
+        && !self.is_about_to_send()
+    }
+
+    // In a wake that can still settle it, so its message must not change.
+    fn is_named(self, l: Line) -> Bool {
+        self.is_undecided(l)
+        || exists x in self.past {
+            l in x.lines
+        }
+        || exists r: Reader {
+            match self.open[r] {
+                Some(w) => l in w.lines,
+                None => false,
+            }
+        }
+    }
+
+    // A completion goes into the message of the worker's last signal, if that has completions and no wake has named any of them. Otherwise it
+    // begins one of its own.
+    fn message_for(self, w: Worker, n: Event) -> Event {
+        let mine = State::of(self.waiting, w);
+        let joined = {
+            l.run for l in mine if State::is_completion(l)
+            && all other in mine {
+                other.n <= l.n
+                && (other.run != l.run || !State::is_completion(other) || !self.is_named(other))
+            }
+        };
+        if joined == {} { n } else { joined.min() }
+    }
+
+    // Whatever may wait has a window from when its message began. The control begins all of them anew.
+    fn windows_with(self, l: Line) -> Set<Gathering> {
+        let begins = l.run == l.n && (State::is_completion(l) || State::may_wait(l));
+        let open = if WINDOW_STAYS_PUT || !State::is_completion(l) {
+            self.gathering
+        } else {
+            {
+                Gathering {
+                    ..g,
+                    from: self.now,
+                } for g in self.gathering
+            }
+        };
+        if begins && COMPLETIONS_GATHER {
+            open | {Gathering { worker: l.worker, run: l.run, from: self.now }}
+        } else {
+            open
+        }
     }
 
     fn store(self, l: Line) -> State {
         let lost = !REPEATS_ARE_KEPT && self.is_held(l);
-        State {
+        let now = State {
             ..self,
             count: self.count.update(l.worker, l.n),
             waiting: if lost { self.waiting } else { self.waiting | {l} },
@@ -285,7 +513,10 @@ impl State {
                         } for r: Reader
                     }
                 },
-        }
+            gathering: self.windows_with(l),
+            came: if HAS_CLOCK { self.came | {Came { line: l, at: self.now }} } else { self.came },
+        };
+        now.looks()
     }
 
     fn turn_is_over(self, w: Worker) -> State {
@@ -298,8 +529,23 @@ impl State {
 
     action completes(self, w: Worker) -> State {
         require self.can_signal(w);
+        self.turn_completes(w, Plain)
+    }
+
+    action completes_and_asks(self, w: Worker) -> State {
+        require HAS_QUESTIONS && self.can_signal(w);
+        self.turn_completes(w, Asked)
+    }
+
+    fn turn_completes(self, w: Worker, kind: Kind) -> State {
         let n = self.count[w] + 1;
-        let now = self.store(Line { worker: w, n, kind: Plain, run: n, since: n }).turn_is_over(w);
+        let now = self.store(Line {
+            worker: w,
+            n,
+            kind,
+            run: self.message_for(w, n),
+            since: n,
+        }).turn_is_over(w);
         State {
             ..now,
             run: if CLEAN_TURN_ENDS_A_RUN { self.run.update(w, 0) } else { self.run },
@@ -377,7 +623,7 @@ impl State {
     }
 
     action person_answers(self, w: Worker) -> State {
-        require w in self.blocked;
+        require w in self.blocked && !self.is_about_to_send();
         self.block_is_over(w)
     }
 
@@ -391,6 +637,13 @@ impl State {
             again: {t for t in self.again if !(t.line in lines)},
             twice: {t for t in self.twice if !(t.line in lines)},
             known: {k for k in self.known if !(k.line in lines)},
+            came: {c for c in self.came if !(c.line in lines)},
+            gathering:
+                {
+                    g for g in self.gathering if exists l in waiting {
+                        l.worker == g.worker && l.run == g.run
+                    }
+                },
             past:
                 {
                     Past {
@@ -501,14 +754,15 @@ impl State {
     // The session is ready. Each worker brings all it has to tell, in order.
     action wake_opens(self, r: Reader, is_cut: Bool) -> State {
         require self.open[r] == None && self.waiting != {} && (HAS_SPLITS || !is_cut);
+        require !(r in self.idle) || self.looked;
         let from = self.candidates(r);
         let chosen = one_of(self.choices(from));
         let whole = {
             l for l in from if l.worker in chosen
             && (
-                WORKER_KEEPS_ITS_ORDER || l.kind != Plain
+                WORKER_KEEPS_ITS_ORDER || !State::is_completion(l)
                 || all other in from {
-                    other.worker != l.worker || other.kind == Plain
+                    other.worker != l.worker || State::is_completion(other)
                 }
             )
         };
@@ -516,6 +770,8 @@ impl State {
         Self {
             ..self,
             open: self.open.update(r, Some(Wake { lines, taken: false })),
+            idle: self.idle - {r},
+            looked: false,
         }
     }
 
@@ -750,6 +1006,7 @@ impl State {
         any {
             any w: Worker {
                 self.completes(w),
+                self.completes_and_asks(w),
                 self.fails(w),
                 self.prompt_goes(w),
                 self.prompt_is_refused(w),
@@ -762,6 +1019,11 @@ impl State {
             any w in self.windows {
                 self.window_ends(w)
             },
+            any g in self.gathering {
+                self.gathering_ends(g)
+            },
+            self.time_passes(),
+            self.alarm_comes(),
             any r: Reader,
             is_cut: Bool {
                 self.wake_opens(r, is_cut)
@@ -771,6 +1033,7 @@ impl State {
                 self.agent_takes(r),
                 self.answer_arrives(r),
                 self.gives_up(r),
+                self.reader_rests(r),
                 self.role_moves(Some(r)),
             },
             self.role_moves(None),
@@ -878,15 +1141,19 @@ impl State {
         }
     }
 
-    // A worker that fails again and again does not wake its reader each time.
+    // A worker that fails again and again does not wake its reader each time, also not with the help of a completion that wakes nobody yet.
     fn repeats_alone_wake_nobody(self, next: State) -> Bool {
         all r: Reader {
             let lines = self.opened(next, r);
             lines != {}
             ==> exists l in lines {
                 l.kind != Fail
-                || l.since == l.n
-                || all w in self.windows {
+                && !exists g in self.gathering {
+                    l.kind == Plain && g.worker == l.worker && g.run == l.run
+                }
+                || l.kind == Fail && l.since == l.n
+                || l.kind == Fail
+                && all w in self.windows {
                     w.reader != r || w.worker != l.worker || w.since != l.since
                 }
             }
@@ -926,6 +1193,33 @@ impl State {
         }
     }
 
+    // ─── With a clock, from when each line really came ───────────────────────
+
+    // A wake has something in it that is no plain completion, or one that has waited for a whole window.
+    fn young_completions_wake_nobody(self, next: State) -> Bool {
+        all r: Reader {
+            let lines = self.opened(next, r);
+            lines != {}
+            ==> exists c in self.came {
+                c.line in lines && (c.line.kind != Plain || self.now >= c.at + WINDOW)
+            }
+        }
+    }
+
+    // No time goes by while an idle reader has not been sent something that is not a plain completion, or one whose window is over.
+    fn nobody_idles_over_news(self, next: State) -> Bool {
+        next.now > self.now
+        ==> all c in self.came {
+            all r in self.idle {
+                self.is_for(c.line, r) ==> c.line.kind == Plain && self.now < c.at + WINDOW
+            }
+        }
+    }
+
+    fn an_alarm_comes_once(self) -> Bool {
+        self.rings < 2
+    }
+
     fn all_is_told() -> Temporal {
         leads_to(fn(s: State) { s.owed != {} }, fn(s: State) { s.owed == {} })
     }
@@ -935,6 +1229,12 @@ impl State {
     action any_window_ends(self) -> State {
         any w in self.windows {
             self.window_ends(w)
+        }
+    }
+
+    action any_gathering_ends(self) -> State {
+        any g in self.gathering {
+            self.gathering_ends(g)
         }
     }
 
@@ -960,6 +1260,26 @@ impl State {
         all r: Reader {
             !exists l in self.opened(next, r) {
                 self.is_held(l)
+            }
+        }
+    }
+
+    // A completion whose window is still open is told, because something else woke its reader.
+    fn completions_never_come_along(self, next: State) -> Bool {
+        all r: Reader {
+            !exists l in self.opened(next, r) {
+                self.is_young(l)
+            }
+        }
+    }
+
+    // The window of one completion ends while others are still young, and they are told together.
+    fn completions_never_gather(self, next: State) -> Bool {
+        all r: Reader {
+            let lines = self.opened(next, r);
+            State::workers(lines).len() < 2
+            || exists l in lines {
+                l.kind != Plain
             }
         }
     }
@@ -997,6 +1317,10 @@ model wake_batching {
     const HAS_REPEATS = false;
     const HAS_NAMED = false;
     const HAS_DELETES = false;
+    const HAS_QUESTIONS = false;
+    const HAS_CLOCK = false;
+    const HORIZON = 0;
+    const WINDOW = 1;
     const BATCHES_WORKERS = true;
     const URGENT_FIRST = true;
     const WORKER_KEEPS_ITS_ORDER = true;
@@ -1024,6 +1348,15 @@ model wake_batching {
     const DELETED_COMPLETIONS_ARE_DROPPED = true;
     const DELETED_FAILURES_ARE_KEPT = true;
     const DROPPED_ONLY_AT_THE_END = true;
+    const COMPLETIONS_GATHER = true;
+    const QUESTIONS_GO_AT_ONCE = true;
+    const TROUBLE_GOES_AT_ONCE = true;
+    const GATHERING_COMES_ALONG = true;
+    const DUE_COMES_ALONG = true;
+    const GATHERING_ENDS = true;
+    const WINDOW_STAYS_PUT = true;
+    const IDLE_ASKS_FOR_AN_ALARM = true;
+    const BUSY_ASKS_FOR_NONE = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -1125,6 +1458,38 @@ model deleted_workers {
     const HAS_DELETES = true;
 }
 
+// A window of two ticks, so that signals come before, in and after it, for a reader who is idle or busy.
+model completions_gather {
+    ..wake_batching;
+    const EVENTS = 2;
+    const HAS_HANDOVERS = false;
+    const HAS_GIVING_UP = false;
+    const HAS_QUESTIONS = true;
+    const HAS_CLOCK = true;
+    const HORIZON = 5;
+    const WINDOW = 2;
+    invariants = [
+        State::nothing_is_lost,
+        State::nothing_comes_back,
+        State::settled_is_known,
+        State::an_alarm_comes_once,
+    ];
+    step_properties = [
+        State::urgent_is_never_hidden,
+        State::workers_tell_in_order,
+        State::one_wake_tells_all,
+        State::a_confirmed_wake_is_over,
+        State::young_completions_wake_nobody,
+        State::nobody_idles_over_news,
+    ];
+}
+
+// The same with room for one worker, so that some completions are due and others young when a wake is full.
+model completions_gather_without_room {
+    ..completions_gather;
+    const ROOM = 1;
+}
+
 // If the holder stays, gets ready again and its answers arrive, everything is told in the end, also what was held.
 model everything_is_told {
     ..repeated_failures_of_two;
@@ -1139,6 +1504,7 @@ model everything_is_told {
         weakly_fair(fn(s: State) { s.agent_takes(R1) }),
         weakly_fair(fn(s: State) { s.answer_arrives(R1) }),
         weakly_fair(fn(s: State) { s.any_window_ends() }),
+        weakly_fair(fn(s: State) { s.any_gathering_ends() }),
     ];
     symmetry = [];
 }
@@ -1325,6 +1691,71 @@ model held_failures_wait_for_other_news {
     expect = property(State::all_is_told);
 }
 
+// As before there were windows: each completion wakes an idle reader by itself.
+model every_completion_wakes {
+    ..completions_gather;
+    const COMPLETIONS_GATHER = false;
+    expect = step_property(State::young_completions_wake_nobody);
+}
+
+// The worker waits for an answer, and its reader hears of it a window later.
+model a_question_gathers {
+    ..completions_gather;
+    const QUESTIONS_GO_AT_ONCE = false;
+    expect = step_property(State::nobody_idles_over_news);
+}
+
+model trouble_gathers {
+    ..completions_gather;
+    const HAS_QUESTIONS = false;
+    const TROUBLE_GOES_AT_ONCE = false;
+    expect = step_property(State::nobody_idles_over_news);
+}
+
+// A worker that completes one turn after another puts off the news of all of them.
+model each_completion_begins_the_window_anew {
+    ..completions_gather;
+    const WINDOW_STAYS_PUT = false;
+    expect = step_property(State::nobody_idles_over_news);
+}
+
+// Nothing else happens, and an idle reader is never told.
+model an_idle_reader_has_no_alarm {
+    ..completions_gather;
+    const IDLE_ASKS_FOR_AN_ALARM = false;
+    expect = step_property(State::nobody_idles_over_news);
+}
+
+// A completion is due and its reader is busy. The alarm for it comes, can do nothing, and is asked for again.
+model a_busy_reader_is_rung_for_ever {
+    ..completions_gather;
+    const BUSY_ASKS_FOR_NONE = false;
+    expect = invariant(State::an_alarm_comes_once);
+}
+
+// A failure wakes the reader, and a young completion causes another wake soon after.
+model young_completions_stay_behind {
+    ..wake_batching;
+    const GATHERING_COMES_ALONG = false;
+    step_properties = [State::one_wake_tells_all];
+    expect = step_property(State::one_wake_tells_all);
+}
+
+// The same with one that has waited for its whole window.
+model due_completions_stay_behind {
+    ..wake_batching;
+    const DUE_COMES_ALONG = false;
+    step_properties = [State::one_wake_tells_all];
+    expect = step_property(State::one_wake_tells_all);
+}
+
+// All workers finish, and nothing else ever wakes the holder.
+model completions_wait_for_other_news {
+    ..everything_is_told;
+    const GATHERING_ENDS = false;
+    expect = property(State::all_is_told);
+}
+
 // ─── Witnesses: the interesting states are reachable ─────────────────────────
 
 model one_wake_tells_three_kinds {
@@ -1340,6 +1771,20 @@ model a_held_failure_comes_along {
     invariants = [];
     step_properties = [State::repeats_never_come_along];
     expect = step_property(State::repeats_never_come_along);
+}
+
+model a_young_completion_comes_along {
+    ..completions_gather;
+    invariants = [];
+    step_properties = [State::completions_never_come_along];
+    expect = step_property(State::completions_never_come_along);
+}
+
+model one_window_gathers_two_workers {
+    ..completions_gather;
+    invariants = [];
+    step_properties = [State::completions_never_gather];
+    expect = step_property(State::completions_never_gather);
 }
 
 model a_late_prompt_saves_a_wake {
