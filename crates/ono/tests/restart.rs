@@ -162,7 +162,7 @@ fn an_approved_restart_resumes_the_conversation_with_the_role_once() {
     // It has the role from its first hook on, and is never told that it is a worker.
     let told = until("the first hook of the new tab", PATIENCE, || {
         let told = started()[before..].to_owned();
-        told.contains("</ono-assignment>").then_some(told)
+        told.contains("</ono-assignment").then_some(told)
     });
     assert!(told.contains("Role: orchestrator"), "{told}");
     assert!(!told.contains("Role: worker"), "{told}");

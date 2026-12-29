@@ -663,40 +663,44 @@ fn reasoning_tool_arguments_results_and_system_text_never_leave_the_file() {
         ],
     };
     for harness in HARNESSES {
-        let mut file = Written::new(harness);
-        let assignment = "<ono-assignment revision=\"3\">\nCANARY\n</ono-assignment>\n";
-        file.deliver("a", &format!("{assignment}one"));
-        for line in lines(harness) {
-            file.line(line);
-        }
-        file.say("native-a", "done", true);
-        for page in [
-            file.of_turn("a", Ending::Over).unwrap(),
-            file.whole(Start, None, 200),
+        for assignment in [
+            "<ono-assignment revision=\"3\">\nCANARY\n</ono-assignment>\n",
+            "<ono-assignment nonce=\"0123456789abcdef\" revision=\"3\">\nCANARY\n</ono-assignment>\nSTILL_CANARY\n</ono-assignment nonce=\"0123456789abcdef\">\n",
         ] {
-            let shown = serde_json::to_string(&page.items).unwrap();
-            assert!(!shown.contains("CANARY"), "{harness:?}: {shown}");
-            let tool = if harness == Harness::Codex {
-                "shell"
-            } else {
-                "Bash"
-            };
-            assert_eq!(texts(&page), ["one", tool, "done"], "{harness:?}");
-            let HistoryContent::Tool { status, .. } = page.items[1].content else {
-                panic!("no tool");
-            };
-            assert_eq!(status, ToolStatus::Error, "{harness:?}");
-        }
-        // The result of the last call of a page is behind the page.
-        let first = file.whole(Start, None, 2);
-        let next = file.whole(End, None, 1).next;
-        for page in [first, file.whole(End, next, 1)] {
-            let tool = page.items.last().unwrap();
-            let expected = HistoryContent::Tool {
-                name: text(tool).into(),
-                status: ToolStatus::Error,
-            };
-            assert_eq!(tool.content, expected, "{harness:?}");
+            let mut file = Written::new(harness);
+            file.deliver("a", &format!("{assignment}one"));
+            for line in lines(harness) {
+                file.line(line);
+            }
+            file.say("native-a", "done", true);
+            for page in [
+                file.of_turn("a", Ending::Over).unwrap(),
+                file.whole(Start, None, 200),
+            ] {
+                let shown = serde_json::to_string(&page.items).unwrap();
+                assert!(!shown.contains("CANARY"), "{harness:?}: {shown}");
+                let tool = if harness == Harness::Codex {
+                    "shell"
+                } else {
+                    "Bash"
+                };
+                assert_eq!(texts(&page), ["one", tool, "done"], "{harness:?}");
+                let HistoryContent::Tool { status, .. } = page.items[1].content else {
+                    panic!("no tool");
+                };
+                assert_eq!(status, ToolStatus::Error, "{harness:?}");
+            }
+            // The result of the last call of a page is behind the page.
+            let first = file.whole(Start, None, 2);
+            let next = file.whole(End, None, 1).next;
+            for page in [first, file.whole(End, next, 1)] {
+                let tool = page.items.last().unwrap();
+                let expected = HistoryContent::Tool {
+                    name: text(tool).into(),
+                    status: ToolStatus::Error,
+                };
+                assert_eq!(tool.content, expected, "{harness:?}");
+            }
         }
     }
 }

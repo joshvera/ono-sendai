@@ -857,13 +857,33 @@ impl Transcript<'_> {
 /// onod can type the assignment ahead of a message. It is the project's and not the
 /// message's.
 fn without_assignment(text: &str) -> String {
+    const OPEN: &str = "<ono-assignment ";
+    const LEGACY_CLOSE: &str = "</ono-assignment>";
     let mut out = String::new();
     let mut rest = text;
-    while let Some(at) = rest.find("<ono-assignment revision=\"") {
+    while let Some(at) = rest.find(OPEN) {
+        let after_open = &rest[at + OPEN.len()..];
+        let close = if let Some(after_nonce_key) = after_open.strip_prefix("nonce=\"")
+            && let Some((nonce, after_nonce)) = after_nonce_key.split_once('"')
+            && !nonce.is_empty()
+            && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+            && after_nonce.starts_with(" revision=\"")
+        {
+            Some(format!("</ono-assignment nonce=\"{nonce}\">"))
+        } else if after_open.starts_with("revision=\"") {
+            Some(LEGACY_CLOSE.to_owned())
+        } else {
+            None
+        };
+        let Some(close) = close else {
+            let split = at + OPEN.len();
+            out.push_str(&rest[..split]);
+            rest = &rest[split..];
+            continue;
+        };
         out.push_str(&rest[..at]);
-        const CLOSE: &str = "</ono-assignment>";
-        rest = match rest[at..].find(CLOSE) {
-            Some(end) => &rest[at + end + CLOSE.len()..],
+        rest = match rest[at..].find(&close) {
+            Some(end) => &rest[at + end + close.len()..],
             None => "",
         };
         rest = rest.strip_prefix('\n').unwrap_or(rest);
