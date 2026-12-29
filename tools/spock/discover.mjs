@@ -10,7 +10,18 @@ const find = pattern => globSync(pattern, { cwd: root }).sort();
 
 const rustDrives = find("crates/*/drive/*.spock");
 // Most of these compile a crate again for each mutant, and all are slow.
-const slowDrives = [...rustDrives, "specs/adoption-and-rename.spock", "specs/heavy-guard.spock", "specs/heavy-queue.spock", "specs/heavy-switch.spock", "specs/host-watch.spock", "specs/pr-bundles.spock", "specs/rex-answers.spock", "specs/run-watch.spock", "specs/settle.spock", "specs/waiting-prompts.spock"];
+const slowSpecDrives = [
+  "specs/adoption-and-rename.spock",
+  "specs/heavy-guard.spock",
+  "specs/heavy-queue.spock",
+  "specs/heavy-switch.spock",
+  "specs/host-watch.spock",
+  "specs/pr-bundles.spock",
+  "specs/rex-answers.spock",
+  "specs/run-watch.spock",
+  "specs/settle.spock",
+  "specs/waiting-prompts.spock",
+];
 export const drives = [
   ...find("tools/spock/drive/*.spock"),
   "specs/adoption-and-rename.spock",
@@ -40,6 +51,18 @@ export const specs = find("specs/**/*.spock");
 // These take minutes each. All others together take about three.
 const largeSpecs = ["specs/delivery.spock", "specs/ono-otp.spock", "specs/pr-bundles.spock", "specs/role-timer.spock", "specs/waiting-prompts.spock"];
 
+const RUST_DRIVE_SHARDS = 3;
+const SLOW_SPEC_DRIVE_SHARDS = 2;
+
+/** Split `files` into at most `count` balanced shards using round-robin. */
+function groupShards(files, prefix, count) {
+  const groups = Array.from({ length: count }, () => []);
+  files.forEach((file, index) => groups[index % count].push(file));
+  return groups
+    .filter(group => group.length > 0)
+    .map((group, index) => ({ name: `${prefix}-${index + 1}`, files: group.join(" ") }));
+}
+
 /** One shard for each file in `alone`, and one named `rest` for the others. */
 function shards(files, alone) {
   const rest = files.filter(file => !alone.includes(file));
@@ -52,7 +75,19 @@ function shards(files, alone) {
   ];
 }
 
+/** Group slow drives into balanced shards so each shares its build cache and CI stays under the runner cap. */
+function driveShards(files) {
+  const rust = files.filter(file => rustDrives.includes(file));
+  const slow = files.filter(file => slowSpecDrives.includes(file));
+  const rest = files.filter(file => !rustDrives.includes(file) && !slowSpecDrives.includes(file));
+  return [
+    ...groupShards(rust, "rust", RUST_DRIVE_SHARDS),
+    ...groupShards(slow, "slow", SLOW_SPEC_DRIVE_SHARDS),
+    ...(rest.length ? [{ name: "rest", files: rest.join(" ") }] : []),
+  ];
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  console.log(`drives=${JSON.stringify(shards(drives, slowDrives))}`);
+  console.log(`drives=${JSON.stringify(driveShards(drives))}`);
   console.log(`specs=${JSON.stringify(shards(specs, largeSpecs))}`);
 }
