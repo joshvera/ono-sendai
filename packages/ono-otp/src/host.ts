@@ -324,6 +324,17 @@ function neverThere(draft: Draft, session: string): void {
 
 export function erase(draft: Draft, session: string): void {
   if (draft.next.sessions.has(session)) draft.next.revision = draft.before.revision + 1;
+  // Drop any stale custom worker role bindings pointing to the erased session.
+  for (const [id, project] of draft.next.projects) {
+    const bindings = project.roleBindings;
+    if (!bindings) continue;
+    const entries = Object.entries(bindings).filter(([, holder]) => holder !== session);
+    if (entries.length === Object.keys(bindings).length) continue;
+    const { roleBindings: _old, ...rest } = project;
+    draft.next.projects = new Map(draft.next.projects).set(
+      id, entries.length ? { ...rest, roleBindings: Object.fromEntries(entries) } : rest,
+    );
+  }
   draft.next.sessions = without(draft.next.sessions, session);
   draft.next.pendingSettles = draft.next.pendingSettles.filter(key => key.session !== session);
   draft.next.pendingConfirmations = draft.next.pendingConfirmations.filter(key => key.session !== session);

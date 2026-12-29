@@ -30,6 +30,10 @@ export type Project = {
   // Only for the session with the role, and only for the others. Older states do not have them.
   orchestratorInstructions?: string;
   workerInstructions?: string;
+  // Project-defined worker roles (slug -> instructions) and bindings (slug -> stable session ID).
+  // Older states do not have them.
+  workerRoles?: Readonly<Record<string, string>>;
+  roleBindings?: Readonly<Record<string, string>>;
   placement: Placement | null;
   harness: Harness | null;
   archived: boolean;
@@ -318,7 +322,7 @@ type MonitorFilter = { supervisor?: string; worker?: string };
 type Revision = { revision?: number };
 type ProjectFields = Partial<Pick<
   Project, "name" | "instructions" | "orchestratorInstructions" | "workerInstructions" | "placement" | "harness" | "icon" | "pinned" | "silentAfterMinutes"
->>;
+>> & { workerRoles?: Readonly<Record<string, string | null>> };
 type AgentFields = Partial<Pick<Session, "name" | "emoji">>;
 type Supervised = {
   supervisor?: string | null;
@@ -351,6 +355,8 @@ export type Commands = {
   projects_update: Operation<Revision & ProjectId & ProjectFields & { archived?: boolean }, Project>;
   projects_move: Operation<Revision & { sessions: readonly string[]; projectId: string | null }, readonly Session[]>;
   projects_orchestrate: Operation<Revision & ProjectId & { session: string; mode?: "assign" | "promote" }, Project>;
+  // Assign, atomically transfer, or unassign (session: null) a project-defined worker role by stable session ID.
+  projects_role: Operation<Revision & ProjectId & { role: string; session: string | null; expectedSession?: string | null }, Project>;
   // For whoever holds the role when it is due. The name is the key: setting it again replaces the timer.
   projects_timer_set: Operation<ProjectId & { name: string; minutes: number; note: string }, { timer: TimerEntry; replaced: boolean }>;
   // Unconfirmed: somebody may get it, or has it.

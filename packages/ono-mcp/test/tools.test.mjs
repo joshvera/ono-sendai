@@ -39,7 +39,7 @@ test("serves exactly the tools the RFD keeps", () => {
     "agents_adopt", "agents_adoptable", "agents_cancel", "agents_configure", "agents_create", "agents_delete", "agents_get", "agents_history", "agents_list",
     "agents_models", "agents_prompt", "agents_submission", "agents_supervise", "agents_supervisions", "agents_unsupervise",
     "agents_update", "agents_wake", "elicitation_create", "hosts_list", "projects_create", "projects_get",
-    "projects_list", "projects_move", "projects_orchestrate", "projects_timer_cancel", "projects_timer_set",
+    "projects_list", "projects_move", "projects_orchestrate", "projects_role", "projects_timer_cancel", "projects_timer_set",
     "projects_update", "projects_usage",
   ]);
 });
@@ -358,8 +358,8 @@ test("a project has Axo's shape, with a vacant role spelled out", async () => {
   const otp = account();
   otp.project({ id: "p2", archived: true });
   otp.intercept = name => { if (name === "agents_list") throw new Error("split snapshot"); return null; };
-  const ono = { id: "p1", name: "Ono", icon: "orbit", instructions: "Keep builds green.", orchestratorInstructions: "Merge.", workerInstructions: "Push.", pinned: true, archived: false, silentAfterMinutes: 30, orchestrator: ref("boss"), sessions: [ref("boss"), ref("w1")] };
-  const empty = { id: "p2", name: "p2", icon: "folder", instructions: "", orchestratorInstructions: "", workerInstructions: "", pinned: false, archived: true, silentAfterMinutes: 30, orchestrator: "vacant", sessions: [] };
+  const ono = { id: "p1", name: "Ono", icon: "orbit", instructions: "Keep builds green.", orchestratorInstructions: "Merge.", workerInstructions: "Push.", workerRoles: {}, roleBindings: {}, pinned: true, archived: false, silentAfterMinutes: 30, orchestrator: ref("boss"), sessions: [ref("boss"), ref("w1")] };
+  const empty = { id: "p2", name: "p2", icon: "folder", instructions: "", orchestratorInstructions: "", workerInstructions: "", workerRoles: {}, roleBindings: {}, pinned: false, archived: true, silentAfterMinutes: 30, orchestrator: "vacant", sessions: [] };
   assert.deepEqual(await ok(otp, "projects_list"), { revision: 0, projects: [ono, empty] });
   assert.deepEqual(await ok(otp, "projects_list", { includeArchived: false }), { revision: 0, projects: [ono] });
   assert.deepEqual(await ok(otp, "projects_get", { name: " ono " }), { revision: 0, project: ono, timers: [] });
@@ -408,6 +408,23 @@ test("a project takes instructions for one role beside those for all, and shows 
       assert.deepEqual(await refused(otp, "projects_update", { projectId: made.project.id, [field]: wrong }), ["invalid_argument", "never"]);
     }
   }
+});
+
+test("projects expose workerRoles and roleBindings, and projects_role resolves selectors and rejects foreign hosts", async () => {
+  const otp = account();
+  const created = await ok(otp, "projects_create", {
+    name: "Roles",
+    workerRoles: { director: "Direct.", critic: "Critique." },
+  });
+  assert.deepEqual(created.project.workerRoles, { director: "Direct.", critic: "Critique." });
+  assert.deepEqual(created.project.roleBindings, {});
+  await ok(otp, "projects_update", { projectId: created.project.id, workerRoles: { critic: null } });
+  assert.deepEqual(last(otp, "projects_update"), { projectId: created.project.id, workerRoles: { critic: null } });
+  await ok(otp, "projects_role", { projectId: "p1", role: "director", session: "mac:w1", expectedSession: null });
+  assert.deepEqual(last(otp, "projects_role"), { projectId: "p1", role: "director", session: "w1", expectedSession: null });
+  assert.deepEqual(await refused(otp, "projects_role", { projectId: "p1", role: "director", session: "other:w1" }), ["not_found", "never"]);
+  assert.deepEqual(await refused(otp, "projects_role", { projectId: "p1", role: "director", session: "mac:missing" }), ["not_found", "never"]);
+  assert.deepEqual(await refused(otp, "projects_role", { projectId: "p1", role: "Bad!", session: "mac:w1" }), ["invalid_argument", "never"]);
 });
 
 test("a timer is set, shown and cancelled by its name", async () => {

@@ -25,6 +25,7 @@ const slowSpecDrives = [
 export const drives = [
   ...find("tools/spock/drive/*.spock"),
   "specs/adoption-and-rename.spock",
+  "specs/custom-worker-roles.spock",
   "specs/failure-causes.spock",
   "specs/heavy-guard.spock",
   "specs/heavy-queue.spock",

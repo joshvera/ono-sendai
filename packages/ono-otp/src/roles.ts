@@ -1,5 +1,5 @@
 import type { EndReason, Lifecycle, MonitorOptions, Run, Session, Signal, Supervision } from "./contract";
-import { assignmentFor } from "#otp/assignment";
+import { assignmentFor, customRoleOf } from "#otp/assignment";
 import { recipient, sameTarget, without, type Draft, type Mail, type Target } from "#otp/draft";
 import { dropOwnMail, forget, place, promptOf, releaseMisdirected } from "#otp/mailbox";
 import { finish } from "#otp/outcomes";
@@ -26,11 +26,26 @@ export function promote(draft: Draft, project: string, session: string): void {
   const found = draft.next.projects.get(project);
   if (!found) return;
   const old = found.orchestrator;
-  draft.project(project, { orchestrator: { session }, vacancyReason: null });
-  draft.assign(session, assignmentFor(found, "orchestrator"));
+  // Promoting a worker vacates any custom worker role it held so custom worker text never leaks to the orchestrator.
+  const customRole = customRoleOf(found, session);
+  let nextBindings = found.roleBindings;
+  if (customRole !== null && nextBindings) {
+    const copy = { ...nextBindings };
+    delete copy[customRole];
+    nextBindings = Object.keys(copy).length ? copy : undefined;
+  }
+  const { roleBindings: _oldBindings, ...foundRest } = found;
+  const updated = {
+    ...foundRest,
+    orchestrator: { session },
+    vacancyReason: null,
+    ...(nextBindings ? { roleBindings: nextBindings } : {}),
+  };
+  draft.next.projects = new Map(draft.next.projects).set(project, updated);
+  draft.assign(session, assignmentFor(updated, "orchestrator"));
   if (old !== "vacant") {
     // Also takes back what only the orchestrator is told.
-    draft.assign(old.session, assignmentFor(found, "worker"));
+    draft.assign(old.session, assignmentFor(updated, "worker", null));
     superviseByRole(draft, old.session, project);
   }
   untell(draft, project, session, old === "vacant" ? null : old.session);

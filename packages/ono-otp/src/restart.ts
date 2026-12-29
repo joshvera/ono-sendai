@@ -1,5 +1,6 @@
 // `ono restart` (RFD 0010). onod closes the tab, and this puts the conversation and the role back in one step.
 import type { RestartAnswer, State } from "./contract";
+import { assignmentFor, customRoleOf } from "#otp/assignment";
 import { wake } from "#otp/agents";
 import { invalid, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
 import { promote, unsupervise } from "#otp/roles";
@@ -14,11 +15,12 @@ export function restartable(state: State, id: string): RestartAnswer {
   const session = state.sessions.get(id);
   if (!session) return { successor: null, role: "unknown", error: "There is no such session." };
   const { projectId } = session.assignment;
-  const holder = holderOf(state, projectId);
-  const role = holder === id ? "same" as const : holder === null ? "vacant" as const : "other" as const;
   const project = projectId === null ? undefined : state.projects.get(projectId);
+  const holder = holderOf(state, projectId);
+  const customRole = customRoleOf(project, id);
+  const role = holder === id || customRole !== null ? "same" as const : holder === null ? "vacant" as const : "other" as const;
   const beside = session.placement?.splitWith;
-  const error = role !== "same" ? "It is not the orchestrator of its project."
+  const error = role !== "same" ? "It does not hold the orchestrator or a custom worker role of its project."
     : !project || project.archived ? "Its project is archived or gone."
     : session.ended ? "It has ended."
     : session.adoption !== null ? "A person started this agent, so ono does not know how to resume it."
@@ -44,34 +46,51 @@ export function restored(state: State, id: string): RestartAnswer {
   const answer = (role: RestartAnswer["role"], error: string | null) => ({ successor, role, error });
   if (successor === null) return answer(holder === null ? "vacant" : "other", "The conversation was not opened again.");
   if (holder === successor) return answer("new", null);
+  const found = project === null ? undefined : state.projects.get(project);
+  if (customRoleOf(found, successor) !== null) return answer("new", null);
   return holder === null
     ? answer("vacant", "Its project is archived or gone, so it was reopened as a worker.")
     : answer("other", "Another session has the role now, so it was reopened as a worker.");
 }
 
 /**
- * Wakes the conversation of an orchestrator that has ended, unless somebody has already, and gives the role to the
- * session that resumes it if nobody has it. It is all one step. Asking again changes nothing.
+ * Wakes the conversation of an ended orchestrator or custom-role worker, unless somebody has already,
+ * and transfers the role to the successor if it is still available. It is all one step. Asking again changes nothing.
  */
 export function restart(draft: Draft, id: string): Refusal {
   const old = draft.next.sessions.get(id);
   if (!old) return notFound("session", id);
-  if (!old.ended || old.assignment.role !== "orchestrator") {
-    return invalid("session", "Only an orchestrator that has ended can be restored.");
+  const { projectId } = old.assignment;
+  const project = projectId === null ? undefined : draft.next.projects.get(projectId);
+  const customRole = customRoleOf(project, id);
+  if (!old.ended || (old.assignment.role !== "orchestrator" && customRole === null)) {
+    return invalid("session", "Only an orchestrator or custom-role worker that has ended can be restored.");
   }
   if (!successorOf(draft.next, id)) {
     const refusal = wake(draft, { name: "agents_wake", args: { agentId: id } });
     if (refusal) return refusal;
   }
   const successor = successorOf(draft.next, id);
-  const { projectId } = old.assignment;
-  const project = projectId === null ? undefined : draft.next.projects.get(projectId);
   if (!successor || successor.assignment.projectId !== projectId || successor.archived) return undefined;
-  if (!project || project.archived || holderOf(draft.next, project.id) !== null) return undefined;
-  // A wake supervises for the role, which this session is about to hold itself.
-  const role = { orchestratorOf: project.id };
-  unsupervise(draft, ({ worker, target }) => worker === successor.id && sameTarget(target, role));
-  promote(draft, project.id, successor.id);
-  draft.next.revision += 1;
+  if (!project || project.archived) return undefined;
+  if (old.assignment.role === "orchestrator") {
+    if (holderOf(draft.next, project.id) !== null) return undefined;
+    // A wake supervises for the role, which this session is about to hold itself.
+    const role = { orchestratorOf: project.id };
+    unsupervise(draft, ({ worker, target }) => worker === successor.id && sameTarget(target, role));
+    promote(draft, project.id, successor.id);
+    draft.next.revision += 1;
+    return undefined;
+  }
+  if (customRole !== null) {
+    if (!(customRole in (project.workerRoles ?? {}))) return undefined;
+    if (holderOf(draft.next, project.id) === successor.id) return undefined;
+    if (customRoleOf(project, successor.id) !== null) return undefined;
+    const nextBindings = { ...(project.roleBindings ?? {}), [customRole]: successor.id };
+    const updated = { ...project, roleBindings: nextBindings };
+    draft.next.projects = new Map(draft.next.projects).set(project.id, updated);
+    draft.assign(successor.id, assignmentFor(updated, "worker", customRole));
+    draft.next.revision += 1;
+  }
   return undefined;
 }
