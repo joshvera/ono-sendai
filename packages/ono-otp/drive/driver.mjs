@@ -14,6 +14,7 @@ const make = model === "supervision" || model === "once" ? (await import("./supe
   : size ? await import("./wakes.mjs").then(({ wakes }) => () => wakes(size))
   : model === "one_copy" ? (await import("./copies.mjs")).oneCopy
   : model === "role_instructions" ? await import("./role-instructions.mjs").then(({ roleInstructions }) => () => roleInstructions({ texts: 2 }))
+  : model === "custom_worker_roles" ? await import("./custom-worker-roles.mjs").then(({ customWorkerRoles }) => customWorkerRoles)
   : alarms[model] ? await import("./role-timer.mjs").then(({ roleTimer }) => () => roleTimer(alarms[model]))
   : prompts[model] ? await import("./stuck.mjs").then(({ stuckPrompt }) => () => stuckPrompt(prompts[model]))
   : waits[model] ? await import("./waiting.mjs").then(({ waitingPrompts }) => () => waitingPrompts(waits[model]))

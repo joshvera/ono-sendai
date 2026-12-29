@@ -1,0 +1,1059 @@
+// Issue #100: Project-defined worker roles with durable instructions.
+//
+// Builds on RFD 0001 (`specs/role-instructions.spock`): `ono-otp` composes
+// `shared + workerInstructions + "\n\nFor the <role> role only:\n" + roleText`
+// into the single `Assignment.instructions` string. Built-in `Assignment.role`
+// stays `orchestrator | worker`, so `onod` and `ono-harnesses` need no wire
+// changes and rolling deploy is `ono-worker` only.
+//
+// Model scope:
+// - One mutable project (`Here`) and one foreign place (`Other`: covers wrong
+//   project / wrong host). A session in `Other` can never hold a live `Here`
+//   role.
+// - Two session slots (`First`, `Second`). A holder identity is
+//   `Holder = Current(Who) | Old(Who)`:
+//   - `Current(w)` is `ids[w]` (live if `w in open`, ended if `!(w in open)`).
+//   - `Old(w)` is a distinct earlier ended session ID (`s1`) left behind when
+//     a bound session is resumed by plain `agents_wake` (new live ID `s2 =
+//     Current(w)`). `s1` and `s2` never alias:
+//       * `expectedSession: Some(Current(w))` does NOT match `Old(w)`.
+//       * `erase(Old(w))` works while `Current(w)` is live and drops `Old(w)`.
+//       * `erase(Current(w))` (after `s2` ends) never drops `Old(w)`.
+// - Two custom worker roles (`Director`, `Critic`). Role text `0` means
+//   undefined/deleted; `Director` supports revisions `1` and `2` (for
+//   instruction edits), `Critic` uses `1` (keeps state space lean).
+// - `shared` and `for_workers` are `0` (empty) or `1` (present).
+//   `for_orchestrator` is fixed at `1` so orchestrator isolation is always
+//   checked without doubling the state space.
+// - `oversized` models `fitsFor` failing (`> ASSIGNMENT_LIMIT`, leaving room
+//   for framing, tag escaping, and `ORCHESTRATOR_CONTRACT` inside Claude Code's
+//   10,000 UTF-16 code-unit `CONTEXT_LIMIT`). Checked on `edit_shared`,
+//   `edit_role`, and combined `edit_both` (atomic fit check + coalesced
+//   `draft.assign`).
+//
+// Locked defaults modeled here:
+// - `workerRoles` definitions live on `projects_update` / `projects_create`.
+// - Deleting a bound role is refused visibly (`REFUSE_DELETE_BOUND_ROLE`),
+//   **including** when bound only to a stale ended session (`Old(w)` or ended
+//   `Current(w)`): callers must explicitly run `projects_role { session: null }`
+//   (or transfer/erase) first so no binding is ever dropped silently.
+// - One custom role per worker (`ONE_ROLE_PER_WORKER`).
+// - `projects_role` handles assign, atomic transfer, `expectedSession` guard
+//   (on BOTH assign and unassign), self-reassign no-op (matching
+//   `projects.orchestrate`), and explicit unassign (`session: null`).
+// - Stale/ended/foreign/orchestrator bindings are rejected visibly.
+// - Rename and host reconnect preserve bindings and composed text.
+// - `move_to` accepts both live and ended sessions (matching `refile()` in
+//   `projects.ts:75-89`) and vacates custom roles on leaving `Here`.
+// - `restart` aligns with `restart.ts:57-76`:
+//     * On an ended `Current(w)` with no successor: opens `w` and transfers
+//       its binding atomically in one step.
+//     * On an ended `Old(w)` that already has a live successor `Current(w)`:
+//       reuses `Current(w)` without opening a second tab, and transfers
+//       `Old(w)`'s binding if still bound to `Old(w)` and `Current(w)` is
+//       eligible (otherwise `Current(w)` stays unassigned).
+//     * Implementation note: extend `restart.ts` to preserve custom worker
+//       roles (alongside orchestrator), and note `host.ts:326-329`
+//       `neverThere` -> `erase(successor)` drops bindings on the failed
+//       successor without touching unrelated stale bindings.
+// - Plain `agents_wake` starts the successor as an unassigned worker; any
+//   binding on the ended predecessor becomes `Old(w)` until explicitly
+//   transferred, unassigned, moved out, restarted, or erased.
+
+// ─── Rules (each negative control flips exactly one) ─────────────────────────
+const FITS_CHECK_ENFORCED: Bool;
+const REFUSE_DELETE_BOUND_ROLE: Bool;
+const ONE_ROLE_PER_WORKER: Bool;
+const EXPECTED_SESSION_CHECKED: Bool;
+const SELF_REASSIGN_IS_NOOP: Bool;
+const TRANSFER_UNASSIGNS_OLD: Bool;
+const PROMOTE_VACATES_CUSTOM_ROLE: Bool;
+const MOVE_VACATES_CUSTOM_ROLE: Bool;
+const WAKE_DROPS_CUSTOM_ROLE: Bool;
+const RESTART_TRANSFERS_CUSTOM_ROLE: Bool;
+const ONLY_ASSIGNED_GETS_CUSTOM_TEXT: Bool;
+const EDIT_UPDATES_BOUND_HOLDER: Bool;
+const RECONNECT_TELLS_AGAIN: Bool;
+const ONE_ASSIGNMENT_FOR_ONE_STEP: Bool;
+const ERASE_DROPS_BINDING: Bool;
+const REJECT_STALE_OR_FOREIGN: Bool;
+
+type Who =
+    | First
+    | Second
+
+// Distinct identity for a superseded ended session (`Old`) vs the slot's
+// current session (`Current`, live or ended).
+type Holder =
+    | Current(Who)
+    | Old(Who)
+
+type Place =
+    | Here
+    | Other
+
+type CustomRole =
+    | Director
+    | Critic
+
+type Text = 0..=2;
+type Flag = 0..=1;
+
+struct Assignment {
+    in_here: Bool,
+    is_orch: Bool,
+    shared: Flag,
+    for_orch: Flag,
+    for_workers: Flag,
+    custom: Option<CustomRole>,
+    custom_text: Text,
+}
+
+struct World {
+    // Project `Here` instructions.
+    shared: Flag,
+    for_workers: Flag,
+    role_text: Map<CustomRole, Text>,
+    // Roles on `Here`.
+    orchestrator: Option<Who>,
+    binding: Map<CustomRole, Option<Holder>>,
+    // Slots that currently have a distinct un-erased stale ended ID `Old(w)`.
+    has_old: Set<Who>,
+    // Session state for `Current(w)`.
+    place: Map<Who, Place>,
+    open: Set<Who>,
+    erased: Set<Who>,
+    ended_was_orch: Set<Who>,
+    // What `ono-otp` last composed for each live `Current(w)`, and what `onod` last received.
+    told: Map<Who, Assignment>,
+    has: Map<Who, Option<Assignment>>,
+    up: Bool,
+    // Last-step observability.
+    fresh: Set<Who>,
+    sent: Map<Who, Seq<Assignment>>,
+    opened: Map<Who, Option<Assignment>>,
+    // Safety flags for refusal / lifecycle negative controls.
+    oversized_stored: Bool,
+    bad_expected_applied: Bool,
+    bad_bind_ended: Bool,
+    redundant_self_assign: Bool,
+    erased_with_binding: Bool,
+    woke_with_custom: Bool,
+    restart_lost_custom: Bool,
+}
+
+fn foreign_assignment() -> Assignment {
+    Assignment {
+        in_here: false,
+        is_orch: false,
+        shared: 0,
+        for_orch: 0,
+        for_workers: 0,
+        custom: None,
+        custom_text: 0,
+    }
+}
+
+fn empty_here() -> Assignment {
+    Assignment {
+        in_here: true,
+        is_orch: false,
+        shared: 0,
+        for_orch: 0,
+        for_workers: 0,
+        custom: None,
+        custom_text: 0,
+    }
+}
+
+impl World {
+    action init() -> World {
+        let base = empty_here();
+        World {
+            shared: 0,
+            for_workers: 0,
+            role_text: {r -> 0 for r: CustomRole},
+            orchestrator: None,
+            binding: {r -> None for r: CustomRole},
+            has_old: {},
+            place: {w -> Here for w: Who},
+            open: {First, Second},
+            erased: {},
+            ended_was_orch: {},
+            told: {w -> base for w: Who},
+            has: {w -> Some(base) for w: Who},
+            up: true,
+            fresh: {},
+            sent: {w -> [] for w: Who},
+            opened: {w -> None for w: Who},
+            oversized_stored: false,
+            bad_expected_applied: false,
+            bad_bind_ended: false,
+            redundant_self_assign: false,
+            erased_with_binding: false,
+            woke_with_custom: false,
+            restart_lost_custom: false,
+        }
+    }
+
+    fn holds_live(self, w: Who, r: CustomRole) -> Bool {
+        w in self.open && self.binding[r] == Some(Current(w))
+    }
+
+    fn holds_any_holder(self, h: Holder) -> Bool {
+        self.binding[Director] == Some(h) || self.binding[Critic] == Some(h)
+    }
+
+    fn custom_role_of(self, w: Who) -> Option<CustomRole> {
+        if self.holds_live(w, Director) {
+            Some(Director)
+        } else {
+            if self.holds_live(w, Critic) { Some(Critic) } else { None }
+        }
+    }
+
+    fn is_orch(self, w: Who) -> Bool {
+        w in self.open && self.place[w] == Here && self.orchestrator == Some(w)
+    }
+
+    fn compose_for(self, w: Who, custom: Option<CustomRole>) -> Assignment {
+        if self.place[w] != Here {
+            foreign_assignment()
+        } else {
+            if self.orchestrator == Some(w) {
+                Assignment {
+                    in_here: true,
+                    is_orch: true,
+                    shared: self.shared,
+                    for_orch: 1,
+                    for_workers: 0,
+                    custom: if ONLY_ASSIGNED_GETS_CUSTOM_TEXT { None } else { Some(Director) },
+                    custom_text: if ONLY_ASSIGNED_GETS_CUSTOM_TEXT { 0 } else { self.role_text[Director] },
+                }
+            } else {
+                match custom {
+                    Some(r) => Assignment {
+                        in_here: true,
+                        is_orch: false,
+                        shared: self.shared,
+                        for_orch: 0,
+                        for_workers: self.for_workers,
+                        custom: Some(r),
+                        custom_text: self.role_text[r],
+                    },
+                    None => Assignment {
+                        in_here: true,
+                        is_orch: false,
+                        shared: self.shared,
+                        for_orch: 0,
+                        for_workers: self.for_workers,
+                        custom: if ONLY_ASSIGNED_GETS_CUSTOM_TEXT { None } else { Some(Director) },
+                        custom_text: if ONLY_ASSIGNED_GETS_CUSTOM_TEXT { 0 } else { self.role_text[Director] },
+                    },
+                }
+            }
+        }
+    }
+
+    fn right_for(self, w: Who) -> Assignment {
+        self.compose_for(w, self.custom_role_of(w))
+    }
+
+    fn begin(self) -> World {
+        World {
+            ..self,
+            fresh: {},
+            sent: {w -> [] for w: Who},
+            opened: {w -> None for w: Who},
+            redundant_self_assign: false,
+            woke_with_custom: false,
+            restart_lost_custom: false,
+        }
+    }
+
+    fn tell(self, w: Who, next: Assignment) -> World {
+        let is_second = ONE_ASSIGNMENT_FOR_ONE_STEP && w in self.fresh;
+        World {
+            ..self,
+            told: {o -> if o == w { next } else { self.told[o] } for o: Who},
+            has: {o -> if o == w && self.up { Some(next) } else { self.has[o] } for o: Who},
+            fresh: self.fresh | {w},
+            sent: {
+                o -> if o != w || !self.up {
+                    self.sent[o]
+                } else {
+                    if is_second { [next] } else { self.sent[o].push(next) }
+                } for o: Who
+            },
+            opened: {o -> if o == w && is_second && self.opened[o] != None { Some(next) } else { self.opened[o] } for o: Who},
+        }
+    }
+
+    fn refresh(self, w: Who) -> World {
+        if !(w in self.open) {
+            self
+        } else {
+            let next = self.right_for(w);
+            if self.told[w] == next { self } else { self.tell(w, next) }
+        }
+    }
+
+    fn vacate_holder(self, h: Holder) -> World {
+        let next_binding = {r -> if self.binding[r] == Some(h) { None } else { self.binding[r] } for r: CustomRole};
+        let next_old = match h {
+            Old(w) => self.has_old - {w},
+            Current(_) => self.has_old,
+        };
+        World {
+            ..self,
+            binding: next_binding,
+            has_old: next_old,
+        }
+    }
+
+    // ─── Actions ─────────────────────────────────────────────────────────────
+
+    // projects_update for shared / workerInstructions.
+    // `oversized` models a shared/worker edit pushing any defined custom role
+    // over `ASSIGNMENT_LIMIT`.
+    action edit_shared(self, shared: Flag, for_workers: Flag, oversized: Bool) -> World {
+        let has_any_role = self.role_text[Director] != 0 || self.role_text[Critic] != 0;
+        require !oversized || (has_any_role && (shared != 0 || for_workers != 0));
+        require !(FITS_CHECK_ENFORCED && oversized);
+        let now = World {
+            ..self.begin(),
+            shared: shared,
+            for_workers: for_workers,
+            oversized_stored: self.oversized_stored || oversized,
+        };
+        if EDIT_UPDATES_BOUND_HOLDER {
+            now.refresh(First).refresh(Second)
+        } else {
+            now
+        }
+    }
+
+    // projects_update for workerRoles: text == 0 deletes the role.
+    action edit_role(self, r: CustomRole, text: Text, oversized: Bool) -> World {
+        require !(r == Critic && text == 2);
+        let deleting_bound = text == 0 && self.binding[r] != None;
+        require !(REFUSE_DELETE_BOUND_ROLE && deleting_bound);
+        require !oversized || text != 0;
+        require !(FITS_CHECK_ENFORCED && text != 0 && oversized);
+        let now = World {
+            ..self.begin(),
+            role_text: {k -> if k == r { text } else { self.role_text[k] } for k: CustomRole},
+            oversized_stored: self.oversized_stored || (text != 0 && oversized),
+        };
+        if EDIT_UPDATES_BOUND_HOLDER {
+            now.refresh(First).refresh(Second)
+        } else {
+            now
+        }
+    }
+
+    // Atomic combined projects_update (shared/worker + custom role in one step).
+    action edit_both(self, shared: Flag, for_workers: Flag, r: CustomRole, text: Text, oversized: Bool) -> World {
+        require !(r == Critic && text == 2);
+        let deleting_bound = text == 0 && self.binding[r] != None;
+        require !(REFUSE_DELETE_BOUND_ROLE && deleting_bound);
+        require !oversized || (text != 0 && (shared != 0 || for_workers != 0));
+        require !(FITS_CHECK_ENFORCED && oversized);
+        let now = World {
+            ..self.begin(),
+            shared: shared,
+            for_workers: for_workers,
+            role_text: {k -> if k == r { text } else { self.role_text[k] } for k: CustomRole},
+            oversized_stored: self.oversized_stored || oversized,
+        };
+        if EDIT_UPDATES_BOUND_HOLDER {
+            now.refresh(First).refresh(Second)
+        } else {
+            now
+        }
+    }
+
+    // projects_role { projectId, role, session: Some(Current(w)), expectedSession }.
+    action assign_role(self, r: CustomRole, w: Who, expected: Option<Option<Holder>>) -> World {
+        require self.role_text[r] != 0 && !(w in self.erased);
+        let target_ended = !(w in self.open);
+        let stale_or_foreign = target_ended || self.place[w] != Here || self.orchestrator == Some(w);
+        require !(REJECT_STALE_OR_FOREIGN && stale_or_foreign);
+        let holds_other = self.custom_role_of(w) != None && self.custom_role_of(w) != Some(r);
+        require !(ONE_ROLE_PER_WORKER && holds_other);
+        let expected_mismatch = match expected {
+            Some(exp) => self.binding[r] != exp,
+            None => false,
+        };
+        require !(EXPECTED_SESSION_CHECKED && expected_mismatch);
+        let old = self.binding[r];
+        let is_self_noop = old == Some(Current(w)) && !target_ended;
+        if is_self_noop {
+            if SELF_REASSIGN_IS_NOOP {
+                World {
+                    ..self.begin(),
+                    bad_expected_applied: self.bad_expected_applied || expected_mismatch,
+                }
+            } else {
+                let updated = World {
+                    ..self.begin(),
+                    bad_expected_applied: self.bad_expected_applied || expected_mismatch,
+                    redundant_self_assign: true,
+                };
+                updated.tell(w, updated.right_for(w))
+            }
+        } else {
+            let next_old = match old {
+                Some(Old(ow)) => if !(Director != r && self.binding[Director] == Some(Old(ow))) && !(Critic != r && self.binding[Critic] == Some(Old(ow))) {
+                    self.has_old - {ow}
+                } else {
+                    self.has_old
+                },
+                _ => self.has_old,
+            };
+            let updated = World {
+                ..self.begin(),
+                binding: {k -> if k == r { Some(Current(w)) } else { self.binding[k] } for k: CustomRole},
+                has_old: next_old,
+                bad_expected_applied: self.bad_expected_applied || expected_mismatch,
+                bad_bind_ended: self.bad_bind_ended || target_ended,
+            };
+            let with_new = if target_ended { updated } else { updated.tell(w, updated.right_for(w)) };
+            match old {
+                Some(Current(prev)) => if prev != w && prev in with_new.open {
+                    if TRANSFER_UNASSIGNS_OLD {
+                        with_new.tell(prev, with_new.right_for(prev))
+                    } else {
+                        with_new
+                    }
+                } else {
+                    with_new
+                },
+                _ => with_new,
+            }
+        }
+    }
+
+    // projects_role { projectId, role, session: None, expectedSession }.
+    action unassign_role(self, r: CustomRole, expected: Option<Holder>) -> World {
+        require self.binding[r] != None;
+        let expected_mismatch = match expected {
+            Some(exp) => self.binding[r] != Some(exp),
+            None => false,
+        };
+        require !(EXPECTED_SESSION_CHECKED && expected_mismatch);
+        let old = self.binding[r];
+        let next_old = match old {
+            Some(Old(ow)) => if !(Director != r && self.binding[Director] == Some(Old(ow))) && !(Critic != r && self.binding[Critic] == Some(Old(ow))) {
+                self.has_old - {ow}
+            } else {
+                self.has_old
+            },
+            _ => self.has_old,
+        };
+        let updated = World {
+            ..self.begin(),
+            binding: {k -> if k == r { None } else { self.binding[k] } for k: CustomRole},
+            has_old: next_old,
+            bad_expected_applied: self.bad_expected_applied || expected_mismatch,
+        };
+        match old {
+            Some(Current(prev)) => if prev in updated.open {
+                updated.tell(prev, updated.right_for(prev))
+            } else {
+                updated
+            },
+            _ => updated,
+        }
+    }
+
+    // projects_orchestrate: vacates any live custom worker role held by `Current(w)`.
+    action promote(self, w: Who) -> World {
+        require w in self.open && self.place[w] == Here && self.orchestrator != Some(w);
+        let old_orch = self.orchestrator;
+        let base = self.begin();
+        let vacated = if PROMOTE_VACATES_CUSTOM_ROLE { base.vacate_holder(Current(w)) } else { base };
+        let now = World {
+            ..vacated,
+            orchestrator: Some(w),
+        };
+        let told_new = now.tell(w, now.right_for(w));
+        match old_orch {
+            Some(prev) => if prev in told_new.open {
+                told_new.tell(prev, told_new.right_for(prev))
+            } else {
+                told_new
+            },
+            None => told_new,
+        }
+    }
+
+    // projects_move between `Here` and `Other`.
+    // Accepts live AND ended sessions (matching `refile()` in `projects.ts:75-89`).
+    action move_to(self, h: Holder, to: Place) -> World {
+        match h {
+            Current(w) => {
+                require !(w in self.erased) && self.place[w] != to;
+                let base = self.begin();
+                let vacated = if to != Here && MOVE_VACATES_CUSTOM_ROLE { base.vacate_holder(Current(w)) } else { base };
+                let next_orch = if to != Here && self.orchestrator == Some(w) { None } else { self.orchestrator };
+                let next_ended_orch = if to != Here { self.ended_was_orch - {w} } else { self.ended_was_orch };
+                let now = World {
+                    ..vacated,
+                    place: {o -> if o == w { to } else { self.place[o] } for o: Who},
+                    orchestrator: next_orch,
+                    ended_was_orch: next_ended_orch,
+                };
+                if w in now.open { now.tell(w, now.right_for(w)) } else { now }
+            },
+            Old(w) => {
+                require to == Other && w in self.has_old;
+                if MOVE_VACATES_CUSTOM_ROLE {
+                    self.begin().vacate_holder(Old(w))
+                } else {
+                    self.begin()
+                }
+            },
+        }
+    }
+
+    // agents_update rename: changes display name only; binding uses stable session ID.
+    action rename(self, w: Who) -> World {
+        require w in self.open;
+        self.begin()
+    }
+
+    // Session ends. Custom role binding remains pointing to ended `Current(w)`
+    // (until `restart`, `erase`, `move_to`, explicit transfer, or unassign).
+    action end(self, w: Who) -> World {
+        require w in self.open && self.up;
+        let was_orch = self.orchestrator == Some(w);
+        World {
+            ..self.begin(),
+            open: self.open - {w},
+            orchestrator: if was_orch { None } else { self.orchestrator },
+            ended_was_orch: if was_orch { self.ended_was_orch | {w} } else { self.ended_was_orch - {w} },
+            has: {o -> if o == w { None } else { self.has[o] } for o: Who},
+        }
+    }
+
+    // agents_delete { mode: "erase" } on an ended session (`Current(w)` or `Old(w)`).
+    action erase(self, h: Holder) -> World {
+        match h {
+            Current(w) => {
+                require !(w in self.open) && !(w in self.erased) && self.holds_any_holder(Current(w));
+                if ERASE_DROPS_BINDING {
+                    let base = self.begin().vacate_holder(Current(w));
+                    World { ..base, erased: base.erased | {w}, ended_was_orch: base.ended_was_orch - {w} }
+                } else {
+                    World { ..self.begin(), erased: self.erased | {w}, erased_with_binding: true }
+                }
+            },
+            Old(w) => {
+                require w in self.has_old;
+                if ERASE_DROPS_BINDING {
+                    self.begin().vacate_holder(Old(w))
+                } else {
+                    World { ..self.begin(), erased_with_binding: true }
+                }
+            },
+        }
+    }
+
+    // Plain `agents_wake` on ended `Current(w)`: opens a new session ID `s2 = Current(w)`
+    // as an unassigned worker. Any binding on `s1` moves to distinct `Old(w)`.
+    action wake(self, w: Who) -> World {
+        require !(w in self.open) && !(w in self.erased) && self.up && !(w in self.has_old);
+        let had_binding = self.holds_any_holder(Current(w));
+        let base = World {
+            ..self.begin(),
+            open: self.open | {w},
+            ended_was_orch: self.ended_was_orch - {w},
+        };
+        let next = if WAKE_DROPS_CUSTOM_ROLE {
+            if had_binding {
+                World {
+                    ..base,
+                    binding: {r -> if base.binding[r] == Some(Current(w)) { Some(Old(w)) } else { base.binding[r] } for r: CustomRole},
+                    has_old: base.has_old | {w},
+                }
+            } else {
+                base
+            }
+        } else {
+            base
+        };
+        let assigned = next.right_for(w);
+        let told = next.tell(w, assigned);
+        World {
+            ..told,
+            opened: {o -> if o == w { Some(assigned) } else { None } for o: Who},
+            woke_with_custom: assigned.custom != None,
+        }
+    }
+
+    // `ono restart` aligned with `restart.ts:57-76`:
+    // - `Current(w)` (no successor yet): opens `w` and transfers binding atomically.
+    // - `Old(w)` (live successor `Current(w)` already exists): reuses `Current(w)` and
+    //   transfers `Old(w)`'s binding if eligible (not reassigned, in `Here`, not orch).
+    action restart(self, h: Holder) -> World {
+        require self.up;
+        match h {
+            Current(w) => {
+                require !(w in self.open) && !(w in self.erased);
+                let had_custom = self.holds_any_holder(Current(w));
+                let had_orch = w in self.ended_was_orch;
+                require had_custom || had_orch;
+                let base = World {
+                    ..self.begin(),
+                    open: self.open | {w},
+                    ended_was_orch: self.ended_was_orch - {w},
+                    orchestrator: if had_orch && self.orchestrator == None && !had_custom { Some(w) } else { self.orchestrator },
+                };
+                let next = if RESTART_TRANSFERS_CUSTOM_ROLE {
+                    base
+                } else {
+                    if had_custom {
+                        World {
+                            ..base,
+                            binding: {r -> if base.binding[r] == Some(Current(w)) { Some(Old(w)) } else { base.binding[r] } for r: CustomRole},
+                            has_old: base.has_old | {w},
+                        }
+                    } else {
+                        base
+                    }
+                };
+                let assigned = next.right_for(w);
+                let initial = if ONE_ASSIGNMENT_FOR_ONE_STEP { assigned } else { next.compose_for(w, None) };
+                let opened_world = if initial == assigned {
+                    next.tell(w, assigned)
+                } else {
+                    next.tell(w, initial).tell(w, assigned)
+                };
+                World {
+                    ..opened_world,
+                    opened: {o -> if o == w { Some(initial) } else { None } for o: Who},
+                    restart_lost_custom: had_custom && assigned.custom == None,
+                }
+            },
+            Old(w) => {
+                require w in self.has_old && w in self.open;
+                let eligible = self.place[w] == Here && self.orchestrator != Some(w) && self.custom_role_of(w) == None;
+                let base = self.begin();
+                if !eligible {
+                    base
+                } else {
+                    let next = if RESTART_TRANSFERS_CUSTOM_ROLE {
+                        World {
+                            ..base,
+                            binding: {r -> if base.binding[r] == Some(Old(w)) { Some(Current(w)) } else { base.binding[r] } for r: CustomRole},
+                            has_old: base.has_old - {w},
+                        }
+                    } else {
+                        base
+                    };
+                    let assigned = next.right_for(w);
+                    let told = if assigned == next.told[w] { next } else { next.tell(w, assigned) };
+                    World {
+                        ..told,
+                        restart_lost_custom: assigned.custom == None,
+                    }
+                }
+            },
+        }
+    }
+
+    action host_goes(self) -> World {
+        require self.up;
+        World { ..self.begin(), up: false }
+    }
+
+    action host_comes_back(self) -> World {
+        require !self.up;
+        World {
+            ..self.begin(),
+            up: true,
+            has: {w -> if w in self.open && RECONNECT_TELLS_AGAIN { Some(self.told[w]) } else { self.has[w] } for w: Who},
+            sent: {w -> if w in self.open && RECONNECT_TELLS_AGAIN { [self.told[w]] } else { [] } for w: Who},
+        }
+    }
+
+    action next(self) -> World {
+        any {
+            any s: Flag, fw: Flag, ov: Bool { self.edit_shared(s, fw, ov) },
+            any r: CustomRole, t: Text, ov: Bool { self.edit_role(r, t, ov) },
+            any s: Flag, fw: Flag, r: CustomRole, t: Text, ov: Bool { self.edit_both(s, fw, r, t, ov) },
+            any r: CustomRole, w: Who, exp: Option<Option<Holder>> { self.assign_role(r, w, exp) },
+            any r: CustomRole, exp: Option<Holder> { self.unassign_role(r, exp) },
+            any w: Who { self.promote(w) },
+            any h: Holder, to: Place { self.move_to(h, to) },
+            any w: Who { self.rename(w) },
+            any w: Who { self.end(w) },
+            any h: Holder { self.erase(h) },
+            any w: Who { self.wake(w) },
+            any h: Holder { self.restart(h) },
+            self.host_goes(),
+            self.host_comes_back(),
+        }
+    }
+
+    // ─── Invariants ──────────────────────────────────────────────────────────
+
+    fn at_most_one_custom_role_per_worker(self) -> Bool {
+        all w: Who { !(self.holds_live(w, Director) && self.holds_live(w, Critic)) }
+    }
+
+    fn no_orchestrator_holds_custom_role(self) -> Bool {
+        all w in self.open {
+            self.is_orch(w) ==> (self.told[w].custom == None && self.told[w].custom_text == 0 && !self.holds_live(w, Director) && !self.holds_live(w, Critic))
+        }
+    }
+
+    fn no_unassigned_has_custom_text(self) -> Bool {
+        all w in self.open {
+            !(self.holds_live(w, Director) || self.holds_live(w, Critic)) ==> (self.told[w].custom == None && self.told[w].custom_text == 0)
+        }
+    }
+
+    fn everybody_is_told_what_holds(self) -> Bool {
+        all w in self.open { self.told[w] == self.right_for(w) }
+    }
+
+    fn bound_role_is_defined(self) -> Bool {
+        all r: CustomRole { self.binding[r] != None ==> self.role_text[r] != 0 }
+    }
+
+    fn no_stale_or_foreign_binding(self) -> Bool {
+        !self.bad_bind_ended && all r: CustomRole {
+            match self.binding[r] {
+                Some(Current(w)) => self.place[w] == Here && self.orchestrator != Some(w),
+                Some(Old(w)) => w in self.has_old,
+                None => true,
+            }
+        }
+    }
+
+    fn old_flag_is_clean(self) -> Bool {
+        all w: Who { (w in self.has_old) == self.holds_any_holder(Old(w)) }
+    }
+
+    fn no_oversized_role_stored(self) -> Bool {
+        !self.oversized_stored
+    }
+
+    fn no_bad_expected_applied(self) -> Bool {
+        !self.bad_expected_applied
+    }
+
+    fn no_redundant_self_assign(self) -> Bool {
+        !self.redundant_self_assign
+    }
+
+    fn no_erased_with_binding(self) -> Bool {
+        !self.erased_with_binding && all r: CustomRole {
+            match self.binding[r] {
+                Some(Current(w)) => !(w in self.erased),
+                _ => true,
+            }
+        }
+    }
+
+    fn no_wake_inherits_custom_role(self) -> Bool {
+        !self.woke_with_custom
+    }
+
+    fn no_restart_loses_custom_role(self) -> Bool {
+        !self.restart_lost_custom
+    }
+
+    fn onod_has_it_while_up(self) -> Bool {
+        self.up ==> all w in self.open { self.has[w] == Some(self.told[w]) }
+    }
+
+    fn nothing_else_is_sent(self) -> Bool {
+        all w: Who { self.sent[w] == [] || self.sent[w] == [self.told[w]] }
+    }
+
+    fn a_tab_opens_with_what_holds(self) -> Bool {
+        all w: Who { self.opened[w] == None || self.opened[w] == Some(self.right_for(w)) }
+    }
+
+    // ─── Witnesses ───────────────────────────────────────────────────────────
+
+    fn never_has_both_roles_assigned(self) -> Bool {
+        !(self.holds_live(First, Director) && self.holds_live(Second, Critic))
+    }
+
+    fn never_transfers_custom_role(self) -> Bool {
+        !(self.fresh == {First, Second} && self.holds_live(Second, Director))
+    }
+
+    fn never_has_distinct_old_and_live(self) -> Bool {
+        !(self.binding[Director] == Some(Old(First)) && self.holds_live(First, Critic))
+    }
+
+    fn never_restarts_with_custom_role(self) -> Bool {
+        all w: Who {
+            match self.opened[w] {
+                Some(a) => a.custom == None,
+                None => true,
+            }
+        }
+    }
+}
+
+model custom_worker_roles {
+    const FITS_CHECK_ENFORCED = true;
+    const REFUSE_DELETE_BOUND_ROLE = true;
+    const ONE_ROLE_PER_WORKER = true;
+    const EXPECTED_SESSION_CHECKED = true;
+    const SELF_REASSIGN_IS_NOOP = true;
+    const TRANSFER_UNASSIGNS_OLD = true;
+    const PROMOTE_VACATES_CUSTOM_ROLE = true;
+    const MOVE_VACATES_CUSTOM_ROLE = true;
+    const WAKE_DROPS_CUSTOM_ROLE = true;
+    const RESTART_TRANSFERS_CUSTOM_ROLE = true;
+    const ONLY_ASSIGNED_GETS_CUSTOM_TEXT = true;
+    const EDIT_UPDATES_BOUND_HOLDER = true;
+    const RECONNECT_TELLS_AGAIN = true;
+    const ONE_ASSIGNMENT_FOR_ONE_STEP = true;
+    const ERASE_DROPS_BINDING = true;
+    const REJECT_STALE_OR_FOREIGN = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::at_most_one_custom_role_per_worker,
+        World::no_orchestrator_holds_custom_role,
+        World::no_unassigned_has_custom_text,
+        World::everybody_is_told_what_holds,
+        World::bound_role_is_defined,
+        World::no_stale_or_foreign_binding,
+        World::old_flag_is_clean,
+        World::no_oversized_role_stored,
+        World::no_bad_expected_applied,
+        World::no_redundant_self_assign,
+        World::no_erased_with_binding,
+        World::no_wake_inherits_custom_role,
+        World::no_restart_loses_custom_role,
+        World::onod_has_it_while_up,
+        World::nothing_else_is_sent,
+        World::a_tab_opens_with_what_holds,
+    ];
+    deadlock = false;
+}
+
+// ─── Negative controls: drop one rule, break the invariant it protects ───────
+
+model transfer_forgets_old_holder {
+    ..custom_worker_roles;
+    const TRANSFER_UNASSIGNS_OLD = false;
+    invariants = [World::everybody_is_told_what_holds];
+    expect = invariant(World::everybody_is_told_what_holds);
+}
+
+model custom_text_leaks_to_unassigned {
+    ..custom_worker_roles;
+    const ONLY_ASSIGNED_GETS_CUSTOM_TEXT = false;
+    invariants = [World::no_unassigned_has_custom_text];
+    expect = invariant(World::no_unassigned_has_custom_text);
+}
+
+model custom_text_leaks_to_orch {
+    ..custom_worker_roles;
+    const ONLY_ASSIGNED_GETS_CUSTOM_TEXT = false;
+    invariants = [World::no_orchestrator_holds_custom_role];
+    expect = invariant(World::no_orchestrator_holds_custom_role);
+}
+
+model expected_session_ignored {
+    ..custom_worker_roles;
+    const EXPECTED_SESSION_CHECKED = false;
+    invariants = [World::no_bad_expected_applied];
+    expect = invariant(World::no_bad_expected_applied);
+}
+
+model self_reassign_emits_assign {
+    ..custom_worker_roles;
+    const SELF_REASSIGN_IS_NOOP = false;
+    invariants = [World::no_redundant_self_assign];
+    expect = invariant(World::no_redundant_self_assign);
+}
+
+model promote_keeps_custom_role {
+    ..custom_worker_roles;
+    const PROMOTE_VACATES_CUSTOM_ROLE = false;
+    invariants = [World::no_orchestrator_holds_custom_role];
+    expect = invariant(World::no_orchestrator_holds_custom_role);
+}
+
+model move_keeps_custom_role {
+    ..custom_worker_roles;
+    const MOVE_VACATES_CUSTOM_ROLE = false;
+    invariants = [World::no_stale_or_foreign_binding];
+    expect = invariant(World::no_stale_or_foreign_binding);
+}
+
+model delete_bound_role_allowed {
+    ..custom_worker_roles;
+    const REFUSE_DELETE_BOUND_ROLE = false;
+    invariants = [World::bound_role_is_defined];
+    expect = invariant(World::bound_role_is_defined);
+}
+
+model second_role_on_same_worker {
+    ..custom_worker_roles;
+    const ONE_ROLE_PER_WORKER = false;
+    invariants = [World::at_most_one_custom_role_per_worker];
+    expect = invariant(World::at_most_one_custom_role_per_worker);
+}
+
+model oversized_role_stored {
+    ..custom_worker_roles;
+    const FITS_CHECK_ENFORCED = false;
+    invariants = [World::no_oversized_role_stored];
+    expect = invariant(World::no_oversized_role_stored);
+}
+
+model wake_inherits_stale_custom_role {
+    ..custom_worker_roles;
+    const WAKE_DROPS_CUSTOM_ROLE = false;
+    invariants = [World::no_wake_inherits_custom_role];
+    expect = invariant(World::no_wake_inherits_custom_role);
+}
+
+model restart_drops_custom_role {
+    ..custom_worker_roles;
+    const RESTART_TRANSFERS_CUSTOM_ROLE = false;
+    invariants = [World::no_restart_loses_custom_role];
+    expect = invariant(World::no_restart_loses_custom_role);
+}
+
+model edit_skips_bound_holder {
+    ..custom_worker_roles;
+    const EDIT_UPDATES_BOUND_HOLDER = false;
+    invariants = [World::everybody_is_told_what_holds];
+    expect = invariant(World::everybody_is_told_what_holds);
+}
+
+model reconnect_tells_nothing {
+    ..custom_worker_roles;
+    const RECONNECT_TELLS_AGAIN = false;
+    invariants = [World::onod_has_it_while_up];
+    expect = invariant(World::onod_has_it_while_up);
+}
+
+model restart_opens_as_unassigned_first {
+    ..custom_worker_roles;
+    const ONE_ASSIGNMENT_FOR_ONE_STEP = false;
+    invariants = [World::a_tab_opens_with_what_holds];
+    expect = invariant(World::a_tab_opens_with_what_holds);
+}
+
+model erase_leaves_stale_binding {
+    ..custom_worker_roles;
+    const ERASE_DROPS_BINDING = false;
+    invariants = [World::no_erased_with_binding];
+    expect = invariant(World::no_erased_with_binding);
+}
+
+model bind_stale_or_foreign_allowed {
+    ..custom_worker_roles;
+    const REJECT_STALE_OR_FOREIGN = false;
+    invariants = [World::no_stale_or_foreign_binding];
+    expect = invariant(World::no_stale_or_foreign_binding);
+}
+
+// ─── Witnesses ───────────────────────────────────────────────────────────────
+
+model both_roles_assigned {
+    ..custom_worker_roles;
+    invariants = [World::never_has_both_roles_assigned];
+    expect = invariant(World::never_has_both_roles_assigned);
+}
+
+model custom_role_transferred {
+    ..custom_worker_roles;
+    invariants = [World::never_transfers_custom_role];
+    expect = invariant(World::never_transfers_custom_role);
+}
+
+model distinct_old_and_live_holder {
+    ..custom_worker_roles;
+    invariants = [World::never_has_distinct_old_and_live];
+    expect = invariant(World::never_has_distinct_old_and_live);
+}
+
+model restarts_with_custom_role {
+    ..custom_worker_roles;
+    invariants = [World::never_restarts_with_custom_role];
+    expect = invariant(World::never_restarts_with_custom_role);
+}
+
+// ─── The shipped code ────────────────────────────────────────────────────────
+
+test custom_worker_roles_drive {
+    model = custom_worker_roles;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["custom_worker_roles"];
+    seeds = 512;
+    steps = 50;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test custom_transfer_forgets_old_holder {
+    ..custom_worker_roles_drive;
+    args = ["custom_worker_roles", "custom_transfer_forgets_old_holder"];
+    expect = diverges;
+}
+
+test custom_promote_keeps_role {
+    ..custom_worker_roles_drive;
+    args = ["custom_worker_roles", "custom_promote_keeps_role"];
+    expect = diverges;
+}
+
+test custom_move_keeps_role {
+    ..custom_worker_roles_drive;
+    args = ["custom_worker_roles", "custom_move_keeps_role"];
+    expect = diverges;
+}
+
+test custom_delete_bound_allowed {
+    ..custom_worker_roles_drive;
+    args = ["custom_worker_roles", "custom_delete_bound_allowed"];
+    expect = diverges;
+}
+
+test custom_second_role_allowed {
+    ..custom_worker_roles_drive;
+    args = ["custom_worker_roles", "custom_second_role_allowed"];
+    expect = diverges;
+}
+
+test custom_expected_ignored {
+    ..custom_worker_roles_drive;
+    args = ["custom_worker_roles", "custom_expected_ignored"];
+    expect = diverges;
+}
+
+test custom_erase_keeps_binding {
+    ..custom_worker_roles_drive;
+    args = ["custom_worker_roles", "custom_erase_keeps_binding"];
+    expect = diverges;
+}
+
+test custom_restart_drops_role {
+    ..custom_worker_roles_drive;
+    args = ["custom_worker_roles", "custom_restart_drops_role"];
+    expect = diverges;
+}
+
+test custom_self_reassign_emits {
+    ..custom_worker_roles_drive;
+    args = ["custom_worker_roles", "custom_self_reassign_emits"];
+    expect = diverges;
+}

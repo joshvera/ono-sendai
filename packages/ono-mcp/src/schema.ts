@@ -78,6 +78,21 @@ export const boolean: Field<boolean> = field({ type: "boolean" }, (value, path) 
 export const record: Field<Record<string, unknown>> = field({ type: "object" }, (value, path) =>
   isRecord(value) ? null : fail(path, "must be an object"));
 
+export function dict<T>(inner: Field<T>): Field<Record<string, T>> {
+  return field(
+    { type: "object", additionalProperties: inner.schema },
+    (value, path) => {
+      if (!isRecord(value)) return fail(path, "must be an object");
+      for (const [key, entry] of Object.entries(value)) {
+        const at = path === "" ? key : `${path}.${key}`;
+        const issue = inner.issue(entry, at);
+        if (issue) return issue;
+      }
+      return null;
+    },
+  );
+}
+
 export function oneOf<const T extends string>(values: readonly T[]): Field<T> {
   const allowed = new Set<unknown>(values);
   return field({ type: "string", enum: values }, (value, path) =>

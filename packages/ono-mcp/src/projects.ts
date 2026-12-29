@@ -2,7 +2,7 @@ import type { ProjectSnapshot, Session } from "ono-otp/contract";
 import { readBack, STATUSES } from "#src/account";
 import type { Account } from "#src/account";
 import { invalid, ToolFailure } from "#src/errors";
-import { array, boolean, describe, either, id, integer, nullable, object, oneOf, string } from "#src/schema";
+import { array, boolean, describe, dict, either, id, integer, nullable, object, oneOf, string } from "#src/schema";
 import { define } from "#src/tool";
 import { wireProject, wireRef } from "#src/wire";
 
@@ -28,6 +28,10 @@ const forRole = (who: string) => describe(text,
   `Instructions that only ${who} given, after the shared ones. Any agent can read them with projects_get, so put no secrets here. An empty string removes them. The name, the shared instructions and those for one role must fit in 8000 characters together.`);
 const orchestratorInstructions = forRole("the session with the orchestrator role is");
 const workerInstructions = forRole("the project's workers are");
+const roleName = describe(string({ min: 1, max: 32, pattern: "^[a-z][a-z0-9_-]{0,31}$" }),
+  "Custom worker role slug (lowercase letters, digits, '-' or '_', cannot be 'orchestrator' or 'worker').");
+const workerRoles = describe(dict(nullable(text)),
+  "Patch of project-defined worker role instructions keyed by slug. A string sets/updates the role; null or empty string deletes it (refused while bound). Each role must fit in 8000 characters together with name, shared, and worker instructions.");
 const silentAfterMinutes = describe(nullable(integer(5, 1440)),
   "After how many minutes without an event or a write to its transcript a worker in a turn is reported to its supervisors as silent, or null for never (default: 30). Unless it is null, one that goes on writing is reported after 3 hours, or after this limit if it is longer.");
 
@@ -106,7 +110,7 @@ export const projectTools = [
     family: "projects",
     effect: "write",
     input: object({ name }, {
-      icon, instructions, orchestratorInstructions, workerInstructions, pinned: boolean, revision, silentAfterMinutes,
+      icon, instructions, orchestratorInstructions, workerInstructions, workerRoles, pinned: boolean, revision, silentAfterMinutes,
       sessions: describe(array(selector, 0, MAX_SESSIONS), "Optional initial sessions to file into the new project."),
     }),
     async run(account, { sessions = [], ...fields }) {
@@ -123,7 +127,7 @@ export const projectTools = [
     family: "projects",
     effect: "write",
     input: object({ projectId }, {
-      name, icon, instructions, orchestratorInstructions, workerInstructions, pinned: boolean, archived: boolean, revision, silentAfterMinutes,
+      name, icon, instructions, orchestratorInstructions, workerInstructions, workerRoles, pinned: boolean, archived: boolean, revision, silentAfterMinutes,
     }),
     async run(account, args) {
       const { projectId: _project, revision: _revision, ...changes } = args;
@@ -163,6 +167,33 @@ export const projectTools = [
       const { host, id: sessionId } = parseSelector(args.session, "session");
       const session = await account.session(`${host}:${sessionId}`);
       const project = await account.command("projects_orchestrate", { ...args, session: session.id });
+      return readProject(account, project.id);
+    },
+  }),
+  define({
+    name: "projects_role",
+    description:
+      "Assign, atomically transfer, or unassign (session: null) a project-defined worker role by stable session identity. Pass optional expectedSession for compare-and-swap transfers or unassigns.",
+    family: "projects",
+    effect: "write",
+    input: object({ projectId, role: roleName, session: nullable(selector) }, {
+      expectedSession: describe(nullable(selector), "Optional expected current holder (<host>:<sessionId> or null) for compare-and-swap safety."),
+      revision,
+    }),
+    async run(account, args) {
+      const session = args.session === null ? null : (await account.session(
+        `${parseSelector(args.session, "session").host}:${parseSelector(args.session, "session").id}`,
+      )).id;
+      const expectedSession = args.expectedSession === undefined ? undefined
+        : args.expectedSession === null ? null
+        : (await account.session(
+          `${parseSelector(args.expectedSession, "expectedSession").host}:${parseSelector(args.expectedSession, "expectedSession").id}`,
+        )).id;
+      const project = await account.command("projects_role", {
+        projectId: args.projectId, role: args.role, session,
+        ...(expectedSession === undefined ? {} : { expectedSession }),
+        ...(args.revision === undefined ? {} : { revision: args.revision }),
+      });
       return readProject(account, project.id);
     },
   }),

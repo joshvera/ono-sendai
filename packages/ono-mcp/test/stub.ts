@@ -159,6 +159,15 @@ export class Stub implements Otp {
       const found = this.projects.get(projectId);
       return found ? ok(this.project({ ...found, orchestrator: { session: id } })) : missing("project", projectId);
     },
+    projects_role: ({ projectId, role, session: id }) => {
+      const found = this.projects.get(projectId);
+      if (!found) return missing("project", projectId);
+      const next = { ...(found.roleBindings ?? {}) };
+      if (id === null) delete next[role];
+      else next[role] = id;
+      const { roleBindings: _old, ...rest } = found;
+      return ok(this.project(Object.keys(next).length ? { ...rest, roleBindings: next } : rest));
+    },
     agents_create: ({ idempotencyKey, projectId, supervisor, superviseOn, ...args }) => {
       const replay = this.sessions.get(this.#created.get(idempotencyKey) ?? "");
       if (replay) return ok({ session: replay, created: false });

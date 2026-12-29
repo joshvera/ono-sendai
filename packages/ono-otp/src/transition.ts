@@ -71,6 +71,7 @@ function run(draft: Draft, command: Command): Refusal {
     case "projects_update": return projects.update(draft, command.args);
     case "projects_move": return projects.move(draft, command.args);
     case "projects_orchestrate": return projects.orchestrate(draft, command.args);
+    case "projects_role": return projects.assignRole(draft, command.args);
     case "projects_timer_set": return timers.set(draft, command.args);
     case "projects_timer_cancel": return timers.cancel(draft, command.args);
     case "agents_create": return agents.create(draft, command);

@@ -183,13 +183,13 @@ export const mutations = {
 
 Object.assign(mutations, {
   // drive/restart.spock
-  restore_takes_a_held_role: ["restart", " || holderOf(draft.next, project.id) !== null) return undefined;", ") return undefined;"],
-  an_open_session_is_restored: ["restart", 'if (!old.ended || old.assignment.role', "if (old.assignment.role"],
+  restore_takes_a_held_role: ["restart", "if (holderOf(draft.next, project.id) !== null) return undefined;", "if (false) return undefined;"],
+  an_open_session_is_restored: ["restart", 'if (!old.ended || (old.assignment.role', "if ((old.assignment.role"],
   restored_orchestrator_supervises_itself: ["restart", "unsupervise(draft, ({ worker, target }) => worker === successor.id && sameTarget(target, role));", ""],
   a_refused_role_is_told_as_restored: ["restart", 'if (holder === successor) return answer("new", null);', 'return answer("new", null);'],
   an_undecided_prompt_is_overlooked: ["restart", "state.unresolved.some(({ key }) => key.session === id)", "false"],
   restore_forgets_the_role: ["restart", "promote(draft, project.id, successor.id);", ""],
-  a_session_without_the_role_is_restartable: ["restart", 'const error = role !== "same" ? "It is not the orchestrator of its project."\n    :', "const error ="],
+  a_session_without_the_role_is_restartable: ["restart", 'const error = role !== "same" ? "It does not hold the orchestrator or a custom worker role of its project."\n    :', "const error ="],
 });
 
 Object.assign(mutations, {
@@ -221,16 +221,26 @@ Object.assign(mutations, {
 
 Object.assign(mutations, {
   // role-instructions.spock
-  a_handover_leaves_the_text: ["roles", 'draft.assign(old.session, assignmentFor(found, "worker"));', 'draft.assign(old.session, { role: "worker" });'],
-  a_promotion_brings_no_text: ["roles", 'draft.assign(session, assignmentFor(found, "orchestrator"));', 'draft.assign(session, { role: "orchestrator" });'],
+  a_handover_leaves_the_text: ["roles", 'draft.assign(old.session, assignmentFor(updated, "worker", null));', 'draft.assign(old.session, { role: "worker" });'],
+  a_promotion_brings_no_text: ["roles", 'draft.assign(session, assignmentFor(updated, "orchestrator"));', 'draft.assign(session, { role: "orchestrator" });'],
   a_move_brings_no_text: ["projects", 'draft.assign(id, assignmentFor(project, "worker"));', 'draft.assign(id, { ...assignmentFor(project, "worker"), instructions: project?.instructions ?? "" });'],
   a_wake_brings_no_text: ["agents", '{ ...assignmentFor(project, "worker"), revision: 0 }', '{ ...assignmentFor(project, "worker"), instructions: project?.instructions ?? "", revision: 0 }'],
   every_edit_is_told_to_all: ["projects", "if (next.projectName === assignment.projectName && next.instructions === assignment.instructions) continue;", ""],
-  an_edit_takes_everybody_for_a_worker: ["projects", "assignmentFor(project, assignment.role)", 'assignmentFor(project, "worker")'],
+  an_edit_takes_everybody_for_a_worker: ["projects", "assignmentFor(patched, assignment.role, customRole)", 'assignmentFor(patched, "worker", customRole)'],
   everybody_gets_both_texts: ["assignment", '(role === "orchestrator" ? orchestratorInstructions : workerInstructions) ?? ""', '[orchestratorInstructions, workerInstructions].filter(Boolean).join(" ")'],
   a_step_sends_every_assignment: ["draft", 'this.effects.findIndex(sent => sent.type === "assign" && sent.session === id)', "-1"],
   a_moved_orchestrator_keeps_its_role: ["projects", 'draft.assign(id, assignmentFor(project, "worker"));', 'draft.assign(id, assignmentFor(project, vacates && project ? "orchestrator" : "worker"));'],
   a_connection_brings_no_assignment: ["host", 'draft.effects.push({ type: "assign", session: id, assignment });', ""],
+  // custom-worker-roles.spock
+  custom_transfer_forgets_old_holder: ["projects", 'if (current !== null && current !== targetId) {', 'if (false && current !== targetId) {'],
+  custom_promote_keeps_role: ["roles", 'const customRole = customRoleOf(found, session);', 'const customRole = null;'],
+  custom_move_keeps_role: ["projects", 'const customRole = customRoleOf(oldProject, id);', 'const customRole = null;'],
+  custom_delete_bound_allowed: ["projects", 'if (holder !== undefined) {', 'if (false && holder !== undefined) {'],
+  custom_second_role_allowed: ["projects", 'if (existing !== null) {', 'if (false && existing !== null) {'],
+  custom_expected_ignored: ["projects", 'if (expectedSession !== undefined && current !== expectedSession) {', 'if (false && expectedSession !== undefined && current !== expectedSession) {'],
+  custom_erase_keeps_binding: ["host", 'const entries = Object.entries(bindings).filter(([, holder]) => holder !== session);', 'const entries = Object.entries(bindings);'],
+  custom_restart_drops_role: ["restart", 'if (customRole !== null) {', 'if (false && customRole !== null) {'],
+  custom_self_reassign_emits: ["projects", 'if (existing === role) return undefined;\n  if (existing !== null) {', 'if (existing !== null && existing !== role) {'],
   // queued-reason.spock
   a_delivered_prompt_still_waits: ["queued", 'if (state.submissions.get(message)?.status !== "queued") return null;', ""],
   a_vacant_role_is_not_said: ["queued", 'if (!session) return { reason: "vacant" };', 'if (!session) return { reason: "nothing_known" };'],

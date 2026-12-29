@@ -14,7 +14,7 @@ test("only the holder of the role can be restarted, and asking changes nothing",
   const before = a.state;
   assert.deepEqual(restartable(a.state, a.orchestrator), { successor: null, role: "same", error: null });
   assert.equal(restartable(a.state, a.worker).role, "other");
-  assert.match(restartable(a.state, a.worker).error, /not the orchestrator/);
+  assert.match(restartable(a.state, a.worker).error, /does not hold the orchestrator or a custom worker role/);
   assert.match(restartable(a.state, "nobody").error, /no such session/);
   assert.equal(a.state, before);
 });
