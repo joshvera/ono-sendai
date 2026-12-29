@@ -1,0 +1,1160 @@
+// Item 3: Dedicated MCP `report_status` tool for structured worker status reports.
+//
+// Chosen over inline final-reply scraping (analogous to hearth's `post_message` /
+// `no_reply_needed` pattern): workers post a short structured status/summary/blocker
+// out-of-band (immediately visible on `agents_get`) and attached concisely to their
+// next completion/blocked/failed wake in `compose.ts`, letting the orchestrator skip
+// the extra `agents_history` round-trip on routine completions.
+//
+// ─── Proposed MCP Tool Schema (`report_status`) ──────────────────────────────
+//
+// Name:   report_status  (family: "agents", effect: "write")
+// Input:
+//   Required:
+//     state:     "working" | "done" | "blocked" | "failed"
+//     summary:   string (1..=280 code points, notBlank)
+//   Optional:
+//     agentId:   <host>:<sessionId> (omitted when bound by transport; mismatch -> forbidden)
+//     turnId:    string (1..=200; when given, must match activeTurn or idle lastEndedTurn)
+//     commit:    string (1..=64, notBlank; e.g. git SHA or branch@SHA)
+//     checks:    string (1..=120, notBlank; e.g. "spock 27/27 ok, pnpm test pass")
+//     blockers:  string[] (1..=3 items, each 1..=120 code points, notBlank)
+//     artifacts: string[] (1..=5 items, each 1..=160 code points, notBlank)
+// Output:
+//   { reported: true, agentId, turnId, report: { state, summary, commit?, checks?,
+//     blockers?, artifacts?, reportedAt } }
+// Exposure on `agents_get`:
+//   wireAgent(session) includes `statusReport` for the active or last completed turn
+//   (null/omitted before first report, after next turn starts, or after `agents_wake`).
+//
+// ─── Auth / Identity Binding (Codebase Probe Finding) ────────────────────────
+//
+// Today (`c645c9b`):
+// - `packages/ono-worker/src/access.ts` defines only three principals:
+//     { account, role: "mcp" } | { account, role: "viewer" } | { account, role: "host", host }
+// - `handleMcp` (`mcp.ts`), `callTool` (`ono-mcp/src/index.ts`), and `AccountOtp`
+//   (`otp.ts`) carry no calling-session identity; all harnesses share one account-wide
+//   `role: "mcp"` Bearer token in global config (`crates/ono-harnesses/src/mcp.rs`).
+// - `crates/onod/src/caller.rs` already proves local session ancestry over the Unix
+//   socket via `LOCAL_PEERPID`/`SO_PEERCRED`, whereas remote `/mcp` currently cannot.
+//
+// Target identity binding modeled here:
+// - `ono-worker` authenticates a session-bound principal `{ account, role: "session",
+//   session }` (via per-session bearer/header token minted on open/wake/adopt and
+//   revoked on end/erase, or via a local `onod` MCP proxy backed by `caller.rs`).
+// - `report_status` rejects visibly:
+//     1. Unbound callers (shared account-wide `role: "mcp"` without session binding).
+//     2. Foreign claims (wrong host, wrong project, or `agentId != caller.session`).
+//     3. Stale session claims (predecessor session ID after `agents_wake`).
+//     4. Ended or archived sessions.
+//     5. Unassigned sessions (no project & no supervisor, or orchestrator role).
+//     6. Stale `turnId` claims (turn older than `activeTurn` / `lastEndedTurn`).
+//
+// ─── Lifecycle & Wake Integration (`compose.ts` / `wakes.ts` / `events.ts`) ──
+//
+// - Optional: omitting `report_status` falls back to the existing terse wake; no signal
+//   is ever delayed or dropped.
+// - Per-session / per-turn: stored on `Session.statusReport`, tagged with `turn`.
+//   * Explicit updates within the same turn supersede the previous report (latest wins).
+//   * Starting a new turn (`working`) clears any earlier turn's `statusReport` on the
+//     session so a later turn never inherits a stale report (while already-queued
+//     signals for the earlier turn keep their snapshotted report).
+//   * A pre-first-turn report (`PendingFirst`, arriving before the first `working` over
+//     WS) binds to Turn 1 when `working(1)` arrives; once any turn has ended, reports
+//     without `turnId` while idle bind to `lastEndedTurn` and are cleared on next turn.
+//   * `agents_wake` opens a new session generation with `statusReport = null`.
+// - Late / reordered reports (arriving after `turn_ended` before the next turn starts):
+//   * Update `Session.statusReport` (visible on `agents_get`).
+//   * If the turn's signal is still waiting in the mailbox and NOT in `namedIn(state)`
+//     (not in an in-flight, unresolved, or past wake), enrich it in place.
+//   * Never mutate a wake already in `namedIn(state)` (preserves `TYPED_TEXT_IS_LEFT_ALONE`).
+//   * Never emit a duplicate completion wake for an already-signaled/delivered turn.
+// - Wake character budget (`ROOM = 1_500` in `compose.ts`):
+//   * Each attached report is inline-normalized and clipped to `REPORT_BUDGET = 200`
+//     chars (matching `REASON = 200` for `blocked`) so a single worker with max-length
+//     fields cannot exceed `ROOM`.
+//   * Multi-worker / multi-item wakes respect `ROOM`; items that do not fit stay in the
+//     mailbox for the next wake (`+N more ...`), never dropped.
+//
+// Model structure (two focused exhaustive positive models, matching wake-batching.spock):
+// - `report_status_lifecycle`: full single-worker 2-turn lifecycle, gen 1 -> gen 2 wake,
+//   role changes (AssignedWorker / Unassigned / Orchestrator), phase changes (Live /
+//   Ended / Archived), all caller spoofing cases (Unbound, ForeignHost, wrong worker,
+//   stale gen), pre-first-turn reports, mid-turn updates, late reports, blocked/failed/
+//   completed signals, wake immutability, and single-worker report clipping.
+// - `report_status_budget`: multi-worker (`W1` 2 turns + `W2` 1 turn) wake composition,
+//   `ROOM = 15` (1500 chars scaled by 100) overflow deferral, report clipping, terse
+//   fallback, late enrichment, wake immutability, and cross-worker foreign claims.
+
+// ─── Model configuration flags ───────────────────────────────────────────────
+const HAS_W2: Bool;
+const HAS_ROLE_AND_WAKE: Bool;
+const HAS_BLOCKED: Bool;
+const TRACK_WITNESSES: Bool;
+
+// ─── Rules (each negative control flips exactly one) ─────────────────────────
+const REQUIRE_BOUND_CALLER: Bool;
+const REJECT_FOREIGN_CALLER: Bool;
+const REJECT_STALE_SESSION: Bool;
+const REJECT_ENDED_SESSION: Bool;
+const REJECT_UNASSIGNED: Bool;
+const ENFORCE_INPUT_CAPS: Bool;
+const REJECT_STALE_TURN: Bool;
+const CLEAR_ON_NEXT_TURN: Bool;
+const MATCH_TURN_ON_ATTACH: Bool;
+const WAKE_CLEARS_REPORT: Bool;
+const UPDATE_SUPERSEDES: Bool;
+const OPTIONAL_REPORT_FALLBACK: Bool;
+const CLIP_REPORT_IN_WAKE: Bool;
+const ENFORCE_WAKE_ROOM: Bool;
+const DEFERRED_STAYS_IN_MAILBOX: Bool;
+const TYPED_WAKE_IMMUTABLE: Bool;
+const ATTACH_LATE_TO_WAITING: Bool;
+const NO_DUPLICATE_WAKE_ON_LATE: Bool;
+
+// Budget scaled by 100 chars (`ROOM = 1500`, `REPORT_BUDGET = 200`).
+const ROOM: Int = 15;
+const WAKE_OVERHEAD: Int = 2;
+const BASE_LINE_COST: Int = 2;
+const CLIPPED_REPORT_COST: Int = 3;
+const UNCLIPPED_REPORT_COST: Int = 14;
+
+type Worker =
+    | W1
+    | W2
+
+type Gen = 1..=2;
+type Turn = 1..=2;
+type TurnCount = 0..=2;
+type Rev = 1..=2;
+type RevCount = 0..=2;
+
+type SessionPhase =
+    | Live
+    | Ended
+    | Archived
+
+type RoleState =
+    | AssignedWorker
+    | Unassigned
+    | Orchestrator
+
+type Caller =
+    | Bound(Worker, Gen)
+    | Unbound
+    | ForeignHost
+
+type ReportState =
+    | Working
+    | Done
+    | Blocked
+    | Failed
+
+type ReportTurn =
+    | PendingFirst
+    | OfTurn(Turn)
+
+type SignalKind =
+    | SigCompleted
+    | SigBlocked
+    | SigFailed
+
+struct Report {
+    rstate: ReportState,
+    turn: ReportTurn,
+    rev: Rev,
+    verbose: Bool,
+}
+
+struct SignalId {
+    worker: Worker,
+    gen: Gen,
+    turn: Turn,
+    kind: SignalKind,
+}
+
+struct Signal {
+    id: SignalId,
+    report: Option<Report>,
+    clipped: Bool,
+}
+
+struct Wake {
+    items: Set<Signal>,
+    cost: Int,
+}
+
+struct World {
+    // Per-worker session state.
+    gen: Map<Worker, Gen>,
+    phase: Map<Worker, SessionPhase>,
+    role: Map<Worker, RoleState>,
+    turn_count: Map<Worker, TurnCount>,
+    active_turn: Map<Worker, Option<Turn>>,
+    last_ended: Map<Worker, Option<Turn>>,
+    blocked_in_turn: Map<Worker, Bool>,
+    // Current stored statusReport on the session (exposed on `agents_get`).
+    report: Map<Worker, Option<Report>>,
+    // Highest accepted report revision for the session's current/last turn (ghost).
+    latest_rev: Map<Worker, RevCount>,
+    // Waiting signals in mailbox.
+    mailbox: Set<Signal>,
+    // Currently in-flight wake (items are in `namedIn` and must stay immutable).
+    open_wake: Option<Wake>,
+    // Snapshot of open_wake when assembled (ghost, for immutability check).
+    open_wake_snapshot: Option<Set<Signal>>,
+    // History IDs (never full report payloads, keeping state space compact).
+    owed: Set<SignalId>,
+    delivered_ids: Set<SignalId>,
+    // Safety violation flags (all stay false in positive models).
+    bad_identity_accepted: Bool,
+    oversized_accepted: Bool,
+    stale_turn_accepted: Bool,
+    stale_report_attached: Bool,
+    room_exceeded: Bool,
+    duplicate_signal_emitted: Bool,
+    woke_with_stale_report: Bool,
+    // Witness flags (only flipped when `TRACK_WITNESSES == true`).
+    w_late_enriched: Bool,
+    w_pre_first_delivered: Bool,
+    w_t1_reported: Bool,
+    w_t2_clean_after_t1: Bool,
+    w_deferred_for_room: Bool,
+    w_superseded_delivered: Bool,
+}
+
+fn signal_cost(s: Signal) -> Int {
+    match s.report {
+        None => BASE_LINE_COST,
+        Some(r) =>
+            if r.verbose && !s.clipped {
+                BASE_LINE_COST + UNCLIPPED_REPORT_COST
+            } else {
+                BASE_LINE_COST + CLIPPED_REPORT_COST
+            },
+    }
+}
+
+fn opt_max(xs: Set<Int>) -> Int {
+    if xs == {} { 0 } else { xs.max() }
+}
+
+fn wake_cost(items: Set<Signal>) -> Int {
+    let w1_t1_c = {signal_cost(s) for s in items if s.id == SignalId { worker: W1, gen: 1, turn: 1, kind: SigCompleted }};
+    let w1_t1_f = {signal_cost(s) for s in items if s.id == SignalId { worker: W1, gen: 1, turn: 1, kind: SigFailed }};
+    let w1_t1_b = {signal_cost(s) for s in items if s.id == SignalId { worker: W1, gen: 1, turn: 1, kind: SigBlocked }};
+    let w1_t2_c = {signal_cost(s) for s in items if s.id == SignalId { worker: W1, gen: 1, turn: 2, kind: SigCompleted }};
+    let w1_t2_f = {signal_cost(s) for s in items if s.id == SignalId { worker: W1, gen: 1, turn: 2, kind: SigFailed }};
+    let w1_t2_b = {signal_cost(s) for s in items if s.id == SignalId { worker: W1, gen: 1, turn: 2, kind: SigBlocked }};
+    let w1_g2_c = {signal_cost(s) for s in items if s.id == SignalId { worker: W1, gen: 2, turn: 1, kind: SigCompleted }};
+    let w1_g2_f = {signal_cost(s) for s in items if s.id == SignalId { worker: W1, gen: 2, turn: 1, kind: SigFailed }};
+    let w1_g2_b = {signal_cost(s) for s in items if s.id == SignalId { worker: W1, gen: 2, turn: 1, kind: SigBlocked }};
+    let w2_t1_c = {signal_cost(s) for s in items if s.id == SignalId { worker: W2, gen: 1, turn: 1, kind: SigCompleted }};
+    WAKE_OVERHEAD
+        + opt_max(w1_t1_c) + opt_max(w1_t1_f) + opt_max(w1_t1_b)
+        + opt_max(w1_t2_c) + opt_max(w1_t2_f) + opt_max(w1_t2_b)
+        + opt_max(w1_g2_c) + opt_max(w1_g2_f) + opt_max(w1_g2_b)
+        + opt_max(w2_t1_c)
+}
+
+fn is_late_sig_for(s: Signal, w: Worker, g: Gen, t: Turn) -> Bool {
+    s.id.worker == w && s.id.gen == g && s.id.turn == t
+        && (s.id.kind == SigCompleted || s.id.kind == SigFailed)
+}
+
+fn next_rev(r: RevCount) -> Rev {
+    if r == 0 { 1 } else { 2 }
+}
+
+fn report_is_stale_for(rep: Option<Report>, t: Turn) -> Bool {
+    match rep {
+        None => false,
+        Some(r) => r.turn != OfTurn(t),
+    }
+}
+
+impl World {
+    action init() -> World {
+        World {
+            gen: {w -> 1 for w: Worker},
+            phase: {w -> Live for w: Worker},
+            role: {w -> AssignedWorker for w: Worker},
+            turn_count: {w -> 0 for w: Worker},
+            active_turn: {w -> None for w: Worker},
+            last_ended: {w -> None for w: Worker},
+            blocked_in_turn: {w -> false for w: Worker},
+            report: {w -> None for w: Worker},
+            latest_rev: {w -> 0 for w: Worker},
+            mailbox: {},
+            open_wake: None,
+            open_wake_snapshot: None,
+            owed: {},
+            delivered_ids: {},
+            bad_identity_accepted: false,
+            oversized_accepted: false,
+            stale_turn_accepted: false,
+            stale_report_attached: false,
+            room_exceeded: false,
+            duplicate_signal_emitted: false,
+            woke_with_stale_report: false,
+            w_late_enriched: false,
+            w_pre_first_delivered: false,
+            w_t1_reported: false,
+            w_t2_clean_after_t1: false,
+            w_deferred_for_room: false,
+            w_superseded_delivered: false,
+        }
+    }
+
+    fn in_open_wake(self, id: SignalId) -> Bool {
+        match self.open_wake {
+            None => false,
+            Some(wake) => exists s in wake.items { s.id == id },
+        }
+    }
+
+    fn has_waiting(self, id: SignalId) -> Bool {
+        exists s in self.mailbox { s.id == id }
+    }
+
+    // ─── Worker turn lifecycle ───────────────────────────────────────────────
+
+    // `working` event opens the next turn on worker `w`.
+    action start_turn(self, w: Worker) -> World {
+        require w == W1 || HAS_W2;
+        require self.phase[w] == Live && self.active_turn[w] == None;
+        let max_turns = if w == W1 && self.gen[w] == 1 { 2 } else { 1 };
+        require self.turn_count[w] < max_turns;
+        let next_t: Turn = if self.turn_count[w] == 0 { 1 } else { 2 };
+        let cur_rep = self.report[w];
+        let was_pre_first = match cur_rep {
+            Some(r) => r.turn == PendingFirst,
+            None => false,
+        };
+        let next_rep = match cur_rep {
+            None => None,
+            Some(r) =>
+                if r.turn == PendingFirst {
+                    Some(Report { ..r, turn: OfTurn(next_t) })
+                } else {
+                    if CLEAR_ON_NEXT_TURN { None } else { Some(r) }
+                },
+        };
+        let next_latest = if was_pre_first {
+            self.latest_rev[w]
+        } else {
+            if CLEAR_ON_NEXT_TURN { 0 } else { self.latest_rev[w] }
+        };
+        World {
+            ..self,
+            turn_count: {k -> if k == w { next_t } else { self.turn_count[k] } for k: Worker},
+            active_turn: {k -> if k == w { Some(next_t) } else { self.active_turn[k] } for k: Worker},
+            blocked_in_turn: {k -> if k == w { false } else { self.blocked_in_turn[k] } for k: Worker},
+            report: {k -> if k == w { next_rep } else { self.report[k] } for k: Worker},
+            latest_rev: {k -> if k == w { next_latest } else { self.latest_rev[k] } for k: Worker},
+            w_pre_first_delivered: self.w_pre_first_delivered || (TRACK_WITNESSES && was_pre_first),
+        }
+    }
+
+    // `blocked` event during Turn 1 (Gen 1) on `W1`.
+    action emit_blocked(self) -> World {
+        require HAS_BLOCKED;
+        require self.phase[W1] == Live && self.role[W1] == AssignedWorker && !self.blocked_in_turn[W1];
+        require self.gen[W1] == 1 && self.active_turn[W1] == Some(1);
+        let cur_t: Turn = 1;
+        let attached = match self.report[W1] {
+            None => None,
+            Some(r) =>
+                if !MATCH_TURN_ON_ATTACH || r.turn == OfTurn(cur_t) { Some(r) } else { None },
+        };
+        let sid = SignalId { worker: W1, gen: self.gen[W1], turn: cur_t, kind: SigBlocked };
+        let sig = Signal { id: sid, report: attached, clipped: CLIP_REPORT_IN_WAKE };
+        let emit = attached != None || OPTIONAL_REPORT_FALLBACK;
+        World {
+            ..self,
+            blocked_in_turn: {k -> if k == W1 { true } else { self.blocked_in_turn[k] } for k: Worker},
+            mailbox: if emit { self.mailbox | {sig} } else { self.mailbox },
+            owed: self.owed | {sid},
+            stale_report_attached: self.stale_report_attached || (emit && report_is_stale_for(attached, cur_t)),
+        }
+    }
+
+    // `turn_ended` after a `gap` (no preceding `working` event): closes Turn 2 directly while
+    // Turn 1's report may still sit on the session for `agents_get` (`events.ts:67`).
+    action end_turn_after_gap(self) -> World {
+        require HAS_ROLE_AND_WAKE;
+        require self.phase[W1] == Live && self.gen[W1] == 1 && self.role[W1] == AssignedWorker;
+        require self.active_turn[W1] == None && self.turn_count[W1] == 1 && self.last_ended[W1] == Some(1);
+        let cur_t: Turn = 2;
+        let attached = match self.report[W1] {
+            None => None,
+            Some(r) =>
+                if !MATCH_TURN_ON_ATTACH || r.turn == OfTurn(cur_t) { Some(r) } else { None },
+        };
+        let sid = SignalId { worker: W1, gen: 1, turn: cur_t, kind: SigCompleted };
+        let sig = Signal { id: sid, report: attached, clipped: CLIP_REPORT_IN_WAKE };
+        let emit = attached != None || OPTIONAL_REPORT_FALLBACK;
+        // Clear stale Turn 1 report once Turn 2 closes so `agents_get` does not keep Turn 1's report after Turn 2.
+        let next_rep = if CLEAR_ON_NEXT_TURN { None } else { self.report[W1] };
+        let next_latest = if CLEAR_ON_NEXT_TURN { 0 } else { self.latest_rev[W1] };
+        World {
+            ..self,
+            turn_count: {k -> if k == W1 { 2 } else { self.turn_count[k] } for k: Worker},
+            last_ended: {k -> if k == W1 { Some(2) } else { self.last_ended[k] } for k: Worker},
+            report: {k -> if k == W1 { next_rep } else { self.report[k] } for k: Worker},
+            latest_rev: {k -> if k == W1 { next_latest } else { self.latest_rev[k] } for k: Worker},
+            mailbox: if emit { self.mailbox | {sig} } else { self.mailbox },
+            owed: self.owed | {sid},
+            stale_report_attached: self.stale_report_attached || (emit && report_is_stale_for(attached, cur_t)),
+        }
+    }
+
+    // `turn_ended` event closes the active turn on worker `w` with Completed or Failed.
+    action end_turn(self, w: Worker, failed: Bool) -> World {
+        require w == W1 || HAS_W2;
+        require self.phase[w] == Live && self.active_turn[w] != None;
+        // Keep W2 and budget model lean: W1 can fail on Turn 1 of Gen 1; Turn 2 / Gen 2 / W2 complete.
+        require !(failed && (w == W2 || !HAS_ROLE_AND_WAKE || self.gen[w] != 1 || self.active_turn[w] != Some(1)));
+        let cur_t = match self.active_turn[w] {
+            Some(t) => t,
+            None => 1,
+        };
+        let kind = if failed { SigFailed } else { SigCompleted };
+        let attached = match self.report[w] {
+            None => None,
+            Some(r) =>
+                if !MATCH_TURN_ON_ATTACH || r.turn == OfTurn(cur_t) { Some(r) } else { None },
+        };
+        let is_supervised = self.role[w] == AssignedWorker;
+        let sid = SignalId { worker: w, gen: self.gen[w], turn: cur_t, kind: kind };
+        let sig = Signal { id: sid, report: attached, clipped: CLIP_REPORT_IN_WAKE };
+        let emit = is_supervised && (attached != None || OPTIONAL_REPORT_FALLBACK);
+        World {
+            ..self,
+            active_turn: {k -> if k == w { None } else { self.active_turn[k] } for k: Worker},
+            last_ended: {k -> if k == w { Some(cur_t) } else { self.last_ended[k] } for k: Worker},
+            blocked_in_turn: {k -> if k == w { false } else { self.blocked_in_turn[k] } for k: Worker},
+            mailbox: if emit { self.mailbox | {sig} } else { self.mailbox },
+            owed: if is_supervised { self.owed | {sid} } else { self.owed },
+            stale_report_attached: self.stale_report_attached || (emit && report_is_stale_for(attached, cur_t)),
+        }
+    }
+
+    // ─── MCP `report_status` call ────────────────────────────────────────────
+
+    // A caller invokes `report_status` claiming `(target, claimed_gen)` and optional `claimed_turn`.
+    action call_report_status(
+        self,
+        caller: Caller,
+        target: Worker,
+        claimed_gen: Gen,
+        claimed_turn: Option<Turn>,
+        rstate: ReportState,
+        verbose: Bool,
+        oversized: Bool,
+    ) -> World {
+        // W2 is only active when HAS_W2 (in lifecycle model W2 is still a valid foreign target/caller).
+        require target == W1 || HAS_W2 || !REJECT_FOREIGN_CALLER;
+        // Keep report shapes canonical to avoid symmetric explosion while covering all 4 states & verbose clipping:
+        // - `verbose: true` only needed on `Done` during Turn 1 (clipping is state- and turn-agnostic).
+        require !verbose || (rstate == Done && self.turn_count[target] <= 1 && self.gen[target] == 1);
+        // - W2 only needs `Done` (rev 1, gen 1, omitted turnId, non-oversized).
+        require !(target == W2 && (claimed_gen != 1 || claimed_turn != None || rstate != Done || oversized));
+        require !(target == W2 && self.latest_rev[W2] >= 1);
+        // - In budget model, keep W1 report states to `Working`/`Done` (1-2 revs) and omit gen 2.
+        require !(!HAS_ROLE_AND_WAKE && (claimed_gen != 1 || rstate == Blocked || rstate == Failed || oversized));
+        // - On W1, cap revisions per turn to 2:
+        //   * Turn 1 (Gen 1): rev 1 may be any of Working/Done/Blocked/Failed; rev 2 supersedes with Done/Failed.
+        //   * Turn 2 (Gen 1) & Gen 2: 1 Done report suffices (covers Turn 2 reported/terse & Gen 2 clean start).
+        require !(target == W1 && self.latest_rev[W1] >= 2);
+        require !(target == W1 && self.latest_rev[W1] == 1 && (rstate == Working || rstate == Blocked));
+        require !(target == W1 && self.turn_count[W1] == 2 && (self.latest_rev[W1] >= 1 || rstate != Done || oversized));
+        require !(target == W1 && self.gen[W1] == 2 && (self.latest_rev[W1] >= 1 || rstate != Done || verbose || oversized));
+        // - Oversized input test needs only one canonical call shape.
+        require !oversized || (target == W1 && caller == Bound(W1, self.gen[W1]) && claimed_gen == self.gen[W1] && claimed_turn == None && rstate == Done && !verbose);
+
+        // 1. Identity binding checks.
+        let is_unbound = caller == Unbound;
+        let is_foreign = match caller {
+            ForeignHost => true,
+            Bound(cw, _) => cw != target,
+            Unbound => false,
+        };
+        let is_stale_session = claimed_gen != self.gen[target] || match caller {
+            Bound(cw, cg) => cw == target && cg != self.gen[target],
+            _ => false,
+        };
+        let is_ended = self.phase[target] != Live;
+        let is_unassigned = self.role[target] != AssignedWorker;
+
+        require !(REQUIRE_BOUND_CALLER && is_unbound);
+        require !(REJECT_FOREIGN_CALLER && is_foreign);
+        require !(REJECT_STALE_SESSION && is_stale_session);
+        require !(REJECT_ENDED_SESSION && is_ended);
+        require !(REJECT_UNASSIGNED && is_unassigned);
+        require !(ENFORCE_INPUT_CAPS && oversized);
+
+        let any_bad_id = is_unbound || is_foreign || is_stale_session || is_ended || is_unassigned;
+
+        // 2. Turn matching (active turn, idle late report for last_ended, or pre-first-turn).
+        let cur_active = self.active_turn[target];
+        let cur_last = self.last_ended[target];
+        let is_stale_turn = match cur_active {
+            Some(at) => match claimed_turn {
+                Some(ct) => ct != at,
+                None => false,
+            },
+            None => match cur_last {
+                Some(lt) => match claimed_turn {
+                    Some(ct) => ct != lt,
+                    None => false,
+                },
+                None => claimed_turn != None,
+            },
+        };
+        require !(REJECT_STALE_TURN && is_stale_turn);
+
+        let bound_turn = match cur_active {
+            Some(at) => OfTurn(at),
+            None => match cur_last {
+                Some(lt) => OfTurn(lt),
+                None => PendingFirst,
+            },
+        };
+
+        // 3. Construct report & apply superseding rule.
+        let prev_rev = self.latest_rev[target];
+        let rev = next_rev(prev_rev);
+        let new_rep = Report { rstate: rstate, turn: bound_turn, rev: rev, verbose: verbose };
+        let had_same_turn_report = match self.report[target] {
+            Some(old) => old.turn == bound_turn,
+            None => false,
+        };
+        let stored_rep = if had_same_turn_report && !UPDATE_SUPERSEDES {
+            self.report[target]
+        } else {
+            Some(new_rep)
+        };
+
+        // 4. Late-report handling when `active_turn == None && last_ended == Some(lt)`.
+        let is_late = cur_active == None && cur_last != None && !any_bad_id && !is_stale_turn;
+        let lt: Turn = match cur_last {
+            Some(t) => t,
+            None => 1,
+        };
+
+        let matching_in_mailbox = {s for s in self.mailbox if is_late_sig_for(s, target, self.gen[target], lt)};
+        let matching_waiting_not_typed = {s for s in matching_in_mailbox if !self.in_open_wake(s.id)};
+        let matching_in_open = match self.open_wake {
+            None => ({}),
+            Some(wake) => ({s for s in wake.items if is_late_sig_for(s, target, self.gen[target], lt)}),
+        };
+        let already_typed_or_delivered = matching_in_open != {}
+            || exists sid in self.delivered_ids {
+                sid.worker == target && sid.gen == self.gen[target] && sid.turn == lt
+                && (sid.kind == SigCompleted || sid.kind == SigFailed)
+            };
+
+        let did_late_enrich = is_late && ATTACH_LATE_TO_WAITING && matching_waiting_not_typed != {};
+        let next_mailbox_base = if did_late_enrich {
+            (self.mailbox - matching_waiting_not_typed)
+                | {Signal { ..s, report: stored_rep, clipped: CLIP_REPORT_IN_WAKE } for s in matching_waiting_not_typed}
+        } else {
+            self.mailbox
+        };
+
+        let dup_emitted = is_late && already_typed_or_delivered && !NO_DUPLICATE_WAKE_ON_LATE;
+
+        let next_open_wake = match self.open_wake {
+            None => None,
+            Some(wake) =>
+                if is_late && !TYPED_WAKE_IMMUTABLE && matching_in_open != {} {
+                    let mutated = (wake.items - matching_in_open)
+                        | {Signal { ..s, report: stored_rep, clipped: CLIP_REPORT_IN_WAKE } for s in matching_in_open};
+                    Some(Wake { items: mutated, cost: wake_cost(mutated) })
+                } else {
+                    Some(wake)
+                },
+        };
+
+        World {
+            ..self,
+            report: {k -> if k == target { stored_rep } else { self.report[k] } for k: Worker},
+            latest_rev: {k -> if k == target { rev } else { self.latest_rev[k] } for k: Worker},
+            mailbox: next_mailbox_base,
+            open_wake: next_open_wake,
+            bad_identity_accepted: self.bad_identity_accepted || any_bad_id,
+            oversized_accepted: self.oversized_accepted || oversized,
+            stale_turn_accepted: self.stale_turn_accepted || is_stale_turn,
+            duplicate_signal_emitted: self.duplicate_signal_emitted || dup_emitted,
+            w_late_enriched: self.w_late_enriched || (TRACK_WITNESSES && did_late_enrich),
+        }
+    }
+
+    // ─── Wake assembly & confirmation (`compose.ts` / `wakes.ts`) ─────────────
+
+    // Assemble one wake from waiting signals in `mailbox`, respecting `ROOM`.
+    action assemble_wake(self) -> World {
+        require self.open_wake == None && self.mailbox != {};
+        let chosen = one_of(self.mailbox.subsets());
+        require chosen != {};
+        let cost = wake_cost(chosen);
+        let all_fit = wake_cost(self.mailbox) <= ROOM;
+        let fits = cost <= ROOM;
+        let single_overflow = chosen.len() == 1 && !fits;
+        let is_maximal = !(fits && exists extra in (self.mailbox - chosen) {
+            wake_cost(chosen | {extra}) <= ROOM
+        });
+        require if ENFORCE_WAKE_ROOM {
+            if all_fit {
+                chosen == self.mailbox
+            } else {
+                (fits || single_overflow) && is_maximal
+            }
+        } else {
+            chosen == self.mailbox
+        };
+        let deferred = self.mailbox - chosen;
+        let next_mailbox = if DEFERRED_STAYS_IN_MAILBOX { self.mailbox } else { chosen };
+        World {
+            ..self,
+            mailbox: next_mailbox,
+            open_wake: Some(Wake { items: chosen, cost: cost }),
+            open_wake_snapshot: Some(chosen),
+            room_exceeded: self.room_exceeded || cost > ROOM,
+            w_deferred_for_room: self.w_deferred_for_room || (TRACK_WITNESSES && deferred != {}),
+        }
+    }
+
+    // Orchestrator confirms / receives the open wake; its signals leave the mailbox.
+    action confirm_wake(self) -> World {
+        require self.open_wake != None;
+        let wake = match self.open_wake {
+            Some(w) => w,
+            None => Wake { items: {}, cost: 0 },
+        };
+        let settled_ids = {s.id for s in wake.items};
+        let remaining = {s for s in self.mailbox if !(s.id in settled_ids)};
+        let t1_rep_now = exists s in wake.items {
+            s.id.worker == W1 && s.id.gen == 1 && s.id.turn == 1 && s.report != None
+        };
+        let t2_clean_now = (self.w_t1_reported || t1_rep_now) && exists s in wake.items {
+            s.id.worker == W1 && s.id.gen == 1 && s.id.turn == 2 && s.report == None
+        };
+        let sup_now = exists s in wake.items {
+            match s.report {
+                Some(r) => r.rev == 2,
+                None => false,
+            }
+        };
+        World {
+            ..self,
+            mailbox: remaining,
+            open_wake: None,
+            open_wake_snapshot: None,
+            delivered_ids: self.delivered_ids | settled_ids,
+            w_t1_reported: self.w_t1_reported || (TRACK_WITNESSES && t1_rep_now),
+            w_t2_clean_after_t1: self.w_t2_clean_after_t1 || (TRACK_WITNESSES && t2_clean_now),
+            w_superseded_delivered: self.w_superseded_delivered || (TRACK_WITNESSES && sup_now),
+        }
+    }
+
+    // ─── Session lifecycle transitions on W1 ─────────────────────────────────
+
+    // Session role changes (move out -> Unassigned, or promote -> Orchestrator).
+    action set_role_w1(self, next_role: RoleState) -> World {
+        require HAS_ROLE_AND_WAKE;
+        require self.phase[W1] == Live && self.role[W1] != next_role;
+        require self.active_turn[W1] == None && self.turn_count[W1] == 0;
+        World {
+            ..self,
+            role: {k -> if k == W1 { next_role } else { self.role[k] } for k: Worker},
+        }
+    }
+
+    // Session ends (normal close) or is archived.
+    action end_session_w1(self, archive: Bool) -> World {
+        require HAS_ROLE_AND_WAKE;
+        require self.phase[W1] == Live && self.active_turn[W1] == None;
+        // Allow ending after at least 1 turn (or archiving while idle) to test ended/archived rejection and wake.
+        require self.turn_count[W1] >= 1 || archive;
+        let next_phase = if archive { Archived } else { Ended };
+        World {
+            ..self,
+            phase: {k -> if k == W1 { next_phase } else { self.phase[k] } for k: Worker},
+        }
+    }
+
+    // `agents_wake` resumes ended W1 (gen 1 -> gen 2) as a fresh live session.
+    action wake_session_w1(self) -> World {
+        require HAS_ROLE_AND_WAKE;
+        require self.phase[W1] == Ended && self.gen[W1] == 1;
+        let inherited_report = if WAKE_CLEARS_REPORT { None } else { self.report[W1] };
+        let stale_inherited = inherited_report != None;
+        World {
+            ..self,
+            gen: {k -> if k == W1 { 2 } else { self.gen[k] } for k: Worker},
+            phase: {k -> if k == W1 { Live } else { self.phase[k] } for k: Worker},
+            role: {k -> if k == W1 { AssignedWorker } else { self.role[k] } for k: Worker},
+            turn_count: {k -> if k == W1 { 0 } else { self.turn_count[k] } for k: Worker},
+            active_turn: {k -> if k == W1 { None } else { self.active_turn[k] } for k: Worker},
+            last_ended: {k -> if k == W1 { None } else { self.last_ended[k] } for k: Worker},
+            blocked_in_turn: {k -> if k == W1 { false } else { self.blocked_in_turn[k] } for k: Worker},
+            report: {k -> if k == W1 { inherited_report } else { self.report[k] } for k: Worker},
+            latest_rev: {k -> if k == W1 { 0 } else { self.latest_rev[k] } for k: Worker},
+            woke_with_stale_report: self.woke_with_stale_report || stale_inherited,
+        }
+    }
+
+    // ─── Next-state relation ─────────────────────────────────────────────────
+
+    action next(self) -> World {
+        any {
+            any w: Worker { self.start_turn(w) },
+            self.emit_blocked(),
+            self.end_turn_after_gap(),
+            any w: Worker, failed: Bool { self.end_turn(w, failed) },
+            any caller: Caller, target: Worker, cgen: Gen, cturn: Option<Turn>, rstate: ReportState, verbose: Bool, oversized: Bool {
+                self.call_report_status(caller, target, cgen, cturn, rstate, verbose, oversized)
+            },
+            self.assemble_wake(),
+            self.confirm_wake(),
+            any r: RoleState { self.set_role_w1(r) },
+            any archive: Bool { self.end_session_w1(archive) },
+            self.wake_session_w1(),
+        }
+    }
+
+    // ─── Safety invariants ───────────────────────────────────────────────────
+
+    fn identity_binding_enforced(self) -> Bool {
+        !self.bad_identity_accepted
+    }
+
+    fn input_caps_enforced(self) -> Bool {
+        !self.oversized_accepted
+    }
+
+    fn no_stale_turn_report_accepted(self) -> Bool {
+        !self.stale_turn_accepted
+    }
+
+    // On every live session, any stored statusReport matches its active turn,
+    // its last ended turn (while idle), or PendingFirst (only before Turn 1).
+    fn session_report_matches_turn(self) -> Bool {
+        all w: Worker {
+            if self.phase[w] != Live {
+                true
+            } else {
+                match self.report[w] {
+                    None => true,
+                    Some(r) => match self.active_turn[w] {
+                        Some(at) => r.turn == OfTurn(at),
+                        None => match self.last_ended[w] {
+                            Some(lt) => r.turn == OfTurn(lt),
+                            None => r.turn == PendingFirst,
+                        },
+                    },
+                }
+            }
+        }
+    }
+
+    // `agents_wake` starts the successor session with no inherited report.
+    fn resumed_session_starts_clean(self) -> Bool {
+        !self.woke_with_stale_report
+    }
+
+    // No signal (waiting, in-flight, or previously emitted) ever carries a report from another turn.
+    fn no_stale_report_in_signal_or_wake(self) -> Bool {
+        let open_items = match self.open_wake {
+            None => ({}),
+            Some(wake) => wake.items,
+        };
+        !self.stale_report_attached && all s in (self.mailbox | open_items) {
+            match s.report {
+                None => true,
+                Some(r) => r.turn == OfTurn(s.id.turn),
+            }
+        }
+    }
+
+    // Every assembled wake stays within `ROOM` (1500 chars scaled to 15).
+    fn wake_within_room(self) -> Bool {
+        !self.room_exceeded && match self.open_wake {
+            None => true,
+            Some(wake) => wake.cost <= ROOM,
+        }
+    }
+
+    // Once a wake is assembled (`open_wake`), its items never mutate before confirmation.
+    fn typed_wake_is_immutable(self) -> Bool {
+        match self.open_wake {
+            None => self.open_wake_snapshot == None,
+            Some(wake) => self.open_wake_snapshot == Some(wake.items),
+        }
+    }
+
+    // Every emitted signal (reported or terse fallback) is either waiting in mailbox or delivered.
+    fn no_lost_signal(self) -> Bool {
+        all sid in self.owed {
+            self.has_waiting(sid) || sid in self.delivered_ids
+        }
+    }
+
+    // A late report for an already-in-flight or delivered turn never emits a duplicate signal.
+    fn no_duplicate_signal_per_turn(self) -> Bool {
+        !self.duplicate_signal_emitted
+    }
+
+    // An explicit update within the same turn supersedes the earlier report.
+    fn latest_report_attached(self) -> Bool {
+        all w: Worker {
+            if self.phase[w] != Live || self.latest_rev[w] == 0 {
+                true
+            } else {
+                match self.report[w] {
+                    None => false,
+                    Some(r) => r.rev == self.latest_rev[w],
+                }
+            }
+        }
+    }
+
+    // A late report for `last_ended` enriches any still-waiting, un-typed signal for that turn.
+    fn late_report_enriches_waiting_signal(self) -> Bool {
+        all s in self.mailbox {
+            let w = s.id.worker;
+            let is_end_sig = s.id.kind == SigCompleted || s.id.kind == SigFailed;
+            if !is_end_sig || self.in_open_wake(s.id) || self.phase[w] != Live {
+                true
+            } else {
+                if self.gen[w] == s.id.gen && self.active_turn[w] == None && self.last_ended[w] == Some(s.id.turn) {
+                    match self.report[w] {
+                        None => true,
+                        Some(r) => r.turn != OfTurn(s.id.turn) || s.report == Some(r),
+                    }
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
+    // ─── Witnesses (negated reachability checks) ─────────────────────────────
+
+    fn never_assembles_reported_completion(self) -> Bool {
+        match self.open_wake {
+            None => true,
+            Some(wake) => !(exists s in wake.items {
+                s.id.kind == SigCompleted && match s.report {
+                    Some(r) => r.rstate == Done,
+                    None => false,
+                }
+            }),
+        }
+    }
+
+    fn never_assembles_terse_fallback(self) -> Bool {
+        match self.open_wake {
+            None => true,
+            Some(wake) => !(exists s in wake.items {
+                s.id.kind == SigCompleted && s.report == None
+            }),
+        }
+    }
+
+    fn never_enriches_late_waiting_signal(self) -> Bool {
+        !self.w_late_enriched
+    }
+
+    fn never_second_turn_clean_after_first_reported(self) -> Bool {
+        !self.w_t2_clean_after_t1
+    }
+
+    fn never_defers_for_room_and_delivers_all(self) -> Bool {
+        !(self.w_deferred_for_room && self.mailbox == {} && self.open_wake == None && self.owed != {})
+    }
+
+    fn never_supersedes_in_turn(self) -> Bool {
+        !self.w_superseded_delivered
+    }
+
+    fn never_binds_pre_first_turn_report(self) -> Bool {
+        !(self.w_pre_first_delivered && (SignalId { worker: W1, gen: 1, turn: 1, kind: SigCompleted } in self.delivered_ids))
+    }
+
+    fn never_assembles_blocked_with_report(self) -> Bool {
+        match self.open_wake {
+            None => true,
+            Some(wake) => !(exists s in wake.items {
+                s.id.kind == SigBlocked && match s.report {
+                    Some(r) => r.rstate == Blocked,
+                    None => false,
+                }
+            }),
+        }
+    }
+
+    fn never_assembles_failed_with_report(self) -> Bool {
+        match self.open_wake {
+            None => true,
+            Some(wake) => !(exists s in wake.items {
+                s.id.kind == SigFailed && match s.report {
+                    Some(r) => r.rstate == Failed,
+                    None => false,
+                }
+            }),
+        }
+    }
+
+    fn never_wakes_and_delivers_gen2(self) -> Bool {
+        !(self.gen[W1] == 2 && (SignalId { worker: W1, gen: 2, turn: 1, kind: SigCompleted } in self.delivered_ids))
+    }
+}
+
+// ─── Positive models ─────────────────────────────────────────────────────────
+
+model report_status_lifecycle {
+    const HAS_W2 = false;
+    const HAS_ROLE_AND_WAKE = true;
+    const HAS_BLOCKED = true;
+    const TRACK_WITNESSES = false;
+    const REQUIRE_BOUND_CALLER = true;
+    const REJECT_FOREIGN_CALLER = true;
+    const REJECT_STALE_SESSION = true;
+    const REJECT_ENDED_SESSION = true;
+    const REJECT_UNASSIGNED = true;
+    const ENFORCE_INPUT_CAPS = true;
+    const REJECT_STALE_TURN = true;
+    const CLEAR_ON_NEXT_TURN = true;
+    const MATCH_TURN_ON_ATTACH = true;
+    const WAKE_CLEARS_REPORT = true;
+    const UPDATE_SUPERSEDES = true;
+    const OPTIONAL_REPORT_FALLBACK = true;
+    const CLIP_REPORT_IN_WAKE = true;
+    const ENFORCE_WAKE_ROOM = true;
+    const DEFERRED_STAYS_IN_MAILBOX = true;
+    const TYPED_WAKE_IMMUTABLE = true;
+    const ATTACH_LATE_TO_WAITING = true;
+    const NO_DUPLICATE_WAKE_ON_LATE = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::identity_binding_enforced,
+        World::input_caps_enforced,
+        World::no_stale_turn_report_accepted,
+        World::session_report_matches_turn,
+        World::resumed_session_starts_clean,
+        World::no_stale_report_in_signal_or_wake,
+        World::wake_within_room,
+        World::typed_wake_is_immutable,
+        World::no_lost_signal,
+        World::no_duplicate_signal_per_turn,
+        World::latest_report_attached,
+        World::late_report_enriches_waiting_signal,
+    ];
+    deadlock = false;
+}
+
+model report_status_budget {
+    ..report_status_lifecycle;
+    const HAS_W2 = true;
+    const HAS_ROLE_AND_WAKE = false;
+    const HAS_BLOCKED = false;
+}
+
+// ─── Negative controls: drop one rule, break the invariant it protects ───────
+
+model unbound_caller_allowed {
+    ..report_status_lifecycle;
+    const REQUIRE_BOUND_CALLER = false;
+    invariants = [World::identity_binding_enforced];
+    expect = invariant(World::identity_binding_enforced);
+}
+
+model foreign_claim_allowed {
+    ..report_status_lifecycle;
+    const REJECT_FOREIGN_CALLER = false;
+    invariants = [World::identity_binding_enforced];
+    expect = invariant(World::identity_binding_enforced);
+}
+
+model stale_session_allowed {
+    ..report_status_lifecycle;
+    const REJECT_STALE_SESSION = false;
+    invariants = [World::identity_binding_enforced];
+    expect = invariant(World::identity_binding_enforced);
+}
+
+model ended_session_allowed {
+    ..report_status_lifecycle;
+    const REJECT_ENDED_SESSION = false;
+    invariants = [World::identity_binding_enforced];
+    expect = invariant(World::identity_binding_enforced);
+}
+
+model unassigned_session_allowed {
+    ..report_status_lifecycle;
+    const REJECT_UNASSIGNED = false;
+    invariants = [World::identity_binding_enforced];
+    expect = invariant(World::identity_binding_enforced);
+}
+
+model oversized_input_allowed {
+    ..report_status_lifecycle;
+    const ENFORCE_INPUT_CAPS = false;
+    invariants = [World::input_caps_enforced];
+    expect = invariant(World::input_caps_enforced);
+}
+
+model stale_turn_claim_allowed {
+    ..report_status_lifecycle;
+    const REJECT_STALE_TURN = false;
+    invariants = [World::no_stale_turn_report_accepted];
+    expect = invariant(World::no_stale_turn_report_accepted);
+}
+
+model next_turn_keeps_stale_report {
+    ..report_status_lifecycle;
+    const CLEAR_ON_NEXT_TURN = false;
+    invariants = [World::session_report_matches_turn];
+    expect = invariant(World::session_report_matches_turn);
+}
+
+model turn_end_ignores_report_turn {
+    ..report_status_lifecycle;
+    const MATCH_TURN_ON_ATTACH = false;
+    invariants = [World::no_stale_report_in_signal_or_wake];
+    expect = invariant(World::no_stale_report_in_signal_or_wake);
+}
+
+model wake_inherits_old_report {
+    ..report_status_lifecycle;
+    const WAKE_CLEARS_REPORT = false;
+    invariants = [World::resumed_session_starts_clean];
+    expect = invariant(World::resumed_session_starts_clean);
+}
+
+model update_does_not_supersede {
+    ..report_status_lifecycle;
+    const UPDATE_SUPERSEDES = false;
+    invariants = [World::latest_report_attached];
+    expect = invariant(World::latest_report_attached);
+}
+
+model omit_report_drops_signal {
+    ..report_status_lifecycle;
+    const OPTIONAL_REPORT_FALLBACK = false;
+    invariants = [World::no_lost_signal];
+    expect = invariant(World::no_lost_signal);
+}
+
+model unclipped_report_blows_room {
+    ..report_status_lifecycle;
+    const CLIP_REPORT_IN_WAKE = false;
+    invariants = [World::wake_within_room];
+    expect = invariant(World::wake_within_room);
+}
+
+model compose_ignores_room {
+    ..report_status_budget;
+    const ENFORCE_WAKE_ROOM = false;
+    invariants = [World::wake_within_room];
+    expect = invariant(World::wake_within_room);
+}
+
+model overflow_drops_signal {
+    ..report_status_budget;
+    const DEFERRED_STAYS_IN_MAILBOX = false;
+    invariants = [World::no_lost_signal];
+    expect = invariant(World::no_lost_signal);
+}
+
+model late_report_mutates_typed_wake {
+    ..report_status_lifecycle;
+    const TYPED_WAKE_IMMUTABLE = false;
+    invariants = [World::typed_wake_is_immutable];
+    expect = invariant(World::typed_wake_is_immutable);
+}
+
+model late_report_skips_waiting_signal {
+    ..report_status_lifecycle;
+    const ATTACH_LATE_TO_WAITING = false;
+    invariants = [World::late_report_enriches_waiting_signal];
+    expect = invariant(World::late_report_enriches_waiting_signal);
+}
+
+model late_report_duplicates_signal {
+    ..report_status_lifecycle;
+    const NO_DUPLICATE_WAKE_ON_LATE = false;
+    invariants = [World::no_duplicate_signal_per_turn];
+    expect = invariant(World::no_duplicate_signal_per_turn);
+}
+
+// ─── Witnesses ───────────────────────────────────────────────────────────────
+
+model delivers_reported_completion {
+    ..report_status_lifecycle;
+    invariants = [World::never_assembles_reported_completion];
+    expect = invariant(World::never_assembles_reported_completion);
+}
+
+model delivers_terse_fallback {
+    ..report_status_lifecycle;
+    invariants = [World::never_assembles_terse_fallback];
+    expect = invariant(World::never_assembles_terse_fallback);
+}
+
+model enriches_late_waiting_signal {
+    ..report_status_lifecycle;
+    const TRACK_WITNESSES = true;
+    invariants = [World::never_enriches_late_waiting_signal];
+    expect = invariant(World::never_enriches_late_waiting_signal);
+}
+
+model second_turn_clean_after_first_reported {
+    ..report_status_lifecycle;
+    const TRACK_WITNESSES = true;
+    invariants = [World::never_second_turn_clean_after_first_reported];
+    expect = invariant(World::never_second_turn_clean_after_first_reported);
+}
+
+model defers_for_room_and_delivers_all {
+    ..report_status_budget;
+    const TRACK_WITNESSES = true;
+    invariants = [World::never_defers_for_room_and_delivers_all];
+    expect = invariant(World::never_defers_for_room_and_delivers_all);
+}
+
+model supersedes_in_turn {
+    ..report_status_lifecycle;
+    const TRACK_WITNESSES = true;
+    invariants = [World::never_supersedes_in_turn];
+    expect = invariant(World::never_supersedes_in_turn);
+}
+
+model binds_pre_first_turn_report {
+    ..report_status_lifecycle;
+    const TRACK_WITNESSES = true;
+    invariants = [World::never_binds_pre_first_turn_report];
+    expect = invariant(World::never_binds_pre_first_turn_report);
+}
+
+model delivers_blocked_with_report {
+    ..report_status_lifecycle;
+    invariants = [World::never_assembles_blocked_with_report];
+    expect = invariant(World::never_assembles_blocked_with_report);
+}
+
+model delivers_failed_with_report {
+    ..report_status_lifecycle;
+    invariants = [World::never_assembles_failed_with_report];
+    expect = invariant(World::never_assembles_failed_with_report);
+}
+
+model wakes_and_delivers_gen2 {
+    ..report_status_lifecycle;
+    invariants = [World::never_wakes_and_delivers_gen2];
+    expect = invariant(World::never_wakes_and_delivers_gen2);
+}
