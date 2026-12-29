@@ -106,6 +106,17 @@ impl TrustedWorkspace {
     }
 }
 
+/// The common Git directory of the linked worktree containing `workspace`, if any.
+/// Returns `None` for normal repositories (`.git` directory), non-Git directories,
+/// and missing, malformed, or unregistered pointer files.
+pub(crate) fn linked_git_common_dir(workspace: &Path) -> Option<PathBuf> {
+    let folder = fs::canonicalize(workspace).ok()?;
+    let top = top_of(&folder)?;
+    Link::of(top)
+        .filter(|link| link.registered)
+        .map(|link| link.common)
+}
+
 /// The folder with the nearest `.git`, whatever that is: a repository in a worktree is a
 /// repository of its own.
 fn top_of(folder: &Path) -> Option<&Path> {

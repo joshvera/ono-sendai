@@ -7,7 +7,7 @@ use crate::{
     failure::{self, Report},
     hook::{self, HarnessError, Hook},
     launch::{self, Command},
-    status,
+    status, trust,
 };
 use ono_rex::Launch;
 use serde::Deserialize;
@@ -101,6 +101,10 @@ impl Agy {
             .env("HOME", request.config_dir)
             .option("--model", request.model)
             .effort("--effort", request.effort);
+        let command = match trust::linked_git_common_dir(request.cwd) {
+            Some(common_dir) => command.arg("--add-dir").arg(common_dir),
+            None => command,
+        };
         let command = match request.autocompact_tokens {
             Some(tokens) => command.env_value("AGY_CLI_AUTO_COMPACT_OVERRIDE", &tokens.to_string()),
             None => command.env_remove("AGY_CLI_AUTO_COMPACT_OVERRIDE"),

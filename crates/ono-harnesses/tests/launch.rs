@@ -734,3 +734,206 @@ fn orchestrator_autocompact_emits_for_orchestrators_and_strips_for_others() {
         );
     }
 }
+
+#[test]
+fn agy_adds_git_common_dir_for_linked_worktrees_only() {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "ono-agy-add-dir-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let repo = root.join("repo");
+    let common_git = repo.join(".git");
+    let abs_wt_gitdir = common_git.join("worktrees/abs-wt");
+    let abs_wt = root.join("worktrees/abs-wt");
+    let rel_wt_gitdir = common_git.join("worktrees/rel-wt");
+    let rel_wt = root.join("worktrees/rel-wt");
+    let crafted_target = root.join("secret");
+    let crafted_no_common = root.join("crafted-no-common");
+    let missing_back_gitdir = common_git.join("worktrees/missing-back");
+    let missing_back = root.join("worktrees/missing-back");
+    let mismatched_back_gitdir = common_git.join("worktrees/mismatched-back");
+    let mismatched_back = root.join("worktrees/mismatched-back");
+    let forged_gitdir = root.join("forged-worktrees/forged");
+    let forged = root.join("worktrees/forged");
+    let non_git = root.join("plain");
+    let bad_prefix = root.join("bad-prefix");
+    let missing_target = root.join("missing-target");
+    let bad_commondir = root.join("bad-commondir");
+    let bad_commondir_gitdir = root.join("bad-commondir-gitdir");
+
+    for dir in [
+        &abs_wt_gitdir,
+        &abs_wt,
+        &rel_wt_gitdir,
+        &rel_wt,
+        &crafted_target,
+        &crafted_no_common,
+        &missing_back_gitdir,
+        &missing_back,
+        &mismatched_back_gitdir,
+        &mismatched_back,
+        &forged_gitdir,
+        &forged,
+        &non_git,
+        &bad_prefix,
+        &missing_target,
+        &bad_commondir,
+        &bad_commondir_gitdir,
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let common_git = fs::canonicalize(&common_git).unwrap();
+    let abs_wt = fs::canonicalize(&abs_wt).unwrap();
+    let crafted_target = fs::canonicalize(&crafted_target).unwrap();
+
+    // Linked worktree with absolute gitdir, absolute commondir, and gitdir back-pointer.
+    fs::write(
+        abs_wt.join(".git"),
+        format!("gitdir: {}\n", abs_wt_gitdir.display()),
+    )
+    .unwrap();
+    fs::write(
+        abs_wt_gitdir.join("commondir"),
+        format!("{}\n", common_git.display()),
+    )
+    .unwrap();
+    fs::write(
+        abs_wt_gitdir.join("gitdir"),
+        format!("{}\n", abs_wt.join(".git").display()),
+    )
+    .unwrap();
+
+    // Linked worktree with relative gitdir, relative commondir, and gitdir back-pointer.
+    fs::write(
+        rel_wt.join(".git"),
+        "gitdir: ../../repo/.git/worktrees/rel-wt\n",
+    )
+    .unwrap();
+    fs::write(rel_wt_gitdir.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        rel_wt_gitdir.join("gitdir"),
+        "../../../../worktrees/rel-wt/.git\n",
+    )
+    .unwrap();
+
+    // Security regressions: crafted or unregistered .git files must never emit --add-dir.
+    // 1. Points at an arbitrary directory with no commondir or gitdir back-pointer.
+    fs::write(
+        crafted_no_common.join(".git"),
+        format!("gitdir: {}\n", crafted_target.display()),
+    )
+    .unwrap();
+    // 2. Valid commondir under worktrees/, but missing gitdir back-pointer.
+    fs::write(
+        missing_back.join(".git"),
+        format!("gitdir: {}\n", missing_back_gitdir.display()),
+    )
+    .unwrap();
+    fs::write(
+        missing_back_gitdir.join("commondir"),
+        format!("{}\n", common_git.display()),
+    )
+    .unwrap();
+    // 3. Valid commondir under worktrees/, but gitdir back-pointer targets another worktree.
+    fs::write(
+        mismatched_back.join(".git"),
+        format!("gitdir: {}\n", mismatched_back_gitdir.display()),
+    )
+    .unwrap();
+    fs::write(
+        mismatched_back_gitdir.join("commondir"),
+        format!("{}\n", common_git.display()),
+    )
+    .unwrap();
+    fs::write(
+        mismatched_back_gitdir.join("gitdir"),
+        format!("{}\n", abs_wt.join(".git").display()),
+    )
+    .unwrap();
+    // 4. Both commondir and gitdir back-pointer exist, but registration is outside <common>/worktrees.
+    fs::write(
+        forged.join(".git"),
+        format!("gitdir: {}\n", forged_gitdir.display()),
+    )
+    .unwrap();
+    fs::write(
+        forged_gitdir.join("commondir"),
+        format!("{}\n", common_git.display()),
+    )
+    .unwrap();
+    fs::write(
+        forged_gitdir.join("gitdir"),
+        format!("{}\n", forged.join(".git").display()),
+    )
+    .unwrap();
+
+    // Malformed .git files fail safe.
+    fs::write(bad_prefix.join(".git"), "not a gitdir pointer\n").unwrap();
+    fs::write(
+        missing_target.join(".git"),
+        format!("gitdir: {}\n", root.join("does-not-exist").display()),
+    )
+    .unwrap();
+    fs::write(
+        bad_commondir.join(".git"),
+        format!("gitdir: {}\n", bad_commondir_gitdir.display()),
+    )
+    .unwrap();
+    fs::write(
+        bad_commondir_gitdir.join("commondir"),
+        format!("{}\n", root.join("missing-common").display()),
+    )
+    .unwrap();
+
+    let adapter = Agy::default();
+    let conv = conversation();
+    let check = |cwd: &Path, expected_add_dir: Option<&Path>| {
+        let req = || LaunchRequest {
+            cwd,
+            prompt: Some("hi"),
+            model: Some("m"),
+            effort: None,
+            conversation_id: None,
+            config_dir: Path::new("/config"),
+            autocompact_tokens: None,
+        };
+        for launch in [
+            adapter.launch(req()).unwrap(),
+            adapter.resume(req(), &conv).unwrap(),
+        ] {
+            let argv: Vec<&std::ffi::OsStr> =
+                launch.args.iter().map(|arg| arg.as_os_str()).collect();
+            let pos = argv.iter().position(|arg| *arg == "--add-dir");
+            match expected_add_dir {
+                Some(dir) => {
+                    let idx = pos.unwrap_or_else(|| {
+                        panic!("expected --add-dir for {}, got {argv:?}", cwd.display())
+                    });
+                    assert_eq!(argv[idx + 1], dir.as_os_str());
+                }
+                None => assert_eq!(
+                    pos,
+                    None,
+                    "unexpected --add-dir for {}, got {argv:?}",
+                    cwd.display()
+                ),
+            }
+        }
+    };
+
+    check(&abs_wt, Some(&common_git));
+    check(&rel_wt, Some(&common_git));
+    check(&crafted_no_common, None);
+    check(&missing_back, None);
+    check(&mismatched_back, None);
+    check(&forged, None);
+    check(&repo, None);
+    check(&non_git, None);
+    check(&bad_prefix, None);
+    check(&missing_target, None);
+    check(&bad_commondir, None);
+
+    let _ = fs::remove_dir_all(&root);
+}
