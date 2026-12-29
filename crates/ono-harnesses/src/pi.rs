@@ -54,13 +54,18 @@ const FAILURE_EVENT: &str = "agent_settled";
 
 impl Pi {
     fn command(&self, request: &LaunchRequest<'_>) -> Result<Command, HarnessError> {
-        Ok(Command::new(&self.program, request)?
+        let command = Command::new(&self.program, request)?
             .env("HOME", request.config_dir)
             // It wins over HOME, so an inherited one would lead back to the
             // default directory.
             .env("PI_CODING_AGENT_DIR", &request.config_dir.join(".pi/agent"))
             .option("--model", request.model)
-            .effort("--thinking", request.effort))
+            .effort("--thinking", request.effort);
+        let command = match request.autocompact_tokens {
+            Some(tokens) => command.env_value("ONO_AUTO_COMPACT_TOKENS", &tokens.to_string()),
+            None => command.env_remove("ONO_AUTO_COMPACT_TOKENS"),
+        };
+        Ok(command)
     }
 }
 

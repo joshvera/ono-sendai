@@ -23,6 +23,7 @@ const files = {
   daemon: "crates/onod/src/daemon.rs",
   engine: "crates/onod/src/engine.rs",
   link: "crates/onod/src/link.rs",
+  agy: "crates/ono-harnesses/src/agy.rs",
   control: "crates/ono-rex/src/control.rs",
   prompt: "crates/ono/src/settle/prompt.rs",
   // The status table that onod asks about turns and the gate.
@@ -272,6 +273,10 @@ const rules = {
   any_end_of_a_turn_frees_the_tab: ["status", "std::mem::take(&mut self.freeing.worked) && *outcome == Outcome::Completed", "std::mem::take(&mut self.freeing.worked)"],
   giving_up_forgets_the_work_before: ["mod", "worked: self.freeing.worked || still_works,", "worked: still_works,"],
   the_next_attempt_keeps_the_turn: ["input", "// What freed the tab of the attempt before says nothing about this one.\n            s.freeing = Freeing::default();", "();"],
+  // Orchestrator autocompact policy.
+  wire_beats_early: ["engine", "let role = self.early.get(id).map(|a| a.role).or(open.role);", "let role = open.role.or_else(|| self.early.get(id).map(|a| a.role));"],
+  orchestrator_guard_removed: ["engine", "(role == Some(Role::Orchestrator)).then_some(ORCHESTRATOR_AUTOCOMPACT_TOKENS);", "Some(ORCHESTRATOR_AUTOCOMPACT_TOKENS);"],
+  non_orchestrator_leaks_env: ["agy", "None => command.env_remove(\"AGY_CLI_AUTO_COMPACT_OVERRIDE\"),", "None => command,"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
@@ -321,7 +326,7 @@ if (moduleName === "control") {
   tree(rex + "/src").forEach(path => copy(path));
   manifest = withRex(manifest);
 }
-if (["table", "kinds", "control"].includes(moduleName)) {
+if (["table", "kinds", "control", "agy"].includes(moduleName)) {
   const table = "crates/ono-harnesses";
   const harnesses = absolute(read(table + "/Cargo.toml"));
   put(table + "/Cargo.toml", (moduleName === "control" ? withRex(harnesses) : harnesses)
@@ -341,7 +346,7 @@ if (isOfOno) {
 } else if (["rex_answers", "close_answers", "key_breaks"].includes(model)) {
   copy("crates/onod/examples/rex_answers.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/rex_peer.rs");
-} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing"].includes(model) ? model : model === "beside_shells" ? "resting" : ["heard", "shared", "shared_same"].includes(model) ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing", "orchestrator_autocompact"].includes(model) ? model : model === "launch_policy" ? "orchestrator_autocompact" : model === "beside_shells" ? "resting" : ["heard", "shared", "shared_same"].includes(model) ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",

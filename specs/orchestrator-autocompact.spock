@@ -1,0 +1,701 @@
+// Per-role autocompact policy: set autocompact to 150,000 tokens for `Role::Orchestrator`
+// sessions only (`Role::Worker` and unassigned sessions omit flags and strip env vars).
+//
+// Policy constant:
+//   ORCHESTRATOR_AUTOCOMPACT_TOKENS = 150_000
+//
+// Per-harness launch and resume output (identical for fresh `launch` and `resume`):
+//   Claude Code (`2.1.358`):       --autocompact 150000        (omitted for non-orchestrators)
+//   Codex (`codex-cli 0.180.0`):   -c model_auto_compact_token_limit=150000
+//                                  (placed alongside `-c model_reasoning_effort=...` at
+//                                   `codex.rs:242`; live placement verified during impl/e2e)
+//   agy (`1.6.5`):                 env AGY_CLI_AUTO_COMPACT_OVERRIDE=150000
+//                                  (non-orchestrators call `env_remove("AGY_CLI_AUTO_COMPACT_OVERRIDE")`)
+//   Pi (`1.10.0`):                 env ONO_AUTO_COMPACT_TOKENS=150000
+//                                  (non-orchestrators call `env_remove("ONO_AUTO_COMPACT_TOKENS")`)
+//   Note: add `Command::env_value(self, name: &str, value: &str)` in
+//   `crates/ono-harnesses/src/launch.rs` (since `Command::env` takes `&Path`).
+//
+// Role resolution in `Engine::opening` (NO `resumed_from` fallback):
+//   1. `self.early.get(id)` (fresher than `Open.role`; in `packages/ono-otp/src/restart.ts:62-74`,
+//      `open()` emits `host_command` with `role: "worker"` before `promote()` overwrites the
+//      `assign` effect to `"orchestrator"`, and `Assign` runs inline while `HostCommand` spawns
+//      a thread at `connection.rs:284-287,369-384`).
+//   2. `Open.role` (top-level optional field on `HostCommand`/`Open` at `contract.ts:412-425`
+//      and `wire.rs:175-184`, NOT inside `Opening`), kept optional for older workers.
+//   3. Otherwise `None` (fail closed until next restart/resume).
+//   Why NO `resumed_from` fallback:
+//     Plain `agents_wake` (`packages/ono-otp/src/agents.ts:108-125`) keeps the project and
+//     *never* the role, and `draft.assign` returns early for ended sessions so the old session
+//     stays permanently marked `Orchestrator`. Using `resumed_from` would misclassify a woken
+//     worker as an orchestrator.
+//
+// Adopted sessions and mid-session role changes:
+//   - Adopted sessions were started by hand, so launch flags/env cannot apply retroactively;
+//     they take effect on the next restart/resume.
+//   - Mid-session role changes do not mutate the running process's flags/env; they take
+//     effect on the next restart/resume (if restarted via `ono restart`).
+//
+// Pi `extension.ts` compaction guard & event ordering:
+//   - Parses `ONO_AUTO_COMPACT_TOKENS` strictly as a positive safe integer
+//     (`/^\d+$/`, `Number.isSafeInteger(n) && n > 0`); disabled otherwise.
+//   - Trigger point: `agent_settled` (when `stopReason !== "error"` and `ctx.isIdle()` is true),
+//     NOT inside `before_agent_start`. This guarantees:
+//       (a) `before_agent_start`'s returned `{ message }` assignment is never compacted away
+//           before the turn runs, and
+//       (b) `start = answered < starts` bookkeeping is never lost (if compaction succeeds,
+//           `session_compact` increments `starts`, so the next turn re-injects the assignment).
+//   - Required `extension.ts` interface additions: `Context.getContextUsage()`,
+//     `Context.compact(options)`, `Context.isIdle()`, and `Pi.on("session_compact_failed", ...)`.
+//   - In-flight guard uses a monotonically increasing generation token (`compact_gen` /
+//     `active_gen`): late `onComplete`/`onError` callbacks carrying a stale generation are
+//     ignored and cannot clear a newer compaction's guard.
+//   - No-progress / failure block (`blocked_until_below`): set when compaction fails (`onError`
+//     or `session_compact_failed`) or succeeds without dropping usage below limit (no-op).
+//     Prevents unbounded retry loops on every turn boundary. Cleared when usage drops below
+//     limit (`BelowLimit` or genuine compaction reducing context) or on `session_start`.
+//   - Clears `active_gen` idempotently on matching `onComplete`/`onError`, `session_compact`,
+//     `session_compact_failed`, and `session_start`.
+//
+// Drive-testability & unit tests (follow-up implementation):
+//   - `crates/onod/drive/` drive test for `Engine::opening` role resolution (`self.early` vs
+//     `Open.role` vs stale `resumed_from`, plus `env_remove` on non-orchestrators).
+//   - Node driver / `crates/ono/drive/` for `extension.ts` (matching `settle.mjs`) covering
+//     `agent_settled` triggering, generation token filtering of stale callbacks, no-progress
+//     blocking, and `session_compact` / `session_compact_failed` / `session_start` resets.
+//   - Unit tests for `ONO_AUTO_COMPACT_TOKENS` parsing: `""`, `"0"`, `"-1"`, `"150000.5"`,
+//     `" 150000 "`, non-numeric strings, and `> Number.MAX_SAFE_INTEGER`.
+
+const ORCHESTRATOR_AUTOCOMPACT_TOKENS: Int = 150000;
+
+// Launch-policy switches (flipped by counterexample models).
+const ONLY_ORCHESTRATOR: Bool;
+const EARLY_BEATS_WIRE: Bool;
+const USE_WIRE_ROLE: Bool;
+const USE_EARLY_FALLBACK: Bool;
+const USE_STALE_RESUMED_FALLBACK: Bool;
+const APPLY_ON_RESUME: Bool;
+const EMIT_FOR_WORKERS: Bool;
+const STRIP_ENV_FOR_NON_ORCH: Bool;
+
+// Pi extension guard switches (flipped by counterexample models).
+const REQUIRE_ENABLED: Bool;
+const REQUIRE_OVER_LIMIT: Bool;
+const GUARD_INFLIGHT: Bool;
+const CHECK_COMPACT_GEN: Bool;
+const BLOCK_ON_FAILED_OR_NOOP: Bool;
+const CLEAR_ON_SETTLE: Bool;
+const CLEAR_ON_SESSION_START: Bool;
+
+type Harness =
+    | Claude
+    | Codex
+    | Agy
+    | Pi
+
+type Role =
+    | Orchestrator
+    | Worker
+
+type OpenKind =
+    | Fresh
+    | Resume
+
+type Emitted =
+    | EmittedNone
+    | ClaudeFlag150k
+    | CodexConfig150k
+    | AgyEnv150k
+    | PiEnv150k
+
+type Usage =
+    | Unknown
+    | BelowLimit
+    | AtOrAboveLimit
+
+fn is_env_harness(harness: Harness) -> Bool {
+    harness == Agy || harness == Pi
+}
+
+fn expected_emitted(harness: Harness, role: Option<Role>) -> Emitted {
+    match role {
+        Some(Orchestrator) => match harness {
+            Claude => ClaudeFlag150k,
+            Codex => CodexConfig150k,
+            Agy => AgyEnv150k,
+            Pi => PiEnv150k,
+        },
+        _ => EmittedNone,
+    }
+}
+
+fn emitted_for(harness: Harness, limit: Option<Int>) -> Emitted {
+    match limit {
+        Some(tokens) => if tokens == ORCHESTRATOR_AUTOCOMPACT_TOKENS {
+            match harness {
+                Claude => ClaudeFlag150k,
+                Codex => CodexConfig150k,
+                Agy => AgyEnv150k,
+                Pi => PiEnv150k,
+            }
+        } else {
+            EmittedNone
+        },
+        None => EmittedNone,
+    }
+}
+
+// Ideal spec order: `self.early` beats `Open.role`; `resumed_from` is NEVER consulted.
+fn ideal_role(early_role: Option<Role>, wire_role: Option<Role>) -> Option<Role> {
+    if early_role != None {
+        early_role
+    } else if wire_role != None {
+        wire_role
+    } else {
+        None
+    }
+}
+
+fn resolve_role(
+    kind: OpenKind,
+    early_role: Option<Role>,
+    wire_role: Option<Role>,
+    resumed_role: Option<Role>,
+) -> Option<Role> {
+    let first = if EARLY_BEATS_WIRE { early_role } else { wire_role };
+    let first_on = if EARLY_BEATS_WIRE { USE_EARLY_FALLBACK } else { USE_WIRE_ROLE };
+    let second = if EARLY_BEATS_WIRE { wire_role } else { early_role };
+    let second_on = if EARLY_BEATS_WIRE { USE_WIRE_ROLE } else { USE_EARLY_FALLBACK };
+    if first_on && first != None {
+        first
+    } else if second_on && second != None {
+        second
+    } else if USE_STALE_RESUMED_FALLBACK && kind == Resume && resumed_role != None {
+        resumed_role
+    } else {
+        None
+    }
+}
+
+fn policy_limit(kind: OpenKind, resolved: Option<Role>) -> Option<Int> {
+    if kind == Resume && !APPLY_ON_RESUME {
+        None
+    } else {
+        match resolved {
+            Some(Orchestrator) => Some(ORCHESTRATOR_AUTOCOMPACT_TOKENS),
+            Some(Worker) => if EMIT_FOR_WORKERS || !ONLY_ORCHESTRATOR {
+                Some(ORCHESTRATOR_AUTOCOMPACT_TOKENS)
+            } else {
+                None
+            },
+            None => if !ONLY_ORCHESTRATOR {
+                Some(ORCHESTRATOR_AUTOCOMPACT_TOKENS)
+            } else {
+                None
+            },
+        }
+    }
+}
+
+fn env_stripped_for(harness: Harness, emitted: Emitted) -> Bool {
+    if is_env_harness(harness) && emitted == EmittedNone {
+        STRIP_ENV_FOR_NON_ORCH
+    } else {
+        true
+    }
+}
+
+struct LaunchState {
+    harness: Harness,
+    kind: OpenKind,
+    wire_role: Option<Role>,
+    early_role: Option<Role>,
+    // Stale role of the ended session passed via `resumed_from` (never used to grant 150k).
+    resumed_role: Option<Role>,
+    launch_role: Option<Role>,
+    current_role: Option<Role>,
+    emitted: Emitted,
+    env_stripped: Bool,
+    opened: Bool,
+    adopted: Bool,
+    policy_violation: Bool,
+    stale_resumed_leak: Bool,
+}
+
+impl LaunchState {
+    action init() -> LaunchState {
+        LaunchState {
+            harness: Claude,
+            kind: Fresh,
+            wire_role: None,
+            early_role: None,
+            resumed_role: None,
+            launch_role: None,
+            current_role: None,
+            emitted: EmittedNone,
+            env_stripped: true,
+            opened: false,
+            adopted: false,
+            policy_violation: false,
+            stale_resumed_leak: false,
+        }
+    }
+
+    // `Engine::opening`: resolves role via `self.early` -> `Open.role` -> `None`.
+    // Never falls back to `resumed_from`.
+    action open(
+        self,
+        harness: Harness,
+        kind: OpenKind,
+        early_role: Option<Role>,
+        wire_role: Option<Role>,
+        resumed_role: Option<Role>,
+    ) -> LaunchState {
+        require !self.opened && !self.adopted;
+        let ideal = ideal_role(early_role, wire_role);
+        let resolved = resolve_role(kind, early_role, wire_role, resumed_role);
+        let emitted = emitted_for(harness, policy_limit(kind, resolved));
+        let wrong = emitted != expected_emitted(harness, ideal);
+        // Plain `agents_wake` of an ended orchestrator (stale `resumed_role = Orchestrator`)
+        // with no `Orchestrator` role in `early` or `Open.role` MUST NOT emit 150k.
+        let stale_leak = kind == Resume
+            && resumed_role == Some(Orchestrator)
+            && ideal != Some(Orchestrator)
+            && emitted != EmittedNone;
+        LaunchState {
+            harness,
+            kind,
+            wire_role,
+            early_role,
+            resumed_role,
+            launch_role: resolved,
+            current_role: resolved,
+            emitted,
+            env_stripped: env_stripped_for(harness, emitted),
+            opened: true,
+            adopted: false,
+            policy_violation: wrong,
+            stale_resumed_leak: stale_leak,
+        }
+    }
+
+    // Explicit `ono restart` scenario (`restart.ts:62-74`):
+    // `Open.role = Worker`, `self.early = Orchestrator`, `resumed_role = Orchestrator`.
+    action restart_promote(self, harness: Harness) -> LaunchState {
+        self.open(harness, Resume, Some(Orchestrator), Some(Worker), Some(Orchestrator))
+    }
+
+    // Explicit demote-before-open scenario:
+    // `Open.role = Orchestrator`, `self.early = Worker`.
+    action demote_before_open(self, harness: Harness) -> LaunchState {
+        self.open(harness, Fresh, Some(Worker), Some(Orchestrator), None)
+    }
+
+    // Explicit plain `agents_wake` of an ended orchestrator:
+    // `resumed_role = Orchestrator`, `early = None`, `Open.role = Worker | None`.
+    action wake_ended_orchestrator(self, harness: Harness, wire_role: Option<Role>) -> LaunchState {
+        require wire_role != Some(Orchestrator);
+        self.open(harness, Resume, None, wire_role, Some(Orchestrator))
+    }
+
+    // Adopted agent started by hand: onod never launched it, so no flag/env applies.
+    action adopt(self, harness: Harness, assigned: Role) -> LaunchState {
+        require !self.opened && !self.adopted;
+        LaunchState {
+            harness,
+            kind: Fresh,
+            wire_role: None,
+            early_role: None,
+            resumed_role: None,
+            launch_role: None,
+            current_role: Some(assigned),
+            emitted: EmittedNone,
+            env_stripped: true,
+            opened: false,
+            adopted: true,
+            policy_violation: false,
+            stale_resumed_leak: false,
+        }
+    }
+
+    // Mid-session assignment or role change (including `Open`-before-`Assign` from older worker).
+    action assign_after_open(self, role: Role) -> LaunchState {
+        require self.opened || self.adopted;
+        require self.current_role != Some(role);
+        LaunchState {
+            ..self,
+            current_role: Some(role),
+        }
+    }
+
+    action next(self) -> LaunchState {
+        any {
+            any harness: Harness {
+                any kind: OpenKind {
+                    any early_role: Option<Role> {
+                        any wire_role: Option<Role> {
+                            any resumed_role: Option<Role> {
+                                self.open(harness, kind, early_role, wire_role, resumed_role)
+                            }
+                        }
+                    }
+                },
+                self.restart_promote(harness),
+                self.demote_before_open(harness),
+                self.wake_ended_orchestrator(harness, None),
+                self.wake_ended_orchestrator(harness, Some(Worker)),
+                any assigned: Role {
+                    self.adopt(harness, assigned)
+                },
+            },
+            any role: Role {
+                self.assign_after_open(role)
+            },
+        }
+    }
+
+    fn worker_never_gets_autocompact(self) -> Bool {
+        !(self.opened && self.launch_role == Some(Worker) && self.emitted != EmittedNone)
+    }
+
+    fn unassigned_never_gets_autocompact(self) -> Bool {
+        !(self.opened && self.launch_role == None && self.emitted != EmittedNone)
+    }
+
+    fn stale_resumed_role_never_grants_autocompact(self) -> Bool {
+        !self.stale_resumed_leak
+    }
+
+    fn non_orchestrator_strips_env(self) -> Bool {
+        !(self.opened && is_env_harness(self.harness) && self.emitted == EmittedNone && !self.env_stripped)
+    }
+
+    fn adopted_never_retroactively_emits(self) -> Bool {
+        !(self.adopted && self.emitted != EmittedNone)
+    }
+
+    fn running_emitted_matches_launch_role(self) -> Bool {
+        !self.opened || self.emitted == expected_emitted(self.harness, self.launch_role)
+    }
+
+    fn policy_matches_resolved_role(self) -> Bool {
+        !self.policy_violation
+    }
+}
+
+struct PiGuardState {
+    enabled: Bool,
+    usage: Usage,
+    // Monotonic generation token for the active `ctx.compact(...)` call (None when idle).
+    next_gen: Int,
+    active_gen: Option<Int>,
+    // High-water / no-progress block: set on failed or no-op compaction until usage drops.
+    blocked_until_below: Bool,
+    // Count of consecutive triggers since usage last dropped below limit (or session started).
+    triggers_without_progress: Int,
+    saw_disabled_call: Bool,
+    saw_non_over_limit_call: Bool,
+    saw_double_trigger: Bool,
+    saw_stale_gen_clear: Bool,
+    saw_unbounded_retry: Bool,
+    stuck_after_settle: Bool,
+    stuck_after_start: Bool,
+}
+
+impl PiGuardState {
+    action init() -> PiGuardState {
+        any enabled: Bool {
+            PiGuardState {
+                enabled,
+                usage: Unknown,
+                next_gen: 1,
+                active_gen: None,
+                blocked_until_below: false,
+                triggers_without_progress: 0,
+                saw_disabled_call: false,
+                saw_non_over_limit_call: false,
+                saw_double_trigger: false,
+                saw_stale_gen_clear: false,
+                saw_unbounded_retry: false,
+                stuck_after_settle: false,
+                stuck_after_start: false,
+            }
+        }
+    }
+
+    action set_usage(self, usage: Usage) -> PiGuardState {
+        require self.usage != usage;
+        let cleared = usage == BelowLimit;
+        PiGuardState {
+            ..self,
+            usage,
+            blocked_until_below: if cleared { false } else { self.blocked_until_below },
+            triggers_without_progress: if cleared { 0 } else { self.triggers_without_progress },
+        }
+    }
+
+    // `agent_settled` check (when `stopReason !== "error"` and `ctx.isIdle()`).
+    action maybe_compact(self) -> PiGuardState {
+        let allow_enabled = !REQUIRE_ENABLED || self.enabled;
+        let allow_usage = !REQUIRE_OVER_LIMIT || self.usage == AtOrAboveLimit;
+        let allow_inflight = !GUARD_INFLIGHT || self.active_gen == None;
+        let allow_unblocked = !BLOCK_ON_FAILED_OR_NOOP || !self.blocked_until_below;
+        require allow_enabled && allow_usage && allow_inflight && allow_unblocked;
+        let was_active = self.active_gen != None;
+        let next_triggers = self.triggers_without_progress + 1;
+        // Cap state space while still detecting >1 consecutive trigger without progress.
+        let capped_triggers = if next_triggers > 2 { 2 } else { next_triggers };
+        let gen = self.next_gen;
+        let capped_gen = if gen > 2 { 2 } else { gen + 1 };
+        PiGuardState {
+            ..self,
+            next_gen: capped_gen,
+            active_gen: Some(gen),
+            triggers_without_progress: capped_triggers,
+            saw_disabled_call: self.saw_disabled_call || !self.enabled,
+            saw_non_over_limit_call: self.saw_non_over_limit_call || self.usage != AtOrAboveLimit,
+            saw_double_trigger: self.saw_double_trigger || was_active,
+            saw_unbounded_retry: self.saw_unbounded_retry || next_triggers > 1,
+        }
+    }
+
+    // Matching `onComplete`/`onError`, `session_compact`, or `session_compact_failed`.
+    // `dropped` is false on failure or no-op (tokens still >= limit).
+    action settle_compact(self, dropped: Bool) -> PiGuardState {
+        require self.active_gen != None;
+        let next_active = if CLEAR_ON_SETTLE { None } else { self.active_gen };
+        let next_usage = if dropped { BelowLimit } else { self.usage };
+        let next_blocked = if dropped {
+            false
+        } else if BLOCK_ON_FAILED_OR_NOOP {
+            true
+        } else {
+            self.blocked_until_below
+        };
+        let next_triggers = if dropped { 0 } else { self.triggers_without_progress };
+        PiGuardState {
+            ..self,
+            active_gen: next_active,
+            usage: next_usage,
+            blocked_until_below: next_blocked,
+            triggers_without_progress: next_triggers,
+            stuck_after_settle: next_active != None,
+        }
+    }
+
+    // Delayed `onComplete`/`onError` from an older generation (stale callback).
+    action stale_callback(self) -> PiGuardState {
+        require self.active_gen != None;
+        let clears_newer = !CHECK_COMPACT_GEN;
+        PiGuardState {
+            ..self,
+            active_gen: if clears_newer { None } else { self.active_gen },
+            saw_stale_gen_clear: self.saw_stale_gen_clear || clears_newer,
+        }
+    }
+
+    // `session_start`: new, resumed, or switched session resets guard, block, and usage.
+    action session_start(self) -> PiGuardState {
+        let next_active = if CLEAR_ON_SESSION_START { None } else { self.active_gen };
+        let next_blocked = if CLEAR_ON_SESSION_START { false } else { self.blocked_until_below };
+        PiGuardState {
+            ..self,
+            active_gen: next_active,
+            blocked_until_below: next_blocked,
+            triggers_without_progress: 0,
+            usage: Unknown,
+            stuck_after_start: next_active != None,
+        }
+    }
+
+    action next(self) -> PiGuardState {
+        any {
+            any usage: Usage {
+                self.set_usage(usage)
+            },
+            self.maybe_compact(),
+            self.settle_compact(true),
+            self.settle_compact(false),
+            self.stale_callback(),
+            self.session_start(),
+        }
+    }
+
+    fn never_compacts_when_disabled(self) -> Bool {
+        !self.saw_disabled_call
+    }
+
+    fn never_compacts_below_or_unknown(self) -> Bool {
+        !self.saw_non_over_limit_call
+    }
+
+    fn never_double_triggers(self) -> Bool {
+        !self.saw_double_trigger
+    }
+
+    fn never_cleared_by_stale_gen(self) -> Bool {
+        !self.saw_stale_gen_clear
+    }
+
+    fn no_retry_without_progress(self) -> Bool {
+        !self.saw_unbounded_retry
+    }
+
+    fn settles_cleanly(self) -> Bool {
+        !self.stuck_after_settle
+    }
+
+    fn session_start_clears_guard(self) -> Bool {
+        !self.stuck_after_start
+    }
+}
+
+model launch_policy {
+    const ONLY_ORCHESTRATOR = true;
+    const EARLY_BEATS_WIRE = true;
+    const USE_WIRE_ROLE = true;
+    const USE_EARLY_FALLBACK = true;
+    const USE_STALE_RESUMED_FALLBACK = false;
+    const APPLY_ON_RESUME = true;
+    const EMIT_FOR_WORKERS = false;
+    const STRIP_ENV_FOR_NON_ORCH = true;
+    const REQUIRE_ENABLED = true;
+    const REQUIRE_OVER_LIMIT = true;
+    const GUARD_INFLIGHT = true;
+    const CHECK_COMPACT_GEN = true;
+    const BLOCK_ON_FAILED_OR_NOOP = true;
+    const CLEAR_ON_SETTLE = true;
+    const CLEAR_ON_SESSION_START = true;
+    init = LaunchState::init;
+    next = LaunchState::next;
+    invariants = [
+        LaunchState::worker_never_gets_autocompact,
+        LaunchState::unassigned_never_gets_autocompact,
+        LaunchState::stale_resumed_role_never_grants_autocompact,
+        LaunchState::non_orchestrator_strips_env,
+        LaunchState::adopted_never_retroactively_emits,
+        LaunchState::running_emitted_matches_launch_role,
+        LaunchState::policy_matches_resolved_role,
+    ];
+    deadlock = false;
+}
+
+model worker_gets_autocompact {
+    ..launch_policy;
+    const EMIT_FOR_WORKERS = true;
+    expect = invariant(LaunchState::worker_never_gets_autocompact);
+}
+
+model orchestrator_guard_removed {
+    ..launch_policy;
+    const ONLY_ORCHESTRATOR = false;
+    expect = invariant(LaunchState::unassigned_never_gets_autocompact);
+}
+
+model uses_stale_resumed_role {
+    ..launch_policy;
+    const USE_STALE_RESUMED_FALLBACK = true;
+    expect = invariant(LaunchState::stale_resumed_role_never_grants_autocompact);
+}
+
+model non_orchestrator_leaks_env {
+    ..launch_policy;
+    const STRIP_ENV_FOR_NON_ORCH = false;
+    expect = invariant(LaunchState::non_orchestrator_strips_env);
+}
+
+model wire_beats_early {
+    ..launch_policy;
+    const EARLY_BEATS_WIRE = false;
+    expect = invariant(LaunchState::policy_matches_resolved_role);
+}
+
+model missing_wire_role_support {
+    ..launch_policy;
+    const USE_WIRE_ROLE = false;
+    expect = invariant(LaunchState::policy_matches_resolved_role);
+}
+
+model missing_early_fallback {
+    ..launch_policy;
+    const USE_EARLY_FALLBACK = false;
+    expect = invariant(LaunchState::policy_matches_resolved_role);
+}
+
+model resume_drops_autocompact {
+    ..launch_policy;
+    const APPLY_ON_RESUME = false;
+    expect = invariant(LaunchState::running_emitted_matches_launch_role);
+}
+
+model pi_guard {
+    const ONLY_ORCHESTRATOR = true;
+    const EARLY_BEATS_WIRE = true;
+    const USE_WIRE_ROLE = true;
+    const USE_EARLY_FALLBACK = true;
+    const USE_STALE_RESUMED_FALLBACK = false;
+    const APPLY_ON_RESUME = true;
+    const EMIT_FOR_WORKERS = false;
+    const STRIP_ENV_FOR_NON_ORCH = true;
+    const REQUIRE_ENABLED = true;
+    const REQUIRE_OVER_LIMIT = true;
+    const GUARD_INFLIGHT = true;
+    const CHECK_COMPACT_GEN = true;
+    const BLOCK_ON_FAILED_OR_NOOP = true;
+    const CLEAR_ON_SETTLE = true;
+    const CLEAR_ON_SESSION_START = true;
+    init = PiGuardState::init;
+    next = PiGuardState::next;
+    invariants = [
+        PiGuardState::never_compacts_when_disabled,
+        PiGuardState::never_compacts_below_or_unknown,
+        PiGuardState::never_double_triggers,
+        PiGuardState::never_cleared_by_stale_gen,
+        PiGuardState::no_retry_without_progress,
+        PiGuardState::settles_cleanly,
+        PiGuardState::session_start_clears_guard,
+    ];
+    deadlock = false;
+}
+
+model pi_ignores_disabled {
+    ..pi_guard;
+    const REQUIRE_ENABLED = false;
+    expect = invariant(PiGuardState::never_compacts_when_disabled);
+}
+
+model pi_ignores_threshold {
+    ..pi_guard;
+    const REQUIRE_OVER_LIMIT = false;
+    expect = invariant(PiGuardState::never_compacts_below_or_unknown);
+}
+
+model pi_missing_inflight_guard {
+    ..pi_guard;
+    const GUARD_INFLIGHT = false;
+    expect = invariant(PiGuardState::never_double_triggers);
+}
+
+model pi_stale_callback_clears_guard {
+    ..pi_guard;
+    const CHECK_COMPACT_GEN = false;
+    expect = invariant(PiGuardState::never_cleared_by_stale_gen);
+}
+
+model pi_retries_without_progress {
+    ..pi_guard;
+    const BLOCK_ON_FAILED_OR_NOOP = false;
+    expect = invariant(PiGuardState::no_retry_without_progress);
+}
+
+model pi_never_clears_on_settle {
+    ..pi_guard;
+    const CLEAR_ON_SETTLE = false;
+    expect = invariant(PiGuardState::settles_cleanly);
+}
+
+model pi_never_clears_on_session_start {
+    ..pi_guard;
+    const CLEAR_ON_SESSION_START = false;
+    expect = invariant(PiGuardState::session_start_clears_guard);
+}

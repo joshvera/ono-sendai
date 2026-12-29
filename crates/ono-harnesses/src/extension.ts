@@ -9,12 +9,25 @@ const REPORT_MS = 1_000;
 type Answer = { ok: boolean; output: string };
 
 // The parts of Pi's extension API used here, so that nothing has to be resolved.
+interface ContextUsage {
+  tokens: number | null;
+  contextWindow: number;
+  percent: number | null;
+}
+interface CompactOptions {
+  customInstructions?: string;
+  onComplete?: (result: unknown) => void;
+  onError?: (error: Error) => void;
+}
 interface Context {
   cwd: string;
   sessionManager: {
     getSessionId(): string;
     getSessionFile(): string | undefined;
   };
+  isIdle(): boolean;
+  getContextUsage(): ContextUsage | undefined;
+  compact(options?: CompactOptions): void;
 }
 // A person's prompt, or a message with which an extension started the run.
 type PromptEvent =
@@ -33,7 +46,8 @@ interface ProviderAnswer {
 }
 interface Pi {
   on(event: "session_start", handler: () => void): void;
-  on(event: "session_compact", handler: () => void): void;
+  on(event: "session_compact", handler: (event: unknown, ctx: Context) => void): void;
+  on(event: "session_compact_failed", handler: () => void): void;
   on(
     event: "before_agent_start",
     handler: (
@@ -96,9 +110,76 @@ function answerOf(
   };
 }
 
+// Parses ONO_AUTO_COMPACT_TOKENS strictly as a positive safe integer.
+export function parseAutoCompactTokens(raw: string | undefined): number | null {
+  if (raw === undefined || !/^\d+$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+// Manages per-session auto-compaction triggered on `agent_settled` when idle and above limit.
+// Uses a monotonic generation token so stale callbacks cannot clear a newer compaction, and
+// blocks retries on failure or no-op until usage drops below the limit or a new session starts.
+function autoCompact(pi: Pi): (stopReason: string | undefined, ctx: Context) => void {
+  const limit = parseAutoCompactTokens(process.env.ONO_AUTO_COMPACT_TOKENS);
+  let nextGen = 1;
+  let activeGen: number | null = null;
+  let blockedUntilBelow = false;
+
+  const updateBlockFromUsage = (ctx: Context) => {
+    const tokens = ctx.getContextUsage?.()?.tokens;
+    if (tokens === null || tokens === undefined || limit === null) return;
+    blockedUntilBelow = tokens >= limit;
+  };
+
+  pi.on("session_start", () => {
+    activeGen = null;
+    blockedUntilBelow = false;
+  });
+  pi.on("session_compact", (_event, ctx) => {
+    activeGen = null;
+    updateBlockFromUsage(ctx);
+  });
+  pi.on("session_compact_failed", () => {
+    activeGen = null;
+    blockedUntilBelow = true;
+  });
+
+  return (stopReason, ctx) => {
+    if (limit === null || stopReason === "error" || !ctx.isIdle?.()) return;
+    const tokens = ctx.getContextUsage?.()?.tokens;
+    if (tokens === null || tokens === undefined) {
+      return;
+    }
+    if (tokens < limit) {
+      blockedUntilBelow = false;
+      return;
+    }
+    if (activeGen !== null || blockedUntilBelow) return;
+
+    const gen = nextGen++;
+    activeGen = gen;
+    ctx.compact?.({
+      onComplete: () => {
+        if (activeGen !== gen) return;
+        activeGen = null;
+        updateBlockFromUsage(ctx);
+      },
+      onError: () => {
+        if (activeGen !== gen) return;
+        activeGen = null;
+        blockedUntilBelow = true;
+      },
+    });
+  };
+}
+
 // Tells onod why a run failed, once Pi does not try again. Returns what to await before
 // the next run: Pi has no ID for a run, so a later report would count for that one.
-function tellFailures(pi: Pi): () => Promise<void> {
+function tellFailures(
+  pi: Pi,
+  onSettled: (stopReason: string | undefined, ctx: Context) => void,
+): () => Promise<void> {
   // None if the connection was dropped. Pi reports nothing then.
   let answer: ProviderAnswer | undefined;
   let stopReason: string | undefined;
@@ -115,7 +196,8 @@ function tellFailures(pi: Pi): () => Promise<void> {
   });
   // Pi shows the failure only when this returns, so nothing is awaited.
   pi.on("agent_settled", (_, ctx) => {
-    if (stopReason === "error" && answer) {
+    const reason = stopReason;
+    if (reason === "error" && answer) {
       const stop = new AbortController();
       const payload = {
         session_id: ctx.sessionManager.getSessionId(),
@@ -126,6 +208,8 @@ function tellFailures(pi: Pi): () => Promise<void> {
     }
     answer = undefined;
     stopReason = undefined;
+    // Fire-and-forget compaction check after reading stopReason.
+    onSettled(reason, ctx);
   });
   return async () => {
     if (!report) return;
@@ -138,7 +222,8 @@ function tellFailures(pi: Pi): () => Promise<void> {
 }
 
 export default function (pi: Pi) {
-  const reported = tellFailures(pi);
+  const maybeCompact = autoCompact(pi);
+  const reported = tellFailures(pi, maybeCompact);
   // The conversation needs its assignment again after each of these.
   let starts = 1;
   let answered = 0;

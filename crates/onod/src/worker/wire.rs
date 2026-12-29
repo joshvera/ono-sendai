@@ -7,8 +7,8 @@ use crate::{
     ipc::{OpenTab, Placement},
 };
 use ono_harnesses::event::{
-    Assignment, Clear, Delivery, DeliveryResult, Effort, Event, Harness, HostReport, Settle, Stop,
-    Unresolved,
+    Assignment, Clear, Delivery, DeliveryResult, Effort, Event, Harness, HostReport, Role, Settle,
+    Stop, Unresolved,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -181,6 +181,9 @@ struct Open {
     resumed_from: Option<String>,
     /// An older worker has none.
     label: Option<String>,
+    /// Top-level optional initial role for older-worker compatibility.
+    /// `Engine::opening` prefers `self.early.get(id)` over this value.
+    role: Option<Role>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(tag = "name", content = "args", rename_all = "snake_case")]
@@ -288,6 +291,7 @@ impl Open {
             effort,
             resumed_from: self.resumed_from,
             label: self.label,
+            role: self.role,
             program: Some(program),
             env: BTreeMap::from([("PATH".into(), path.to_owned())]),
         })
@@ -437,6 +441,26 @@ mod tests {
             r#"{"type":"elicit","host":"mac"}"#,
         ] {
             assert!(serde_json::from_str::<WorkerMessage>(message).is_ok());
+        }
+    }
+
+    #[test]
+    fn open_role_is_optional_and_parsed_when_present() {
+        let create = r#"{"name":"agents_create","args":{}}"#;
+        let Action::Open(tab) = action(&open(create, "null"), configured()) else {
+            panic!("expected open");
+        };
+        assert_eq!(tab.role, None);
+
+        for (raw, expected) in [
+            (r#""orchestrator""#, Some(Role::Orchestrator)),
+            (r#""worker""#, Some(Role::Worker)),
+        ] {
+            let message = open(create, "null").replacen('{', &format!(r#"{{"role":{raw},"#), 1);
+            let Action::Open(tab) = action(&message, configured()) else {
+                panic!("expected open for role {raw}");
+            };
+            assert_eq!(tab.role, expected);
         }
     }
 }

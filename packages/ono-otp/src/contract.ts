@@ -422,6 +422,8 @@ export type HostCommand = {
       resumedFrom: string | null;
       // What the new tab is called, or null for Rex's default. A stored one from before that has none.
       label?: string | null;
+      // Initial role at open time (optional for older workers). `onod` prefers `self.early` when fresher.
+      role?: Role;
     }
   | { command: Extract<Command, { name: "agents_delete" | "agents_configure" }> }
   // What the tab was called when onod found the agent. A label that differs by now is a rename.

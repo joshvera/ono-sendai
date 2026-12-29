@@ -5,7 +5,7 @@
 //! which knows the person. An agent can run `ono` too (RFD 0001, section 6). So `Settle`
 //! does nothing unless an administrator has approved the same decision.
 use crate::{decision::Undecided, worker::WorkerStatus};
-use ono_harnesses::event::{BusyState, Effort, Event, Harness, HostResult, Settle};
+use ono_harnesses::event::{BusyState, Effort, Event, Harness, HostResult, Role, Settle};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
@@ -207,6 +207,10 @@ pub struct OpenTab {
     pub resumed_from: Option<String>,
     /// What to call the tab.
     pub label: Option<String>,
+    /// Initial role sent by the worker (optional for older workers).
+    /// `Engine::opening` prefers `self.early.get(id)` over this field.
+    #[serde(default)]
+    pub role: Option<Role>,
     /// The harness's program, where Rex's own PATH does not lead to it.
     pub program: Option<PathBuf>,
     pub env: BTreeMap<String, String>,

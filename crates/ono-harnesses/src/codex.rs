@@ -80,6 +80,12 @@ fn effort(request: &LaunchRequest<'_>) -> Option<String> {
     Some(format!("model_reasoning_effort=\"{effort}\""))
 }
 
+/// Auto-compact token threshold passed as a TOML integer config override.
+fn autocompact(request: &LaunchRequest<'_>) -> Option<String> {
+    let tokens = request.autocompact_tokens?;
+    Some(format!("model_auto_compact_token_limit={tokens}"))
+}
+
 /// How much of the transcript's end is read at first, and at most.
 const TAIL: u64 = 1024 * 1024;
 const MAX_TAIL: u64 = 64 * TAIL;
@@ -219,6 +225,7 @@ impl HarnessAdapter for Codex {
             .command(&request)?
             .option("--model", request.model)
             .option("-c", effort(&request).as_deref())
+            .option("-c", autocompact(&request).as_deref())
             .prompt(request.prompt)
             .finish())
     }
@@ -243,6 +250,7 @@ impl HarnessAdapter for Codex {
             .arg("resume")
             .option("--model", model.as_deref())
             .option("-c", effort(&request).as_deref())
+            .option("-c", autocompact(&request).as_deref())
             .arg(id)
             .prompt(request.prompt)
             .finish())

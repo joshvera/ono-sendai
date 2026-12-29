@@ -20,8 +20,8 @@ use crate::{
     },
 };
 use ono_harnesses::{
-    Agy, Claude, Codex, HarnessAdapter, HarnessError, Hook, LaunchRequest, Moment, Pi, event::*,
-    trust::TrustedWorkspace,
+    Agy, Claude, Codex, HarnessAdapter, HarnessError, Hook, LaunchRequest, Moment,
+    ORCHESTRATOR_AUTOCOMPACT_TOKENS, Pi, event::*, trust::TrustedWorkspace,
 };
 use ono_rex::{
     Change, CloseError, Launch, MuxDriver, OpenError, OpenedAs, Program, RexDriver, TabId,
@@ -1565,6 +1565,12 @@ impl Engine {
         self.opens.finish(request, session, &HostResult::Ok)
     }
 
+    /// The launch command that `opening` produces for `open`, without opening a tab.
+    pub fn opening_launch(&self, id: &str, open: &OpenTab) -> io::Result<Result<Launch, String>> {
+        self.opening(id, open)
+            .map(|result| result.map(|(_, launch)| launch))
+    }
+
     /// What to ask of Rex, or why nothing can be.
     fn opening(&self, id: &str, open: &OpenTab) -> io::Result<Result<(Target, Launch), String>> {
         let failed = |reason: String| Ok(Err(reason));
@@ -1587,6 +1593,10 @@ impl Engine {
         let chosen = (open.harness == Harness::Claude && resumed.is_none())
             .then(new_id)
             .transpose()?;
+        // Role resolution: `self.early` beats `Open.role`; never fall back to `resumed_from`.
+        let role = self.early.get(id).map(|a| a.role).or(open.role);
+        let autocompact_tokens =
+            (role == Some(Role::Orchestrator)).then_some(ORCHESTRATOR_AUTOCOMPACT_TOKENS);
         let request = LaunchRequest {
             cwd: &open.cwd,
             prompt: open.prompt.as_deref(),
@@ -1594,6 +1604,7 @@ impl Engine {
             effort: open.effort,
             conversation_id: chosen.as_deref(),
             config_dir: &open.config_dir,
+            autocompact_tokens,
         };
         let adapter = self.adapters.get(open.harness);
         let mut launch = match adapter.start(request, resumed.as_ref()) {
@@ -2225,6 +2236,7 @@ mod tests {
             effort: None,
             resumed_from: None,
             label: None,
+            role: None,
             // It takes any arguments, and stays.
             program: Some(state.join("agent")),
             env: BTreeMap::new(),
@@ -3677,5 +3689,163 @@ mod tests {
             });
             assert_eq!(reason, Some(EndReason::Crashed));
         }
+    }
+
+    #[test]
+    fn opening_prefers_early_role_over_wire_role_and_never_uses_resumed_from() {
+        let dir =
+            std::env::temp_dir().join(format!("onod-autocompact-opening-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rex = dir.join("no-rex.sock");
+        let engine_settings = settings(&dir, &rex);
+        let mut engine = Engine::open(engine_settings).unwrap();
+
+        let assignment = |role: Role| Assignment {
+            role,
+            project_id: None,
+            project_name: None,
+            instructions: "rules".into(),
+            revision: 1,
+        };
+        let open_tab = |harness: Harness, role: Option<Role>, resumed_from: Option<&str>| OpenTab {
+            harness,
+            cwd: dir.clone(),
+            config_dir: dir.clone(),
+            placement: Placement::Group("tests".into()),
+            prompt: None,
+            model: Some("m".into()),
+            effort: None,
+            resumed_from: resumed_from.map(str::to_owned),
+            label: None,
+            role,
+            program: None,
+            env: BTreeMap::new(),
+        };
+
+        // `restart_promote`: Open.role = Worker, self.early = Orchestrator -> 150000.
+        engine
+            .assign("s_promote", assignment(Role::Orchestrator))
+            .unwrap();
+        let (_, launch) = engine
+            .opening(
+                "s_promote",
+                &open_tab(Harness::Claude, Some(Role::Worker), None),
+            )
+            .unwrap()
+            .unwrap();
+        let args: Vec<&str> = launch.args.iter().map(|a| a.to_str().unwrap()).collect();
+        assert!(args.windows(2).any(|w| w == ["--autocompact", "150000"]));
+
+        // `demote_before_open`: Open.role = Orchestrator, self.early = Worker -> omitted / stripped.
+        engine.assign("s_demote", assignment(Role::Worker)).unwrap();
+        let (_, launch) = engine
+            .opening(
+                "s_demote",
+                &open_tab(Harness::Agy, Some(Role::Orchestrator), None),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            !launch
+                .env
+                .contains_key(std::ffi::OsStr::new("AGY_CLI_AUTO_COMPACT_OVERRIDE"))
+        );
+        assert!(
+            launch
+                .env_remove
+                .contains(std::ffi::OsStr::new("AGY_CLI_AUTO_COMPACT_OVERRIDE"))
+        );
+
+        // `Open.role` fallback when `self.early` is absent.
+        let (_, launch) = engine
+            .opening(
+                "s_wire",
+                &open_tab(Harness::Pi, Some(Role::Orchestrator), None),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            launch
+                .env
+                .get(std::ffi::OsStr::new("ONO_AUTO_COMPACT_TOKENS"))
+                .and_then(|v| v.to_str()),
+            Some("150000")
+        );
+
+        // `Open.role = None` and `self.early = None` -> fails closed to None and strips env.
+        let (_, launch) = engine
+            .opening("s_none", &open_tab(Harness::Pi, None, None))
+            .unwrap()
+            .unwrap();
+        assert!(
+            !launch
+                .env
+                .contains_key(std::ffi::OsStr::new("ONO_AUTO_COMPACT_TOKENS"))
+        );
+        assert!(
+            launch
+                .env_remove
+                .contains(std::ffi::OsStr::new("ONO_AUTO_COMPACT_TOKENS"))
+        );
+
+        // `agents_wake` of an ended orchestrator: `self.early = None`, `Open.role = Worker | None`
+        // with a stale `resumed_from` session that had `Role::Orchestrator` must NOT get 150000.
+        let place = Place {
+            tab: "tab-old".into(),
+            cwd: dir.clone(),
+            config_dir: Some(dir.clone()),
+            resumed_from: None,
+            by_hand: None,
+            effort_only: false,
+        };
+        engine
+            .log
+            .place("s_old", Harness::Claude, "boot", place, Names::default())
+            .unwrap();
+        engine
+            .log
+            .assign("s_old", assignment(Role::Orchestrator))
+            .unwrap();
+        engine
+            .log
+            .converse(
+                "s_old",
+                crate::delivery::Conversation {
+                    id: "conv-old".into(),
+                    transcript: None,
+                },
+                &Moment::Start,
+                false,
+            )
+            .unwrap();
+        engine
+            .log
+            .change(
+                "s_old",
+                Change::ChildExited {
+                    exit_code: 0,
+                    error: None,
+                },
+                &engine.clock,
+            )
+            .unwrap();
+        assert!(engine.log.session("s_old").unwrap().ended());
+        for wire_role in [None, Some(Role::Worker)] {
+            let (_, launch) = engine
+                .opening(
+                    "s_wake",
+                    &open_tab(Harness::Claude, wire_role, Some("s_old")),
+                )
+                .unwrap()
+                .unwrap();
+            let args: Vec<&str> = launch.args.iter().map(|a| a.to_str().unwrap()).collect();
+            assert!(
+                !args.contains(&"--autocompact"),
+                "stale resumed_from must not grant autocompact for wire_role={wire_role:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

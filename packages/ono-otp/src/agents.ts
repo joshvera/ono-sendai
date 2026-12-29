@@ -60,7 +60,7 @@ function open(draft: Draft, plan: Plan, project: Project | null, opening: Openin
   command(draft, {
     type: "host_command", request: draft.id("request"), host, session: id, command: opening,
     harness: plan.harness, workspace: plan.workspace, placement: plan.placement, resumedFrom: plan.resumedFrom,
-    label: labelOf(plan),
+    label: labelOf(plan), role: "worker",
   });
   return id;
 }
