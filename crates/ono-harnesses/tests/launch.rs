@@ -1,6 +1,6 @@
 use ono_harnesses::{
-    Agy, Claude, Codex, Conversation, HarnessAdapter, HarnessError, LaunchRequest, Pi,
-    event::Effort,
+    Agy, Claude, Codex, Conversation, HarnessAdapter, HarnessError, LaunchRequest,
+    ORCHESTRATOR_AUTOCOMPACT_TOKENS, Pi, event::Effort,
 };
 use ono_rex::Launch;
 use std::{
@@ -18,6 +18,7 @@ fn request(prompt: Option<&str>) -> LaunchRequest<'_> {
         effort: None,
         conversation_id: None,
         config_dir: Path::new("/config"),
+        autocompact_tokens: None,
     }
 }
 
@@ -566,4 +567,170 @@ fn claude_unsets_config_dir_for_default_and_symlink_and_exports_for_custom() {
     }
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn orchestrator_autocompact_emits_for_orchestrators_and_strips_for_others() {
+    let conv = conversation();
+    let orch = LaunchRequest {
+        autocompact_tokens: Some(ORCHESTRATOR_AUTOCOMPACT_TOKENS),
+        ..request(Some("go"))
+    };
+    let worker = request(Some("go"));
+
+    // Claude Code: --autocompact 150000 on fresh + resume; omitted otherwise.
+    let claude = Claude::default();
+    for launch in [
+        claude.launch(LaunchRequest { ..orch }).unwrap(),
+        claude.resume(LaunchRequest { ..orch }, &conv).unwrap(),
+    ] {
+        let a = args(&launch);
+        let idx = a.iter().position(|x| *x == "--autocompact").unwrap();
+        assert_eq!(a[idx + 1], "150000");
+    }
+    for launch in [
+        claude.launch(LaunchRequest { ..worker }).unwrap(),
+        claude.resume(LaunchRequest { ..worker }, &conv).unwrap(),
+    ] {
+        assert!(!args(&launch).contains(&"--autocompact"));
+    }
+
+    // Codex: -c model_auto_compact_token_limit=150000 alongside effort on fresh + resume.
+    let codex = Codex::default();
+    let orch_codex = LaunchRequest {
+        effort: Some(Effort::High),
+        ..orch
+    };
+    let worker_codex = LaunchRequest {
+        effort: Some(Effort::High),
+        ..worker
+    };
+    assert_eq!(
+        args(&codex.launch(orch_codex).unwrap()),
+        [
+            "--no-daemon",
+            "--model",
+            "m",
+            "-c",
+            "model_reasoning_effort=\"high\"",
+            "-c",
+            "model_auto_compact_token_limit=150000",
+            "--",
+            "go"
+        ]
+    );
+    assert_eq!(
+        args(
+            &codex
+                .resume(
+                    LaunchRequest {
+                        effort: Some(Effort::High),
+                        ..orch
+                    },
+                    &conv
+                )
+                .unwrap()
+        ),
+        [
+            "--no-daemon",
+            "resume",
+            "--model",
+            "m",
+            "-c",
+            "model_reasoning_effort=\"high\"",
+            "-c",
+            "model_auto_compact_token_limit=150000",
+            "c1",
+            "--",
+            "go"
+        ]
+    );
+    for launch in [
+        codex.launch(worker_codex).unwrap(),
+        codex
+            .resume(
+                LaunchRequest {
+                    effort: Some(Effort::High),
+                    ..worker
+                },
+                &conv,
+            )
+            .unwrap(),
+    ] {
+        assert!(
+            !args(&launch)
+                .iter()
+                .any(|x| x.contains("model_auto_compact_token_limit"))
+        );
+    }
+
+    // agy: env AGY_CLI_AUTO_COMPACT_OVERRIDE=150000 for orchestrators; env_remove otherwise.
+    let agy = Agy::default();
+    for launch in [
+        agy.launch(LaunchRequest { ..orch }).unwrap(),
+        agy.resume(LaunchRequest { ..orch }, &conv).unwrap(),
+    ] {
+        assert_eq!(
+            launch
+                .env
+                .get(std::ffi::OsStr::new("AGY_CLI_AUTO_COMPACT_OVERRIDE"))
+                .and_then(|v| v.to_str()),
+            Some("150000")
+        );
+        assert!(
+            !launch
+                .env_remove
+                .contains(std::ffi::OsStr::new("AGY_CLI_AUTO_COMPACT_OVERRIDE"))
+        );
+    }
+    for launch in [
+        agy.launch(LaunchRequest { ..worker }).unwrap(),
+        agy.resume(LaunchRequest { ..worker }, &conv).unwrap(),
+    ] {
+        assert!(
+            !launch
+                .env
+                .contains_key(std::ffi::OsStr::new("AGY_CLI_AUTO_COMPACT_OVERRIDE"))
+        );
+        assert!(
+            launch
+                .env_remove
+                .contains(std::ffi::OsStr::new("AGY_CLI_AUTO_COMPACT_OVERRIDE"))
+        );
+    }
+
+    // Pi: env ONO_AUTO_COMPACT_TOKENS=150000 for orchestrators; env_remove otherwise.
+    let pi = Pi::default();
+    for launch in [
+        pi.launch(LaunchRequest { ..orch }).unwrap(),
+        pi.resume(LaunchRequest { ..orch }, &conv).unwrap(),
+    ] {
+        assert_eq!(
+            launch
+                .env
+                .get(std::ffi::OsStr::new("ONO_AUTO_COMPACT_TOKENS"))
+                .and_then(|v| v.to_str()),
+            Some("150000")
+        );
+        assert!(
+            !launch
+                .env_remove
+                .contains(std::ffi::OsStr::new("ONO_AUTO_COMPACT_TOKENS"))
+        );
+    }
+    for launch in [
+        pi.launch(LaunchRequest { ..worker }).unwrap(),
+        pi.resume(LaunchRequest { ..worker }, &conv).unwrap(),
+    ] {
+        assert!(
+            !launch
+                .env
+                .contains_key(std::ffi::OsStr::new("ONO_AUTO_COMPACT_TOKENS"))
+        );
+        assert!(
+            launch
+                .env_remove
+                .contains(std::ffi::OsStr::new("ONO_AUTO_COMPACT_TOKENS"))
+        );
+    }
 }

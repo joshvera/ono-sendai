@@ -40,6 +40,9 @@ pub fn reports_as(app: &str) -> Option<Harness> {
     }
 }
 
+/// Auto-compact token limit applied specifically to `Role::Orchestrator` sessions.
+pub const ORCHESTRATOR_AUTOCOMPACT_TOKENS: u64 = 150_000;
+
 pub struct LaunchRequest<'a> {
     pub cwd: &'a Path,
     pub prompt: Option<&'a str>,
@@ -50,6 +53,8 @@ pub struct LaunchRequest<'a> {
     /// On resume the existing Conversation supplies the ID instead.
     pub conversation_id: Option<&'a str>,
     pub config_dir: &'a Path,
+    /// Per-session auto-compact threshold in tokens (set for orchestrators only).
+    pub autocompact_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

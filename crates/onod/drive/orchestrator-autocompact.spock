@@ -1,0 +1,285 @@
+// Spock drive tests replaying `specs/orchestrator-autocompact.spock` against the real code:
+//   - `launch_policy_drive`: real `Engine::opening_launch` + all 4 harness adapters.
+//   - 3 mutants via `drive/mutant.mjs` proving regressions are caught.
+//   - `pi_guard_drive`: real `crates/ono-harnesses/src/extension.ts` via `drive/pi-guard.mjs`.
+
+type Harness =
+    | Claude
+    | Codex
+    | Agy
+    | Pi
+
+type Role =
+    | Orchestrator
+    | Worker
+
+type Emitted =
+    | EmittedNone
+    | ClaudeFlag150k
+    | CodexConfig150k
+    | AgyEnv150k
+    | PiEnv150k
+
+type Usage =
+    | Unknown
+    | BelowLimit
+    | AtOrAboveLimit
+
+fn expected_emitted(h: Harness, role: Option<Role>) -> Emitted {
+    match role {
+        Some(Orchestrator) => match h {
+            Claude => ClaudeFlag150k,
+            Codex => CodexConfig150k,
+            Agy => AgyEnv150k,
+            Pi => PiEnv150k,
+        },
+        _ => EmittedNone,
+    }
+}
+
+struct Launch {
+    emitted: Emitted,
+    env_stripped: Bool,
+    stale_resumed_leak: Bool,
+    opened: Bool,
+}
+
+impl Launch {
+    action init() -> Launch {
+        Launch {
+            emitted: EmittedNone,
+            env_stripped: true,
+            stale_resumed_leak: false,
+            opened: false,
+        }
+    }
+
+    action restart_promote(self, h: Harness) -> Launch {
+        Launch {
+            emitted: expected_emitted(h, Some(Orchestrator)),
+            env_stripped: true,
+            stale_resumed_leak: false,
+            opened: true,
+        }
+    }
+
+    action demote_before_open(self, h: Harness) -> Launch {
+        Launch {
+            emitted: EmittedNone,
+            env_stripped: true,
+            stale_resumed_leak: false,
+            opened: true,
+        }
+    }
+
+    action wake_ended_orchestrator(self, h: Harness, wire: Option<Role>) -> Launch {
+        require wire != Some(Orchestrator);
+        Launch {
+            emitted: EmittedNone,
+            env_stripped: true,
+            stale_resumed_leak: false,
+            opened: true,
+        }
+    }
+
+    action open_fresh(self, h: Harness, early: Option<Role>, wire: Option<Role>) -> Launch {
+        let role = if early != None { early } else { wire };
+        Launch {
+            emitted: expected_emitted(h, role),
+            env_stripped: true,
+            stale_resumed_leak: false,
+            opened: true,
+        }
+    }
+
+    action next(self) -> Launch {
+        any h: Harness {
+            self.restart_promote(h),
+            self.demote_before_open(h),
+            self.wake_ended_orchestrator(h, None),
+            self.wake_ended_orchestrator(h, Some(Worker)),
+            any early: Option<Role> {
+                any wire: Option<Role> {
+                    self.open_fresh(h, early, wire)
+                }
+            },
+        }
+    }
+
+    fn no_stale_leak(self) -> Bool {
+        !self.stale_resumed_leak
+    }
+
+    fn strips_env(self) -> Bool {
+        self.env_stripped
+    }
+}
+
+model launch_policy {
+    init = Launch::init;
+    next = Launch::next;
+    invariants = [Launch::no_stale_leak, Launch::strips_env];
+    deadlock = false;
+}
+
+test launch_policy_drive {
+    model = launch_policy;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "orchestrator_autocompact", "--", "launch_policy"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 12;
+    expect = ok;
+}
+
+test wire_beats_early {
+    model = launch_policy;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["launch_policy", "wire_beats_early"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 12;
+    expect = diverges;
+}
+
+test orchestrator_guard_removed {
+    model = launch_policy;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["launch_policy", "orchestrator_guard_removed"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 12;
+    expect = diverges;
+}
+
+test non_orchestrator_leaks_env {
+    model = launch_policy;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["launch_policy", "non_orchestrator_leaks_env"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 12;
+    expect = diverges;
+}
+
+struct PiGuard {
+    usage: Usage,
+    compacting: Bool,
+    triggers_without_progress: 0..=2,
+    saw_double_trigger: Bool,
+    saw_stale_gen_clear: Bool,
+    stuck_after_settle: Bool,
+    stuck_after_start: Bool,
+}
+
+impl PiGuard {
+    action init() -> PiGuard {
+        PiGuard {
+            usage: Unknown,
+            compacting: false,
+            triggers_without_progress: 0,
+            saw_double_trigger: false,
+            saw_stale_gen_clear: false,
+            stuck_after_settle: false,
+            stuck_after_start: false,
+        }
+    }
+
+    action set_usage(self, usage: Usage) -> PiGuard {
+        PiGuard {
+            ..self,
+            usage,
+            triggers_without_progress: if usage == BelowLimit { 0 } else { self.triggers_without_progress },
+        }
+    }
+
+    action maybe_compact(self) -> PiGuard {
+        if self.usage == AtOrAboveLimit && !self.compacting && self.triggers_without_progress == 0 {
+            PiGuard {
+                ..self,
+                compacting: true,
+                triggers_without_progress: 1,
+            }
+        } else {
+            self
+        }
+    }
+
+    action settle_compact(self, dropped: Bool) -> PiGuard {
+        if self.compacting {
+            PiGuard {
+                ..self,
+                compacting: false,
+                usage: if dropped { BelowLimit } else { self.usage },
+                triggers_without_progress: if dropped { 0 } else { self.triggers_without_progress },
+            }
+        } else {
+            self
+        }
+    }
+
+    action session_start(self) -> PiGuard {
+        PiGuard {
+            ..self,
+            compacting: false,
+            usage: Unknown,
+            triggers_without_progress: 0,
+        }
+    }
+
+    action stale_callback(self) -> PiGuard {
+        self
+    }
+
+    action next(self) -> PiGuard {
+        any {
+            any usage: Usage {
+                self.set_usage(usage)
+            },
+            self.maybe_compact(),
+            self.settle_compact(true),
+            self.settle_compact(false),
+            self.session_start(),
+            self.stale_callback(),
+        }
+    }
+
+    fn safe(self) -> Bool {
+        !self.saw_double_trigger
+            && !self.saw_stale_gen_clear
+            && !self.stuck_after_settle
+            && !self.stuck_after_start
+    }
+}
+
+model pi_guard {
+    init = PiGuard::init;
+    next = PiGuard::next;
+    invariants = [PiGuard::safe];
+    deadlock = false;
+}
+
+test pi_guard_drive {
+    model = pi_guard;
+    mode = drive;
+    runtime = node;
+    entry = "drive/pi-guard.mjs";
+    args = [];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 16;
+    expect = ok;
+}

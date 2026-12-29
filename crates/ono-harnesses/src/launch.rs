@@ -40,6 +40,11 @@ impl Command {
         self
     }
 
+    pub(crate) fn env_value(mut self, name: &str, value: &str) -> Self {
+        self.launch.env.insert(name.into(), value.into());
+        self
+    }
+
     pub(crate) fn env_remove(mut self, name: &str) -> Self {
         self.launch.env_remove.insert(name.into());
         self

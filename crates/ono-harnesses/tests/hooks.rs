@@ -106,6 +106,7 @@ fn resume(adapter: &Agy, conversation: &str) {
         effort: None,
         conversation_id: None,
         config_dir: Path::new("/config"),
+        autocompact_tokens: None,
     };
     let conversation = Conversation {
         id: conversation.into(),

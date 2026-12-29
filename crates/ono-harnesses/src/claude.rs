@@ -115,11 +115,13 @@ impl HarnessAdapter for Claude {
             .conversation_id
             .map(launch::conversation_arg)
             .transpose()?;
+        let autocompact = request.autocompact_tokens.map(|tokens| tokens.to_string());
         Ok(self
             .command(&request)?
             .option("--session-id", id)
             .option("--model", request.model)
             .effort("--effort", request.effort)
+            .option("--autocompact", autocompact.as_deref())
             .prompt(request.prompt)
             .finish())
     }
@@ -129,11 +131,13 @@ impl HarnessAdapter for Claude {
         request: LaunchRequest<'_>,
         conversation: &Conversation,
     ) -> Result<Launch, HarnessError> {
+        let autocompact = request.autocompact_tokens.map(|tokens| tokens.to_string());
         Ok(self
             .command(&request)?
             .option("--resume", Some(launch::resumed(conversation)?))
             .option("--model", request.model)
             .effort("--effort", request.effort)
+            .option("--autocompact", autocompact.as_deref())
             .prompt(request.prompt)
             .finish())
     }

@@ -97,10 +97,15 @@ impl Agy {
     }
 
     fn command(&self, request: &LaunchRequest<'_>) -> Result<Command, HarnessError> {
-        Ok(Command::new(&self.program, request)?
+        let command = Command::new(&self.program, request)?
             .env("HOME", request.config_dir)
             .option("--model", request.model)
-            .effort("--effort", request.effort))
+            .effort("--effort", request.effort);
+        let command = match request.autocompact_tokens {
+            Some(tokens) => command.env_value("AGY_CLI_AUTO_COMPACT_OVERRIDE", &tokens.to_string()),
+            None => command.env_remove("AGY_CLI_AUTO_COMPACT_OVERRIDE"),
+        };
+        Ok(command)
     }
 }
 

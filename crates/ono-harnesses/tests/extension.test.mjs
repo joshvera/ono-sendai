@@ -9,7 +9,15 @@ import { test } from "node:test";
 const source = readFileSync(new URL("../src/extension.ts", import.meta.url), "utf8");
 
 /** The extension with an `ono` that writes down what it is told. While there is a file `hang`, it does not end. */
-async function start(t) {
+async function start(t, options = {}) {
+  const { envTokens, initialUsage = null, idle = true } = options;
+  const prevTokens = process.env.ONO_AUTO_COMPACT_TOKENS;
+  if (envTokens === undefined) delete process.env.ONO_AUTO_COMPACT_TOKENS;
+  else process.env.ONO_AUTO_COMPACT_TOKENS = envTokens;
+  t.after(() => {
+    if (prevTokens === undefined) delete process.env.ONO_AUTO_COMPACT_TOKENS;
+    else process.env.ONO_AUTO_COMPACT_TOKENS = prevTokens;
+  });
   const dir = mkdtempSync(join(tmpdir(), "ono-extension-"));
   t.after(() => rmSync(dir, { recursive: true }));
   const [ono, heard, hang] = ["ono", "heard", "hang"].map(name => join(dir, name));
@@ -21,16 +29,30 @@ if (existsSync(${JSON.stringify(hang)}) && process.argv.includes("agent_settled"
   chmodSync(ono, 0o755);
   const path = join(dir, "extension.ts");
   writeFileSync(path, source.replace('"__ONO__"', () => JSON.stringify(ono)));
-  const { default: install } = await import(path);
+  const mod = await import(path);
+  const { default: install, parseAutoCompactTokens } = mod;
   const handlers = new Map();
   install({ on: (event, handler) => handlers.set(event, [...handlers.get(event) ?? [], handler]) });
-  const ctx = { cwd: dir, sessionManager: { getSessionId: () => "c", getSessionFile: () => undefined } };
+  let usage = initialUsage;
+  let isIdleNow = idle;
+  const compactCalls = [];
+  const ctx = {
+    cwd: dir,
+    sessionManager: { getSessionId: () => "c", getSessionFile: () => undefined },
+    isIdle: () => isIdleNow,
+    getContextUsage: () => (usage === undefined ? undefined : { tokens: usage, contextWindow: 200_000, percent: usage === null ? null : (usage / 200_000) * 100 }),
+    compact: opts => compactCalls.push(opts),
+  };
   /** As Pi does: one handler after the other, each awaited. */
   const emit = async (event, payload = {}) => {
     for (const handler of handlers.get(event) ?? []) await handler({ type: event, ...payload }, ctx);
   };
   return {
     emit,
+    compactCalls,
+    parseAutoCompactTokens,
+    setUsage: next => { usage = next; },
+    setIdle: next => { isIdleNow = next; },
     hangs: () => writeFileSync(hang, ""),
     prompt: () => emit("before_agent_start", { messageType: "user", prompt: "go" }),
     /** One request. Without a status its connection is dropped, and Pi has no answer to report. */
@@ -102,4 +124,143 @@ test("a report that hangs delays neither the failure nor, for more than a second
   await pi.prompt();
   const waited = performance.now() - prompting;
   assert.ok(waited >= 900 && waited < 5_000, `${waited} ms`);
+});
+
+test("parseAutoCompactTokens strictly accepts only positive safe integers", async t => {
+  const { parseAutoCompactTokens } = await start(t);
+  for (const bad of [
+    undefined,
+    "",
+    "0",
+    "-1",
+    "150000.5",
+    " 150000 ",
+    "150k",
+    "abc",
+    "9007199254740992", // Number.MAX_SAFE_INTEGER + 1
+  ]) {
+    assert.equal(parseAutoCompactTokens(bad), null, `expected null for ${String(bad)}`);
+  }
+  assert.equal(parseAutoCompactTokens("150000"), 150_000);
+  assert.equal(parseAutoCompactTokens("1"), 1);
+  assert.equal(parseAutoCompactTokens(String(Number.MAX_SAFE_INTEGER)), Number.MAX_SAFE_INTEGER);
+});
+
+test("auto-compact triggers only on settled non-error idle runs at or above limit", async t => {
+  // Disabled when env var is unset or invalid.
+  for (const envTokens of [undefined, "", "0", "-1", "150000.5"]) {
+    const pi = await start(t, { envTokens, initialUsage: 160_000 });
+    await pi.settle();
+    assert.equal(pi.compactCalls.length, 0, `should not compact for envTokens=${String(envTokens)}`);
+  }
+
+  // Skips null, below-limit, busy, and error-settled runs.
+  const pi = await start(t, { envTokens: "150000", initialUsage: null });
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 0);
+
+  pi.setUsage(149_999);
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 0);
+
+  pi.setUsage(150_000);
+  pi.setIdle(false);
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 0);
+
+  pi.setIdle(true);
+  await pi.request("error", 500);
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 0);
+
+  // Triggers once when settled cleanly and idle at >= 150k.
+  await pi.request("stop", 200);
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 1);
+
+  // In-flight guard prevents double-triggering.
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 1);
+});
+
+test("stale callbacks cannot clear newer guard, and failed/no-op compactions block retries", async t => {
+  const pi = await start(t, { envTokens: "150000", initialUsage: 160_000 });
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 1);
+  const first = pi.compactCalls[0];
+
+  // session_start clears activeGen so a new compaction can start.
+  await pi.emit("session_start");
+  pi.setUsage(160_000);
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 2);
+  const second = pi.compactCalls[1];
+
+  // Late onComplete / onError from generation 1 must NOT clear generation 2's guard.
+  first.onComplete({});
+  first.onError(new Error("late"));
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 2);
+
+  // No-op completion (still >= limit) clears activeGen and sets blockedUntilBelow.
+  second.onComplete({});
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 2, "must not retry without dropping below limit");
+
+  // Dropping below limit clears the block, allowing a later over-limit trigger.
+  pi.setUsage(100_000);
+  await pi.settle();
+  pi.setUsage(155_000);
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 3);
+
+  // Failure blocks retries until session_start or dropping below limit.
+  pi.compactCalls[2].onError(new Error("boom"));
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 3);
+
+  await pi.emit("session_start");
+  pi.setUsage(155_000);
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 4);
+
+  // session_compact_failed clears guard and blocks retries.
+  await pi.emit("session_compact_failed");
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 4);
+
+  // session_compact with dropped usage clears guard and block.
+  pi.setUsage(80_000);
+  await pi.emit("session_compact");
+  pi.setUsage(155_000);
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 5);
+});
+
+test("null usage after failed compaction does not clear retry block", async t => {
+  const pi = await start(t, { envTokens: "150000", initialUsage: 160_000 });
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 1);
+
+  // onError -> null usage -> agent_settled -> 160_000 must NOT retry.
+  pi.compactCalls[0].onError(new Error("boom"));
+  pi.setUsage(null);
+  await pi.settle();
+  pi.setUsage(160_000);
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 1, "null usage on agent_settled must not clear blockedUntilBelow");
+
+  // session_compact with null usage while blocked must NOT clear blockedUntilBelow.
+  pi.setUsage(null);
+  await pi.emit("session_compact");
+  pi.setUsage(160_000);
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 1, "null usage on session_compact must not clear blockedUntilBelow");
+
+  // Only below-limit usage clears the block.
+  pi.setUsage(100_000);
+  await pi.settle();
+  pi.setUsage(160_000);
+  await pi.settle();
+  assert.equal(pi.compactCalls.length, 2);
 });

@@ -416,6 +416,7 @@ fn tab(rig: &Rig) -> OpenTab {
         effort: None,
         resumed_from: None,
         label: None,
+        role: None,
         program: Some(rig.agent()),
         env: Default::default(),
     }
