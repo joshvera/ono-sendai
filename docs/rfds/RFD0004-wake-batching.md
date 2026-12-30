@@ -14,7 +14,7 @@ If six workers finish while their orchestrator is busy, ono-sendai types six mes
 3. **A failure that repeats one the reader was just told of wakes nobody** for 15 minutes. It is kept, and comes along with any other wake.
 4. **A plain completion wakes nobody for 60 seconds**, and comes along with any other wake. Everything else wakes an idle orchestrator at once.
 
-The rule behind all three: **a signal is settled only when a wake that shows it is confirmed by the session it is for.** Being counted, typed, or shown to a former orchestrator settles nothing.
+The rule behind all four: **a signal is settled only when a wake that shows it is confirmed by the session it is for.** Being counted, typed, or shown to a former orchestrator settles nothing.
 
 ## 1. A wake
 
@@ -38,18 +38,24 @@ A block, a failure or a stuck prompt needs somebody now. That a turn is over sel
 
 - **Plain is `plainTurn !== null`**, and nothing else: the turn is over, and there is no more to say. A completion that asked a question, has subagents that run or are unknown, or rests beside background jobs goes at once, and so do `subagents_ended`, `blocked`, `failed`, `stuck`, `silent` and the notice about waiting prompts. It is decided for each signal and not for each message, since a message can have both sorts.
 - **The window is 60 seconds from the `createdAt` of the message**, and the completion is due at exactly that time. Nothing new is stored.
-- **It never slides.** Merging keeps the `createdAt` of the first completion, so a later one of the same worker is due with it. One of another worker has a window of its own, and usually goes earlier, with the first that is due.
+- **It never slides.** Merging keeps the `createdAt` of the first completion, so a later one of the same worker is due with it. If a receipt then strikes the first, the later one is told sooner than 60 seconds after it came, and never later. One of another worker has a window of its own, and usually goes earlier, with the first that is due.
 - **Any wake takes the young ones along**, as far as there is room, just like those that are due. After an urgent wake there is no second one for what was there already.
 - **In a full wake a young completion comes last**, with the held failures: blocks, failures, …, completions that are due, then these.
 - **A prompt or a timer for the reader does not wait for a young completion**, and is typed first even if it is younger. What is due when the reader is ready goes before a younger prompt, as today.
 - **A handover, a wake that was given up on and a person's `release` do not begin the window anew.** It belongs to the message and not to the reader.
 
-**The alarm is asked for by `dispatch`, when it looks at a reader that is free and finds nothing but young completions for it.** It is for the end of the first window.
+**The alarm is asked for by `dispatch`.** When it looks at a reader whose tab is ready and whose host is online, and finds nothing to send, it asks for the end of the first window among the completions that are
 
-- **It is always later than now**, since a completion whose window is over is sent in that same step.
+1. for this reader,
+2. **tellable**, so in none of the two groups that no new wake may show: a completion of a worker that is being deleted, and one that a person decides about,
+3. **young**, so that the time is always later than now.
+
+- **Both conditions matter.** The window of a completion that is not tellable ends too, and nothing is sent then. An alarm for it would be due already, and would come again at once, for ever. If the delete fails or the person says `release`, that is an input, and `dispatch` looks again: what is due by then is sent, and what is still young gets its alarm.
+- **It does not matter what else waits.** A held failure is worth no wake either, and its own alarm can be 15 minutes away. A young completion next to it still needs one.
+- **The earliest counts**, over all readers that are free and over what `draft.wakeAt` has already, from a prompt that is being typed. A later reader must not overwrite the time of an earlier one.
+- **Every alarm asks again.** `ono-worker` has only one, and it is used up when it comes, also if it was meant for something else in the middle of a window. `dispatch` runs after an alarm as after any input.
 - **A busy reader causes none.** Its next `ready` is an input, and so are a reconnect and a promotion. All of them look again.
 - It must not be one of the times that `deadline()` reads from the state. A completion stays in the mailbox after its window if its reader is busy, so its time would be in the past, and the alarm would come again at once until the reader is free. Leaving out times that are over would fix that, but `schedule` only asks if the first deadline has changed. A completion that was stored just before this is deployed has the same deadline in the state before and after, so nobody would ask, and an idle reader might not be woken.
-- `draft.wakeAt` can have a time already, from a prompt that is being typed. The earlier one counts.
 - State and alarm are stored in one commit, so a restart in a window loses neither.
 - An alarm also asks again about every attempt without an answer. That is harmless, and happens more often now.
 
@@ -204,7 +210,7 @@ So a worker that fails by itself costs an orchestrator one wake at first and the
 
 `specs/wake-batching.spock` is separate: `ono-otp.spock` has 40 million states already, and `supervision-v2.spock` has one worker. It takes from them that signals arrive once and in order, and which turns signal.
 
-All 56 expectations match, in 11 seconds on 16 cores (80 seconds of CPU time), with 3.6 GB at the peak. Before completions gathered it was 43, 7 seconds and 2.8 GB. Fourteen models are searched in full:
+All 64 expectations match, in 46 seconds on 16 cores that had other work too (158 seconds of CPU time), with 3.5 GB at the peak. Before completions gathered it was 43, 56 seconds of CPU time and 2.8 GB. Seventeen models are searched in full:
 
 | Model | States | Scope |
 |---|--:|---|
@@ -219,13 +225,16 @@ All 56 expectations match, in 11 seconds on 16 cores (80 seconds of CPU time), w
 | `repeated_failures_of_two` | 153,768 | two workers, three turns each |
 | `named_supervisors` | 114,742 | one worker supervised by the role and one by a session, handovers, wakes given up on |
 | `deleted_workers` | 6,227 | one worker with two signals, deletes that can fail, wakes given up on |
-| `completions_gather` | 1,094,615 | with a clock: two workers, two signals each, also completions that ask something, and a reader that is idle or busy |
-| `completions_gather_without_room` | 790,753 | the same with room for one worker |
+| `completions_gather` | 895,279 | with a clock: two workers, two signals each, also completions that ask something, and a reader that is idle or busy |
+| `completions_gather_without_room` | 597,265 | the same with room for one worker |
+| `completions_gather_despite_faults` | 616,456 | with a clock: one worker with two signals, wakes given up on, a person who decides, deletes that can fail |
+| `completions_gather_beside_repeats` | 57,096 | with a clock: one worker, four turns, repeated failures |
+| `completions_gather_for_two_readers` | 76,515 | with a clock: one worker supervised by the role and one by a session, handovers |
 | `everything_is_told` | 26,025 | liveness: with a holder that stays and answers, everything is told in the end |
 
-Completions gather in all of them. In the twelve without a clock a window can end at any time, before or after everything else. The two with a clock have windows of two ticks, and compare what happens with the time at which each signal really came. That history is not what the rules read.
+Completions gather in all of them. In the twelve without a clock a window can end at any time, before or after everything else. The five with a clock have windows of two ticks, and compare what happens with the time at which each message really came. That history is not what the rules read.
 
-Thirty-six more each drop one rule and must fail:
+Forty-one more each drop one rule and must fail:
 
 | Rule dropped | What breaks |
 |---|---|
@@ -262,17 +271,22 @@ Thirty-six more each drop one rule and must fail:
 | The window does not slide | a second completion comes, and an idle reader is not told of the first when its window is over |
 | A free reader that is left with young completions asks for an alarm | their windows end, and an idle reader is not told |
 | A busy reader asks for none | the alarm comes twice at the same time, and would go on |
+| Only what a wake may tell asks for one | the same, for a completion of a worker that is being deleted |
+| Young completions ask for one also next to a held failure | their windows end, and an idle reader is not told |
+| Of several free readers the earliest counts | one is told when the window of the other ends |
+| An alarm for something else asks again | the only alarm is used up in a window, and an idle reader is not told |
+| Young completions come last in a full wake | one gets the place of a question |
 | Young completions come along with a wake | a wake with room leaves a worker out |
 | So do those that are due | the same |
 | The window of a completion ends | the workers go quiet, and the holder is never told |
 
-Six witnesses show that the interesting cases happen: a wake with all three kinds, a held failure that comes along, a young completion that comes along, one window that gathers two workers, a late prompt that saves a wake, and a session that gets the role back and has the signal already.
+Six witnesses show that the interesting cases happen: a wake with all three kinds, a held failure that comes along, a young completion that comes along, one window whose end tells a young completion of another worker too, a late prompt that saves a wake, and a session that gets the role back and has the signal already.
 
 **Not modeled:**
 
 - **What `onod` does with the tab**: `unconfirmed`, `dirty`, `seen` and "outrun". `ono-otp.spock` has those for prompts, and an undecided wake follows the same rules. In this model a person's `resend` is never refused, and an undecided wake with no signal left is gone.
 - **Prompts for the reader**, so not that they pass what is not due, held or young.
-- **The length of the window**, handovers and given-up wakes together with a clock (each is there without one), and the kinds that wake at once besides blocks, failures and questions: `stuck`, `silent` and waiting prompts.
+- **The length of the window**, handovers together with wakes that are given up on under a clock, and the kinds that wake at once besides blocks, failures and questions: `stuck`, `silent` and waiting prompts.
 - That a completion joins the message that waits. The model does it as the code does, so that the drives can compare the two, but no property needs it.
 - Different outcomes of a failure, and failures that are never held. The model has one kind, and all of it can be held.
 - A prompt that is sent while a turn is running. In the model the next turn that ends is the one that may have taken it.
@@ -280,7 +294,13 @@ Six witnesses show that the interesting cases happen: a wake with all three kind
 - All faults with three workers, and repeats with handovers and given-up wakes at once (each pair is). Vacancies are only in the two models that say so. Blocks together with repeats are only in the one for liveness, and that one has no wakes that are given up on, since those can wait for a person.
 
 The shipped `transition` is driven through the first eleven of these models, by the `test` blocks at the end of the spec. Twenty-six more break one
-rule each in the code and must be noticed. **Until gathering is built, all 37 fail**: the driver does not know the new parts of the state. The two models with a clock get drives then, and each of the nine new rules a broken version of the code.
+rule each in the code and must be noticed. **Until gathering is built, all 37 fail**: the driver does not know the new parts of the state. The five models with a clock get drives then, and each of the fourteen new rules a broken version of the code.
+
+Gathering breaks more drives than those, because a plain completion stood for any news that wakes at once:
+
+- **`wake-batching.spock`:** each input moves the clock of the drives by a second, so a long one passes the end of a window that the model still has open. In the models without a clock it has to stand still, and a window ends only when the model says so.
+- **`packages/ono-otp/drive/mailbox.spock`** has no windows, and expects a completion to be sent at once. Its turns stay plain. The fixture lets the window end after each, so that the mailbox is still checked with the most common signal.
+- **`waiting-prompts.spock`** has other news that wakes. Its clock is the model's, so that has to be a completion that asked something.
 
 ## 7. What changed with it
 
@@ -309,6 +329,11 @@ For gathering, still to be written:
 - A prompt and a timer pass a young completion, and not one that is due.
 - An alarm for a prompt that is being typed next to one for a window.
 - A handover and a restart from the stored state in a window, and a young completion that was stored before the change.
+- A wake that is given up on in a window: what it showed is told again at the end of that window, not at once and not 60 seconds later. The same after `release`, before and after the end.
+- Past the end of the window, a completion of a worker that is being deleted and one that a person decides about: no alarm for either. A delete that fails and a `release` have them told.
+- An alarm for something else in the middle of a window, and two free readers whose windows end at different times, in both orders.
+- A prompt that comes in the window for a reader that gets ready after it: the completion goes first. What counts is the time at which the wake is put together, not that of the prompt, which `assemble` gets too.
+- A young completion next to a held failure.
 
 ## 8. Alternatives
 
