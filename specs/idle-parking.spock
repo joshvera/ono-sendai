@@ -17,6 +17,10 @@
 //   each connection until it is answered, after the assignment.
 // - Turns end, a draft is sent, a move or an undo in Rex comes to an end, and a host comes back.
 //
+// Tabs have names, and the worker's ID is the name of tab 0. So a name alone does not say whether a worker or its first tab is meant.
+// A host names tabs. A person at the web names workers. A host command, its answer and a person's decision each carry the name that
+// they were sent with, and the rules below say what ono-otp takes each for.
+//
 // The hour, and several workers on one host, are in specs/idle-parking-clock.spock.
 
 // ─── Rules, which the negative controls break one by one ─────────────────────
@@ -35,6 +39,7 @@ const ONLY_WITH_THE_FEATURE: Bool;
 const COMPARES_THE_SEQUENCE: Bool;
 const READS_THE_SCREEN: Bool;
 const LOOKS_FOR: Set<Extra>;
+const A_STOP_IS_OF_ITS_TURN: Bool;
 const LOOKS_TWICE: Bool;
 const LOOKS_BEFORE_EACH_CLOSE: Bool;
 const ONLY_A_FOUND_TAB_REFUSES: Bool;
@@ -63,6 +68,9 @@ const STAYS_PARKED_AFTER_A_FAILURE: Bool;
 // What needs a tab, so that nothing has to be remembered until there is one.
 const NEEDS_A_TAB: Set<Happening>;
 const NO_SECOND_WORKER: Bool;
+// Where the name of a tab becomes the worker.
+const FINDS_A_COMMAND: Finding;
+const TRANSLATES_A_DECISION: Door;
 
 // ─── What a model lets happen ────────────────────────────────────────────────
 
@@ -102,6 +110,8 @@ type Last =
     // Of a prompt with `quiet`, whose sender fetches the result. ono-otp does not hear of that.
     | DoneQuietly
     | Asked
+    // Completed, and the worker had reported `blocked` or `failed` for it (RFD 0013).
+    | Troubled
     | Failure
     | ByHand
 
@@ -153,6 +163,29 @@ type Command =
     | Park
     | Open
 
+// How ono-otp finds the command that an answer is to. In the version before, the command was stored with its tab, the answer's tab was
+// translated like any other, and then the two were compared.
+type Finding =
+    | ByItsSession
+    // By its request. The command is stored under the worker, beside the tab that it was sent with, and the answer has to name that tab.
+    | ByItsRequest
+    // The command is stored under the worker, and the list of tabs says whose the answer is.
+    | ByTheList
+
+// Where a person decides about a prompt that nobody knows the fate of: at ono-web, which shows workers, or with `ono settle`, which asks
+// onod, and onod knows tabs.
+type Desk =
+    | Web
+    | Shell
+
+// Where the name in such a decision is translated.
+type Door =
+    | Nowhere
+    // In `transition`, as for whatever a host says: it takes the name for a tab's.
+    | InTransition
+    // In ono-worker, and only if a host asks. `transition` takes the name for a worker's.
+    | WhereAHostAsks
+
 type Compute =
     | Attached
     | Parking
@@ -170,6 +203,9 @@ type Post =
     | Queued
     | InFlight
     | Taken
+    // Typed, and nothing shows whether the agent has it. A person has to decide.
+    | Unconfirmed
+    | Decided
     | Failed
     // With the worker, as today: cancelled, or unconfirmed if it was in flight.
     | Dropped
@@ -238,6 +274,12 @@ struct Onod {
     sent: Bool,
     // Its log has gone past the event that the park names.
     news: Bool,
+    // Whether the last `Stop` hook that it heard of the newest tab listed a schedule. None if it heard no `Stop` of this tab.
+    listed: Option<Bool>,
+    // The turn that ended last is the one that this `Stop` came in. onod writes the turn down beside the list.
+    of_the_last_turn: Bool,
+    // It has said that the open failed, and says so again when it is asked again.
+    refused: Bool,
     // The assignment for the newest tab.
     assigned: Option<0..=1>,
     typed: Set<Mail>,
@@ -248,12 +290,18 @@ impl Onod {
         self.log[t] == Follows
     }
 
-    // What it reads in the tab and its files, and what its hooks have told it.
+    // What it reads in the tab and its files, and what its hooks have told it. A wakeup or a cron is in no file: only a `Stop` lists it.
     fn speaks_against(self, tab: Real) -> Bool {
         COMPARES_THE_SEQUENCE
         && self.news
         || READS_THE_SCREEN && tab.agent in {Starting, Asks, Drafting}
-        || tab.extra in LOOKS_FOR
+        || tab.extra in LOOKS_FOR - {Schedule}
+        || Schedule in LOOKS_FOR && !self.knows_of_no_schedule()
+    }
+
+    // A list that is empty says so only of the turn that its `Stop` came in.
+    fn knows_of_no_schedule(self) -> Bool {
+        self.listed == Some(false) && (self.of_the_last_turn || !A_STOP_IS_OF_ITS_TURN)
     }
 
     fn starts_over(self) -> Onod {
@@ -271,6 +319,9 @@ struct Otp {
     kind: Kind,
     compute: Compute,
     command: Command,
+    // A delete that has no answer yet, with the tab that it was sent with.
+    deleting: Option<Tab>,
+    // The last tab on the list.
     tab: Tab,
     // The last tab that onod really had. The next one goes on with its conversation.
     from: Tab,
@@ -304,6 +355,31 @@ impl Otp {
         {m -> if self.mail[m] in {Queued, InFlight} { how } else { self.mail[m] } for m: Mail}
     }
 
+    // The translation on the way in: what a host says of the last tab on the list is about the worker, whose ID is the name of tab 0.
+    // What it says of an older tab, or of one that is off the list again, is about nobody.
+    fn worker_of(self, named: Tab) -> Option<Tab> {
+        if named == self.tab { Some(0) } else { None }
+    }
+
+    // Whether an answer that names `named` is to the command that was sent with `sent`.
+    fn takes(self, named: Tab, sent: Tab) -> Bool {
+        match FINDS_A_COMMAND {
+            ByItsRequest => named == sent,
+            ByItsSession => self.worker_of(named) == Some(sent),
+            ByTheList => self.worker_of(named) != None,
+        }
+    }
+
+    // Whether a decision is taken. ono-web names the worker, and `ono settle` the tab that the person sits in.
+    fn takes_a_decision(self, desk: Desk) -> Bool {
+        let named = if desk == Web { 0 } else { self.tab };
+        match TRANSLATES_A_DECISION {
+            WhereAHostAsks => if desk == Web { named == 0 } else { self.worker_of(named) != None },
+            InTransition => self.worker_of(named) != None,
+            Nowhere => named == 0,
+        }
+    }
+
     fn has_a_tab(self) -> Bool {
         self.compute in {Attached, Parking, Resuming}
     }
@@ -323,7 +399,7 @@ impl Otp {
         && self.kind in MAY_BE_PARKED
         && (self.read || !ONLY_ONCE_READ)
         && (self.waiting == {} || !WAITS_FOR_EVERY_READER)
-        && (!self.has({Queued, InFlight}) || !NOT_WHILE_A_PROMPT_WAITS)
+        && (!self.has({Queued, InFlight, Unconfirmed}) || !NOT_WHILE_A_PROMPT_WAITS)
         && (!self.helper || !NOT_WHILE_A_HELPER_WORKS)
         && (!self.orchestrator || !NOT_THE_ORCHESTRATOR)
         && (self.member || !NOT_WITHOUT_A_PROJECT)
@@ -435,7 +511,26 @@ impl Otp {
         }
     }
 
-    fn hears_the_answer(self, ok: Bool) -> Otp {
+    // `named` is the tab in the answer, which is the one that the command was sent with.
+    fn hears_the_answer(self, named: Tab, ok: Bool) -> Otp {
+        if self.takes(named, self.tab) { self.is_answered(ok) } else { self }
+    }
+
+    fn hears_of_the_delete(self, named: Tab) -> Otp {
+        let is_to_it = exists sent: Tab {
+            self.deleting == Some(sent) && self.takes(named, sent)
+        };
+        if is_to_it {
+            Self {
+                ..self,
+                deleting: None,
+            }
+        } else {
+            self
+        }
+    }
+
+    fn is_answered(self, ok: Bool) -> Otp {
         let answered = Self {
             ..self,
             command: NoCommand,
@@ -507,9 +602,13 @@ struct World {
     events: Seq<Event>,
     // The end of the tab before, once more, since its acknowledgement was lost.
     echo: Bool,
-    // To the command that ono-otp has. One to an earlier request matches nothing.
+    // To the park or the open that ono-otp has. One to an earlier request matches nothing.
     answer: Option<Bool>,
+    // To the delete, which onod always carries out. It names the tab that the delete was sent with.
+    deleted: Option<Tab>,
     acts: 0..=ACTS,
+    // A person decided about a prompt that waited for that, and was told that there is no such prompt.
+    turned_away: Bool,
     lost: Bool,
     // A park has closed the worker's tab, and no new one has come up since.
     swept: Bool,
@@ -543,6 +642,9 @@ impl World {
                     looked: false,
                     sent: false,
                     news: false,
+                    listed: if last == Never { None } else { Some(extra == Schedule) },
+                    of_the_last_turn: last != Never,
+                    refused: false,
                     assigned: Some(0),
                     typed: {},
                 },
@@ -551,6 +653,7 @@ impl World {
                     kind,
                     compute: Attached,
                     command: NoCommand,
+                    deleting: None,
                     tab: 0,
                     from: 0,
                     knows_park: true,
@@ -572,7 +675,9 @@ impl World {
             events: if last == Never { [Ready] } else { [TurnEnded(last)] },
             echo: false,
             answer: None,
+            deleted: None,
             acts: 0,
+            turned_away: false,
             lost: false,
             swept: false,
             needless: false,
@@ -712,6 +817,7 @@ impl World {
             ..self,
             online: false,
             answer: None,
+            deleted: None,
             echo: self.echo || echo,
             onod: self.onod.starts_over(),
         }.one_more_act();
@@ -732,6 +838,7 @@ impl World {
             ..self,
             online: false,
             answer: None,
+            deleted: None,
             onod:
                 Onod {
                     ..self.onod.starts_over(),
@@ -794,13 +901,28 @@ impl World {
         let last = one_of(if by == None { {ByHand} } else { LASTS - {Never, ByHand} });
         let extra = one_of(EXTRAS);
         require extra == Unseen ==> self.otp.kind == OtherHarness;
-        self.with_real(Real {
-            ..self.real,
-            agent: Resting,
-            last,
-            unread: readers_of(last),
-            extra,
-        }).onod_says(TurnEnded(last))
+        // Rex says that the turn is over. Its `Stop` hook can come too late for onod, which drops it then (specs/late-hook.spock). A turn
+        // that ends while onod cannot see the tab is not here: onod does not know its subagents, so it never counts as finished.
+        let stop_comes = one_of({true, false});
+        require stop_comes || self.may_interfere();
+        let ended = Self {
+            ..self,
+            real:
+                Real {
+                    ..self.real,
+                    agent: Resting,
+                    last,
+                    unread: readers_of(last),
+                    extra,
+                },
+            onod:
+                Onod {
+                    ..self.onod,
+                    listed: if stop_comes { Some(extra == Schedule) } else { self.onod.listed },
+                    of_the_last_turn: stop_comes,
+                },
+        }.onod_says(TurnEnded(last));
+        if stop_comes { ended } else { ended.one_more_act() }
     }
 
     // ─── onod and its tab ──────────────────────────────────────────────────
@@ -857,6 +979,31 @@ impl World {
                     typed: self.onod.typed | {m},
                 },
         }
+    }
+
+    // It typed the prompt, and nothing shows whether the agent has it (specs/delivery.spock). Here the text never arrived. The tab takes
+    // nothing more until a person has decided.
+    action a_prompt_is_in_doubt(self, m: Mail) -> World {
+        let t = self.otp.tab;
+        require self.may_interfere() && self.online && self.otp.compute == Attached;
+        require self.otp.mail[m] == InFlight && !(m in self.onod.typed);
+        require self.onod.follows(t)
+        && !self.onod.unsure
+        && self.real.is_found(t)
+        && self.real.agent == Resting;
+        Self {
+            ..self,
+            onod:
+                Onod {
+                    ..self.onod,
+                    typed: self.onod.typed | {m},
+                },
+            otp:
+                Otp {
+                    ..self.otp,
+                    mail: self.otp.mail.update(m, Unconfirmed),
+                },
+        }.one_more_act()
     }
 
     // ─── onod: a park ──────────────────────────────────────────────────────
@@ -936,6 +1083,8 @@ impl World {
         require self.has_asked_for(Open);
         if self.onod.log[self.otp.tab] != Unknown {
             self.onod_answers(true)
+        } else if self.onod.refused {
+            self.onod_answers(false)
         } else if self.onod.log[self.otp.from] != IsOver {
             Self {
                 ..self,
@@ -966,23 +1115,40 @@ impl World {
                     ..self.onod,
                     log: self.onod.log.update(t, Follows),
                     unsure: false,
+                    listed: None,
+                    of_the_last_turn: false,
                 },
         }.onod_answers(true)
     }
 
-    // The folder or the program is not there, or Rex refuses.
+    // The folder or the program is not there, or Rex refuses. onod keeps a failure that asking again would not mend.
     action no_tab_opens(self) -> World {
         require self.may_interfere();
-        self.one_more_act().onod_answers(false)
+        let kept = one_of({true, false});
+        self.one_more_act().with_onod(Onod {
+            ..self.onod,
+            refused: kept,
+        }).onod_answers(false)
     }
 
-    // As today, and behind a command that has no answer yet.
+    // As today. It waits behind a command for the same tab that it is still at, and says `ok` at once of a tab that has ended or that
+    // it never had. Otherwise it closes the tab, and the end comes as any other.
     action onod_deletes(self) -> World {
-        require self.online && self.otp.archived && self.otp.command == NoCommand;
-        require self.real.is_found(self.otp.tab);
-        Self {
-            ..self,
-            real: self.real.without(self.otp.tab),
+        require self.online && self.deleted == None;
+        require let Some(t) = self.otp.deleting;
+        require self.otp.command == NoCommand || self.answer != None;
+        if self.onod.follows(t) {
+            require self.real.is_found(t);
+            Self {
+                ..self,
+                real: self.real.without(t),
+                deleted: Some(t),
+            }
+        } else {
+            Self {
+                ..self,
+                deleted: Some(t),
+            }
         }
     }
 
@@ -1013,7 +1179,18 @@ impl World {
         Self {
             ..self,
             answer: None,
-            otp: self.otp.hears_the_answer(ok),
+            otp: self.otp.hears_the_answer(self.otp.tab, ok),
+        }
+    }
+
+    // Answers come in the order in which onod gave them.
+    action it_hears_of_the_delete(self) -> World {
+        require self.online && self.answer == None;
+        require let Some(named) = self.deleted;
+        Self {
+            ..self,
+            deleted: None,
+            otp: self.otp.hears_of_the_delete(named),
         }
     }
 
@@ -1049,6 +1226,7 @@ impl World {
                 Onod {
                     ..self.onod,
                     news: false,
+                    refused: false,
                     assigned:
                         if SENDS_THE_ASSIGNMENT_FIRST { Some(self.otp.revision) } else { None },
                 },
@@ -1092,6 +1270,23 @@ impl World {
                     waiting: self.otp.waiting - {reader},
                     read: true,
                 },
+        }
+    }
+
+    // About a prompt in doubt, at the web or with `ono settle`, which first asks what there is to decide. Both names go the same way.
+    action a_person_decides(self, m: Mail, desk: Desk) -> World {
+        require self.online && self.otp.compute == Attached && self.otp.mail[m] == Unconfirmed;
+        if self.otp.takes_a_decision(desk) {
+            self.with_otp(Otp {
+                ..self.otp,
+                ready: self.otp.turn != Runs,
+                mail: self.otp.mail.update(m, Decided),
+            })
+        } else {
+            Self {
+                ..self,
+                turned_away: true,
+            }
         }
     }
 
@@ -1153,7 +1348,7 @@ impl World {
         })
     }
 
-    // One without a tab is over at once, also while its host is away.
+    // One without a tab is over at once, also while its host is away. Any other one gets a command, which names the last tab on the list.
     action somebody_deletes_it(self) -> World {
         require self.is_open_to(Delete) && !self.otp.orchestrator;
         let deleted = Otp {
@@ -1169,7 +1364,11 @@ impl World {
             require self.online;
             Self {
                 ..self,
-                otp: deleted,
+                otp:
+                    Otp {
+                        ..deleted,
+                        deleting: Some(self.otp.tab),
+                    },
             }
         }
     }
@@ -1205,6 +1404,7 @@ impl World {
             self.it_hears_an_event(),
             self.it_hears_an_old_end(),
             self.it_hears_the_answer(),
+            self.it_hears_of_the_delete(),
             self.it_reopens_for_mail(),
             any m: Mail { self.onod_types(m), self.it_delivers(m) },
         }
@@ -1229,7 +1429,10 @@ impl World {
                 self.a_reader_gets_it(reader)
             },
             any m: Mail {
-                self.somebody_sends(m)
+                self.somebody_sends(m),
+                self.a_prompt_is_in_doubt(m),
+                self.a_person_decides(m, Web),
+                self.a_person_decides(m, Shell),
             },
         }
     }
@@ -1293,6 +1496,11 @@ impl World {
         self.otp.orchestrator ==> self.otp.compute == Attached
     }
 
+    // At the web and with `ono settle`, whichever tab the worker is on.
+    fn no_decision_is_turned_away(self) -> Bool {
+        !self.turned_away
+    }
+
     // Its supervisors hear of such an end as today.
     fn no_turn_is_cut_off_in_silence(self) -> Bool {
         self.otp.compute == Parked ==> self.otp.turn != Runs
@@ -1323,6 +1531,11 @@ impl World {
         }
     }
 
+    // Or onod would get it again on every connection, and an erase would never be carried out.
+    fn every_delete_is_answered() -> Temporal {
+        leads_to(fn(w: World) { w.otp.deleting != None }, fn(w: World) { w.otp.deleting == None })
+    }
+
     // ─── Witnesses: what the models do reach ───────────────────────────────
 
     fn nobody_comes_back(self) -> Bool {
@@ -1344,6 +1557,15 @@ impl World {
     fn no_old_end_comes_during_a_turn(self, next: World) -> Bool {
         !(self.echo && !next.echo && self.otp.tab == 1 && self.otp.turn == Runs)
     }
+
+    fn no_decision_is_taken_for_a_later_tab(self, next: World) -> Bool {
+        !(self.otp.tab == 1 && !self.otp.has({Decided}) && next.otp.has({Decided}))
+    }
+
+    // The tab that it names is off the list again, since its open failed.
+    fn no_delete_outlasts_its_tab(self, next: World) -> Bool {
+        !(self.otp.deleting == Some(1) && self.otp.tab == 0 && next.otp.deleting == None)
+    }
 }
 
 // ─── The design ──────────────────────────────────────────────────────────────
@@ -1362,6 +1584,7 @@ model whatever_it_did {
     const COMPARES_THE_SEQUENCE = true;
     const READS_THE_SCREEN = true;
     const LOOKS_FOR = {Job, Schedule, Choice, Large};
+    const A_STOP_IS_OF_ITS_TURN = true;
     const LOOKS_TWICE = true;
     const LOOKS_BEFORE_EACH_CLOSE = true;
     const ONLY_A_FOUND_TAB_REFUSES = true;
@@ -1387,8 +1610,10 @@ model whatever_it_did {
     const STAYS_PARKED_AFTER_A_FAILURE = true;
     const NEEDS_A_TAB = {Promotion, Move};
     const NO_SECOND_WORKER = true;
+    const FINDS_A_COMMAND = ByItsRequest;
+    const TRANSLATES_A_DECISION = WhereAHostAsks;
     type Mail = {m1};
-    const LASTS = {Never, Done, DoneQuietly, Asked, Failure, ByHand};
+    const LASTS = {Never, Done, DoneQuietly, Asked, Troubled, Failure, ByHand};
     const EXTRAS = {Nothing, Job, Schedule, Choice, Large, Unseen};
     const KINDS = {Claude, Adopted, OtherHarness};
     const HELPS = {true, false};
@@ -1410,6 +1635,7 @@ model whatever_it_did {
         World::no_typed_prompt_counts_as_failed,
         World::a_failed_resume_is_told,
         World::whoever_has_the_role_has_a_tab,
+        World::no_decision_is_turned_away,
         World::no_turn_is_cut_off_in_silence,
     ];
     step_properties = [
@@ -1444,7 +1670,10 @@ model whatever_waits_is_settled {
     fairness = [weakly_fair(fn(w: World) { w.what_goes_on_by_itself() })];
     invariants = [];
     step_properties = [];
-    properties = [World::every_mail_has_an_outcome];
+    properties = [
+        World::every_mail_has_an_outcome,
+        World::every_delete_is_answered,
+    ];
 }
 
 // ─── Negative controls: ono-otp asks for a park too early ────────────────────
@@ -1452,6 +1681,13 @@ model whatever_waits_is_settled {
 model an_open_question_is_closed {
     ..whatever_it_did;
     const COUNTS_AS_FINISHED = {Done, DoneQuietly, Asked};
+    expect = invariant(World::nothing_is_lost);
+}
+
+// It reported `blocked` or `failed`, and its turn completed all the same.
+model a_worker_in_trouble_is_closed {
+    ..whatever_it_did;
+    const COUNTS_AS_FINISHED = {Done, DoneQuietly, Troubled};
     expect = invariant(World::nothing_is_lost);
 }
 
@@ -1545,6 +1781,13 @@ model a_job_is_closed {
 model a_schedule_is_closed {
     ..whatever_it_did;
     const LOOKS_FOR = {Job, Choice, Large};
+    expect = invariant(World::nothing_is_lost);
+}
+
+// A turn makes a wakeup, and its `Stop` comes too late for onod. The `Stop` of the turn before had listed none.
+model an_earlier_stop_hides_a_schedule {
+    ..whatever_it_did;
+    const A_STOP_IS_OF_ITS_TURN = false;
     expect = invariant(World::nothing_is_lost);
 }
 
@@ -1721,6 +1964,35 @@ model a_failed_resume_ends_the_worker {
     expect = invariant(World::a_park_ends_nobody);
 }
 
+// ─── Negative controls: a tab's name is taken for the worker's, or the other way round ───
+
+// The second tab cannot be opened, and nobody hears of it: the answer names that tab, and the command is looked for under the worker.
+model the_answer_about_a_later_tab_is_dropped {
+    ..whatever_waits_is_settled;
+    const FINDS_A_COMMAND = ByItsSession;
+    expect = property(World::every_mail_has_an_outcome);
+}
+
+// A delete waits behind an open that fails. Its answer names a tab that is off the list by then.
+model the_answer_about_a_tab_that_never_was_is_dropped {
+    ..whatever_waits_is_settled;
+    const FINDS_A_COMMAND = ByTheList;
+    expect = property(World::every_delete_is_answered);
+}
+
+// The worker's ID is the name of its first tab, which is an older one by now.
+model the_web_cannot_settle_a_resumed_worker {
+    ..whatever_comes_between;
+    const TRANSLATES_A_DECISION = InTransition;
+    expect = invariant(World::no_decision_is_turned_away);
+}
+
+model ono_settle_cannot_settle_a_resumed_worker {
+    ..whatever_comes_between;
+    const TRANSLATES_A_DECISION = Nowhere;
+    expect = invariant(World::no_decision_is_turned_away);
+}
+
 // ─── Negative controls: what needs a tab ─────────────────────────────────────
 
 model a_parked_worker_gets_the_role {
@@ -1771,4 +2043,16 @@ model an_old_end_comes_during_a_turn {
     ..whatever_comes_between;
     step_properties = [World::no_old_end_comes_during_a_turn];
     expect = step_property(World::no_old_end_comes_during_a_turn);
+}
+
+model a_resumed_worker_is_settled {
+    ..whatever_comes_between;
+    step_properties = [World::no_decision_is_taken_for_a_later_tab];
+    expect = step_property(World::no_decision_is_taken_for_a_later_tab);
+}
+
+model a_delete_outlasts_its_tab {
+    ..whatever_comes_between;
+    step_properties = [World::no_delete_outlasts_its_tab];
+    expect = step_property(World::no_delete_outlasts_its_tab);
 }

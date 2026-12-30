@@ -2,7 +2,7 @@
 
 Measured on 2026-12-29 on macOS with Claude Code 2.1.358 (and 2.1.357 for the version change), Rex 1.1.0-preview.4 (API
 revision 69) and Codex 0.180.0. It covers the unmeasured assumptions in findings H3, H4 and M1 of the review of
-`specs/idle-parking.spock` at `8e1e542`. Times are UTC. One run of each case, unless it says otherwise. **Section 6 and the part on
+the first version of `specs/idle-parking.spock`. Times are UTC. One run of each case, unless it says otherwise. **Section 6 and the part on
 transcripts in section 2 were added on 2026-12-30**, with a setup of their own.
 
 **Everything ran apart from the user's setup:** a private Rex server, a private `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, and a

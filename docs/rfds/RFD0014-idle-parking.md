@@ -5,7 +5,8 @@
 - Models: [`specs/idle-parking.spock`](../../specs/idle-parking.spock) (one worker, its tabs, `onod` and `ono-otp`) and [`specs/idle-parking-clock.spock`](../../specs/idle-parking-clock.spock) (the hour, several workers on one host)
 - Measurements: [2026-12-29-idle-parking-probes.md](../research/2026-12-29-idle-parking-probes.md)
 - Builds on [RFD 0010](RFD0010-restart.md) (closing a tab at rest) and changes one sentence of [RFD 0001](RFD0001-ono-sendai-architecture.md), "Ending and reopening"
-- It was RFD 0013 until `7d7b915`, a number that another branch uses. The review of that version asked for a smaller one. Section 10 answers each finding, section 11 says what was cut
+- It was RFD 0013 at first, a number that `main` now uses for a worker's report. The second review asked for a smaller version, the third found three places where a tab's name and a turn's `Stop` were taken for more than they are. Section 10 answers each finding, section 11 says what was cut
+- Checked against `main` at `f060f79`, which has a worker's report ([RFD 0013](RFD0013-report-status.md)), `agy`'s start and the 60 seconds for which completions gather. Only the report changes anything here (section 2). A completion that gathers is in `mailbox` and so not read yet, and `agy` is not parked
 
 ## Summary
 
@@ -13,7 +14,7 @@ A worker that has finished keeps a tab and a process of about 250 MB for as long
 
 1. **The worker keeps its ID, its project, its role and its supervisions.** It is shown as `parked`.
 2. **`onod` knows nothing of parked workers.** It gets an ordinary new session for each tab, as it does for `agents_wake` today. Only `ono-otp` knows that several tabs, one after the other, are one worker.
-3. **Only a finished worker is parked**: its last turn completed, asked nothing and came from an ono prompt, everybody who was to hear of the result has it, and nothing runs, waits or is scheduled.
+3. **Only a finished worker is parked**: its last turn completed, asked nothing, reported no trouble and came from an ono prompt, everybody who was to hear of the result has it, and nothing runs, waits or is scheduled.
 4. **What is hard to carry over is a reason not to park.** That goes for a model, an effort, a directory or a permission that was chosen in the tab, and for a conversation about which Claude Code would ask a question at the resume.
 5. **A failed resume fails the prompts that wait, tells the orchestrator, and leaves the worker parked.**
 
@@ -39,11 +40,17 @@ A worker is one entry in `ono-otp`, and each of its tabs is a session of `onod`.
 
 **Inside `ono-otp` everything is keyed by the worker. Tabs are translated in two places of `transition`:** the input on its way in, the effects on their way out. No rule in between knows of tabs. Whatever `onod` says, hears or shows names a tab, also in `ono ls`, `ono settle` and `ono restart`.
 
-- **In.** What a host says of the current tab is about the worker, also in the lists that it sends when it connects. What it says of an older one changes nothing, and still gets the answer that stops `onod` from repeating it: `ack_event`, `confirm` or `ack_unresolved`. While a worker is parked, its last tab counts as the current one.
-- **Out.** Each effect names the current tab. A host command is stored with its tabs, also those in `resumedFrom` and `splitWith`, so that a repeat says the same.
+**A name does not say which of the two it is.** The worker's ID is also the name of its first tab, which is an older tab after the first resume. So who can say an input decides whether it is translated, never the name in it.
+
+- **In: only what nobody but a host says.** Those are events, replies, `unresolved` and the reports. What they say of the current tab is about the worker, also in the lists that a host sends when it connects. What they say of an older one changes nothing, and still gets the answer that stops `onod` from repeating it: `ack_event`, `confirm` or `ack_unresolved`. The current tab is the last on the list, also of a worker that is parked or has ended.
+- **A command, `settle`, `clear` and `restart` name the worker, and `transition` never translates them.** MCP says commands, and the web says `settle` and `clear`, all with the worker's ID. If that were taken for a tab, nobody could settle a prompt in doubt of a resumed worker at the web, and its tab takes nothing more until somebody does.
+- **A host says `settle` and `restart` as well, with a tab. Then `ono-worker` translates before it calls `transition`:** in `ask_unresolved` and `decide` for `ono settle`, and in `restart` for `ono restart`, which also reads the state beside `transition`. Its answer names the tab again, also in each prompt of `unresolved_list`. Of an older tab it answers as of a session that is not there.
+- **Out.** Each effect names the current tab.
+- **A host command is stored under its worker, with the tabs that it names.** Those are its own and the ones in `resumedFrom` and `splitWith`. They are set when it is first sent and never again, so a repeat says the same, whatever has become of the list. The stored command gets one optional field, `worker`. Absent: its `session`. So `hostResult`, `eraseEnded` and the question of section 2 find a worker's commands as today.
+- **The answer to a command is found by its request, never by its tab.** It counts if it names the tab that the command was sent with, and is then about the command's worker, also if that tab is off the list by then. That happens: a delete that waits behind an open which fails names a tab that never was. `onod` says `ok` of a session that it does not know, and that answer takes the command away and erases the worker if that was asked, as it does today after a failed `agents_create`.
 - **What belongs to a tab starts anew with the next one:** the event sequence, the open turn, blocks, subagents, silence, the count of taken renames, doubts, holds, refusals and stops.
 - **A tab whose open has failed is taken off the list again.** `onod` writes down a session only once its tab exists, so nothing can ever come from that one. A tab that opened and ended at once stays on the list, since its events have to be answered.
-- **`ono-worker` asks one helper, `workerOf(state, tab)`,** wherever a host names a session or is to be told of one: `#hear`, `#carryOut`, `#isOn`, `#history` and `#hostAnswer` (which waits for the answer about the current tab).
+- **`ono-worker` asks one helper, `workerOf(state, tab)`,** wherever a host names a session or is to be told of one: `#hear`, `#carryOut`, `#isOn`, `#history`, `#settle`, `#restart` and the answer to `ask_unresolved`. `#hostAnswer` needs none: it finds the command under the worker and waits for the answer to that request.
 
 **Turn IDs stay as they are,** `<tab>:<number>`. The tab is in them, so two turns never share one. A supervision message shows the number for turns of the first tab, and the whole ID for later ones. `agents_history` takes both. That is what the code does today with an ID that does not begin with the worker's, so nothing changes.
 
@@ -55,7 +62,8 @@ A worker is one entry in `ono-otp`, and each of its tabs is a session of `onod`.
 
 | | |
 |---|---|
-| It has finished | Its last turn ended `completed`, with no question and no subagents. That sets `done`. Any later turn event, `continued`, `blocked` or `gap` removes it |
+| It has finished | Its last turn ended `completed`, with no question and no subagents. That sets `done`. Any later turn event, `continued`, `blocked` or `gap` removes it. An unknown number of subagents is not none: that is what `onod` says of a turn that ended while it could not see the tab |
+| It reported no trouble | Its `report` is not about that turn, or says `done`. A report of `blocked` or `failed` counts as a question, as in RFD 0013. Whether anybody is told of it is another matter: a muted worker's report still wakes its supervisor |
 | The turn was ono's | A prompt of `agents_prompt` is linked to it, also if the link comes later, or it is the `opening` one. 47% of the workers of the last week had finished with that one. A turn that a person, a cron or a wake began does not count |
 | The result was read | Whoever was to be told has it: at least one wake that named the turn was confirmed (`wakes.settle`), and no signal about the worker still waits in `mailbox` or `retained`. **So a quiet or unsupervised result is never read, and such a worker stays open** |
 | The tab is at rest | `ready`, no open turn, no block, no subagents awaited |
@@ -79,7 +87,9 @@ A worker is one entry in `ono-otp`, and each of its tabs is a session of `onod`.
 
 ## 4. The park, in `onod`
 
-`agents_park` names the tab and `after`, the last event of it that `ono-otp` had heard. It and the feature `park` are all that is new between the two. `onod` keeps nothing about a park. It only remembers one more thing of each `Stop` in its log, beside `left_running`, which does this for `agy`'s jobs: whether it listed a schedule. Absent counts as yes, so what an older `onod` wrote is no permission.
+`agents_park` names the tab and `after`, the last event of it that `ono-otp` had heard. It and the feature `park` are all that is new between the two. `onod` keeps nothing about a park. It only remembers one more thing of a `Stop` in its log: whether it listed a schedule, **and in which turn the hook came.** That is the turn that is open and in sight then, as `Log::stopped` finds it today for the cause of a failure. A `Stop` that comes at any other time leaves nothing on file.
+
+**A look takes the list only if that turn is the one that ended last.** Otherwise there is no list, and none counts as yes. `onod` drops a `Stop` that comes after `ono hook` has given up (`late_hook`), and Rex's `done` ends the turn all the same. Without the turn, the empty list of the turn before would stand for a turn that made a wakeup. What an older `onod` wrote is no permission either. `left_running`, which does this for `agy`'s jobs, has no turn and is not changed here.
 
 `onod` looks twice, a second apart, the second time right before the close. A look is that of RFD 0010 (`look`, `hear` and `known` in `restarted.rs`). The first look and the second of waiting are in `daemon/restart.rs` today and become a helper that both use. **A look refuses, and `ono-otp` hears the reason, if there is any of these:**
 
@@ -87,7 +97,7 @@ A worker is one entry in `ono-otp`, and each of its tabs is a session of `onod`.
 |---|---|
 | An event newer than `after` | A person can have typed a whole turn that `ono-otp` has not heard of yet |
 | Whatever stops `ono restart` | A turn, a question, a job, a subagent, a composer that is not clearly empty, a conversation in the background, no conversation, the folder, the program or the hooks gone |
-| A wakeup or a cron: the last `Stop` listed one in `session_crons` or had no such list, or `<cwd>/.claude/scheduled_tasks.json` has a task | A wakeup is lost for good, and a cron does not fire while the tab is closed. The file has the durable ones, which `Stop` never lists |
+| A wakeup or a cron: the `Stop` of the last turn listed one in `session_crons`, had no such list or is not on file, or `<cwd>/.claude/scheduled_tasks.json` has a task | A wakeup is lost for good, and a cron does not fire while the tab is closed. The file has the durable ones, which `Stop` never lists |
 | `/model`, `/effort`, `/add-dir`, or a permission granted for the session, in this tab's part of the transcript | The resume would fall back to ono's flags, or lose the directory or the permission |
 | The file `precompact.json` in the folder beside the transcript, or a context of 300,000 tokens or more: that of the last reply, or `postTokens` of a compaction after it | The resume could ask a question (section 6) |
 | No transcript, or one of these files is there and cannot be read | What is not known counts as a reason |
@@ -162,7 +172,7 @@ After `ready` an end is an ordinary end: a prompt that was on its way becomes `u
 | `agents_cancel` of a queued prompt | Takes it back | Takes it back | Takes it back. The tab opens all the same |
 | `agents_delete` | As today. The command is carried out after the park | **At once, also with the host offline** | As today, after the open |
 
-- **The end of an archived worker is always an ordinary end,** also while `parking` or `resuming`.
+- **The end of an archived worker is always an ordinary end,** also while `parking` or `resuming`, and also if it is the open that fails. The delete that waited behind it is then answered about a tab that is off the list (section 1).
 - **A worker that was only woken** is parked again after its next finished turn, not before.
 - **An ended worker with several tabs** is woken from its last one, also by `ono restart` and `agents_create`. `ono restart` of a worker without a tab says that it has none.
 
@@ -183,27 +193,38 @@ Order: `ono-worker`, then `onod` on each machine, then 60 minutes for one projec
 
 ## 9. What the models check
 
-`specs/idle-parking.spock` has one struct for each side: what really is (the processes, what the agent did last, who has read it), what `onod` has recorded, and what `ono-otp` believes. **A side decides by its own fields and by what it is told.** `onod` is given the real tab in one place, a look, and only if Rex finds the tab. Events wait in a queue, answers can be lost, and `onod` can restart or be downgraded at any step. What was lost is worked out from what really was when Rex closed the tab, and not from the rules.
+`specs/idle-parking.spock` has one struct for each side: what really is (the processes, what the agent did last, who has read it), what `onod` has recorded, and what `ono-otp` believes. **A side decides by its own fields and by what it is told.** `onod` is given the real tab in one place, a look, and only if Rex finds the tab. **A wakeup or a cron is not read there:** `onod` has what it wrote down of a `Stop`, and a `Stop` can fail to come. **Tabs have names, and the worker's ID is the name of the first.** A command, its answer and a person's decision each carry the name that they were sent with. Events wait in a queue, answers can be lost, and `onod` can restart or be downgraded at any step. What was lost is worked out from what really was when Rex closed the tab, and not from the rules.
 
 | Model | States | |
 |---|---|---|
-| `whatever_it_did` | 162,802 | Every way that the last turn can have ended, with everything that can be running, for all kinds of workers |
-| `whatever_comes_between` | 272,923 | Two mishaps between a park, a resume and a delete, with edits, promotion, move, wake, downgrade and a second worker |
-| `two_prompts` | 93,599 | Two prompts at any time, with a question or a failure at the resume |
-| `whatever_waits_is_settled` | 56,094 | Liveness: every prompt gets an outcome, or the worker shows that it asks something |
+| `whatever_it_did` | 228,215 | Every way that the last turn can have ended, with everything that can be running, for all kinds of workers, and a `Stop` that comes late |
+| `whatever_comes_between` | 446,843 | Two mishaps between a park, a resume and a delete, with edits, promotion, move, wake, downgrade, a second worker and a prompt in doubt that a person settles |
+| `two_prompts` | 105,246 | Two prompts at any time, with a question or a failure at the resume |
+| `whatever_waits_is_settled` | 96,876 | Liveness: every prompt gets an outcome, or the worker shows that it asks something. Every delete gets its answer |
 | `three_finished_workers`, `each_gets_its_turn` | 42,166 and 4,530 | The clock, and that each gets its turn although others are always refused |
 
-**Each rule is a constant at the top of its spec, and a negative control turns it off.** There are 46 and 7. The name of a control says what goes wrong without its rule, for example `a_result_that_nobody_read_is_closed` or `an_early_end_ends_the_worker`. Section 10 names those that answer a finding.
+**Each rule is a constant at the top of its spec, and a negative control turns it off.** There are 52 and 7. The name of a control says what goes wrong without its rule, for example `a_result_that_nobody_read_is_closed` or `an_early_end_ends_the_worker`. Section 10 names those that answer a finding.
 
-Six witnesses show that the models get that far: a worker comes back with new instructions, is parked twice, gets a prompt after a failed resume, is parked although `onod` was downgraded, and hears an old tab's end during a turn of the new one. The sixth is the accepted case of section 3.
+Eight witnesses show that the models get that far: a worker comes back with new instructions, is parked twice, gets a prompt after a failed resume, is parked although `onod` was downgraded, hears an old tab's end during a turn of the new one, has a prompt settled in its second tab, and is deleted by a command whose tab never was. The eighth is the accepted case of section 3.
 
-**What they do not check,** so lane 2 tests it as a table: that an agent that is not ready, a deleted worker, an open command, a split, a stop, a hold and a refusal are reasons not to park. The first three are in the model, but nothing fails there without them. The names of turns, history and `delivery: "turn"` are not in it.
+**What they do not check,** so lane 2 tests it as a table: that an agent that is not ready, a deleted worker, an open command, a split, a stop, a hold and a refusal are reasons not to park. The first three are in the model, but nothing fails there without them. The names of turns, history and `delivery: "turn"` are not in it. Of what `transition` does not translate, only a decision is: `clear` and `restart` are plain tests of lane 1.
 
 **What they assume:** nobody types between the second look and the close, and a hook comes within the second between two looks. `onod` ends only tabs that are gone, opens one at most once per request and types a prompt at most once ([`closing`](../../specs/closing.spock), [`open`](../../specs/open.spock), [`delivery`](../../specs/delivery.spock)). Turns end, a draft is sent, and hosts come back.
 
-## 10. The second review's findings
+## 10. The findings of the second and the third review
 
 Each was checked against the code, and all of them hold. "Not taken" is a remedy that was proposed and is not used.
+
+**The third review.** Each control fails on the design as it was and names what goes wrong. The models could not see these before: a command was one value without a tab, a delete was no command, nobody decided about a prompt, and `onod` read a schedule in the real tab.
+
+| | What was done | Control |
+|---|---|---|
+| **H1** the answer to a command of a later tab is dropped, so a failed resume is never heard of | A command is stored under its worker, and its answer is found by its request (section 1). **Not taken:** taking a waiting delete away when the open before it fails. Its own answer does that | `the_answer_about_a_later_tab_is_dropped`, `the_answer_about_a_tab_that_never_was_is_dropped` |
+| **H2** `settle` means a worker at the web and a tab from `ono settle` | `transition` translates only what nobody but a host says. `ono-worker` translates what a host asks for (section 1) | `the_web_cannot_settle_a_resumed_worker`, `ono_settle_cannot_settle_a_resumed_worker` |
+| **H3** the list of an earlier `Stop` stands for a turn whose `Stop` came late | The list is kept with its turn, and counts only for the turn that ended last (section 4). **Not taken:** clearing it when a turn begins. That needs every place where a turn can begin, and the comparison needs one | `an_earlier_stop_hides_a_schedule` |
+| **M1** a worker that reported `blocked` or `failed` counts as finished | It does not (section 2) | `a_worker_in_trouble_is_closed` |
+
+**The second review,** of the version before that.
 
 | | What was done | Control |
 |---|---|---|
@@ -220,7 +241,7 @@ Each was checked against the code, and all of them hold. "Not taken" is a remedy
 | **M2** the clock | One question at the end of every transition (section 3). The park that outlasts a sleep is accepted and written down | `only_alarms_and_answers_look`, witness `a_park_outlasts_a_break` |
 | **M3** the spec reads what nobody can see | Rewritten (section 9). An old tab's end, a prompt on its way and a change while offline are now in the positive models | `a_change_during_a_resume_is_kept_back` |
 | **M4** `close_at_rest` looks once, and the hold ends with the connection | A shared helper for two looks, and no hold at all | `one_look_misses_a_prompt`, `a_look_that_is_over_says_ready` |
-| Polish | Renumbered. The references were in `README.md:392` and `RFD0001:984`. The captures are in the note. "A turn that began after" is now "no longer finished". The setting and the refusals are in sections 3 and 7, erase in section 12 | |
+| Polish | Renumbered. The references were in `README.md` and RFD 0001, "Ending and reopening". The captures are in the note. "A turn that began after" is now "no longer finished". The setting and the refusals are in sections 3 and 7, erase in section 12 | |
 
 **Found on the way:** the version before said that an older `onod` drops the connection over a command that it cannot parse. It has not done so since `b80fd2e`. It notes the command and never answers, so the feature is still needed.
 
@@ -248,7 +269,7 @@ What is left between `onod` and `ono-otp` is one command and one feature. It was
 - Text that is typed between the second look and the close. Rex has no close with a condition. The gap is as short as for a paste.
 - The tab's place, its scrollback and a person's view of it. The new tab opens in the project's group.
 - Timers and plain `$.state` of a mod. Nothing shows them. A project that depends on one leaves the setting off.
-- A worker can be kept that could be parked: Esc cancels a wakeup, and the last `Stop` still lists it. One worker's durable cron keeps every worker in that folder open.
+- A worker can be kept that could be parked: Esc cancels a wakeup, and the last `Stop` still lists it. A turn whose `Stop` came late has no list. One worker's durable cron keeps every worker in that folder open.
 - **An erase does not reach the older tabs.** Their records stay in `onod`, as those of every ended session do today.
 
 **Open risks:**
@@ -264,19 +285,19 @@ What is left between `onod` and `ono-otp` is one command and one feature. It was
 
 | Lane | What | After |
 |---|---|---|
-| 1. Tabs | `tabs`, the two translations, `workerOf`, history over tabs, the types and parsers of `agents_park` and `park` on both sides. No behaviour changes, since every worker has one tab | This RFD's review |
+| 1. Tabs | `tabs`, the two translations, `workerOf`, `worker` in a stored command and answers by request, history over tabs, the types and parsers of `agents_park` and `park` on both sides. No behaviour changes, since every worker has one tab | This RFD's review |
 | 2. Park and resume in `ono-otp` | Sections 2, 3, 5 and 7 | 1 |
-| 3. `agents_park` in `onod` | Section 4, the list of the last `Stop`, and the check for a running process | 1, beside 2 |
+| 3. `agents_park` in `onod` | Section 4, the list of a `Stop` with its turn, and the check for a running process | 1, beside 2 |
 | 4. MCP, web and rollout | What people see, section 8, the end-to-end tests | 2 and 3 |
 
 Lanes 1 to 3 are about persistence and concurrency, and each needs a review of its own.
 
 **Drive tests**
 
-- **`specs/idle-parking.spock` against the real `transition`**, for its three safety models. The driver plays `onod` and Rex and names tabs as `onod` does, so it covers the translation. It has to be added to `tools/spock/discover.mjs`.
+- **`specs/idle-parking.spock` against the real `transition`**, for its three safety models. The driver plays `onod` and Rex and names tabs as `onod` does, and a person at the web, who names the worker. So it covers the translation. It has to be added to `tools/spock/discover.mjs`.
 - **`specs/idle-parking-clock.spock` against the real `transition`**, with a fake clock and three workers.
-- **`crates/onod/drive/park.spock` against the real log and engine**, with a fake Rex as in `many_closed.rs`: each reason to refuse, a turn or a draft between the looks, a park that is repeated while the tab is out of sight, a restart and a lost Rex at each step, all answers of `block.close`.
-- **Plain tests:** each row of section 2 by itself keeps a worker open and clears the clock. Each row of section 7. The answers to an old tab's messages. State that was stored before the upgrade. The cursor over three tabs.
+- **`crates/onod/drive/park.spock` against the real log and engine**, with a fake Rex as in `many_closed.rs`: each reason to refuse, a wakeup made in a turn whose `Stop` comes late, a turn or a draft between the looks, a park that is repeated while the tab is out of sight, a restart and a lost Rex at each step, all answers of `block.close`.
+- **Plain tests:** each row of section 2 by itself keeps a worker open and clears the clock. Each row of section 7. The answers to an old tab's messages. `settle`, `clear` and `restart` of a resumed worker, by its ID and by its tab. State that was stored before the upgrade, also a command without `worker`. The cursor over three tabs.
 
 **Mutants.** Each negative control of the two specs becomes a mutant of the real code and has to diverge from its drive. These have no control:
 
