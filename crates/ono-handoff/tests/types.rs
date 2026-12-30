@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use ono_handoff::names::{Digest, ProjectId, Revision, Role, RoleName, Scope, SessionAddress};
-use ono_handoff::record::{How, Invalid, Reaches, Record};
+use ono_handoff::record::{How, Invalid, Record};
 use ono_handoff::store::Wake;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -96,16 +96,9 @@ fn the_replies_are_those_of_the_falsifier() {
         result["structuredContent"].clone()
     };
     let two = record("records/2.json");
-    let How::Prompt {
-        session,
-        request,
-        reaches,
-    } = &two.contents().starts[0].how
-    else {
+    let How::Prompt { session, request } = &two.contents().starts[0].how else {
         panic!("a prompt")
     };
-    assert_eq!(*reaches, Reaches::Session);
-
     let submission = &reply("start")["submission"];
     assert_eq!(submission["agentId"], session.as_str());
     assert_eq!(submission["requestId"], request.as_str());
@@ -129,6 +122,24 @@ fn the_replies_are_those_of_the_falsifier() {
         (&requested["id"], &requested["status"]),
         (&json!(session.as_str()), &json!("idle"))
     );
+}
+
+/// The first prompt was never typed, and the worker had the second. If this fails after the probe was run again, ono tells them
+/// apart by now, and the rule that "cancelled" proves nothing can be looked at again.
+#[test]
+fn ono_says_the_same_of_a_cancelled_prompt_whether_or_not_it_was_taken() {
+    let [never_typed, had_been_taken] = ["never-typed", "had-been-taken"].map(|name| {
+        let mut reply: Value =
+            serde_json::from_str(&fixture(&format!("../cancelled/{name}.json"))).unwrap();
+        let submission = &mut reply["structuredContent"]["submission"];
+        assert_eq!(submission["state"], "cancelled");
+        // Its ID is random, and it was changed when it was cancelled. Neither says why.
+        for field in ["id", "createdAt", "updatedAt"] {
+            assert!(submission[field].take() != Value::Null, "{field}");
+        }
+        reply["structuredContent"].clone()
+    });
+    assert_eq!(never_typed, had_been_taken);
 }
 
 #[test]

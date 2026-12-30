@@ -18,14 +18,16 @@ This is what has to be reviewed before `crates/ono-handoff` gets its store and `
 | A stale writer against the winner, an ignored predecessor | `store` | `git_replaces_what_is_there`, `a_stale_writer_goes_on_from_the_new_tip` | `a_commit_can_stay_without_a_ref` |
 | Lost replies | `store` | `does_not_look_for_the_operation` | `a_receipt_can_come_later`, `what_was_not_published_can_still_come` |
 | An operation ID that is used again | `contents` | `any_contents_get_the_receipt` | `an_operation_can_be_asked_for_twice` |
+| Cancelled | `recovery` | `takes_cancelled_for_not_started`, `takes_it_so_for_one_session`, `a_cancelled_prompt_is_done_twice` | `a_cancelled_prompt_was_never_typed`, `a_cancelled_prompt_ran_after_the_role_moved`, `a_cancelled_prompt_ran_after_a_person_decided`, `a_cancelled_prompt_ran_and_nobody_cancelled_it`, `a_cancelled_prompt_can_be_resolved`, `a_cancelled_prompt_can_be_proved` |
+| Refused as busy | `recovery` | `trusts_every_host` | `a_prompt_can_be_refused` |
 | A lost start | `contents`, `recovery` | `a_start_can_be_left_out`, `a_start_can_be_rewritten`, `an_amendment_loses_the_start`, `an_amendment_rewrites_the_start` | |
-| A duplicate effect | `store`, `recovery` | `an_operation_can_take_effect_twice`, `a_false_not_started_does_the_work_twice`, `starts_again_what_is_unknown` | |
-| A false "not started" | `recovery` | `takes_not_found_for_not_started`, `takes_cancelled_for_never_typed`, `takes_a_match_in_part_for_nothing` | `something_is_settled` |
-| The role moves, with an old start | `recovery` | `takes_the_requested_session_for_the_holder`, `takes_answers_from_before` | `the_falsifier`, `a_role_can_come_back` |
-| Cancelled or delivered again | `recovery` | `takes_cancelled_for_never_typed` | `a_cancelled_prompt_can_run`, `two_sessions_can_take_it` |
+| A duplicate effect | `store`, `recovery` | `an_operation_can_take_effect_twice`, `a_cancelled_prompt_is_done_twice`, `starts_again_what_is_unknown` | |
+| A false "not started" | `recovery` | `takes_not_found_for_not_started`, `takes_cancelled_for_not_started`, `ignores_what_speaks_against_it` | `a_taken_prompt_can_be_without_its_work` |
+| The role moves, with an old start | `recovery`, `recovery_of_a_role_that_comes_back` | `takes_the_requested_session_for_the_holder`, `takes_answers_from_before` | `the_falsifier`, `a_role_can_come_back` |
+| Delivered again | `recovery` | `lets_an_open_delivery_go` | `two_sessions_can_take_it` |
 | The cache is lost | `pending` | `the_view_is_what_was_noted` | |
 | Two independent items | `two_items`, `pending_of_two` | `two_items_share_a_ref`, `one_broken_item_holds_all` | `two_items_can_move_at_once`, `an_item_goes_on_beside_a_broken_one`, `an_item_goes_on_beside_a_locked_one` |
-| Uncertain answers | `recovery` | `ignores_the_error_code`, `believes_the_product_too_early`, `takes_a_match_in_part_for_a_start`, `takes_a_later_answer_for_an_earlier_moment` | |
+| Uncertain answers | `recovery` | `ignores_the_error_code`, `takes_a_match_in_part_for_a_start`, `takes_a_later_answer_for_an_earlier_moment` | |
 | A late wake, an ended holder, other items | `recovery` | `recovers_what_the_wake_names`, `takes_an_ended_session_for_the_holder`, `holds_everything` | `the_falsifier` |
 | The product does not say whether an item is over | `pending` | `takes_silence_for_over` | |
 | Damage and loss | `trouble`, `pending` | `does_not_heed_the_wake`, `falls_back_to_what_is_whole`, `leaves_a_broken_item_out`, `a_broken_item_can_be_over` | `a_loss_can_be_noticed`, `another_history_can_be_noticed` |
@@ -33,12 +35,14 @@ This is what has to be reviewed before `crates/ono-handoff` gets its store and `
 ## What to look at in the interface
 
 - `PublishError::NotPublished` is only for now. If an earlier try was cut off, its git can still move the ref (`what_was_not_published_can_still_come`). `Stale`, `OperationReused`, `LostStart` and `ChangedStart` are final.
+- Each start has two outcomes, and neither changes the other: `PromptFact` by ono, `ActionFact` by the product. "Cancelled" is unknown for every prompt. The model used to trust it for a prompt to one session. That was a mistake, and `takes_it_so_for_one_session` shows how it fails.
+- The four witnesses `a_cancelled_prompt_was_never_typed` and `a_cancelled_prompt_ran_…` have the same `found`, to the last field.
+- `busy` is unknown unless somebody vouches for the machine (`facts::Busy`).
 - A wake has the digest of its record. With only the revision, another history of the same length would pass (`another_history_can_be_noticed`).
 - The product has to say whether the work on an item is over (`ProductFacts::work`). If it does not know, the item stays pending. If the item is broken, it stays as well.
 
-## Two known limits, each shown by a model
+## A known limit, shown by a model
 
-- `a_person_releases_what_was_typed`: a person releases an unconfirmed prompt that the agent had, and it is cancelled. `assess` then says "not started", and is wrong.
 - `a_loss_that_nobody_speaks_of`: a power failure takes back the last revision, and the caller has no wake. What is left is a sound history, and is read as the latest.
 
 ## What the models leave out
@@ -46,6 +50,8 @@ This is what has to be reviewed before `crates/ono-handoff` gets its store and `
 - Everything beyond their bounds. They are finite, and prove nothing of longer histories, more writers or more items.
 - Git itself: that a ref moves in one step, that a commit is on the disk before that, and that every kind of damage is noticed. Here they are assumptions. Drives and tests with real repositories have to support them, and cannot prove them.
 - The names of refs, the bytes of records, digests, and whether a reply is about this project, session and request.
+- A host that somebody vouches for, and that forgets what it typed after all, and a product whose proof is wrong.
+- More than one decision by a person about the same prompt. Resend and release are one step in the model, since ono queues the prompt again after both.
 - Starts that are added in a later revision, more than one start, and starts by `agents_create` or by the product.
 - Progress. No model says that a request is ever answered. A lock stays until a person removes it.
 - `recovery` and `store` are apart. That `assess` gets the record that `read` gave is up to the types.
@@ -78,6 +84,7 @@ The processes that `check.mjs` started were watched as well, and all that could 
 | `two_items` | 4,126,829 | 44 |
 | `pending` | 32,226 | 31 |
 | `pending_of_two` | 200,313 | 30 |
-| `recovery` | 1,117,344 | 20 |
+| `recovery` | 6,079,572 | 24 |
+| `recovery_of_a_role_that_comes_back` | 6,866,636 | 23 |
 
-These seven were checked in full. The other 49 models (27 and 22) gave the counterexample that each expects. v0.18.0, which the repository pins, gave the same results and the same numbers of states, so no model needs the newer one.
+These eight were checked in full. The other 56 models (27 and 29) gave the counterexample that each expects. v0.18.0, which the repository pins, gave the same results and the same numbers of states, so no model needs the newer one.

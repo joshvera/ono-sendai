@@ -1,0 +1,21 @@
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "{\"submission\":{\"id\":\"h:request-s\",\"quiet\":false,\"agentId\":\"h:session-a\",\"requestId\":\"request-s\",\"delivery\":\"followUp\",\"createdAt\":11000,\"updatedAt\":14000,\"state\":\"cancelled\"},\"waitsOn\":null}"
+    }
+  ],
+  "structuredContent": {
+    "submission": {
+      "id": "h:request-s",
+      "quiet": false,
+      "agentId": "h:session-a",
+      "requestId": "request-s",
+      "delivery": "followUp",
+      "createdAt": 11000,
+      "updatedAt": 14000,
+      "state": "cancelled"
+    },
+    "waitsOn": null
+  }
+}

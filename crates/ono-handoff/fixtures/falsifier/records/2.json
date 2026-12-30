@@ -3,7 +3,7 @@
   "project": "project-example",
   "scope": "example-item",
   "revision": 2,
-  "previous": "c16793a351a2ef703ff6d16c9a1ef1eae2e85aad70de1120cf7ba28cf508896a",
+  "previous": "be4a2c42194d0a4dd9599b4807cf1d0427d2e18bc2284536bc080e651511c8da",
   "owner": "lead",
   "decision": {
     "locator": "contents/decision-1.md",
@@ -26,8 +26,7 @@
       "how": {
         "prompt": {
           "session": "h:session-a",
-          "request": "request-s",
-          "reaches": "session"
+          "request": "request-s"
         }
       }
     }

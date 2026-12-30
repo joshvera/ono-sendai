@@ -26,8 +26,7 @@
       "how": {
         "prompt": {
           "session": "h:session-a",
-          "request": "request-s",
-          "reaches": "session"
+          "request": "request-s"
         }
       }
     }

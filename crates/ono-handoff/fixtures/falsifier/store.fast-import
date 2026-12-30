@@ -1,16 +1,16 @@
 blob
 mark :1
-original-oid e549048b019814a94638f27dba55e7e0c0d58e37
+original-oid 13f49b9b3b099a0b9ffe32c769f3b668d4cfa42b
 data 111
 {
   "operation": "publish-1",
-  "record": "c16793a351a2ef703ff6d16c9a1ef1eae2e85aad70de1120cf7ba28cf508896a"
+  "record": "be4a2c42194d0a4dd9599b4807cf1d0427d2e18bc2284536bc080e651511c8da"
 }
 
 blob
 mark :2
-original-oid f13fbc690f24787a6094f6e6427fc5065cf249e7
-data 805
+original-oid c9a5e8a43cf809bfc345471ccca078442c9dc25c
+data 773
 {
   "version": 1,
   "project": "project-example",
@@ -39,8 +39,7 @@ data 805
       "how": {
         "prompt": {
           "session": "h:session-a",
-          "request": "request-s",
-          "reaches": "session"
+          "request": "request-s"
         }
       }
     }
@@ -50,7 +49,7 @@ data 805
 reset refs/ono-handoff/v1/project-example/example-item
 commit refs/ono-handoff/v1/project-example/example-item
 mark :3
-original-oid 86ba8ae72e241499f83ca49b96e28ac24b3eb1f9
+original-oid 58a23b6cb5e621aa2b21521de08e380c29c1f04c
 author ono-handoff <> 0 +0000
 committer ono-handoff <> 0 +0000
 data 0
@@ -59,23 +58,23 @@ M 100644 :2 record.json
 
 blob
 mark :4
-original-oid 89c7bfb40bb67757e2e0daf1feb93d6311ea25e6
+original-oid ad92367f14df73a12b43bdcc9c0a231cf413f7f2
 data 111
 {
   "operation": "publish-2",
-  "record": "03590fe261c44b058b0ee65f37de08cf8e8d0f4bad9d7f57cbb547bdbc483fe8"
+  "record": "52b2ecf278aec08e4dfd5bb9db22d791f85a7ea9f6bef543357db9d7d1465f5f"
 }
 
 blob
 mark :5
-original-oid afef3ab9831832e6d0c891abc15c6077852d9238
-data 867
+original-oid ac43b5e785f9211b41ff6a7442592bbbfd22d8ad
+data 835
 {
   "version": 1,
   "project": "project-example",
   "scope": "example-item",
   "revision": 2,
-  "previous": "c16793a351a2ef703ff6d16c9a1ef1eae2e85aad70de1120cf7ba28cf508896a",
+  "previous": "be4a2c42194d0a4dd9599b4807cf1d0427d2e18bc2284536bc080e651511c8da",
   "owner": "lead",
   "decision": {
     "locator": "contents/decision-1.md",
@@ -98,8 +97,7 @@ data 867
       "how": {
         "prompt": {
           "session": "h:session-a",
-          "request": "request-s",
-          "reaches": "session"
+          "request": "request-s"
         }
       }
     }
@@ -108,7 +106,7 @@ data 867
 
 commit refs/ono-handoff/v1/project-example/example-item
 mark :6
-original-oid 747c0e13491a46708efcbecdc4acb05d245a2f8f
+original-oid 42d480148e3d23c98e30b17758a924a248127bf0
 author ono-handoff <> 0 +0000
 committer ono-handoff <> 0 +0000
 data 0

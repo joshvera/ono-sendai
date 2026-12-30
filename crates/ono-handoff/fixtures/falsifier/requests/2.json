@@ -6,8 +6,8 @@
   "operation": "publish-2",
   "expected": {
     "revision": 1,
-    "record": "c16793a351a2ef703ff6d16c9a1ef1eae2e85aad70de1120cf7ba28cf508896a",
-    "position": "86ba8ae72e241499f83ca49b96e28ac24b3eb1f9"
+    "record": "be4a2c42194d0a4dd9599b4807cf1d0427d2e18bc2284536bc080e651511c8da",
+    "position": "58a23b6cb5e621aa2b21521de08e380c29c1f04c"
   },
   "next": {
     "owner": "lead",
@@ -32,8 +32,7 @@
         "how": {
           "prompt": {
             "session": "h:session-a",
-            "request": "request-s",
-            "reaches": "session"
+            "request": "request-s"
           }
         }
       }

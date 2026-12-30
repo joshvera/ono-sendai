@@ -54,6 +54,7 @@ pub struct OnoFacts {
     /// `agents_submission` for each start that was a prompt, with the session and the request that the start names. Asked of
     /// the new holder instead, ono does not know the request.
     pub starts: BTreeMap<StartId, Reply>,
+    pub busy: Busy,
 }
 
 /// What only the product knows. It is asked while `assess` runs, so it has to look then, and not answer from memory. What it
@@ -66,15 +67,17 @@ pub trait ProductFacts {
     /// be reset. This crate knows nothing of commits, so it cannot notice.
     fn content(&self, item: &Item, content: &ContentRef) -> Observed<ContentFact>;
 
-    /// None if the product has nothing to say of this start.
+    /// Every piece of evidence that the product has on what this start asked for, also if they contradict each other. Empty if it
+    /// has none. `assess` weighs them, so leave nothing out.
     ///
-    /// Say [`Why::MatchedInPart`] if there is a receipt that agrees with the start in some fields, and another one is not
-    /// proved, such as a job number that only a report names. Do not round that up to [`StartFact::Taken`], and do not leave
-    /// it out.
+    /// - [`ActionFact::Started`] only by something that is bound to this very attempt.
+    /// - [`ActionFact::NotStarted`] only if you have made sure that it never ran and never can. That there is no receipt, that
+    ///   the tree is clean or that the session is idle is no evidence at all.
+    /// - [`Why::MatchedInPart`] if a receipt agrees with the start in some fields, and another one is not proved, such as a job
+    ///   number that only a report names.
     ///
-    /// Say [`StartFact::NotStarted`] only if you have made sure that it can never start: that there is no receipt yet is not
-    /// enough. It settles a prompt only where ono will never say more.
-    fn start(&self, item: &Item, start: &Start) -> Option<Observed<StartFact>>;
+    /// Say nothing of what ono answers. That a prompt was cancelled or refused says nothing of a job.
+    fn start(&self, item: &Item, start: &Start) -> Vec<Observed<ActionFact>>;
 
     /// Whether the item needs anybody any more, by the product's own decision. That every turn has ended does not say so.
     fn work(&self, record: &Record) -> Observed<WorkFact>;
@@ -101,13 +104,13 @@ impl Lasts for ContentFact {
     }
 }
 
-/// What is known of one attempt. None of these says that it is right to try again.
+/// What ono's answer proves of a prompt: whether an agent got it. It never says what came of the work.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum StartFact {
-    /// It was not taken, and never will be.
-    NotStarted,
-    /// ono still has it to deliver. After a handover of the orchestrator role, the old holder may have read it as well.
+pub enum PromptFact {
+    /// ono still has it to deliver. It may have been delivered before as well.
     Queued,
+    /// It was never typed, and never will be. Only for a prompt with delivery `turn`, and only with [`Busy::NeverTyped`].
+    Refused,
     /// An agent took it. ono does not say which: after a handover it can be the new holder.
     Taken {
         /// Its turn is over. That is not the work: the turn may have failed, and what it began can still run.
@@ -116,13 +119,52 @@ pub enum StartFact {
     Unknown(Why),
 }
 
-impl Lasts for StartFact {
+impl Lasts for PromptFact {
     fn lasts(&self) -> bool {
         match self {
-            Self::NotStarted | Self::Taken { ended: true } => true,
+            Self::Refused | Self::Taken { ended: true } => true,
             Self::Queued | Self::Taken { ended: false } | Self::Unknown(_) => false,
         }
     }
+}
+
+/// What the product's evidence proves of what a start asked for. ono's answers have no part in it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ActionFact {
+    /// It never ran, and never can. An agent may have the prompt all the same.
+    NotStarted,
+    /// Somebody took up this very attempt. That is no result.
+    Started,
+    Unknown(Why),
+}
+
+impl Lasts for ActionFact {
+    fn lasts(&self) -> bool {
+        match self {
+            Self::NotStarted | Self::Started => true,
+            Self::Unknown(_) => false,
+        }
+    }
+}
+
+/// What is known of one attempt. The two outcomes stay apart, and neither says that it is right to try again.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StartState {
+    /// None if the start was no prompt.
+    pub prompt: Option<Observed<PromptFact>>,
+    pub action: Observed<ActionFact>,
+}
+
+/// What the answer `busy` to a prompt with delivery `turn` is worth.
+///
+/// It is a refusal only from an onod that stores what it types before it types it, and answers a repeated attempt from that. The
+/// one in this repository was read to do so: see `docs/research/2026-12-30-what-ono-answers-a-new-holder.md`. No tool of ono
+/// says which onod answered, so whoever runs it has to know.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Busy {
+    #[default]
+    Unknown,
+    NeverTyped,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -131,22 +173,25 @@ pub enum Why {
     Unconfirmed,
     /// Reported as taken, and no turn is known for it yet.
     NotLinked,
+    /// ono will not deliver it any more. An agent may have had it before: the role moved, or a person resent or released it, and
+    /// ono keeps no trace of that. It says so too if the session just ended, and nobody cancelled anything.
+    Cancelled,
+    /// Refused, by an onod that nobody vouches for: see [`Busy`].
+    Busy,
     /// ono knows no such agent or request. It says so too if the agent took it and was erased since.
     NotFound,
-    /// Cancelled, but the holder before the last handover may have read it.
-    CancelledAfterItMayHaveBeenRead,
     /// Nobody asked, or only before the record was read.
     Unread,
     /// The reply is about another agent or another request.
     AboutAnother,
     /// The reply cannot be understood, such as one from a later ono.
     Unreadable,
-    /// ono and the product do not agree.
+    /// The product has evidence for both.
     Contradictory,
-    /// ono has no evidence for a start of this kind, and the product says nothing.
+    /// The product has no evidence.
     NoEvidence,
     /// The product has a receipt that may be that of this start. That is no proof that it started, and enough to doubt that it
-    /// did not: with it, a prompt that ono calls cancelled or refused is unknown as well.
+    /// did not.
     MatchedInPart(MatchInPart),
 }
 
@@ -223,7 +268,7 @@ pub struct Assessment {
     /// The decision, the acceptance, and then the evidence in its order.
     pub contents: Vec<Observed<ContentFact>>,
     /// One for each start of the record, in its order.
-    pub starts: Vec<Observed<StartFact>>,
+    pub starts: Vec<StartState>,
     /// What has to be cleared up first. All of them are about this item only.
     pub holds: Vec<Hold>,
 }
@@ -232,8 +277,11 @@ pub struct Assessment {
 pub enum Hold {
     /// The content is not the one that the record means.
     Content(ContentRef, ContentFact),
-    /// It is not known what became of this start.
-    Start(StartId, Why),
+    /// Something about this start is not cleared up. It is held unless an agent is known to have taken it, the product has proof
+    /// that it was taken up, the prompt was refused and no receipt matches it in part, or the product has made sure that it
+    /// never can start and ono will not deliver it any more. If the product's evidence speaks both for and against "not
+    /// started", it is held in any case.
+    Start(StartId),
     /// Nobody is known to hold the role.
     Holder,
 }

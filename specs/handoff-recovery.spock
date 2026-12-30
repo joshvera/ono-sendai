@@ -5,32 +5,45 @@
 // to be asked: ono, who holds the role and what became of S, and the product, about its own receipts. The parts here are what
 // is the case (`taken_by`, `ran`), what ono knows of it (`status`), and what the reader was answered.
 //
-// Begins with: S noted against revision 1, sent to A and waiting in ono, and A has the role.
+// Two questions about S have two answers. `prompt`: did an agent get it? Only ono can say. `work`: was what it asks
+// for begun? Only the product can say. Neither answer changes the other.
+//
+// - "Cancelled" says that ono will not deliver S any more. It never says that S was not delivered before.
+// - The action was not started only if the product has made sure that it never ran and never can, and has nothing against that.
+// - "Busy" is a refusal only from a host that is known to remember what it has typed. ono's answer does not show which host that
+//   is, so somebody has to vouch for it.
+//
+// Begins with: S noted against revision 1, sent to A and waiting in ono, and A has the role. S can be for A alone or for the
+// role, and to be delivered at once or when A is ready.
 //
 // Steps: the record is amended, the role moves, sessions end. ono delivers S, hears of it or not, gives up, queues it again or
-// cancels it. A person resends it. The product shuts it out, or finds a receipt that matches in part. A new process asks and
-// assesses once, while all of that goes on. Whoever asked may start the same work again.
+// cancels it. A person resends or releases it, and can be wrong about whether A has it. The product shuts the action out, or
+// finds a receipt that proves S or matches it in part. A new process asks and assesses once, while all of that goes on. Whoever
+// asked may start the same work again.
 //
 // What a caller sees is `found`. All other fields are what is the case.
 //
-// Bounds: one start, two sessions, two revisions, two moves of the role, one reader. Nothing is claimed beyond that.
+// Bounds: one start, two sessions, two revisions, one reader, and in each model a few moves of the role and decisions by a
+// person. Nothing is claimed beyond that.
 //
-// Taken for granted: ono answers as it was probed. A person who resends has looked, and is right. The product says "not started"
-// only once S can never run. Whether a prompt can follow the role is noted correctly in the start.
+// Taken for granted: ono answers as it was probed. A host that somebody vouches for remembers what it has typed. What the
+// product proves is so.
 //
 // "Taken" is by an agent. "Ran" is what the product cares about: the agent took it, and the product had not shut it out.
 //
 // Not here, so it needs tests: that a reply is about this project, this session and this request, the digests of the
-// contents, and starts of other kinds, for which ono has no evidence at all. There a match in part leaves the start unknown as
-// well. Where the records are is specs/handoff-store.spock.
+// contents, and starts of other kinds, for which ono has no evidence at all. Where the records are is specs/handoff-store.spock.
 
 const AMENDMENTS: Int;
 const MOVES: Int;
-const PERSON_RELEASES: Bool;
+// Times that a person resends or releases S.
+const DECISIONS: Int;
 // Each is a rule of `assess`. A control turns one off.
 const READS_THE_ERROR_CODE: Bool;
 const NOT_FOUND_IS_OPEN: Bool;
-const KNOWS_WHO_MAIL_FOLLOWS: Bool;
+const CANCELLED_IS_UNKNOWN: Bool;
+const ALSO_FOR_ONE_SESSION: Bool;
+const TRUSTS_ONLY_A_KNOWN_HOST: Bool;
 const ASKS_ANEW: Bool;
 const TAKES_THE_LATEST_REVISION: Bool;
 const ASKS_WHO_HOLDS_THE_ROLE: Bool;
@@ -38,9 +51,9 @@ const LOOKS_AT_THE_HOLDER: Bool;
 const KEEPS_STARTS: Bool;
 const KEEPS_THEIR_REVISION: Bool;
 const HOLDS_ONLY_THE_ITEM: Bool;
-const PRODUCT_WAITS_FOR_ONO: Bool;
+const HOLDS_WHILE_IT_CAN_COME: Bool;
 const A_MATCH_IN_PART_IS_NO_PROOF: Bool;
-const A_MATCH_IN_PART_IS_NOT_NOTHING: Bool;
+const HEEDS_WHAT_SPEAKS_AGAINST_IT: Bool;
 const KNOWS_WHEN_IT_WAS_ANSWERED: Bool;
 // This one is a rule of the caller: `assess` permits nothing.
 const STARTS_AGAIN_ONLY_WHAT_NEVER_STARTED: Bool;
@@ -67,10 +80,16 @@ type Reply =
     // `unknownAgent`. ono says so too of an agent that took S and was erased since.
     | NotFound
 
-type Fact =
-    | NotStarted
+type Prompt =
+// An earlier delivery may be behind it.
     | CanStillCome
+    | Refused
     | Taken
+    | Unclear
+
+type Work =
+    | NotStarted
+    | Started
     | Unknown
 
 type Who =
@@ -83,13 +102,16 @@ struct Found {
     // The revision that S was made against, as the reader has it.
     start: Option<Revision>,
     who: Who,
-    fact: Fact,
+    prompt: Prompt,
+    work: Work,
     held: Bool,
     another_item_held: Bool,
     // The product had a receipt that agrees with S in some fields, and could not prove the others.
     matched_in_part: Bool,
+    // It had one that proves that S was taken.
+    has_proof: Bool,
     // What the same answers say of S at the moment when the reader began.
-    at_the_beginning: Fact,
+    prompt_at_the_beginning: Prompt,
 }
 
 struct Handoff {
@@ -102,21 +124,31 @@ struct Handoff {
     holder: Option<Session>,
     live: Set<Session>,
     moves: 0..=MOVES,
-    // A prompt to the orchestrator is for whoever has the role when it is delivered. The start says that this can be so.
+    // A prompt to the orchestrator is for whoever has the role when it is delivered. No reply says so.
     follows_the_role: Bool,
+    // To be delivered at once, or refused. When it is queued again, it waits like any other.
+    is_at_once: Bool,
     status: Status,
-    // Attempts that ono still waits for.
+    // Attempts that ono still waits for, and those of them that the machine has typed.
     out: Set<Session>,
+    pasted: Set<Session>,
     erased: Bool,
+    decisions: 0..=DECISIONS,
+    // ─── The machine ───
+    // Asked again about an attempt that it typed, it can say that it typed nothing.
+    forgets: Bool,
+    is_known_to_remember: Bool,
     // ─── What is the case ───
-    // Typed into its tab, and not taken yet.
+    // In its tab, and not taken yet.
     typed: Set<Session>,
     taken_by: Set<Session>,
     ran: Bool,
-    // The product has seen to it that S can never run.
+    // ─── The product ───
+    // It has seen to it that the action can never run.
     shut_out: Bool,
     // It has found a receipt that may be that of S, or of something else.
     matched_in_part: Bool,
+    has_proof: Bool,
     // ─── The reader ───
     reads: Bool,
     is_fresh: Bool,
@@ -129,13 +161,21 @@ struct Handoff {
     found: Option<Found>,
     // Because of that answer, somebody started the same work once more.
     started_again: Bool,
+    #was_ever_typed: Bool,
+    #somebody_cancelled: Bool,
 }
 
 impl Handoff {
     action init() -> Handoff {
         any is_orchestrator: Bool,
-        follows_the_role: Bool {
-            require follows_the_role ==> is_orchestrator;
+        follows_the_role: Bool,
+        is_at_once: Bool,
+        forgets: Bool,
+        is_known_to_remember: Bool {
+            require follows_the_role ==> is_orchestrator && !is_at_once;
+            require is_known_to_remember ==> !forgets;
+            // It makes no other difference.
+            require !is_at_once ==> !forgets && !is_known_to_remember;
             Handoff {
                 revision: 1,
                 start: Some(1),
@@ -144,14 +184,20 @@ impl Handoff {
                 live: {A, B},
                 moves: 0,
                 follows_the_role,
+                is_at_once,
                 status: Queued,
                 out: {},
+                pasted: {},
                 erased: false,
+                decisions: 0,
+                forgets,
+                is_known_to_remember,
                 typed: {},
                 taken_by: {},
                 ran: false,
                 shut_out: false,
                 matched_in_part: false,
+                has_proof: false,
                 reads: false,
                 is_fresh: false,
                 reply: Unread,
@@ -161,6 +207,8 @@ impl Handoff {
                 was_taken_by_then: false,
                 found: None,
                 started_again: false,
+                #was_ever_typed: false,
+                #somebody_cancelled: false,
             }
         }
     }
@@ -184,7 +232,7 @@ impl Handoff {
         }
     }
 
-    // ─── ono ─────────────────────────────────────────────────────────────────
+    // ─── ono and the machine ─────────────────────────────────────────────────
 
     // Whose tab S is for now.
     fn recipient(self) -> Option<Session> {
@@ -201,19 +249,28 @@ impl Handoff {
         Self {
             ..self,
             out: self.out | {to},
-            typed: self.typed | {to},
+            pasted: self.pasted - {to},
         }
     }
 
-    // The machine answers that it typed nothing. A prompt that was to go in at once is then refused.
-    action nothing_was_typed(self, s: Session, at_once: Bool) -> Handoff {
-        require self.status == Queued && s in self.out && s in self.typed;
-        require at_once ==> !self.follows_the_role && self.typed == {s} && self.taken_by == {};
+    action the_machine_types(self, s: Session) -> Handoff {
+        require s in self.out && !(s in self.pasted) && s in self.live;
+        Self {
+            ..self,
+            pasted: self.pasted | {s},
+            typed: self.typed | {s},
+            #was_ever_typed: true,
+        }
+    }
+
+    // It says that it typed nothing. A prompt that was to go in at once is then refused, and any other goes on waiting.
+    action the_machine_refuses(self, s: Session) -> Handoff {
+        require self.status == Queued && s in self.out && (!(s in self.pasted) || self.forgets);
         Self {
             ..self,
             out: self.out - {s},
-            typed: self.typed - {s},
-            status: if at_once { Busy } else { Queued },
+            pasted: self.pasted - {s},
+            status: if self.is_at_once { Busy } else { Queued },
         }
     }
 
@@ -237,6 +294,7 @@ impl Handoff {
             ..self,
             status: NotLinked,
             out: {},
+            pasted: {},
         }
     }
 
@@ -246,6 +304,7 @@ impl Handoff {
         Self {
             ..self,
             out: self.out - {s},
+            pasted: self.pasted - {s},
             status: if self.recipient() == Some(s) { Unconfirmed } else { Queued },
         }
     }
@@ -273,25 +332,18 @@ impl Handoff {
         Self {
             ..self,
             status: Cancelled,
+            #somebody_cancelled: true,
         }
     }
 
-    action person_resends(self) -> Handoff {
-        // They looked, and the agent does not have it.
-        require self.status == Unconfirmed && self.taken_by == {};
+    // It waits again for whoever it is for now. Whoever decides that may be wrong: the agent may have it, or get it yet.
+    action person_resends_or_releases(self) -> Handoff {
+        require self.status == Unconfirmed && self.decisions < DECISIONS;
         Self {
             ..self,
             status: Queued,
-            typed: {},
-        }
-    }
-
-    // It waits again for whoever it is for now. Nobody has said whether the agent had it.
-    action person_releases(self) -> Handoff {
-        require PERSON_RELEASES && self.status == Unconfirmed;
-        Self {
-            ..self,
-            status: Queued,
+            decisions: self.decisions + 1,
+            is_at_once: false,
         }
     }
 
@@ -320,6 +372,7 @@ impl Handoff {
         }
     }
 
+    // What waits for this session alone is then "cancelled", though nobody cancelled it.
     action session_ends(self, s: Session) -> Handoff {
         require s in self.live;
         let is_vacated = self.is_orchestrator && self.holder == Some(s);
@@ -330,6 +383,7 @@ impl Handoff {
             live: self.live - {s},
             typed: self.typed - {s},
             out: now.out - {s},
+            pasted: now.pasted - {s},
             status:
                 if !is_over || now.status != Queued {
                     now.status
@@ -351,21 +405,29 @@ impl Handoff {
 
     // ─── The product ─────────────────────────────────────────────────────────
 
-    // It takes back what S needs in order to run. Only this lets it say "not started".
+    // It takes back what the action needs in order to run. That A rests, or that nothing was changed, is not enough.
     action product_shuts_it_out(self) -> Handoff {
         require !self.ran && !self.shut_out;
         Self {
             ..self,
             shut_out: true,
-            matched_in_part: false,
         }
     }
 
     action product_finds_a_match_in_part(self) -> Handoff {
-        require !self.shut_out && !self.matched_in_part && self.found == None;
+        require !self.matched_in_part && self.found == None;
         Self {
             ..self,
             matched_in_part: true,
+        }
+    }
+
+    // Something that names this very attempt, whatever ono says of it.
+    action product_finds_proof(self) -> Handoff {
+        require self.taken_by != {} && !self.has_proof && self.found == None;
+        Self {
+            ..self,
+            has_proof: true,
         }
     }
 
@@ -410,45 +472,63 @@ impl Handoff {
         }
     }
 
-    fn of(self, status: Status) -> Fact {
-        match status {
-            Queued => CanStillCome,
-            Cancelled => if self.follows_the_role && KNOWS_WHO_MAIL_FOLLOWS {
-                Unknown
-            } else {
-                NotStarted
+    // What ono's answer says of the prompt. The product has no part in it.
+    fn prompt(self, reply: Reply) -> Prompt {
+        match reply {
+            Unread => Unclear,
+            NotFound => Unclear,
+            Says(status) => match status {
+                Queued => CanStillCome,
+                Cancelled => Unclear,
+                Busy => if self.is_known_to_remember || !TRUSTS_ONLY_A_KNOWN_HOST {
+                    Refused
+                } else {
+                    Unclear
+                },
+                Unconfirmed => if READS_THE_ERROR_CODE { Unclear } else { Taken },
+                NotLinked => if READS_THE_ERROR_CODE { Unclear } else { Taken },
+                Linked => Taken,
+                Ended => Taken,
             },
-            Busy => NotStarted,
-            Unconfirmed => if READS_THE_ERROR_CODE { Unknown } else { Taken },
-            NotLinked => if READS_THE_ERROR_CODE { Unknown } else { Taken },
-            Linked => Taken,
-            Ended => Taken,
         }
     }
 
-    // The product's "not started" counts where ono will never say more. Elsewhere a later answer can still settle it.
-    fn fact(self, reply: Reply) -> Fact {
-        let by_ono = match reply {
-            Unread => Unknown,
-            Says(status) => self.of(status),
-            NotFound => if NOT_FOUND_IS_OPEN { Unknown } else { NotStarted },
-        };
-        let is_final = reply == NotFound || reply == Says(Cancelled);
-        if by_ono == Unknown && self.shut_out && (is_final || !PRODUCT_WAITS_FOR_ONO) {
+    // What the product's evidence says of the action. ono has no part in it, and the mistakes are to give it one.
+    fn work_of(self, reply: Reply) -> Work {
+        let trusts_cancelled = !CANCELLED_IS_UNKNOWN
+        || !ALSO_FOR_ONE_SESSION && !self.follows_the_role;
+        let is_misread = reply == Says(Cancelled)
+        && trusts_cancelled
+        || reply == NotFound && !NOT_FOUND_IS_OPEN;
+        let is_doubted = (self.matched_in_part || self.has_proof) && HEEDS_WHAT_SPEAKS_AGAINST_IT;
+        if (self.shut_out || is_misread) && !is_doubted {
             NotStarted
-        } else if by_ono == NotStarted && self.matched_in_part && A_MATCH_IN_PART_IS_NOT_NOTHING {
+        } else if self.shut_out {
             Unknown
-        } else if by_ono == Unknown && self.matched_in_part && !A_MATCH_IN_PART_IS_NO_PROOF {
-            Taken
+        } else if self.has_proof || self.matched_in_part && !A_MATCH_IN_PART_IS_NO_PROOF {
+            Started
         } else {
-            by_ono
+            Unknown
         }
+    }
+
+    // Whether nothing about S is left to clear up.
+    fn is_clear(self, reply: Reply, prompt: Prompt, work: Work) -> Bool {
+        let is_contradictory = self.shut_out && (self.matched_in_part || self.has_proof);
+        let will_not_come = reply in {NotFound, Says(Cancelled), Says(Busy)};
+        !is_contradictory
+        && (
+            prompt == Taken || work == Started || prompt == Refused && !self.matched_in_part
+            || work == NotStarted && (will_not_come || !HOLDS_WHILE_IT_CAN_COME)
+        )
     }
 
     action assess(self) -> Handoff {
         require self.reads && self.found == None;
         let is_answered = self.is_fresh || !ASKS_ANEW;
-        let fact = self.fact(if is_answered { self.reply } else { Unread });
+        let reply = if is_answered { self.reply } else { Unread };
+        let prompt = self.prompt(reply);
+        let work = self.work_of(reply);
         let who = if !ASKS_WHO_HOLDS_THE_ROLE {
             Is(A)
         } else if is_answered {
@@ -459,7 +539,7 @@ impl Handoff {
         } else {
             Nobody
         };
-        let held = fact == Unknown || !(who in {Is(A), Is(B)});
+        let held = !self.is_clear(reply, prompt, work) || !(who in {Is(A), Is(B)});
         Self {
             ..self,
             found:
@@ -467,12 +547,15 @@ impl Handoff {
                     revision: if TAKES_THE_LATEST_REVISION { self.revision } else { 1 },
                     start: self.start,
                     who,
-                    fact,
+                    prompt,
+                    work,
                     held,
                     another_item_held: held && !HOLDS_ONLY_THE_ITEM,
                     matched_in_part: self.matched_in_part,
+                    has_proof: self.has_proof,
                     // Every answer that counts came later than that.
-                    at_the_beginning: if KNOWS_WHEN_IT_WAS_ANSWERED { Unknown } else { fact },
+                    prompt_at_the_beginning:
+                        if KNOWS_WHEN_IT_WAS_ANSWERED { Unclear } else { prompt },
                 }),
         }
     }
@@ -480,7 +563,7 @@ impl Handoff {
     action caller_starts_it_again(self) -> Handoff {
         require let Some(f) = self.found;
         require !self.started_again;
-        require f.fact == NotStarted || f.fact == Unknown && !STARTS_AGAIN_ONLY_WHAT_NEVER_STARTED;
+        require f.work == NotStarted || f.work == Unknown && !STARTS_AGAIN_ONLY_WHAT_NEVER_STARTED;
         Self {
             ..self,
             started_again: true,
@@ -492,9 +575,8 @@ impl Handoff {
             self.amend(),
             self.deliver(),
             any s: Session {
-                any at_once: Bool {
-                    self.nothing_was_typed(s, at_once)
-                },
+                self.the_machine_types(s),
+                self.the_machine_refuses(s),
                 self.agent_takes(s),
                 self.ono_hears_of_it(s),
                 self.ono_gives_up(s),
@@ -505,11 +587,11 @@ impl Handoff {
             self.turn_is_linked(),
             self.turn_ends(),
             self.cancel(),
-            self.person_resends(),
-            self.person_releases(),
+            self.person_resends_or_releases(),
             self.requested_session_is_erased(),
             self.product_shuts_it_out(),
             self.product_finds_a_match_in_part(),
+            self.product_finds_proof(),
             self.reader_begins(),
             self.ask(),
             self.assess(),
@@ -528,7 +610,7 @@ impl Handoff {
 
     // Whoever starts it again because of this answer does not start it twice.
     fn not_started_never_runs(self) -> Bool {
-        self.found_all(fn(f: Found) { f.fact == NotStarted ==> !self.ran })
+        self.found_all(fn(f: Found) { f.work == NotStarted ==> !self.ran })
     }
 
     // Also if S runs long after the answer.
@@ -536,8 +618,27 @@ impl Handoff {
         !(self.started_again && self.ran)
     }
 
+    fn refused_is_never_taken(self) -> Bool {
+        self.found_all(fn(f: Found) { f.prompt == Refused ==> self.taken_by == {} })
+    }
+
     fn taken_was_taken(self) -> Bool {
-        self.found_all(fn(f: Found) { f.fact == Taken ==> self.taken_by != {} })
+        self.found_all(
+            fn(f: Found) {
+                f.prompt == Taken || f.work == Started ==> self.taken_by != {}
+            }
+        )
+    }
+
+    // Whoever S was for. Only the product's own evidence lets the item go on, and even then the prompt stays unclear.
+    fn cancelled_settles_nothing(self) -> Bool {
+        self.found_all(
+            fn(f: Found) {
+                self.is_fresh
+                && self.reply == Says(Cancelled)
+                ==> f.prompt == Unclear && (f.work == Unknown ==> f.held)
+            }
+        )
     }
 
     fn the_revision_is_the_latest(self) -> Bool {
@@ -560,35 +661,35 @@ impl Handoff {
         )
     }
 
-    fn what_is_unknown_holds_the_item(self) -> Bool {
-        self.found_all(fn(f: Found) { f.fact == Unknown ==> f.held })
-    }
-
-    // Not even the product's word settles a delivery that ono itself still has open.
-    fn an_open_delivery_is_unknown(self) -> Bool {
+    // Not even the product's word lets the item go on while ono itself has the delivery open.
+    fn an_open_delivery_holds_the_item(self) -> Bool {
         self.found_all(
             fn(f: Found) {
                 self.is_fresh
-                && self.reply in {Says(Unconfirmed), Says(NotLinked)}
-                ==> f.fact == Unknown
+                && self.reply in {Says(Queued), Says(Unconfirmed), Says(NotLinked)}
+                && !f.has_proof
+                ==> f.held
             }
         )
     }
 
-    // That it proves no start either is `taken_was_taken`.
-    fn a_match_in_part_is_not_nothing(self) -> Bool {
-        self.found_all(fn(f: Found) { f.matched_in_part ==> f.fact != NotStarted })
+    fn evidence_against_it_settles_nothing(self) -> Bool {
+        self.found_all(fn(f: Found) { f.matched_in_part || f.has_proof ==> f.work != NotStarted })
     }
 
     fn an_earlier_moment_is_not_judged_by_a_later_answer(self) -> Bool {
-        self.found_all(fn(f: Found) { f.at_the_beginning == Taken ==> self.was_taken_by_then })
+        self.found_all(
+            fn(f: Found) {
+                f.prompt_at_the_beginning == Taken ==> self.was_taken_by_then
+            }
+        )
     }
 
     fn another_item_goes_on(self) -> Bool {
         self.found_all(fn(f: Found) { !f.another_item_held })
     }
 
-    // ─── Witnesses ───────────────────────────────────────────────────────────
+    // ─── Witnesses: each says that something never happens, and it does ──────
 
     // The falsifier of H1.
     fn the_falsifier_never_comes(self) -> Bool {
@@ -598,7 +699,8 @@ impl Handoff {
                     f.revision == 2
                     && f.start == Some(1)
                     && f.who == Is(B)
-                    && f.fact == Unknown
+                    && f.prompt == Unclear
+                    && f.work == Unknown
                     && f.held
                     && self.reply == Says(Unconfirmed)
                     && A in self.live
@@ -607,13 +709,77 @@ impl Handoff {
         )
     }
 
-    // ono says "cancelled", and S runs after all.
-    fn nothing_cancelled_ever_runs(self) -> Bool {
+    // What the reader is told in each of the four histories that follow, to the last field.
+    fn is_told_no_more_than_cancelled(self) -> Bool {
+        self.is_fresh
+        && self.reply == Says(Cancelled)
+        && !self.is_at_once
+        && !self.is_known_to_remember
+        && self.found == Some(Found {
+            revision: 1,
+            start: Some(1),
+            who: Is(B),
+            prompt: Unclear,
+            work: Unknown,
+            held: true,
+            another_item_held: false,
+            matched_in_part: false,
+            has_proof: false,
+            prompt_at_the_beginning: Unclear,
+        })
+    }
+
+    fn no_cancelled_one_was_never_typed(self) -> Bool {
+        !(self.is_told_no_more_than_cancelled() && !self.#was_ever_typed)
+    }
+
+    fn no_cancelled_one_ran_after_the_role_moved(self) -> Bool {
+        !(
+            self.is_told_no_more_than_cancelled() && self.ran && self.follows_the_role
+            && self.decisions == 0
+        )
+    }
+
+    fn no_cancelled_one_ran_after_a_person_decided(self) -> Bool {
+        !(
+            self.is_told_no_more_than_cancelled() && self.ran && !self.follows_the_role
+            && self.#somebody_cancelled
+        )
+    }
+
+    fn no_cancelled_one_ran_without_a_cancel(self) -> Bool {
+        !(self.is_told_no_more_than_cancelled() && self.ran && !self.#somebody_cancelled)
+    }
+
+    fn no_cancelled_one_is_resolved(self) -> Bool {
         self.found_all(
             fn(f: Found) {
-                !(self.reply == Says(Cancelled) && f.fact == Unknown && self.ran)
+                !(
+                    self.reply == Says(Cancelled) && f.prompt == Unclear && f.work == NotStarted
+                    && !f.held
+                )
             }
         )
+    }
+
+    fn no_cancelled_one_is_proved(self) -> Bool {
+        self.found_all(
+            fn(f: Found) {
+                !(
+                    self.reply == Says(Cancelled) && f.prompt == Unclear && f.work == Started
+                    && !f.held
+                )
+            }
+        )
+    }
+
+    // The agent has the prompt, and what it asks for can never run.
+    fn no_taken_prompt_goes_without_its_work(self) -> Bool {
+        self.found_all(fn(f: Found) { !(f.prompt == Taken && f.work == NotStarted) })
+    }
+
+    fn nothing_is_ever_refused(self) -> Bool {
+        self.found_all(fn(f: Found) { !(f.prompt == Refused && !f.held) })
     }
 
     // It was given to A, and after the role had moved to B again.
@@ -629,19 +795,17 @@ impl Handoff {
             }
         )
     }
-
-    fn nothing_is_ever_settled(self) -> Bool {
-        self.found_all(fn(f: Found) { !(f.fact == NotStarted && !f.held) })
-    }
 }
 
 model recovery {
     const AMENDMENTS = 1;
-    const MOVES = 2;
-    const PERSON_RELEASES = false;
+    const MOVES = 1;
+    const DECISIONS = 1;
     const READS_THE_ERROR_CODE = true;
     const NOT_FOUND_IS_OPEN = true;
-    const KNOWS_WHO_MAIL_FOLLOWS = true;
+    const CANCELLED_IS_UNKNOWN = true;
+    const ALSO_FOR_ONE_SESSION = true;
+    const TRUSTS_ONLY_A_KNOWN_HOST = true;
     const ASKS_ANEW = true;
     const TAKES_THE_LATEST_REVISION = true;
     const ASKS_WHO_HOLDS_THE_ROLE = true;
@@ -649,9 +813,9 @@ model recovery {
     const KEEPS_STARTS = true;
     const KEEPS_THEIR_REVISION = true;
     const HOLDS_ONLY_THE_ITEM = true;
-    const PRODUCT_WAITS_FOR_ONO = true;
+    const HOLDS_WHILE_IT_CAN_COME = true;
     const A_MATCH_IN_PART_IS_NO_PROOF = true;
-    const A_MATCH_IN_PART_IS_NOT_NOTHING = true;
+    const HEEDS_WHAT_SPEAKS_AGAINST_IT = true;
     const KNOWS_WHEN_IT_WAS_ANSWERED = true;
     const STARTS_AGAIN_ONLY_WHAT_NEVER_STARTED = true;
     init = Handoff::init;
@@ -659,42 +823,46 @@ model recovery {
     invariants = [
         Handoff::not_started_never_runs,
         Handoff::the_work_is_done_once,
+        Handoff::refused_is_never_taken,
         Handoff::taken_was_taken,
+        Handoff::cancelled_settles_nothing,
         Handoff::the_revision_is_the_latest,
         Handoff::the_start_is_kept_as_it_was,
         Handoff::the_holder_held_it_meanwhile,
-        Handoff::what_is_unknown_holds_the_item,
-        Handoff::an_open_delivery_is_unknown,
-        Handoff::a_match_in_part_is_not_nothing,
+        Handoff::an_open_delivery_holds_the_item,
+        Handoff::evidence_against_it_settles_nothing,
         Handoff::an_earlier_moment_is_not_judged_by_a_later_answer,
         Handoff::another_item_goes_on,
     ];
     deadlock = false;
 }
 
-// Controls. Each one has to fail.
-model ignores_the_error_code {
+// The role can move twice, and so come back.
+model recovery_of_a_role_that_comes_back {
     ..recovery;
-    const READS_THE_ERROR_CODE = false;
-    expect = invariant(Handoff::taken_was_taken);
+    const MOVES = 2;
+    const DECISIONS = 0;
 }
 
-model takes_not_found_for_not_started {
+// Controls. In each one a rule is off, and what it protects has to fail.
+model takes_cancelled_for_not_started {
     ..recovery;
-    const NOT_FOUND_IS_OPEN = false;
+    const CANCELLED_IS_UNKNOWN = false;
+    invariants = [Handoff::not_started_never_runs];
     expect = invariant(Handoff::not_started_never_runs);
 }
 
-// A typed it, the role moved, S waited for B and was cancelled there. ono says "cancelled", and A runs it.
-model takes_cancelled_for_never_typed {
+// The rule of this model until a review: only a prompt to a role can have been delivered before.
+model takes_it_so_for_one_session {
     ..recovery;
-    const KNOWS_WHO_MAIL_FOLLOWS = false;
+    const ALSO_FOR_ONE_SESSION = false;
+    invariants = [Handoff::not_started_never_runs];
     expect = invariant(Handoff::not_started_never_runs);
 }
 
-model a_false_not_started_does_the_work_twice {
+model a_cancelled_prompt_is_done_twice {
     ..recovery;
-    const KNOWS_WHO_MAIL_FOLLOWS = false;
+    const CANCELLED_IS_UNKNOWN = false;
     invariants = [Handoff::the_work_is_done_once];
     expect = invariant(Handoff::the_work_is_done_once);
 }
@@ -702,81 +870,106 @@ model a_false_not_started_does_the_work_twice {
 model starts_again_what_is_unknown {
     ..recovery;
     const STARTS_AGAIN_ONLY_WHAT_NEVER_STARTED = false;
+    invariants = [Handoff::the_work_is_done_once];
     expect = invariant(Handoff::the_work_is_done_once);
 }
 
-model believes_the_product_too_early {
+model takes_not_found_for_not_started {
     ..recovery;
-    const PRODUCT_WAITS_FOR_ONO = false;
-    expect = invariant(Handoff::an_open_delivery_is_unknown);
+    const NOT_FOUND_IS_OPEN = false;
+    invariants = [Handoff::not_started_never_runs];
+    expect = invariant(Handoff::not_started_never_runs);
+}
+
+model trusts_every_host {
+    ..recovery;
+    const TRUSTS_ONLY_A_KNOWN_HOST = false;
+    invariants = [Handoff::refused_is_never_taken];
+    expect = invariant(Handoff::refused_is_never_taken);
+}
+
+model ignores_the_error_code {
+    ..recovery;
+    const READS_THE_ERROR_CODE = false;
+    invariants = [Handoff::taken_was_taken];
+    expect = invariant(Handoff::taken_was_taken);
+}
+
+model lets_an_open_delivery_go {
+    ..recovery;
+    const HOLDS_WHILE_IT_CAN_COME = false;
+    invariants = [Handoff::an_open_delivery_holds_the_item];
+    expect = invariant(Handoff::an_open_delivery_holds_the_item);
 }
 
 model takes_a_match_in_part_for_a_start {
     ..recovery;
     const A_MATCH_IN_PART_IS_NO_PROOF = false;
+    invariants = [Handoff::taken_was_taken];
     expect = invariant(Handoff::taken_was_taken);
 }
 
-model takes_a_match_in_part_for_nothing {
+model ignores_what_speaks_against_it {
     ..recovery;
-    const A_MATCH_IN_PART_IS_NOT_NOTHING = false;
-    expect = invariant(Handoff::a_match_in_part_is_not_nothing);
+    const HEEDS_WHAT_SPEAKS_AGAINST_IT = false;
+    invariants = [Handoff::evidence_against_it_settles_nothing];
+    expect = invariant(Handoff::evidence_against_it_settles_nothing);
 }
 
 model takes_a_later_answer_for_an_earlier_moment {
     ..recovery;
     const KNOWS_WHEN_IT_WAS_ANSWERED = false;
+    invariants = [Handoff::an_earlier_moment_is_not_judged_by_a_later_answer];
     expect = invariant(Handoff::an_earlier_moment_is_not_judged_by_a_later_answer);
 }
 
 model takes_answers_from_before {
     ..recovery;
     const ASKS_ANEW = false;
+    invariants = [Handoff::the_holder_held_it_meanwhile];
     expect = invariant(Handoff::the_holder_held_it_meanwhile);
 }
 
 model recovers_what_the_wake_names {
     ..recovery;
     const TAKES_THE_LATEST_REVISION = false;
+    invariants = [Handoff::the_revision_is_the_latest];
     expect = invariant(Handoff::the_revision_is_the_latest);
 }
 
 model takes_the_requested_session_for_the_holder {
     ..recovery;
     const ASKS_WHO_HOLDS_THE_ROLE = false;
+    invariants = [Handoff::the_holder_held_it_meanwhile];
     expect = invariant(Handoff::the_holder_held_it_meanwhile);
 }
 
 model takes_an_ended_session_for_the_holder {
     ..recovery;
     const LOOKS_AT_THE_HOLDER = false;
+    invariants = [Handoff::the_holder_held_it_meanwhile];
     expect = invariant(Handoff::the_holder_held_it_meanwhile);
 }
 
 model an_amendment_loses_the_start {
     ..recovery;
     const KEEPS_STARTS = false;
+    invariants = [Handoff::the_start_is_kept_as_it_was];
     expect = invariant(Handoff::the_start_is_kept_as_it_was);
 }
 
 model an_amendment_rewrites_the_start {
     ..recovery;
     const KEEPS_THEIR_REVISION = false;
+    invariants = [Handoff::the_start_is_kept_as_it_was];
     expect = invariant(Handoff::the_start_is_kept_as_it_was);
 }
 
 model holds_everything {
     ..recovery;
     const HOLDS_ONLY_THE_ITEM = false;
+    invariants = [Handoff::another_item_goes_on];
     expect = invariant(Handoff::another_item_goes_on);
-}
-
-// A limit, not a mistake: a person releases an unconfirmed prompt to a worker, without a word on whether the agent has it, and
-// it is cancelled. ono keeps no trace of that, so `assess` cannot tell it from one that was never typed.
-model a_person_releases_what_was_typed {
-    ..recovery;
-    const PERSON_RELEASES = true;
-    expect = invariant(Handoff::not_started_never_runs);
 }
 
 // Witnesses.
@@ -786,10 +979,53 @@ model the_falsifier {
     expect = invariant(Handoff::the_falsifier_never_comes);
 }
 
-model a_cancelled_prompt_can_run {
+// The next four are told the same, to the last field. In the first S was never typed, and in the others it ran.
+model a_cancelled_prompt_was_never_typed {
     ..recovery;
-    invariants = [Handoff::nothing_cancelled_ever_runs];
-    expect = invariant(Handoff::nothing_cancelled_ever_runs);
+    invariants = [Handoff::no_cancelled_one_was_never_typed];
+    expect = invariant(Handoff::no_cancelled_one_was_never_typed);
+}
+
+model a_cancelled_prompt_ran_after_the_role_moved {
+    ..recovery;
+    invariants = [Handoff::no_cancelled_one_ran_after_the_role_moved];
+    expect = invariant(Handoff::no_cancelled_one_ran_after_the_role_moved);
+}
+
+model a_cancelled_prompt_ran_after_a_person_decided {
+    ..recovery;
+    invariants = [Handoff::no_cancelled_one_ran_after_a_person_decided];
+    expect = invariant(Handoff::no_cancelled_one_ran_after_a_person_decided);
+}
+
+model a_cancelled_prompt_ran_and_nobody_cancelled_it {
+    ..recovery;
+    invariants = [Handoff::no_cancelled_one_ran_without_a_cancel];
+    expect = invariant(Handoff::no_cancelled_one_ran_without_a_cancel);
+}
+
+model a_cancelled_prompt_can_be_resolved {
+    ..recovery;
+    invariants = [Handoff::no_cancelled_one_is_resolved];
+    expect = invariant(Handoff::no_cancelled_one_is_resolved);
+}
+
+model a_cancelled_prompt_can_be_proved {
+    ..recovery;
+    invariants = [Handoff::no_cancelled_one_is_proved];
+    expect = invariant(Handoff::no_cancelled_one_is_proved);
+}
+
+model a_taken_prompt_can_be_without_its_work {
+    ..recovery;
+    invariants = [Handoff::no_taken_prompt_goes_without_its_work];
+    expect = invariant(Handoff::no_taken_prompt_goes_without_its_work);
+}
+
+model a_prompt_can_be_refused {
+    ..recovery;
+    invariants = [Handoff::nothing_is_ever_refused];
+    expect = invariant(Handoff::nothing_is_ever_refused);
 }
 
 model two_sessions_can_take_it {
@@ -799,13 +1035,7 @@ model two_sessions_can_take_it {
 }
 
 model a_role_can_come_back {
-    ..recovery;
+    ..recovery_of_a_role_that_comes_back;
     invariants = [Handoff::no_role_comes_back];
     expect = invariant(Handoff::no_role_comes_back);
-}
-
-model something_is_settled {
-    ..recovery;
-    invariants = [Handoff::nothing_is_ever_settled];
-    expect = invariant(Handoff::nothing_is_ever_settled);
 }

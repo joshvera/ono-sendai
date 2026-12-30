@@ -61,26 +61,15 @@ pub struct Start {
 pub enum How {
     /// By `agents_prompt`.
     Prompt {
-        /// The agent that the prompt was addressed to. Another one can have received it: see [`Reaches::Role`].
+        /// The agent that the prompt was addressed to. Another one can have received it: what is sent to the orchestrator is for
+        /// whoever has that role when it is delivered, and no reply says who got it.
         session: SessionAddress,
         request: RequestId,
-        reaches: Reaches,
     },
     /// By `agents_create`. No tool of ono shows the key, so only the product can say what became of it.
     Create { key: CreateKey },
     /// By the product itself. ono knows nothing of it.
     Product { kind: String, receipt: String },
-}
-
-/// Who can receive a prompt. This decides what `cancelled` is worth.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Reaches {
-    /// Only the session that it names: that one did not hold the orchestrator role, or the delivery was `turn`.
-    Session,
-    /// Whoever holds the orchestrator role when it is delivered. After a handover ono queues the prompt again, although the old
-    /// holder may have read it, and can then report it as cancelled. If you are not sure, it is this one.
-    Role,
 }
 
 /// One revision. It is valid on its own. Whether it continues the one before it is for whoever has both.

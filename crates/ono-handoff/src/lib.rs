@@ -21,6 +21,8 @@
 //! - `open` refuses a repository that has a worktree, a remote, or its objects elsewhere, and never makes one.
 //! - `assess` counts only a reply that was asked for after `latest` was read, and that is about this project, this session and
 //!   this request. It takes the role from the record, and never from its caller.
+//! - For each start `assess` answers two questions apart: whether an agent got the prompt, by ono, and whether what it asks for
+//!   was begun, by the product. "Cancelled" answers neither, whoever the prompt was for.
 //! - Each fact keeps the time at which it was observed. [`facts::Observed::as_of`] answers for another moment, or says that
 //!   this is unknown.
 //! - `rebuild` lists every item of the store and of the wakes. It keeps nothing, and fails if an item could be missing.

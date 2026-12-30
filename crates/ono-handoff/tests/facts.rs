@@ -1,6 +1,8 @@
 //! What a fact proves about another moment, and what counts as a match in part.
 
-use ono_handoff::facts::{ContentFact, Holder, MatchInPart, Observed, StartFact, Why};
+use ono_handoff::facts::{
+    ActionFact, Busy, ContentFact, Holder, Lasts, MatchInPart, Observed, OnoFacts, PromptFact, Why,
+};
 use ono_handoff::names::{FieldName, Timestamp};
 
 const BEFORE: Timestamp = Timestamp(999);
@@ -14,44 +16,58 @@ fn fields(names: &[&str]) -> Vec<FieldName> {
         .collect()
 }
 
-fn every_start_fact() -> Vec<StartFact> {
-    let in_part = MatchInPart::new(fields(&["key"]), fields(&["number"])).unwrap();
+fn in_part() -> Why {
+    Why::MatchedInPart(MatchInPart::new(fields(&["key"]), fields(&["number"])).unwrap())
+}
+
+fn prompt_facts() -> Vec<PromptFact> {
     vec![
-        StartFact::NotStarted,
-        StartFact::Queued,
-        StartFact::Taken { ended: false },
-        StartFact::Taken { ended: true },
-        StartFact::Unknown(Why::Unconfirmed),
-        StartFact::Unknown(Why::MatchedInPart(in_part)),
+        PromptFact::Queued,
+        PromptFact::Refused,
+        PromptFact::Taken { ended: false },
+        PromptFact::Taken { ended: true },
+        PromptFact::Unknown(Why::Cancelled),
+        PromptFact::Unknown(Why::Unconfirmed),
     ]
+}
+
+fn action_facts() -> Vec<ActionFact> {
+    vec![
+        ActionFact::NotStarted,
+        ActionFact::Started,
+        ActionFact::Unknown(in_part()),
+    ]
+}
+
+/// Those of the facts, seen then, that say something of the moment.
+fn known_at<T: Lasts + Clone>(facts: Vec<T>, moment: Timestamp) -> Vec<T> {
+    let seen = facts.into_iter().map(|fact| Observed { fact, at: THEN });
+    seen.filter_map(|seen| seen.as_of(moment).cloned())
+        .collect()
 }
 
 #[test]
 fn a_later_answer_says_nothing_of_an_earlier_moment() {
-    for fact in every_start_fact() {
-        let seen = Observed { fact, at: THEN };
-        assert_eq!(seen.as_of(BEFORE), None, "{seen:?}");
-        assert_eq!(seen.as_of(THEN), Some(&seen.fact));
-    }
+    assert_eq!(known_at(prompt_facts(), BEFORE), []);
+    assert_eq!(known_at(action_facts(), BEFORE), []);
+    assert_eq!(known_at(prompt_facts(), THEN), prompt_facts());
+    assert_eq!(known_at(action_facts(), THEN), action_facts());
 }
 
 #[test]
 fn only_what_is_over_still_holds_later() {
-    let lasting: Vec<StartFact> = every_start_fact()
-        .into_iter()
-        .filter(|fact| {
-            Observed {
-                fact: fact.clone(),
-                at: THEN,
-            }
-            .as_of(AFTER)
-            .is_some()
-        })
-        .collect();
+    let prompts = [PromptFact::Refused, PromptFact::Taken { ended: true }];
+    assert_eq!(known_at(prompt_facts(), AFTER), prompts);
     assert_eq!(
-        lasting,
-        [StartFact::NotStarted, StartFact::Taken { ended: true }]
+        known_at(action_facts(), AFTER),
+        [ActionFact::NotStarted, ActionFact::Started]
     );
+}
+
+/// Somebody has to vouch for a machine before its refusal counts.
+#[test]
+fn a_busy_answer_is_worth_nothing_by_default() {
+    assert_eq!(OnoFacts::default().busy, Busy::Unknown);
 }
 
 #[test]

@@ -135,6 +135,63 @@ const cases = {
     p.busy(p.attempt(), "working");
     return says(await p.submission(S));
   },
+  async "at delivery turn: an old answer after a reconnect"() {
+    const p = Probe.with("lead");
+    p.prompt(p.a, S, "turn");
+    const key = p.attempt();
+    p.offline();
+    p.online();
+    const isSentAgain = p.effects.some(({ type, delivery }) => type === "deliver" && delivery.attempt === key.attempt);
+    p.busy(key, "working");
+    const refused = says(await p.submission(S));
+    p.take(key);
+    return { isSentAgain, refused, afterATookIt: says(await p.submission(S)) };
+  },
+  async "at delivery turn: typed, then a second copy is asked about"() {
+    const seen = {};
+    for (const answer of ["typing", "unconfirmed"]) {
+      const p = Probe.with("lead");
+      p.prompt(p.a, S, "turn");
+      p.busy(p.attempt(), "typing");
+      p.offline();
+      p.online();
+      p.busy(p.attempt(), answer);
+      seen[answer] = says(await p.submission(S));
+    }
+    return seen;
+  },
+  async "at delivery turn: unconfirmed, a person resends it, and it is refused then"() {
+    const p = Probe.with("lead");
+    p.prompt(p.a, S, "turn");
+    const key = p.giveUp();
+    p.settle(key, "resend");
+    p.settled(key);
+    p.ready(p.a);
+    p.busy(p.attempt(), "working");
+    const reply = await p.submission(S);
+    const refused = says(reply);
+    p.run("agents_cancel", { agentId: p.a, submissionId: S });
+    return { delivery: reply.structuredContent.submission.delivery, refused, cancelled: says(await p.submission(S)) };
+  },
+  async "queued, then the session ends with no attempt out"() {
+    const p = Probe.with("lead");
+    p.tell(p.a, { type: "working" });
+    p.prompt(p.a, S);
+    p.end(p.a);
+    return says(await p.submission(S));
+  },
+  async "to a worker: unconfirmed, a person resends or releases it, then the session ends. Nobody cancels"() {
+    const seen = {};
+    for (const action of ["resend", "release"]) {
+      const p = Probe.with("lead");
+      p.prompt(p.a, S);
+      const key = p.giveUp();
+      p.settle(key, action);
+      p.end(p.a);
+      seen[action] = says(await p.submission(S));
+    }
+    return seen;
+  },
   async "cancelled while queued, never sent"() {
     const p = Probe.with("lead");
     p.tell(p.a, { type: "working" });
@@ -281,6 +338,25 @@ async function falsifier() {
     .replaceAll(p.a, "session-a").replaceAll(p.b, "session-b").replaceAll(p.projectId, "project-example"));
 }
 
+/** Two prompts to one worker that ono calls cancelled. The first was never typed. The second was released by a person, and the worker had it. */
+async function cancelled() {
+  const run = async wasTaken => {
+    const p = Probe.with("lead");
+    if (!wasTaken) p.tell(p.a, { type: "working" });
+    p.prompt(p.a, S);
+    const key = wasTaken ? p.giveUp() : undefined;
+    if (key) p.settle(key, "release");
+    p.run("agents_cancel", { agentId: p.a, submissionId: S });
+    // What the worker's hook says comes too late to change anything.
+    if (key) {
+      p.link(key, "t1");
+      p.take(key);
+    }
+    return JSON.parse(JSON.stringify(await p.submission(S)).replaceAll(p.a, "session-a"));
+  };
+  return { "never-typed": await run(false), "had-been-taken": await run(true) };
+}
+
 const answers = {};
 for (const [name, run] of Object.entries(cases)) answers[name] = await run();
 console.log(JSON.stringify(answers, null, 1));
@@ -288,5 +364,8 @@ const raw = await falsifier();
 if (process.argv.includes("--write")) {
   for (const [name, reply] of Object.entries(raw)) {
     writeFileSync(new URL(`falsifier/replies/${name}.json`, import.meta.url), `${JSON.stringify(reply, null, 2)}\n`);
+  }
+  for (const [name, reply] of Object.entries(await cancelled())) {
+    writeFileSync(new URL(`cancelled/${name}.json`, import.meta.url), `${JSON.stringify(reply, null, 2)}\n`);
   }
 } else console.log(JSON.stringify(raw, null, 1));
