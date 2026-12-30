@@ -606,6 +606,62 @@ fn the_last_prompt_before_a_place_is_found_and_nothing_but_a_prompt() {
 
 // ─── What is shown ───────────────────────────────────────────────────────────
 
+const OPEN: &str = "<ono-assignment nonce=\"0123456789abcdef\" revision=\"1\">";
+const CLOSE: &str = "</ono-assignment nonce=\"0123456789abcdef\">";
+const OLD_OPEN: &str = "<ono-assignment revision=\"1\">";
+const OLD_CLOSE: &str = "</ono-assignment>";
+
+#[test]
+fn a_text_that_quotes_the_assignments_tags_is_shown_whole() {
+    for (open, close) in [(OPEN, CLOSE), (OLD_OPEN, OLD_CLOSE)] {
+        let quotes = [
+            format!("why does {open} appear? KEEP THIS"),
+            format!("{open} KEEP THIS"),
+            format!("{open}\nx\n</ono-assignment nonce=\"fedcba9876543210\">\nKEEP THIS"),
+            format!("before\n{open}\nx\n{close}\nKEEP THIS"),
+        ];
+        for harness in HARNESSES {
+            for quote in &quotes {
+                let mut file = Written::new(harness);
+                // onod's, with and without a block ahead of it, and one that a person typed.
+                file.turn("bare", quote, quote);
+                file.turn("full", &format!("{OPEN}\nx\n{CLOSE}\n{quote}"), quote);
+                file.prompt("native-hand", quote);
+                file.say("native-hand", quote, true);
+                let page = file.whole(Start, None, 200);
+                assert_eq!(texts(&page), [quote; 6], "{harness:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_answer_that_begins_with_a_whole_block_is_shown_whole() {
+    for (open, close) in [(OPEN, CLOSE), (OLD_OPEN, OLD_CLOSE)] {
+        let answer = format!("{open}\nx\n{close}\nis what I was given");
+        for harness in HARNESSES {
+            let mut file = Written::new(harness);
+            file.turn("a", "one", &answer);
+            let page = file.whole(Start, None, 200);
+            assert_eq!(texts(&page), ["one", &answer], "{harness:?}");
+        }
+    }
+}
+
+/// Without a link, nothing tells that the marker is onod's, so it stays.
+#[test]
+fn a_block_behind_a_marker_that_is_not_linked_is_hidden() {
+    for (open, close) in [(OPEN, CLOSE), (OLD_OPEN, OLD_CLOSE)] {
+        for harness in HARNESSES {
+            let mut file = Written::new(harness);
+            file.deliver("a", &format!("{open}\nCANARY\n{close}\none"));
+            let marker = file.linked.remove(0).markers.remove(0);
+            let shown = format!("{}\none\n{}", marker.opening, marker.closing);
+            assert_eq!(texts(&file.whole(Start, None, 200)), [shown], "{harness:?}");
+        }
+    }
+}
+
 #[test]
 fn reasoning_tool_arguments_results_and_system_text_never_leave_the_file() {
     let lines = |harness| match harness {
@@ -665,7 +721,7 @@ fn reasoning_tool_arguments_results_and_system_text_never_leave_the_file() {
     for harness in HARNESSES {
         for assignment in [
             "<ono-assignment revision=\"3\">\nCANARY\n</ono-assignment>\n",
-            "<ono-assignment nonce=\"0123456789abcdef\" revision=\"3\">\nCANARY\n</ono-assignment>\nSTILL_CANARY\n</ono-assignment nonce=\"0123456789abcdef\">\n",
+            "<ono-assignment nonce=\"0123456789abcdef\" revision=\"3\">\nCANARY\n</ono-assignment>\nCANARY\n</ono-assignment nonce=\"fedcba9876543210\">\nCANARY\n</ono-assignment nonce=\"0123456789abcdef\">\n",
         ] {
             let mut file = Written::new(harness);
             file.deliver("a", &format!("{assignment}one"));

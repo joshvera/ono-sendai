@@ -12,6 +12,7 @@ const rustDrives = find("crates/*/drive/*.spock");
 // Most of these compile a crate again for each mutant, and all are slow.
 const slowSpecDrives = [
   "specs/adoption-and-rename.spock",
+  "specs/assignment-block.spock",
   "specs/heavy-guard.spock",
   "specs/heavy-queue.spock",
   "specs/heavy-switch.spock",
@@ -25,6 +26,7 @@ const slowSpecDrives = [
 export const drives = [
   ...find("tools/spock/drive/*.spock"),
   "specs/adoption-and-rename.spock",
+  "specs/assignment-block.spock",
   "specs/custom-worker-roles.spock",
   "specs/failure-causes.spock",
   "specs/heavy-guard.spock",

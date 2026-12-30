@@ -2,7 +2,7 @@
 use crate::{
     Approval, Conversation, Decision, GateInputs, HarnessAdapter, LaunchRequest, Moment,
     Observation, StatusState, TurnInputs,
-    context::{assignment_text, has_assignment},
+    context::{assignment_text, is_assignment, is_typed_with_assignment},
     event::{Assignment, Harness, Lifecycle},
     failure::{self, Report},
     hook::{self, HarnessError, Hook},
@@ -171,6 +171,30 @@ struct Step {
     content: Option<String>,
 }
 
+impl Step {
+    /// Only where onod puts it: in a prompt that it typed, or in what a hook added. Other
+    /// texts can quote it, such as a person's prompt or the report of a subagent.
+    fn has_assignment(&self) -> bool {
+        let content = self.content.as_deref().unwrap_or_default();
+        match self.kind.as_str() {
+            "USER_INPUT" => {
+                let prompt = content.strip_prefix("<USER_REQUEST>\n").unwrap_or(content);
+                is_typed_with_assignment(prompt)
+            }
+            "SYSTEM_MESSAGE" => added_by_hook(content).is_some_and(is_assignment),
+            _ => false,
+        }
+    }
+}
+
+/// What a hook added, without the lines that `agy` 1.6.3 writes ahead of it.
+fn added_by_hook(content: &str) -> Option<&str> {
+    let (_, message) = content.split_once("<SYSTEM_MESSAGE>\n")?;
+    let (origin, text) = message.split_once('\n')?;
+    let origin = origin.strip_prefix("The following system message was injected by a ")?;
+    origin.ends_with(" hook:").then_some(text)
+}
+
 const MAX_TRANSCRIPT: u64 = 64 * 1024 * 1024;
 
 impl History {
@@ -199,11 +223,7 @@ impl History {
                 context = match step.kind.as_str() {
                     // First, since a summary may quote the assignment.
                     "CHECKPOINT" => Some(Context::Compacted),
-                    "SYSTEM_MESSAGE" | "USER_INPUT"
-                        if step.content.as_deref().is_some_and(has_assignment) =>
-                    {
-                        Some(Context::Present)
-                    }
+                    _ if step.has_assignment() => Some(Context::Present),
                     _ => None,
                 };
             }

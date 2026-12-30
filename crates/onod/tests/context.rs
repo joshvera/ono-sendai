@@ -99,6 +99,19 @@ impl Chat {
         let bare = typed_text(&attempt);
         // `agy` looks for the tag, so a bare prompt has no trace of the block.
         assert_eq!(!text.contains("ono-assignment"), *text == bare, "{text}");
+        // History and `agy` look for the block only between the marker and the message.
+        let (marker, message) = bare.split_once('\n').unwrap();
+        let block = text.strip_prefix(marker).unwrap().strip_suffix(message);
+        let block = block.unwrap();
+        let is_block = block.starts_with("\n<ono-assignment nonce=\"")
+            && block.ends_with("\">\n")
+            && block
+                .trim_end()
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("</ono-assignment nonce=\"");
+        assert_eq!(is_block, *text != bare, "{text}");
         *text != bare
     }
     /// The agent takes what was pasted. What the hook adds is for the caller to answer.

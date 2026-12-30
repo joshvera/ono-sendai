@@ -4,7 +4,7 @@
 - Date: 2026-12-22
 - Checklist: [RFD0001-implementation-checklist.md](RFD0001-implementation-checklist.md)
 - Models: [`specs/ono-otp.spock`](../../specs/ono-otp.spock), [`specs/placement.spock`](../../specs/placement.spock),
-  [`specs/assignment.spock`](../../specs/assignment.spock)
+  [`specs/assignment.spock`](../../specs/assignment.spock), [`specs/assignment-block.spock`](../../specs/assignment-block.spock)
 
 ## Summary
 
@@ -914,6 +914,17 @@ restart, `ono-worker` sends the assignments of the host's sessions before any de
 
 - **It is never part of the system prompt.** It is added at the end of the conversation, so what the
   provider has cached before it stays valid.
+- **It is a block with a nonce**: `<ono-assignment nonce="…" revision="…">` up to a closing tag with the same nonce, which is made
+  anew for each block. The project's name and instructions are in it, so the `<` of each `ono-assignment` tag in them becomes `(`, in any case and spacing.
+  The message comes after the block as it was written, and the block says that any other such tag is quoted text.
+  [`specs/assignment-block.spock`](../../specs/assignment-block.spock) checks this and the next two rules, and its drive test replays them against the real code.
+- **`agents_history` leaves out the block only where `onod` typed it**: one whole block at the start of a prompt, or right after `onod`'s marker line.
+  An answer is shown as it is, and so is a block that is not closed. `agy` counts as having its assignment only if a whole block is in that place, or
+  is what a hook added.
+- **What a nonce does not stop:** a message can bring a forged block with a nonce of its own, and only that sentence tells the agent that it is a quote.
+  If a prompt that was typed without a block begins with a whole forged one, no reader can tell it from a real one: history hides it, and `agy` counts as having its assignment until the next revision or start.
+- **Going back to an `onod` from before the nonce** loses nothing, but its `agents_history` does not know the new form and shows the whole block ahead of
+  each message that was typed with one. Blocks without a nonce, from an older `onod`, are read as before.
 - **Compaction and clearing count as a start**, because they can remove the text while the revision
   stays the same.
 - **A prompt that `onod` types has the assignment in it only if the conversation may lack it.** Each signal to an

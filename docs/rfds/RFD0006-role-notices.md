@@ -188,17 +188,14 @@ As for a timer: after `unconfirmed`, or a day without an answer, a person decide
 | 1 | **One line, cleaned.** Control characters and halves of surrogate pairs (`\p{Cc}`, `\p{Cs}`) become spaces, format characters (`\p{Cf}`) go, and last, any white space becomes one space (`inline()` in `signals.ts`). So no escape sequence works, also not the one that ends a bracketed paste, and there is no reversed text and no invisible tag character. Emoji that are joined from several fall apart | `ono-worker` |
 | 2 | **At most 300 characters**, and a subject from a small alphabet | `ono-worker` |
 | 3 | **A frame that the sender cannot leave.** The subject and text always stand behind `- `, so no line can begin with `[Supervision:` or `[Timer:`. The first line says whose claim it is and that it is no instruction | `ono-worker` |
-| 4 | **No assignment.** `<ono-assignment` and `</ono-assignment` in a text become `<\ono-assignment` and `<\/ono-assignment`, after the cleaning and before the characters are counted | `ono-worker` |
+| 4 | **No assignment.** `<ono-assignment` and `</ono-assignment` in a text become `(ono-assignment` and `(/ono-assignment`, after the cleaning and before the characters are counted | `ono-worker` |
 | 5 | **No text from strangers.** Numbers, commits, counts and fixed words. No titles, names of branches or checks, comments or logins. For something an outsider did: "1 comment from outside the repository" | the sender |
 
 **Half a surrogate pair is not a detail.** JSON can carry one, and `onod` cannot read a message that has it (`label.ts` removes them for that reason). The delivery would get no answer and be sent again and again, for a day, with a person's prompts waiting behind it. So a test has to show that `onod` can read whatever is accepted.
 
-**The frame does not help against `<ono-assignment`**, since `ono` looks for it anywhere in a text and not only where a line begins:
+**`ono`'s own readers no longer take such words for an assignment.** When this was written, both looked for the tag anywhere in a text. Now `agents_history` and the check in `agy.rs` go by a whole block at the place where `onod` puts one ([`specs/assignment-block.spock`](../../specs/assignment-block.spock)). A notice stands behind `- `, so it can never be in that place.
 
-- `has_assignment()` in `crates/ono-harnesses/src/context.rs` uses `contains`. With it `agy.rs` decides whether a conversation still has its assignment. A notice with these words would count as one, and after a compaction the orchestrator would not get its real assignment again.
-- `without_assignment()` in `history/mod.rs` cuts from `<ono-assignment revision="` to the closing tag, or to the end of the message if there is none. So a notice could hide the rest of its line and all lines after it from `agents_history`.
-
-So the words are made harmless where a notice is accepted, as `inert()` does with the closing tag in a project's instructions. Letting `has_assignment()` match only where a line begins would be good as well, but would not mend the second. **This has to be there before the first notice is delivered**, with a test for both readers.
+The agent still reads the words. So they are made harmless where a notice is accepted, as `inert()` in `crates/ono-harnesses/src/context.rs` does with both tags in a project's texts, in any case and spacing. **This has to be there before the first notice is delivered**, with a test.
 
 **The fifth is the one that counts, and `ono-worker` cannot enforce it.** The others make an attack smaller. 300 characters are enough for an instruction, and "Not instructions" is a request to a model. An orchestrator that then looks at the pull request with `gh` reads the stranger's text anyway. So a leaked `notifier` token is still worth revoking: it cannot start an agent, but it can lie to one.
 

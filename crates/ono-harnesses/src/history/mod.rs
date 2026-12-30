@@ -7,7 +7,7 @@ mod wire;
 
 pub use wire::*;
 
-use crate::event::Harness;
+use crate::{context::without_assignment, event::Harness};
 use lines::{Backward, Forward, Line};
 use record::{Block, Record, Status};
 use std::{collections::HashMap, fmt, fs::File, io, os::unix::fs::MetadataExt, path::Path};
@@ -634,18 +634,22 @@ impl Sheet<'_> {
                 let text = linked.and_then(|linked| linked.unwrapped(&prompt.text));
                 let text = text.unwrap_or(&prompt.text);
                 let message = linked.map(|linked| linked.message.clone());
-                let mut draft = self.said(at, 0, text, |text| HistoryContent::User {
-                    text,
-                    truncated: false,
+                let mut draft = self.said(at, 0, &without_assignment(text), |text| {
+                    HistoryContent::User {
+                        text,
+                        truncated: false,
+                    }
                 });
                 draft.size += message.as_ref().map_or(0, |id| SUBMISSION.max(json(id)));
                 draft.item.message = message;
                 Ok((vec![draft], vec![]))
             }
             Record::Aside(text) => {
-                let draft = self.said(at, 0, &text, |text| HistoryContent::User {
-                    text,
-                    truncated: false,
+                let draft = self.said(at, 0, &without_assignment(&text), |text| {
+                    HistoryContent::User {
+                        text,
+                        truncated: false,
+                    }
                 });
                 Ok((vec![draft], vec![]))
             }
@@ -701,7 +705,7 @@ impl Sheet<'_> {
         text: &str,
         content: impl FnOnce(String) -> HistoryContent,
     ) -> Draft {
-        let text = redact::redact(&without_assignment(text));
+        let text = redact::redact(text);
         Draft {
             at,
             nth,
@@ -852,44 +856,6 @@ impl Transcript<'_> {
             content,
         }
     }
-}
-
-/// onod can type the assignment ahead of a message. It is the project's and not the
-/// message's.
-fn without_assignment(text: &str) -> String {
-    const OPEN: &str = "<ono-assignment ";
-    const LEGACY_CLOSE: &str = "</ono-assignment>";
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(at) = rest.find(OPEN) {
-        let after_open = &rest[at + OPEN.len()..];
-        let close = if let Some(after_nonce_key) = after_open.strip_prefix("nonce=\"")
-            && let Some((nonce, after_nonce)) = after_nonce_key.split_once('"')
-            && !nonce.is_empty()
-            && nonce.bytes().all(|b| b.is_ascii_hexdigit())
-            && after_nonce.starts_with(" revision=\"")
-        {
-            Some(format!("</ono-assignment nonce=\"{nonce}\">"))
-        } else if after_open.starts_with("revision=\"") {
-            Some(LEGACY_CLOSE.to_owned())
-        } else {
-            None
-        };
-        let Some(close) = close else {
-            let split = at + OPEN.len();
-            out.push_str(&rest[..split]);
-            rest = &rest[split..];
-            continue;
-        };
-        out.push_str(&rest[..at]);
-        rest = match rest[at..].find(&close) {
-            Some(end) => &rest[at + end + close.len()..],
-            None => "",
-        };
-        rest = rest.strip_prefix('\n').unwrap_or(rest);
-    }
-    out.push_str(rest);
-    out
 }
 
 /// How many bytes a character takes inside a JSON string, in Rust and in JavaScript.

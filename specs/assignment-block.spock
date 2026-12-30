@@ -1,0 +1,622 @@
+// The `<ono-assignment>` block in a text: what ends it, what `agents_history` shows of the text, and when `agy` counts
+// as having its assignment. When a prompt has the block at all is `assignment.spock`.
+//
+// A text is a sequence of lines. Two people's words are in it that ono did not write: the project's, inside the block,
+// and the message, after it. Either can quote the block's tags. `Mine` is the nonce of this block, or just some nonce in
+// a text without one, and `Other` another nonce. `Loud` is a tag in capitals or with spaces, which no reader of ono's
+// takes for one, but an agent might.
+//
+// A **bare** prompt has no block. If its message begins with a whole quoted block, nothing in the text tells that from
+// a real one. History then hides the quote, and `agy` counts as having its assignment. The last two models show it.
+//
+// Not modeled: project text that has this block's own nonce, which is made after the text (a unit test in `context.rs`
+// has it), the words of the block, its length, and whether a model believes a tag that it should not.
+
+const MAX_INSIDE: Int;
+const MAX_WRITTEN: Int;
+
+// Project text.
+const CLOSES_ARE_ESCAPED: Bool;
+const OPENS_ARE_ESCAPED: Bool;
+const ANY_SPELLING_IS_ESCAPED: Bool;
+// History.
+const ONLY_AT_THE_START: Bool;
+const ONLY_ONE: Bool;
+const AFTER_THE_MARKER_TOO: Bool;
+const UNCLOSED_TEXT_STAYS: Bool;
+const ONLY_ITS_OWN_TAG_CLOSES: Bool;
+const LEGACY_IS_READ: Bool;
+const ANSWERS_ARE_LEFT_ALONE: Bool;
+// `agy`.
+const A_MENTION_IS_NO_ASSIGNMENT: Bool;
+
+type Tag =
+    | Legacy
+    | Mine
+    | Other
+    | Loud
+
+// `Dead` is a tag of the project's that was escaped, and `Mark` the line that `onod` types ahead of everything.
+type Line =
+    | Mark
+    | Word
+    | Open(Tag)
+    | Close(Tag)
+    | Dead
+
+type Block =
+    | Bare
+    | Old
+    | New
+
+// `Linked` and `Unlinked` are prompts that `onod` typed. For the second, history does not know so, and the marker is
+// still in the text. `Hook` is what an answer to a hook of `agy`'s adds, and `Notice` another system message.
+type Source =
+    | Person
+    | Linked
+    | Unlinked
+    | Agent
+    | Hook
+    | Notice
+
+const TAGS: Set<Tag> = {Legacy, Mine, Other, Loud};
+const LINES: Set<Line> = {Word} | { Open(tag) for tag in TAGS } | { Close(tag) for tag in TAGS };
+
+// ─── The writer ──────────────────────────────────────────────────────────────
+
+fn escaped_now(line: Line) -> Line {
+    match line {
+        Open(tag) => if OPENS_ARE_ESCAPED && (ANY_SPELLING_IS_ESCAPED || tag != Loud) { Dead } else { line },
+        Close(tag) => if CLOSES_ARE_ESCAPED && (ANY_SPELLING_IS_ESCAPED || tag != Loud) { Dead } else { line },
+        _ => line,
+    }
+}
+
+// What an `onod` from before the nonce did. Its blocks are in transcripts for good.
+fn escaped_then(line: Line) -> Line {
+    match line {
+        Close(tag) => if tag != Loud { Dead } else { line },
+        _ => line,
+    }
+}
+
+fn escaped(lines: Seq<Line>, block: Block) -> Seq<Line> {
+    if lines.len() == 0 {
+        []
+    } else {
+        let line = if block == New { escaped_now(lines.head()) } else { escaped_then(lines.head()) };
+        [line] ++ escaped(lines.tail(), block)
+    }
+}
+
+fn live_tags(lines: Seq<Line>) -> Int {
+    if lines.len() == 0 {
+        0
+    } else {
+        let is_tag = match lines.head() {
+            Open(_) => 1,
+            Close(_) => 1,
+            _ => 0,
+        };
+        is_tag + live_tags(lines.tail())
+    }
+}
+
+// ─── The readers ─────────────────────────────────────────────────────────────
+
+fn opens(line: Line) -> Option<Tag> {
+    match line {
+        Open(tag) => if tag == Loud || tag == Legacy && !LEGACY_IS_READ { None } else { Some(tag) },
+        _ => None,
+    }
+}
+
+fn closes(line: Line, open: Tag) -> Bool {
+    match line {
+        Close(tag) => tag == open || !ONLY_ITS_OWN_TAG_CLOSES && tag != Loud,
+        _ => false,
+    }
+}
+
+fn behind_close(lines: Seq<Line>, open: Tag) -> Option<Seq<Line>> {
+    if lines.len() == 0 {
+        None
+    } else if closes(lines.head(), open) {
+        Some(lines.tail())
+    } else {
+        behind_close(lines.tail(), open)
+    }
+}
+
+// What is behind the block that the lines begin with.
+fn behind_block(lines: Seq<Line>) -> Option<Seq<Line>> {
+    if lines.len() == 0 {
+        None
+    } else {
+        match opens(lines.head()) {
+            Some(tag) => behind_close(lines.tail(), tag),
+            None => None,
+        }
+    }
+}
+
+fn is_marked(lines: Seq<Line>) -> Bool {
+    lines.len() > 0 && lines.head() == Mark
+}
+
+fn unmarked(lines: Seq<Line>) -> Seq<Line> {
+    if is_marked(lines) { lines.tail() } else { lines }
+}
+
+fn without_first(lines: Seq<Line>) -> Seq<Line> {
+    if lines.len() == 0 {
+        lines
+    } else {
+        match behind_block(lines) {
+            Some(rest) => if ONLY_ONE { rest } else { without_first(rest) },
+            None => if !UNCLOSED_TEXT_STAYS && opens(lines.head()) != None { [] } else { lines },
+        }
+    }
+}
+
+fn without_any(lines: Seq<Line>) -> Seq<Line> {
+    if lines.len() == 0 {
+        lines
+    } else {
+        match behind_block(lines) {
+            Some(rest) => without_any(rest),
+            None => [lines.head()] ++ without_any(lines.tail()),
+        }
+    }
+}
+
+fn without_block(lines: Seq<Line>) -> Seq<Line> {
+    if !ONLY_AT_THE_START {
+        without_any(lines)
+    } else if is_marked(lines) && AFTER_THE_MARKER_TOO {
+        [Mark] ++ without_first(lines.tail())
+    } else {
+        without_first(lines)
+    }
+}
+
+fn mentions(lines: Seq<Line>) -> Bool {
+    if lines.len() == 0 {
+        false
+    } else {
+        let is_one = match lines.head() {
+            Open(tag) => tag != Loud,
+            _ => false,
+        };
+        is_one || mentions(lines.tail())
+    }
+}
+
+struct Text {
+    begun: Bool,
+    source: Source,
+    block: Block,
+    // What the project says in the block, and what the message says after it.
+    inside: Seq<Line>,
+    written: Seq<Line>,
+    // How many tags of the project's an agent can still read as tags.
+    live: 0..=MAX_INSIDE,
+    // What history shows of it.
+    shown: Seq<Line>,
+    // Whether `agy` counts as having its assignment, if a compaction was just before this text.
+    assigned: Bool,
+}
+
+impl Text {
+    action init() -> Text {
+        Text {
+            begun: false,
+            source: Person,
+            block: Bare,
+            inside: [],
+            written: [],
+            live: 0,
+            shown: [],
+            assigned: false,
+        }
+    }
+
+    fn typed_block(self) -> Seq<Line> {
+        match self.block {
+            Bare => [],
+            Old => [Open(Legacy)] ++ escaped(self.inside, Old) ++ [Close(Legacy)],
+            New => [Open(Mine)] ++ escaped(self.inside, New) ++ [Close(Mine)],
+        }
+    }
+
+    // All of it, as it is in the transcript.
+    fn whole(self) -> Seq<Line> {
+        let text = self.typed_block() ++ self.written;
+        if self.source in {Linked, Unlinked} { [Mark] ++ text } else { text }
+    }
+
+    fn history(self) -> Seq<Line> {
+        match self.source {
+            Person => without_block(self.whole()),
+            Linked => without_block(unmarked(self.whole())),
+            Unlinked => without_block(self.whole()),
+            Agent => if ANSWERS_ARE_LEFT_ALONE { self.whole() } else { without_block(self.whole()) },
+            Hook => [],
+            Notice => [],
+        }
+    }
+
+    fn is_assigned(self) -> Bool {
+        if self.source == Agent {
+            false
+        } else if !A_MENTION_IS_NO_ASSIGNMENT {
+            mentions(self.whole())
+        } else {
+            match self.source {
+                Hook => behind_block(self.whole()) != None,
+                Linked => behind_block(unmarked(self.whole())) != None,
+                Unlinked => behind_block(unmarked(self.whole())) != None,
+                _ => false,
+            }
+        }
+    }
+
+    fn read(self) -> Text {
+        Text {
+            ..self,
+            live: if self.block == New { live_tags(escaped(self.inside, New)) } else { 0 },
+            shown: self.history(),
+            assigned: self.is_assigned(),
+        }
+    }
+
+    // Only `onod` puts a block anywhere, and its answer to a hook is nothing else.
+    action begins(self, source: Source, block: Block) -> Text {
+        require !self.begun;
+        require block != Bare ==> source in {Linked, Unlinked, Hook};
+        require source == Hook ==> block != Bare;
+        Self {
+            ..self,
+            begun: true,
+            source: source,
+            block: block,
+        }.read()
+    }
+
+    action project_says(self, line: Line) -> Text {
+        require self.begun && self.block != Bare && self.inside.len() < MAX_INSIDE;
+        require line != Open(Mine) && line != Close(Mine);
+        Self {
+            ..self,
+            inside: self.inside.push(line),
+        }.read()
+    }
+
+    action message_says(self, line: Line) -> Text {
+        require self.begun && self.source != Hook && self.written.len() < MAX_WRITTEN;
+        Self {
+            ..self,
+            written: self.written.push(line),
+        }.read()
+    }
+
+    action next(self) -> Text {
+        any {
+            any source: Source, block: Block { self.begins(source, block) },
+            any line in LINES { self.project_says(line) },
+            any line in LINES { self.message_says(line) },
+        }
+    }
+
+    // ─── What holds ──────────────────────────────────────────────────────────
+
+    fn is_in_history(self) -> Bool {
+        self.source in {Person, Linked, Unlinked, Agent}
+    }
+
+    fn should_show(self) -> Seq<Line> {
+        if !self.is_in_history() { [] } else { if self.source == Unlinked { [Mark] ++ self.written } else { self.written } }
+    }
+
+    // The limit that the head of this file names.
+    fn begins_with_a_whole_quote(self) -> Bool {
+        self.block == Bare && self.written.len() > 0 && exists tag in {Legacy, Mine, Other} {
+            self.written.head() == Open(tag) && has_close(self.written.tail(), tag)
+        }
+    }
+
+    // All of the message, and nothing of a block.
+    fn history_shows_the_message(self) -> Bool {
+        self.source == Agent || !self.begins_with_a_whole_quote() ==> self.shown == self.should_show()
+    }
+
+    // Even then, only the quote is gone.
+    fn history_never_loses_what_follows_a_quote(self) -> Bool {
+        self.written.len() > 0 && self.is_in_history() && self.written[self.written.len() - 1] == Word
+            ==> self.shown.len() > 0 && self.shown[self.shown.len() - 1] == Word
+    }
+
+    fn no_tag_of_the_projects_is_left(self) -> Bool {
+        self.live == 0
+    }
+
+    fn agy_has_what_onod_gave_it(self) -> Bool {
+        self.block != Bare ==> self.assigned
+    }
+
+    fn a_mention_is_no_assignment(self) -> Bool {
+        self.block == Bare && !(self.source in {Linked, Unlinked} && self.begins_with_a_whole_quote()) ==> !self.assigned
+    }
+
+    // Witnesses.
+    fn no_quote_is_hidden(self) -> Bool {
+        self.shown == self.should_show()
+    }
+
+    fn no_quote_counts(self) -> Bool {
+        self.assigned ==> self.block != Bare
+    }
+}
+
+fn has_close(lines: Seq<Line>, tag: Tag) -> Bool {
+    lines.len() > 0 && (lines.head() == Close(tag) || has_close(lines.tail(), tag))
+}
+
+model assignment_block {
+    const MAX_INSIDE = 2;
+    const MAX_WRITTEN = 4;
+    const CLOSES_ARE_ESCAPED = true;
+    const OPENS_ARE_ESCAPED = true;
+    const ANY_SPELLING_IS_ESCAPED = true;
+    const ONLY_AT_THE_START = true;
+    const ONLY_ONE = true;
+    const AFTER_THE_MARKER_TOO = true;
+    const UNCLOSED_TEXT_STAYS = true;
+    const ONLY_ITS_OWN_TAG_CLOSES = true;
+    const LEGACY_IS_READ = true;
+    const ANSWERS_ARE_LEFT_ALONE = true;
+    const A_MENTION_IS_NO_ASSIGNMENT = true;
+    init = Text::init;
+    next = Text::next;
+    invariants = [
+        Text::history_shows_the_message,
+        Text::history_never_loses_what_follows_a_quote,
+        Text::no_tag_of_the_projects_is_left,
+        Text::agy_has_what_onod_gave_it,
+        Text::a_mention_is_no_assignment,
+    ];
+    deadlock = false;
+}
+
+// ─── Negative controls: drop one rule, break the property it protects ────────
+
+// An escape that knows nothing of closing tags is not noticed by a reader that goes by the nonce, only by an agent.
+model a_close_is_not_escaped {
+    ..assignment_block;
+    const CLOSES_ARE_ESCAPED = false;
+    invariants = [Text::no_tag_of_the_projects_is_left];
+    expect = invariant(Text::no_tag_of_the_projects_is_left);
+}
+
+model an_open_is_not_escaped {
+    ..assignment_block;
+    const OPENS_ARE_ESCAPED = false;
+    invariants = [Text::no_tag_of_the_projects_is_left];
+    expect = invariant(Text::no_tag_of_the_projects_is_left);
+}
+
+model another_spelling_is_not_escaped {
+    ..assignment_block;
+    const ANY_SPELLING_IS_ESCAPED = false;
+    invariants = [Text::no_tag_of_the_projects_is_left];
+    expect = invariant(Text::no_tag_of_the_projects_is_left);
+}
+
+model a_quote_is_cut_out_anywhere {
+    ..assignment_block;
+    const ONLY_AT_THE_START = false;
+    invariants = [Text::history_shows_the_message];
+    expect = invariant(Text::history_shows_the_message);
+}
+
+model a_quote_behind_the_block_goes_too {
+    ..assignment_block;
+    const ONLY_ONE = false;
+    invariants = [Text::history_shows_the_message];
+    expect = invariant(Text::history_shows_the_message);
+}
+
+model the_marker_hides_the_block {
+    ..assignment_block;
+    const AFTER_THE_MARKER_TOO = false;
+    invariants = [Text::history_shows_the_message];
+    expect = invariant(Text::history_shows_the_message);
+}
+
+model an_unclosed_quote_takes_the_rest {
+    ..assignment_block;
+    const UNCLOSED_TEXT_STAYS = false;
+    invariants = [Text::history_never_loses_what_follows_a_quote];
+    expect = invariant(Text::history_never_loses_what_follows_a_quote);
+}
+
+model any_tag_closes {
+    ..assignment_block;
+    const ONLY_ITS_OWN_TAG_CLOSES = false;
+    invariants = [Text::history_shows_the_message];
+    expect = invariant(Text::history_shows_the_message);
+}
+
+model an_old_block_is_shown {
+    ..assignment_block;
+    const LEGACY_IS_READ = false;
+    invariants = [Text::history_shows_the_message];
+    expect = invariant(Text::history_shows_the_message);
+}
+
+model an_answer_loses_its_quote {
+    ..assignment_block;
+    const ANSWERS_ARE_LEFT_ALONE = false;
+    invariants = [Text::history_shows_the_message];
+    expect = invariant(Text::history_shows_the_message);
+}
+
+model a_mention_counts {
+    ..assignment_block;
+    const A_MENTION_IS_NO_ASSIGNMENT = false;
+    invariants = [Text::a_mention_is_no_assignment];
+    expect = invariant(Text::a_mention_is_no_assignment);
+}
+
+// ─── The limit: a bare prompt that begins with a whole quoted block ──────────
+
+model such_a_quote_is_hidden {
+    ..assignment_block;
+    invariants = [Text::no_quote_is_hidden];
+    expect = invariant(Text::no_quote_is_hidden);
+}
+
+model such_a_quote_counts {
+    ..assignment_block;
+    invariants = [Text::no_quote_counts];
+    expect = invariant(Text::no_quote_counts);
+}
+
+// ─── The shipped code ────────────────────────────────────────────────────────
+
+// crates/ono-harnesses/examples/assignment_block.rs writes each text into transcripts of all four harnesses. The block
+// is what `assignment_text` writes, and `Transcript::read` and the hook of `agy` read it.
+test assignment_block_drive {
+    model = assignment_block;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "ono-harnesses", "--example", "assignment_block"];
+    seeds = 512;
+    steps = 8;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+// Each of these breaks one rule in a copy of the shipped code (crates/ono-harnesses/drive/mutant.mjs).
+
+test shipped_a_close_is_not_escaped {
+    ..assignment_block_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["a_close_is_not_escaped"];
+    expect = diverges;
+}
+
+test shipped_an_open_is_not_escaped {
+    ..assignment_block_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["an_open_is_not_escaped"];
+    expect = diverges;
+}
+
+test shipped_capitals_are_not_escaped {
+    ..assignment_block_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["capitals_are_not_escaped"];
+    expect = diverges;
+}
+
+test shipped_spaces_are_not_escaped {
+    ..assignment_block_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["spaces_are_not_escaped"];
+    expect = diverges;
+}
+
+test shipped_a_quote_is_cut_out_anywhere {
+    ..assignment_block_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["a_quote_is_cut_out_anywhere"];
+    expect = diverges;
+}
+
+test shipped_a_quote_behind_the_block_goes_too {
+    ..assignment_block_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["a_quote_behind_the_block_goes_too"];
+    expect = diverges;
+}
+
+test shipped_the_marker_hides_the_block {
+    ..assignment_block_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["the_marker_hides_the_block"];
+    expect = diverges;
+}
+
+test shipped_an_unclosed_quote_takes_the_rest {
+    ..assignment_block_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["an_unclosed_quote_takes_the_rest"];
+    expect = diverges;
+}
+
+test shipped_any_tag_closes {
+    ..assignment_block_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["any_tag_closes"];
+    expect = diverges;
+}
+
+test shipped_an_old_block_is_shown {
+    ..assignment_block_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["an_old_block_is_shown"];
+    expect = diverges;
+}
+
+test shipped_an_answer_loses_its_quote {
+    ..assignment_block_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["an_answer_loses_its_quote"];
+    expect = diverges;
+}
+
+test shipped_an_aside_keeps_its_block {
+    ..assignment_block_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["an_aside_keeps_its_block"];
+    expect = diverges;
+}
+
+test shipped_a_mention_counts {
+    ..assignment_block_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["a_mention_counts"];
+    expect = diverges;
+}
+
+test shipped_a_prompt_without_the_marker_counts {
+    ..assignment_block_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["a_prompt_without_the_marker_counts"];
+    expect = diverges;
+}
+
+test shipped_any_system_message_counts {
+    ..assignment_block_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["any_system_message_counts"];
+    expect = diverges;
+}
