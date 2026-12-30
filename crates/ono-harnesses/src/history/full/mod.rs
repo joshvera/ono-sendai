@@ -59,9 +59,10 @@ pub enum What {
         tool: Option<String>,
         text: String,
         is_error: Option<bool>,
-        /// The name of a long result's file, and not a path. It comes from the transcript,
-        /// so there may be no such file.
-        long: Option<String>,
+        /// The names of long results' files, and no paths. They come from the transcript, so
+        /// there may be no such files. Nearly always it is one at most, but what a script
+        /// returned can have that of a call in it.
+        long: Vec<String>,
     },
     /// Later lines gave up everything from this line on, up to the one of this event.
     Rewound {
@@ -99,6 +100,7 @@ impl About {
 pub struct Reader {
     form: Form,
     line: u64,
+    number: Option<u64>,
     about: Option<About>,
 }
 
@@ -118,7 +120,7 @@ impl Reader {
         let file = path.file_name()?.to_str()?;
         let (form, about) = match harness {
             Harness::Claude => (Form::Claude(Default::default()), Some(claude::about(path)?)),
-            Harness::Agy => (Form::Agy(Default::default()), Some(agy::about(path)?)),
+            Harness::Agy => (Form::Agy(agy::Agy::of(agy::about(path)?)), None),
             Harness::Codex => {
                 let file = file.strip_suffix(".zst").unwrap_or(file);
                 file.strip_suffix(".jsonl")?;
@@ -132,19 +134,29 @@ impl Reader {
         Some(Self {
             form,
             line: 0,
+            number: None,
             about,
         })
     }
 
-    /// None as long as nothing said whose transcript it is. More of it can be filled in by
-    /// later lines, and what is there never changes.
+    /// None as long as nothing said whose transcript it is, or whether another session began
+    /// it. So `parent` is final. The rest can be filled in by later lines, and what is there
+    /// never changes.
     pub fn about(&self) -> Option<&About> {
         self.about.as_ref()
+    }
+
+    /// Codex's own number of the last line. It counts through all files of a session: after a
+    /// rewind a second file goes on with the number that the person went back to, and the
+    /// first one keeps its lines from there on, which were given up.
+    pub fn number(&self) -> Option<u64> {
+        self.number
     }
 
     /// The next line, without its line feed. One that is no JSON gives nothing.
     pub fn read(&mut self, line: &str) -> Vec<Event> {
         self.line = self.line.saturating_add(1);
+        self.number = None;
         let Ok(line) = serde_json::from_str::<Value>(line) else {
             return vec![];
         };
@@ -158,7 +170,10 @@ impl Reader {
         } else if !is_gap(&line) {
             match &mut self.form {
                 Form::Claude(form) => form.read(&line, &mut self.about, &mut out),
-                Form::Codex(form) => form.read(&line, &mut self.about, &mut out),
+                Form::Codex(form) => {
+                    self.number = line.get("ordinal").and_then(Value::as_u64);
+                    form.read(&line, &mut self.about, &mut out);
+                }
                 Form::Agy(form) => form.read(&line, &mut self.about, &mut out),
                 Form::Pi(form) => form.read(&line, &mut self.about, &mut out),
             }
@@ -188,9 +203,10 @@ impl Out {
             what,
         });
     }
-    /// Reads the time of the line, and takes the first one for the session's beginning.
+    /// Reads the time of the line, and takes the first one for the session's beginning. If
+    /// there is none under this name, one that was read before stays.
     fn at(&mut self, line: &Value, name: &str, about: &mut Option<About>) {
-        self.time = text(line, name).and_then(Timestamp::parse);
+        self.time = text(line, name).and_then(Timestamp::parse).or(self.time);
         if let Some(about) = about {
             about.started = about.started.or(self.time);
         }
@@ -217,7 +233,7 @@ impl Out {
             Value::String(text) => text.clone(),
             input => input.to_string(),
         };
-        let (id, tool) = (id.map(str::to_owned), tool.to_owned());
+        let (id, tool) = (id.map(str::to_owned), short(tool));
         self.push(Source::Agent, What::Call { id, tool, input });
     }
     fn result(&mut self, of: Option<&str>, tool: Option<&str>, text: String, failed: Option<bool>) {
@@ -225,10 +241,10 @@ impl Out {
             Source::Agent,
             What::Result {
                 of: of.map(str::to_owned),
-                tool: tool.map(str::to_owned),
+                tool: tool.map(short),
                 text,
                 is_error: failed,
-                long: None,
+                long: vec![],
             },
         );
     }
@@ -254,10 +270,16 @@ fn strings<'a>(value: &'a Value, all: &mut Vec<&'a str>) {
     }
 }
 
+/// The name of a tool. It comes from the model, so it can be anything, and one that a call
+/// has is repeated in all its results.
+fn short(tool: &str) -> String {
+    tool.chars().take(200).collect()
+}
+
 /// Puts them one under the other.
 fn stacked<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
     let mut all = String::new();
-    for text in texts {
+    for text in texts.into_iter().filter(|text| !text.is_empty()) {
         if !all.is_empty() && !all.ends_with('\n') {
             all.push('\n');
         }
@@ -282,10 +304,15 @@ fn all_said(value: &Value) -> String {
     stacked(all)
 }
 
+/// What is empty says nothing.
+fn filled<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
+    text(value, name).filter(|text| !text.is_empty())
+}
+
 /// The ID of a session, if it can be one. It becomes part of an address, and in Codex and
-/// Pi it comes from the file.
+/// Pi it comes from the file. `.` and `..` are none, since they mean something in a path.
 fn id(text: &str) -> Option<String> {
-    let is_id = !text.is_empty()
+    let is_id = text.bytes().any(|byte| byte != b'.')
         && text.len() <= 200
         && text
             .bytes()

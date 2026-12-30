@@ -1,6 +1,6 @@
 //! Pi 1.10.0. Its `docs/session-format.md` and `docs/message-types.md` have the format.
 use crate::history::{
-    full::{About, Digest, Out, Source, What, all_said, id, said, stacked},
+    full::{About, Digest, Out, Source, What, all_said, filled, id, said, stacked},
     record::{blocks, is, text},
 };
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ impl Pi {
             if about.is_none() {
                 *about = text(line, "id").and_then(id).map(About::of);
                 if let Some(about) = about {
-                    about.folder = text(line, "cwd").map(Into::into);
+                    about.folder = filled(line, "cwd").map(Into::into);
                 }
                 out.at(line, "timestamp", about);
             }
@@ -79,8 +79,10 @@ fn message(message: &Value, out: &mut Out) {
     match text(message, "role") {
         Some("user") => out.ask(&said(content)),
         Some("assistant") => {
-            if let Some(text) = content.as_str() {
-                out.say(Source::Agent, text);
+            match content {
+                Value::String(text) => out.say(Source::Agent, text),
+                Value::Array(_) => {}
+                _ => out.unknown(message),
             }
             for block in blocks(content) {
                 match text(block, "type") {
@@ -95,6 +97,9 @@ fn message(message: &Value, out: &mut Out) {
                     _ => out.unknown(block),
                 }
             }
+            // Such as one of the API. Often there is nothing else.
+            let error = text(message, "errorMessage");
+            out.say(Source::System, error.unwrap_or_default());
         }
         Some("toolResult") => {
             // The calls that a script made, whose results only the script has seen.

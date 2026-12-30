@@ -171,7 +171,12 @@ fn read_lines(reader: &mut Reader, mut file: impl BufRead, counts: &mut Counts) 
                 What::Reasoning(text) => ("reasoning", text.len()),
                 What::Call { input, .. } => ("call", input.len()),
                 What::Result { text, long, .. } => {
-                    add(counts, "results with a long file", long.is_some().into());
+                    add(
+                        counts,
+                        "results with a long file",
+                        (!long.is_empty()).into(),
+                    );
+                    add(counts, "long files that a result names", long.len() as u64);
                     ("result", text.len())
                 }
                 What::Rewound { .. } => ("rewound", 0),

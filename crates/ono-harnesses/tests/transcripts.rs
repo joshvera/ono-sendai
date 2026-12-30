@@ -8,7 +8,13 @@ use ono_harnesses::{
     history::full::{About, Event, Reader, Source, Timestamp, What},
 };
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+    sync::mpsc::{self, RecvTimeoutError},
+    thread,
+    time::Duration,
+};
 
 const TIME: &str = "2026-01-02T03:04:05.678Z";
 const HARNESSES: [Harness; 4] = [Harness::Claude, Harness::Codex, Harness::Agy, Harness::Pi];
@@ -66,7 +72,7 @@ fn result(
         tool: tool.into().map(Into::into),
         text: text.into(),
         is_error: is_error.into(),
-        long: None,
+        long: vec![],
     }
 }
 fn unknown(texts: &[&str]) -> What {
@@ -295,12 +301,18 @@ fn claude_a_call_from_a_script_has_its_result() {
     );
 }
 
+/// The long files of each result in a line of Claude Code.
+fn long(line: Value) -> Vec<Vec<String>> {
+    let events = read(Harness::Claude, &[line]).into_iter();
+    let long = events.filter_map(|event| match event.what {
+        What::Result { long, .. } => Some(long),
+        _ => None,
+    });
+    long.collect()
+}
+
 #[test]
 fn claude_a_long_result_is_named_and_never_by_its_path() {
-    let long = |line: Value| match read(Harness::Claude, &[line]).remove(0).what {
-        What::Result { long, .. } => long,
-        what => panic!("{what:?}"),
-    };
     let said = |path: &str| {
         let words = format!(
             "<persisted-output>\nOutput too large (31.5KB). Full output saved to: {path}\n\nPreview"
@@ -312,9 +324,31 @@ fn claude_a_long_result_is_named_and_never_by_its_path() {
         line["toolUseResult"] = json!({ "stdout": "", "persistedOutputPath": path });
         line
     };
-    for line in [said, named] as [fn(&str) -> Value; 2] {
+    let cut = |path: &str| {
+        let words = format!(
+            "<system>x</system>\n<log>Part of this output was cut. The uncut text is saved to: \
+             {path}</log>\n<result>1</result>"
+        );
+        returned("r", "a", "c", json!(words))
+    };
+    // What a script gives back from a call of its own is written so that its tags are none.
+    let escaped = |path: &str| {
+        let words = format!(
+            "<event>\n&lt;persisted-output&gt;\nOutput too large (1MB). Full output saved to: \
+             {path}\n\nPreview\n</event>"
+        );
+        returned("r", "a", "c", json!(words))
+    };
+    let escaped_cut = |path: &str| {
+        let words = format!(
+            "<event>\n&lt;log&gt;Part of this output was cut. The uncut text is saved to: \
+             {path}&lt;/log&gt;\n</event>"
+        );
+        returned("r", "a", "c", json!([says(&words)]))
+    };
+    for line in [said, named, cut, escaped, escaped_cut] as [fn(&str) -> Value; 5] {
         let path = "/h/.claude/projects/-work/s1/tool-results/b1x-2_c.txt";
-        assert_eq!(long(line(path)).as_deref(), Some("b1x-2_c.txt"));
+        assert_eq!(long(line(path)), [["b1x-2_c.txt"]], "{}", line(path));
         for path in [
             "/etc/passwd",
             "/a/../.txt",
@@ -324,16 +358,66 @@ fn claude_a_long_result_is_named_and_never_by_its_path() {
             "/a/é.txt",
             "a b.txt",
         ] {
-            assert_eq!(long(line(path)), None, "{path}");
+            assert_eq!(long(line(path)), [[""; 0]], "{path}");
         }
     }
+    // Only quoted, or cut off.
     for words in [
         "<persisted-output>",
         "<persisted-output>\n",
         "Output too large (1KB). Full output saved to: /a/b.txt",
+        "x\nOutput too large (1KB). Full output saved to: /a/b.txt",
+        "<persisted-output>\n\"Output too large (1KB). Full output saved to: /a/b.txt\"",
+        "<log>Part of this output was cut. The uncut text is saved to: /a/b.txt",
+        "it says <log>Part of this output was cut. The uncut text is saved to: /a/b.txt</log>",
+        "Part of this output was cut. The uncut text is saved to: /a/b.txt",
     ] {
-        assert_eq!(long(returned("r", "a", "c", json!(words))), None, "{words}");
+        let line = returned("r", "a", "c", json!(words));
+        assert_eq!(long(line), [[""; 0]], "{words}");
     }
+}
+
+/// What a script printed after its call was over comes as an event.
+#[test]
+fn claude_an_event_of_a_script_names_its_long_result() {
+    let event = |kind: &str, name: &str| {
+        format!(
+            "<event kind=\"{kind}\">\n<log>Part of this output was cut. The uncut text is saved \
+             to: /t/{name}.txt</log>\n</event>"
+        )
+    };
+    let polled = json!({ "attachment": { "type": "poll_events", "envelopes": [
+        event("repl-output", "a"), event("message", "b"), event("repl-result", "c"),
+    ] } });
+    let line = entry("attachment", "x", None, polled);
+    assert_eq!(long(line), [["a.txt"], ["c.txt"]]);
+}
+
+/// A script got a long result, and what it returned of that was too long as well.
+#[test]
+fn claude_a_result_names_all_its_long_results() {
+    let words = "<event>\n&lt;persisted-output&gt;\nOutput too large (1MB). Full output saved to: \
+        /t/a.txt\n\nPreview\n&lt;log&gt;Part of this output was cut. The uncut text is saved to: \
+        /t/b.txt&lt;/log&gt;\n</event>";
+    let mut line = returned("r", "a", "c", json!(words));
+    assert_eq!(long(line.clone()), [["a.txt", "b.txt"]]);
+    // The field can say the same as the text, or something else.
+    line["toolUseResult"] = json!({ "persistedOutputPath": "/t/a.txt" });
+    assert_eq!(long(line.clone()), [["a.txt", "b.txt"]]);
+    line["toolUseResult"] = json!({ "persistedOutputPath": "/t/c.txt" });
+    assert_eq!(long(line), [["c.txt", "a.txt", "b.txt"]]);
+}
+
+/// The path beside the message does not say which of them it is for.
+#[test]
+fn claude_two_results_do_not_share_a_long_one() {
+    let mut line = returned("r", "a", "c1", json!("one"));
+    let words = "<persisted-output>\nOutput too large (1KB). Full output saved to: /t/own.txt\n";
+    let second = json!({ "type": "tool_result", "tool_use_id": "c2", "content": words });
+    let blocks = line["message"]["content"].as_array_mut().unwrap();
+    blocks.push(second);
+    line["toolUseResult"] = json!({ "persistedOutputPath": "/t/whose.txt" });
+    assert_eq!(long(line), [vec![], vec!["own.txt".to_owned()]]);
 }
 
 #[test]
@@ -394,6 +478,74 @@ fn claude_each_text_has_the_one_who_said_it() {
         assert_eq!(events.len(), 1, "{line}");
         assert!(matches!(events[0].what, What::Text(_)), "{line}");
         assert_eq!(events[0].source, source, "{line}");
+    }
+}
+
+/// Claude Code puts its own texts into blocks beside the person's.
+#[test]
+fn claude_a_notice_beside_a_prompt_is_not_the_persons() {
+    let reminder = "<system-reminder>\nNote\n</system-reminder>";
+    let asks = |texts: &[&str]| {
+        let mut line = prompt("u", None, "");
+        line["message"]["content"] = texts.iter().map(|text| says(text)).collect();
+        told(Harness::Claude, &[line])
+    };
+    let note = || (1, System, text(reminder));
+    let user = |words: &str| (1, User, text(words));
+    assert_eq!(asks(&[reminder, "Fix it"]), [note(), user("Fix it")]);
+    assert_eq!(asks(&["Fix it", reminder]), [user("Fix it"), note()]);
+    assert_eq!(asks(&["Fix", "", "it"]), [user("Fix\nit")]);
+    assert_eq!(
+        asks(&["Fix", reminder, "it"]),
+        [user("Fix"), note(), user("it")]
+    );
+    let pasted = "<pasted_content id=\"41ba\">\nlong\n</pasted_content id=\"41ba\">";
+    assert_eq!(asks(&[reminder, pasted]), [note(), user("long")]);
+    // A person may paste one.
+    let pasted = format!("<pasted_content id=\"41ba\">\n{reminder}\n</pasted_content id=\"41ba\">");
+    assert_eq!(asks(&[&pasted]), [user(reminder)]);
+
+    let blocks = json!([says(reminder), says("and this")]);
+    let queued =
+        json!({ "type": "queued_command", "prompt": blocks, "origin": { "kind": "human" } });
+    let line = entry("attachment", "x", None, json!({ "attachment": queued }));
+    assert_eq!(told(Harness::Claude, &[line]), [note(), user("and this")]);
+}
+
+#[test]
+fn claude_only_a_prompt_goes_back() {
+    let mut plugin = prompt("n", Some("a1"), "from a plugin");
+    plugin["origin"] = json!({ "kind": "plugin" });
+    let mut interrupted = prompt("n", Some("a1"), "[Request interrupted by user]");
+    interrupted["interruptedMessageId"] = json!("m1");
+    let notice = prompt(
+        "n",
+        Some("a1"),
+        "<task-notification>done</task-notification>",
+    );
+    let mut image = prompt("n", Some("a1"), "");
+    image["message"]["content"] = json!([{ "type": "image", "source": {} }]);
+    let mut noted = prompt("n", Some("a1"), "");
+    noted["message"]["content"] = json!([says("<system-reminder>x"), says("better")]);
+    let rewound = What::Rewound { from: 3 };
+    for (line, is_rewind) in [
+        (plugin, false),
+        (interrupted, false),
+        (notice, false),
+        (image, true),
+        (noted, true),
+        (prompt("n", Some("a1"), "better"), true),
+    ] {
+        let lines = [
+            prompt("u1", None, "one"),
+            answer("a1", "u1", says("1")),
+            prompt("u2", Some("a1"), "two"),
+            answer("a2", "u2", says("2")),
+            line.clone(),
+        ];
+        let events = told(Harness::Claude, &lines);
+        let has = events.contains(&(5, User, rewound.clone()));
+        assert_eq!(has, is_rewind, "{line}");
     }
 }
 
@@ -462,7 +614,12 @@ fn claude_the_path_says_whose_a_transcript_is() {
         "/p/-work/s1/subagents/agent-.jsonl",
         "/p/-work/s1/subagents/model-calls/calls.jsonl",
         "/p/-work/s1/subagents/model-calls/calls.jsonl.record",
+        "/p/-work/s1/subagents/a/b/c.jsonl",
+        "/p/-work/s1/subagents/a/agent-a1.jsonl",
         "/p/-work/s1/tool-results/b1.txt",
+        "/p/-work/s1/tool-results/b1.jsonl",
+        "/p/-work/s1/notes.jsonl",
+        "/p/-work/memory/notes.jsonl",
         "/p/-work/a.b.jsonl",
         "/p/-work/a b.jsonl",
         "/p/-work/.jsonl",
@@ -501,6 +658,25 @@ fn codex_a_message_that_is_written_twice_comes_out_once() {
             (9, Agent, text("for the model")),
             (10, Agent, text("for the person")),
         ]
+    );
+}
+
+/// What `/compact` has the model write looks like an answer.
+#[test]
+fn codex_a_summary_is_not_the_agents() {
+    let mut summary = message("assistant", "In short");
+    summary["metadata"] = json!({ "compaction_output": true });
+    let mut answer = message("assistant", "In short");
+    answer["metadata"] = json!({ "compaction_output": false });
+    let lines = [
+        summary,
+        // The agent says the same, and it is no copy.
+        agent_item("m", "In short"),
+        answer,
+    ];
+    assert_eq!(
+        told(Harness::Codex, &lines),
+        [(1, System, text("In short")), (2, Agent, text("In short"))]
     );
 }
 
@@ -786,6 +962,97 @@ fn codex_the_first_line_says_whose_a_transcript_is() {
     );
 }
 
+/// Codex 0.180.0 has the time only beside what it says of the session.
+#[test]
+fn codex_the_first_line_has_a_time_wherever_it_stands() {
+    let meta = json!({ "id": "s1", "base_instructions": { "text": "Rules" } });
+    let mut soon = meta.clone();
+    soon["timestamp"] = json!("soon");
+    for meta in [meta, soon] {
+        let mut reader = reader(Harness::Codex);
+        let events = reader.read(&codex("session_meta", meta).to_string());
+        assert!(events[0].time.is_some());
+        assert_eq!(events[0].time, Timestamp::parse(TIME));
+        assert_eq!(reader.about().unwrap().started, Timestamp::parse(TIME));
+    }
+}
+
+#[test]
+fn what_is_no_id_or_is_empty_is_left_out() {
+    let codex_meta = |id: &str, parent: &str| {
+        codex(
+            "session_meta",
+            json!({ "id": id, "parent_thread_id": parent, "cwd": "", "git": { "branch": "" } }),
+        )
+    };
+    let pi_meta = |id: &str| json!({ "type": "session", "id": id, "cwd": "" });
+    for dots in [".", "..", "..."] {
+        for (harness, line) in [
+            (Harness::Codex, codex_meta(dots, "p")),
+            (Harness::Pi, pi_meta(dots)),
+        ] {
+            assert_eq!(about(harness, "/c/x.jsonl", &[line]), None, "{dots}");
+        }
+        let child = about(Harness::Codex, "/c/x.jsonl", &[codex_meta("s1", dots)]);
+        assert_eq!(child.unwrap().parent, None, "{dots}");
+        let agy = step(0, "SYSTEM_MESSAGE", json!({ "content": sent(dots, "x") }));
+        let agy = [agy, request(1, "x")];
+        let child = about(Harness::Agy, path(Harness::Agy).to_str().unwrap(), &agy);
+        assert_eq!(child.unwrap().parent, None, "{dots}");
+    }
+    for (harness, line) in [
+        (Harness::Codex, codex_meta("s.1", "p")),
+        (Harness::Pi, pi_meta("s.1")),
+    ] {
+        let about = about(harness, "/c/x.jsonl", &[line]).unwrap();
+        assert_eq!((about.folder, about.branch), (None, None), "{harness:?}");
+        assert_eq!(about.session, "s.1");
+    }
+}
+
+/// Recorded: the person went back to before the second turn, and Codex left the first file
+/// as it was.
+#[test]
+fn codex_numbers_its_lines_through_all_files_of_a_session() {
+    let numbers = |file: &str| {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/history");
+        let lines = fs::read_to_string(folder.join(file)).unwrap();
+        let mut reader = reader(Harness::Codex);
+        assert_eq!(reader.number(), None);
+        let read = lines.lines().map(|line| {
+            let events = reader.read(line);
+            let said = events.into_iter().find_map(|event| match event.what {
+                What::Text(text) if event.source == Agent => Some(text),
+                _ => None,
+            });
+            (reader.number().unwrap(), said)
+        });
+        let numbers: Vec<_> = read.collect();
+        (numbers, reader.about().unwrap().clone())
+    };
+    let (first, about) = numbers("codex-rewound-0.jsonl");
+    let (second, again) = numbers("codex-rewound-1.jsonl");
+    assert_eq!(about.session, again.session);
+    assert!(about.started < again.started);
+    let back_to = second[0].0;
+    let (stays, given_up): (Vec<_>, Vec<_>) = first.iter().partition(|(nth, _)| *nth < back_to);
+    let said = |lines: Vec<&(u64, Option<String>)>| -> Vec<String> {
+        lines
+            .into_iter()
+            .filter_map(|(_, said)| said.clone())
+            .collect()
+    };
+    assert_eq!(said(stays).len(), 1);
+    assert_eq!(said(given_up).len(), 1);
+    // A line without one, and one that is no JSON.
+    let mut reader = reader(Harness::Codex);
+    for line in [r#"{"ordinal":7}"#, "{}", r#"{"ordinal":"8"}"#, "{"] {
+        reader.read(line);
+        let expected = line.contains(":7").then_some(7);
+        assert_eq!(reader.number(), expected, "{line}");
+    }
+}
+
 /// Until 2025 a line was the item itself, without a time.
 #[test]
 fn codex_lines_of_the_first_form_are_read() {
@@ -960,7 +1227,7 @@ fn agy_only_another_conversation_is_somebody() {
         (child.folder, child.started),
         (None, Timestamp::parse("2026-01-02T03:04:05Z"))
     );
-    // Only the first line names the parent.
+    // Whoever writes once the conversation has begun is not the parent.
     for lines in [&lines[1..], &lines[2..], &lines[4..]] {
         assert_eq!(about(Harness::Agy, at, lines).unwrap().parent, None);
     }
@@ -972,6 +1239,43 @@ fn agy_only_another_conversation_is_somebody() {
     ] {
         assert_eq!(about(Harness::Agy, none, &[]), None, "{none}");
     }
+}
+
+/// The lines of start hooks come ahead of the parent's message.
+#[test]
+fn agy_the_parent_is_named_behind_the_start_hooks() {
+    let hook = "<SYSTEM_MESSAGE>\nThe following system message was injected by a SessionStart \
+        hook:\nx\n</SYSTEM_MESSAGE>";
+    let system = |index, content: &str| {
+        let mut line = step(index, "SYSTEM_MESSAGE", json!({ "content": content }));
+        line["created_at"] = json!(format!("2026-01-02T03:04:0{index}Z"));
+        line
+    };
+    let at = path(Harness::Agy).to_str().unwrap();
+    let hooks = [system(0, hook), system(1, hook)];
+    // Until then nobody knows whether it has a parent, and so whether it was forgotten.
+    assert_eq!(about(Harness::Agy, at, &hooks), None);
+
+    let [first, second] = hooks;
+    let lines = [
+        first,
+        second,
+        system(2, &sent("parent1", "Do the task")),
+        system(3, &sent("child1", "a report")),
+        step(4, "PLANNER_RESPONSE", json!({ "content": "Yes." })),
+        system(5, &sent("child2", "a report")),
+    ];
+    let child = |lines| about(Harness::Agy, at, lines).unwrap();
+    for lines in [&lines[..3], &lines[..], &lines[1..], &lines[2..]] {
+        assert_eq!(child(lines).parent.as_deref(), Some("parent1"));
+    }
+    assert_eq!(
+        child(&lines).started,
+        Timestamp::parse("2026-01-02T03:04:00Z")
+    );
+    assert_eq!(child(&lines[4..]).parent, None);
+    let own = [lines[0].clone(), request(1, "hi"), lines[3].clone()];
+    assert_eq!(child(&own).parent, None);
 }
 
 #[test]
@@ -1045,6 +1349,28 @@ fn pi_a_turn_comes_out_whole_and_in_order() {
 }
 
 #[test]
+fn pi_an_answer_that_failed_says_why() {
+    let failed = |content: Value| {
+        let error = json!({ "role": "assistant", "content": content, "stopReason": "error",
+            "errorMessage": "429 Too Many Requests" });
+        told(Harness::Pi, &[pi("a", None, error)])
+    };
+    let why = || (1, System, text("429 Too Many Requests"));
+    assert_eq!(failed(json!([])), [why()]);
+    assert_eq!(failed(json!([says("I")])), [(1, Agent, text("I")), why()]);
+    let odd = json!({ "content": { "new": "x" }, "role": "assistant" });
+    assert_eq!(
+        told(Harness::Pi, &[pi("a", None, odd)]),
+        [(1, System, unknown(&["x", "assistant"]))]
+    );
+    let system = json!({ "role": "system", "content": "Rules", "sections": {} });
+    assert_eq!(
+        told(Harness::Pi, &[pi("a", None, system)]),
+        [(1, System, text("Rules"))]
+    );
+}
+
+#[test]
 fn pi_going_elsewhere_in_the_tree_gives_up_what_was_behind_it() {
     let lines = [
         pi_header(),
@@ -1076,7 +1402,7 @@ fn recorded_rewinds_are_found_at_their_lines() {
         (
             "claude-rewound-0",
             Harness::Claude,
-            "/p/s1.jsonl",
+            "/p/-w/s1.jsonl",
             Some((13, 9)),
         ),
         ("agy-rewound-0", Harness::Agy, agy, Some((5, 3))),
@@ -1476,4 +1802,82 @@ fn many_rewinds_and_copies_stay_cheap() {
         message("assistant", "x")
     });
     assert_eq!(rewound(events), text("x"));
+}
+
+/// Fails if it takes longer than 20 seconds. What takes linear time is done in one or two,
+/// also in a debug build.
+fn soon<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, wait) = mpsc::channel();
+    let thread = thread::spawn(move || done.send(work()));
+    match wait.recv_timeout(Duration::from_secs(20)) {
+        Ok(value) => value,
+        Err(RecvTimeoutError::Timeout) => panic!("{what}: not done in 20 seconds"),
+        Err(RecvTimeoutError::Disconnected) => panic!("{what}: {:?}", thread.join()),
+    }
+}
+
+/// One line can have all that a line may have, so it must not look through itself for each
+/// part of it.
+#[test]
+fn one_line_with_many_results_stays_cheap() {
+    const MANY: usize = 30_000;
+    let results = |of: &dyn Fn(usize) -> String| {
+        let block = |nth| json!({ "type": "tool_result", "tool_use_id": of(nth), "content": "" });
+        let mut line = returned("r", "a", "c", json!(""));
+        line["message"]["content"] = (0..MANY).map(block).collect();
+        line
+    };
+    let host = |nth: usize| json!({ "tool_use_id": format!("b{nth}"), "content": "x" });
+    let mut unmatched = results(&|nth| format!("a{nth}"));
+    unmatched["hostContent"] = (0..MANY).map(host).collect();
+    let mut backwards = results(&|nth| format!("b{}", MANY - 1 - nth));
+    backwards["hostContent"] = (0..MANY).map(host).collect();
+    let mut long_path = results(&|nth| format!("a{nth}"));
+    long_path["toolUseResult"] = json!({ "persistedOutputPath": "x".repeat(14 << 20) });
+    for (what, line, text) in [
+        ("results that are not beside the message", unmatched, ""),
+        ("results in another order", backwards, "x"),
+        ("many results and one long path", long_path, ""),
+    ] {
+        let line = line.to_string();
+        let events = soon(what, move || reader(Harness::Claude).read(&line));
+        assert_eq!(events.len(), MANY, "{what}");
+        for event in events {
+            assert!(
+                matches!(&event.what, What::Result { text: all, .. } if all == text),
+                "{what}: {event:?}"
+            );
+        }
+    }
+}
+
+/// Or a small line would give an event for each of its parts, all of them with the same
+/// long text.
+#[test]
+fn no_text_of_a_line_comes_out_many_times() {
+    let size = |events: &[Event]| format!("{events:?}").len();
+    let long = "x".repeat(100_000);
+    let block = json!({ "type": "tool_result", "tool_use_id": "c", "content": "" });
+    let many = vec![block; 100];
+    let mut line = returned("r", "a", "c", json!(""));
+    line["message"]["content"] = json!(many);
+    line["hostContent"] = json!([{ "tool_use_id": "c", "content": long }]);
+    let events = read(Harness::Claude, &[line]);
+    assert_eq!(events.len(), 100);
+    assert!(size(&events) < 2 * long.len());
+
+    let mut line = answer("a", "u", uses("c", &long, json!({})));
+    let blocks = line["message"]["content"].as_array_mut().unwrap();
+    blocks.extend(many);
+    let events = read(Harness::Claude, &[line]);
+    assert_eq!(events.len(), 101);
+    assert!(size(&events) < long.len());
+
+    let call = json!({ "type": "function_call", "call_id": "c", "name": long, "arguments": "" });
+    let output = json!({ "type": "function_call_output", "call_id": "c", "output": "x" });
+    let mut lines = vec![response(call)];
+    lines.extend(vec![response(output); 100]);
+    let events = read(Harness::Codex, &lines);
+    assert_eq!(events.len(), 101);
+    assert!(size(&events) < long.len());
 }

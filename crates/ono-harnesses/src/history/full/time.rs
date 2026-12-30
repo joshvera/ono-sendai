@@ -59,7 +59,11 @@ fn offset(zone: &str) -> Option<i64> {
     if zone == "Z" {
         return Some(0);
     }
-    let sign = if zone.starts_with('-') { -1 } else { 1 };
+    let sign = match zone.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
     let (hours, minutes) = zone.get(1..)?.split_once(':')?;
     let hours = number(hours, 2).filter(|hours| *hours < 24)?;
     let minutes = number(minutes, 2).filter(|minutes| *minutes < 60)?;
@@ -128,6 +132,7 @@ mod tests {
             "+026-01-01T00:00:00Z",
             "99999-01-01T00:00:00Z",
             "2026-01-01T00:00:00Zulu",
+            "2026-01-01T00:00:00Z01:00",
             "2026-01-01T00:00:00+0100",
             "2026-01-01T00:00:00+é1:00",
             "2026-01-01T00:00:00+99:00",

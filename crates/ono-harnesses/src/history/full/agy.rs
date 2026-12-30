@@ -9,8 +9,10 @@ use crate::{
 use serde_json::Value;
 use std::{collections::VecDeque, path::Path};
 
-#[derive(Default)]
 pub(super) struct Agy {
+    /// Until it is known whether another conversation began this one. Its message comes
+    /// first, but behind what start hooks have put in.
+    ahead: Option<About>,
     /// The tools of the last answer that have no result yet. Only the order tells which
     /// result is whose.
     waiting: VecDeque<String>,
@@ -33,11 +35,33 @@ pub(super) fn about(path: &Path) -> Option<About> {
 }
 
 impl Agy {
+    pub fn of(about: About) -> Self {
+        Self {
+            ahead: Some(about),
+            waiting: VecDeque::new(),
+            steps: vec![],
+        }
+    }
+
     pub fn read(&mut self, line: &Value, about: &mut Option<About>, out: &mut Out) {
-        out.at(line, "created_at", about);
-        self.step(line, out);
         let content = text(line, "content").unwrap_or_default();
-        match text(line, "type") {
+        let kind = text(line, "type");
+        let sent = message(content).filter(|_| kind == Some("SYSTEM_MESSAGE"));
+        if let Some(ahead) = &mut self.ahead {
+            // Whoever writes later is no parent, but a subagent with its report.
+            ahead.parent = sent.and_then(|(sender, _)| id(sender));
+        }
+        if kind != Some("SYSTEM_MESSAGE") || sent.is_some() {
+            *about = about.take().or_else(|| self.ahead.take());
+        }
+        let known = if self.ahead.is_some() {
+            &mut self.ahead
+        } else {
+            about
+        };
+        out.at(line, "created_at", known);
+        self.step(line, out);
+        match kind {
             Some("USER_INPUT") => match split_request(content) {
                 Some((request, added)) => {
                     out.ask(request);
@@ -63,15 +87,8 @@ impl Agy {
                 }
                 out.result(None, tool.as_deref(), words.to_owned(), failed(line));
             }
-            Some("SYSTEM_MESSAGE") => match message(content) {
-                Some((sender, words)) => {
-                    if out.line == 1
-                        && let Some(about) = about
-                    {
-                        about.parent = id(sender);
-                    }
-                    out.ask(words);
-                }
+            Some("SYSTEM_MESSAGE") => match sent {
+                Some((_, words)) => out.ask(words),
                 None => out.say(Source::System, content),
             },
             Some("CHECKPOINT") => out.say(Source::System, content),

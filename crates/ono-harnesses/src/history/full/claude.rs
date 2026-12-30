@@ -1,7 +1,7 @@
 //! Claude Code, 2.1.358 and before.
 use crate::history::{
-    full::{About, Digest, Out, Source, What, all_said, id, name, said, stacked},
-    record::{blocks, is, text, unpasted},
+    full::{About, Digest, Out, Source, What, all_said, filled, id, name, said, short, stacked},
+    record::{blocks, is, is_text, text, unpasted},
 };
 use serde_json::Value;
 use std::{collections::HashMap, path::Path};
@@ -9,7 +9,7 @@ use std::{collections::HashMap, path::Path};
 #[derive(Default)]
 pub(super) struct Claude {
     /// The tool of each call, by the call's ID.
-    tools: HashMap<String, String>,
+    tools: HashMap<u64, String>,
     digest: Digest,
     /// Where each entry of the conversation is, by its `uuid`.
     entries: HashMap<u64, u64>,
@@ -81,7 +81,9 @@ const NOTICES: [&str; 6] = [
     "[SYSTEM NOTIFICATION",
 ];
 
-/// A subagent's file is in the directory of the session. Other files there are none.
+/// A transcript is in the directory of its project, and that of a subagent in the directory
+/// of the session. Other files below a project are none. A project's directory is named
+/// after its path, so its name begins with `-`.
 pub(super) fn about(path: &Path) -> Option<About> {
     let one_word = |text: &str| id(text).filter(|id| !id.contains('.'));
     let stem = name(Some(path))?.strip_suffix(".jsonl")?;
@@ -95,7 +97,7 @@ pub(super) fn about(path: &Path) -> Option<About> {
             ..About::of(format!("{session}.{agent}"))
         });
     }
-    if name(above) == Some("subagents") {
+    if !name(folder)?.starts_with('-') {
         return None;
     }
     Some(About::of(one_word(stem)?))
@@ -105,9 +107,9 @@ impl Claude {
     pub fn read(&mut self, line: &Value, about: &mut Option<About>, out: &mut Out) {
         out.at(line, "timestamp", about);
         if let Some(about) = about {
-            let some = |name| text(line, name).filter(|text| !text.is_empty());
-            about.folder = about.folder.take().or_else(|| some("cwd").map(Into::into));
-            let branch = || some("gitBranch").map(str::to_owned);
+            let folder = || filled(line, "cwd").map(Into::into);
+            about.folder = about.folder.take().or_else(folder);
+            let branch = || filled(line, "gitBranch").map(str::to_owned);
             about.branch = about.branch.take().or_else(branch);
         }
         match text(line, "type") {
@@ -169,32 +171,31 @@ impl Claude {
 
     fn user(&mut self, line: &Value, out: &mut Out) {
         let content = &line["message"]["content"];
-        let is_result =
-            |block: &Value| text(block, "type").is_some_and(|kind| kind.ends_with("tool_result"));
-        let has_results = blocks(content).iter().any(is_result);
-        let is_summary = is(line, "isCompactSummary");
-        if !has_results && !is_summary && !is(line, "isMeta") {
-            self.rewind(line, out);
-        }
-        for block in blocks(content) {
-            match text(block, "type") {
-                Some("text" | "image" | "document") => {}
-                _ if is_result(block) => self.result(block, line, out),
-                _ => out.unknown(block),
-            }
-        }
         if !content.is_string() && !content.is_array() {
             return out.unknown(line);
         }
-        let words = said(content);
         let is_interruption = line
             .get("interruptedMessageId")
             .is_some_and(|id| !id.is_null());
-        if is_summary || is_interruption {
-            out.say(Source::System, &words);
-        } else {
-            asked(&words, &line["origin"], is(line, "isMeta"), out);
+        let is_meta = is(line, "isMeta");
+        let is_asked =
+            is_asked(&line["origin"], is_meta) && !is_interruption && !is(line, "isCompactSummary");
+        let words = spoken(content, is_asked);
+        // One without a text has a picture.
+        let is_prompt = words.is_empty() || words.iter().any(|(who, _)| *who == Source::User);
+        let has_results = blocks(content).iter().any(is_result);
+        if is_asked && is_prompt && !is_meta && !has_results {
+            self.rewind(line, out);
         }
+        let mut beside = Beside::of(line);
+        for block in blocks(content) {
+            match text(block, "type") {
+                Some("text" | "image" | "document") => {}
+                _ if is_result(block) => self.result(block, &mut beside, out),
+                _ => out.unknown(block),
+            }
+        }
+        say_all(words, out);
     }
 
     fn assistant(&mut self, line: &Value, out: &mut Out) {
@@ -213,6 +214,7 @@ impl Claude {
         if !content.is_array() {
             return out.unknown(line);
         }
+        let mut beside = Beside::of(line);
         for block in blocks(content) {
             match text(block, "type") {
                 Some("text") => out.say(speaker, text(block, "text").unwrap_or_default()),
@@ -222,30 +224,29 @@ impl Claude {
                     let tool = text(block, "name").unwrap_or("unknown");
                     let id = text(block, "id");
                     if let Some(id) = id {
-                        self.tools.insert(id.to_owned(), tool.to_owned());
+                        self.tools.insert(self.digest.of(id), short(tool));
                     }
                     out.call(id, tool, &block["input"]);
                 }
-                Some(kind) if kind.ends_with("tool_result") => self.result(block, line, out),
+                _ if is_result(block) => self.result(block, &mut beside, out),
                 _ => out.unknown(block),
             }
         }
     }
 
-    fn result(&self, block: &Value, line: &Value, out: &mut Out) {
+    fn result(&self, block: &Value, beside: &mut Beside, out: &mut Out) {
         let of = text(block, "tool_use_id");
         let mut words = returned(&block["content"], out);
-        if words.is_empty() {
-            // A call that a script made. The model does not see its result, only the script
-            // does, and so it stands beside the message.
-            let same = |block: &&Value| of.is_some() && text(block, "tool_use_id") == of;
-            let beside = blocks(&line["hostContent"]).iter().find(same);
-            words = beside.map_or(words, |block| returned(&block["content"], out));
+        if words.is_empty()
+            && let Some(block) = of.and_then(|of| beside.host.remove(of))
+        {
+            words = returned(&block["content"], out);
         }
-        let path = text(&line["toolUseResult"], "persistedOutputPath");
-        // The lines of subagents have no `toolUseResult`, only the text for the model.
-        let long = path.or_else(|| persisted(&words)).and_then(file_name);
-        let tool = of.and_then(|of| self.tools.get(of));
+        let mut long = long_results(&words);
+        if let Some(name) = beside.long.take().filter(|name| !long.contains(name)) {
+            long.insert(0, name);
+        }
+        let tool = of.and_then(|of| self.tools.get(&self.digest.of(of)));
         // A tool that ran at Anthropic says it in another way.
         let kind = text(&block["content"], "type");
         let is_server_error = kind.is_some_and(|kind| kind.ends_with("_error"));
@@ -259,6 +260,35 @@ impl Claude {
                 long,
             },
         );
+    }
+}
+
+fn is_result(block: &Value) -> bool {
+    text(block, "type").is_some_and(|kind| kind.ends_with("tool_result"))
+}
+
+/// What a line has of its results outside of the message. It is looked up once for the
+/// line, since that can have any number of results.
+struct Beside<'a> {
+    /// Of calls that a script made, by their IDs. The model does not see such a result, only
+    /// the script does. Each belongs to one block.
+    host: HashMap<&'a str, &'a Value>,
+    /// The name of the long result, if the line has a single one that this can be about.
+    long: Option<String>,
+}
+impl<'a> Beside<'a> {
+    fn of(line: &'a Value) -> Self {
+        let mut host = HashMap::new();
+        for block in blocks(&line["hostContent"]) {
+            if let Some(of) = text(block, "tool_use_id") {
+                host.entry(of).or_insert(block);
+            }
+        }
+        let results = blocks(&line["message"]["content"]).iter();
+        let is_single = results.filter(|block| is_result(block)).count() == 1;
+        let path = text(&line["toolUseResult"], "persistedOutputPath").filter(|_| is_single);
+        let long = path.and_then(file_name);
+        Self { host, long }
     }
 }
 
@@ -287,12 +317,36 @@ fn returned(content: &Value, out: &mut Out) -> String {
     stacked(words)
 }
 
-/// The path in the text that Claude Code puts in place of a long result. A tool can write
-/// the same, so this proves nothing.
-fn persisted(text: &str) -> Option<&str> {
-    let line = text.strip_prefix("<persisted-output>\n")?.lines().next()?;
+/// The names of the files that have the rest of a result. Claude Code says so on a line of
+/// its own, and in what a script returns from other calls `<` is written `&lt;`. A tool can
+/// write the same, so this proves nothing.
+fn long_results(text: &str) -> Vec<String> {
+    let mut before = "";
+    let paths = text.lines().filter_map(|line| {
+        let is_persisted = matches!(before, "<persisted-output>" | "&lt;persisted-output&gt;");
+        before = line;
+        if is_persisted {
+            persisted(line)
+        } else {
+            cut(line)
+        }
+    });
+    paths.filter_map(file_name).collect()
+}
+
+fn persisted(line: &str) -> Option<&str> {
     let size = line.strip_prefix("Output too large (")?;
     Some(size.split_once("). Full output saved to: ")?.1)
+}
+
+fn cut(line: &str) -> Option<&str> {
+    let tags = [("<log>", "</log>"), ("&lt;log&gt;", "&lt;/log&gt;")];
+    let mut inside = tags
+        .iter()
+        .filter_map(|(open, close)| line.strip_prefix(open)?.strip_suffix(close));
+    inside
+        .next()?
+        .strip_prefix("Part of this output was cut. The uncut text is saved to: ")
 }
 
 /// The last part of a path, if it is the name of a long result.
@@ -307,22 +361,49 @@ fn file_name(path: &str) -> Option<String> {
     is_name.then(|| name.to_owned())
 }
 
-/// A prompt, or what looks like one.
-fn asked(words: &str, origin: &Value, is_meta: bool, out: &mut Out) {
-    let words = unpasted(words);
-    let is_notice = NOTICES
-        .iter()
-        .any(|notice| words.trim_start().starts_with(notice));
-    let is_asked = match text(origin, "kind") {
+/// Whether somebody asked it, and not Claude Code itself.
+fn is_asked(origin: &Value, is_meta: bool) -> bool {
+    match text(origin, "kind") {
         // The origin of a message from another agent is a notification, too.
         Some("human" | "peer" | "coordinator" | "unclassified" | "task-notification") => true,
         Some(_) => false,
         None => !is_meta,
-    };
-    if is_asked && !is_notice {
-        out.ask(words);
-    } else {
-        out.say(Source::System, words);
+    }
+}
+
+/// The texts of a prompt, or of what looks like one, each with the one who said it. Claude
+/// Code puts its own into blocks beside the person's. A paste is the person's, whatever is
+/// in it.
+fn spoken(content: &Value, is_asked: bool) -> Vec<(Source, String)> {
+    let texts = blocks(content).iter().filter(|block| is_text(block));
+    let texts = texts.filter_map(|block| text(block, "text"));
+    let texts = content.as_str().into_iter().chain(texts);
+    let mut parts: Vec<(Source, Vec<&str>)> = vec![];
+    for words in texts.filter(|words| !words.is_empty()) {
+        let begins = words.trim_start();
+        let is_notice = NOTICES.iter().any(|notice| begins.starts_with(notice));
+        let who = if is_asked && !is_notice {
+            Source::User
+        } else {
+            Source::System
+        };
+        let words = unpasted(words);
+        match parts.last_mut() {
+            Some((last, all)) if *last == who => all.push(words),
+            _ => parts.push((who, vec![words])),
+        }
+    }
+    let parts = parts.into_iter();
+    parts.map(|(who, all)| (who, stacked(all))).collect()
+}
+
+fn say_all(parts: Vec<(Source, String)>, out: &mut Out) {
+    for (who, words) in parts {
+        if who == Source::User {
+            out.ask(&words);
+        } else {
+            out.say(who, &words);
+        }
     }
 }
 
@@ -331,9 +412,8 @@ fn attachment(line: &Value, out: &mut Out) {
     let kind = text(attachment, "type").unwrap_or_default();
     match kind {
         "queued_command" => {
-            let words = said(&attachment["prompt"]);
-            let is_meta = is(attachment, "isMeta");
-            return asked(&words, &attachment["origin"], is_meta, out);
+            let is_asked = is_asked(&attachment["origin"], is(attachment, "isMeta"));
+            return say_all(spoken(&attachment["prompt"], is_asked), out);
         }
         "poll_events" => {
             for event in blocks(&attachment["envelopes"]) {
@@ -341,7 +421,14 @@ fn attachment(line: &Value, out: &mut Out) {
                 let head = event.split_once('>').map_or("", |(head, _)| head);
                 if head.starts_with("<event ") && head.contains(" kind=\"repl-") {
                     // What a script returned after its call was over.
-                    out.result(None, Some("REPL"), event.to_owned(), None);
+                    let what = What::Result {
+                        of: None,
+                        tool: Some("REPL".into()),
+                        text: event.to_owned(),
+                        is_error: None,
+                        long: long_results(event),
+                    };
+                    out.push(Source::Agent, what);
                 } else {
                     out.say(Source::System, event);
                 }

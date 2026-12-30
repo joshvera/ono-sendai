@@ -5,8 +5,8 @@
 //! are there only once.
 use crate::history::{
     ToolStatus,
-    full::{About, Digest, Out, Source, all_said, id, said, stacked},
-    record::{Status, blocks, codex_status, text},
+    full::{About, Digest, Out, Source, all_said, filled, id, said, short, stacked},
+    record::{Status, blocks, codex_status, is, text},
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -15,7 +15,9 @@ use std::collections::HashMap;
 pub(super) struct Codex {
     has_meta: bool,
     twins: Twins,
-    calls: HashMap<String, Called>,
+    digest: Digest,
+    /// By the call's ID.
+    calls: HashMap<u64, Called>,
 }
 
 struct Called {
@@ -136,8 +138,8 @@ impl Codex {
                 // Until 0.153 only the second place has it.
                 let parent = parent.or_else(|| text(spawned, "parent_thread_id"));
                 about.parent = parent.and_then(id);
-                about.folder = text(meta, "cwd").map(Into::into);
-                about.branch = text(&meta["git"], "branch").map(str::to_owned);
+                about.folder = filled(meta, "cwd").map(Into::into);
+                about.branch = filled(&meta["git"], "branch").map(str::to_owned);
             }
             out.at(meta, "timestamp", about);
         }
@@ -152,6 +154,10 @@ impl Codex {
     /// What the model sees.
     fn response(&mut self, item: &Value, line: &Value, out: &mut Out) {
         match text(item, "type") {
+            // The model wrote it, but for Codex, which goes on with it after `/compact`.
+            Some("message") if is(&line["metadata"], "compaction_output") => {
+                out.say(Source::System, &said(&item["content"]));
+            }
             Some("message") => self.message(item, out),
             Some("reasoning") => {
                 for part in ["summary", "content"] {
@@ -288,7 +294,7 @@ impl Codex {
                 self.search(item, out);
             }
             Some("Extension") => {
-                if !id.is_some_and(|id| self.calls.contains_key(id)) {
+                if self.called(id).is_none() {
                     self.begin(id, name("kind"), item, out);
                 }
             }
@@ -331,19 +337,23 @@ impl Codex {
     fn begin(&mut self, id: Option<&str>, tool: &str, input: &Value, out: &mut Out) {
         if let Some(id) = id {
             let called = Called {
-                tool: tool.to_owned(),
+                tool: short(tool),
                 has_item: false,
             };
-            self.calls.insert(id.to_owned(), called);
+            self.calls.insert(self.digest.of(id), called);
         }
         out.call(id, tool, input);
+    }
+
+    fn called(&mut self, id: Option<&str>) -> Option<&mut Called> {
+        self.calls.get_mut(&self.digest.of(id?))
     }
 
     /// What the model was given for a call. A script can give it something more than once.
     fn output(&mut self, item: &Value, words: String, failed: Option<bool>, out: &mut Out) {
         let id = text(item, "call_id");
-        let call = id.and_then(|id| self.calls.get(id));
-        if call.is_some_and(|call| call.has_item) {
+        let call = self.called(id);
+        if call.as_ref().is_some_and(|call| call.has_item) {
             return;
         }
         // Codex itself can put in a result without a call.
@@ -363,11 +373,10 @@ impl Codex {
         item: &Value,
         out: &mut Out,
     ) {
-        if !id.is_some_and(|id| self.calls.contains_key(id)) {
+        if self.called(id).is_none() {
             self.begin(id, tool, input, out);
         }
-        let call = id.and_then(|id| self.calls.get_mut(id));
-        let tool = call.map_or(tool, |call| {
+        let tool = self.called(id).map_or(tool, |call| {
             call.has_item = true;
             call.tool.as_str()
         });
