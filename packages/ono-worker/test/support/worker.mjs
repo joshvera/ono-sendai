@@ -40,14 +40,25 @@ export const accessFor = accounts => accessOf(accounts.flatMap(account =>
   [{ account, role: "mcp" }, { account, role: "viewer" }, { account, role: "host", host: "mac" }]));
 const ACCESS = accessOf(GRANTS);
 
-/** Looks again until `look` returns something other than undefined, null or false. */
+/** Rounds of `eventually` take about 10 ms. One that takes longer than this was held up. */
+const LONGEST_ROUND = 100;
+
+/**
+ * Looks again until `look` returns something other than undefined, null or false. A machine that stands still for
+ * seconds, as CI's do at times, holds up the worker too. So a round counts for no more than LONGEST_ROUND, or the
+ * first look afterwards would be the last one, before the worker has had its turn.
+ */
 export async function eventually(look, what = "the expected state", ms = 5_000) {
-  const end = Date.now() + ms;
+  let left = ms;
+  let before = Date.now();
   while (true) {
     const found = await look();
     if (found !== undefined && found !== null && found !== false) return found;
-    if (Date.now() > end) assert.fail(`waited ${ms} ms for ${what}`);
+    if (left < 0) assert.fail(`waited ${ms} ms for ${what}`);
     await new Promise(resolve => setTimeout(resolve, 10));
+    const now = Date.now();
+    left -= Math.min(now - before, LONGEST_ROUND);
+    before = now;
   }
 }
 

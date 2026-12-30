@@ -75,14 +75,19 @@ test("a worker that writes to its transcript is reported only once it stops, als
   await cloud.tool("projects_update", { projectId: project.id, silentAfterMinutes: 20 });
   await works(worker);
   assert.ok(onod.heard.find(({ type }) => type === "hello").features.includes("activity"));
+  let last = 0;
   for (let round = 0; round < 8; round++) {
     await minutes(5);
+    last = Date.now();
     onod.say({ type: "activity", host: "mac", sessions: [{ session: worker.session, quietSeconds: 0 }] });
     if (round === 4) await cloud.hibernate();
   }
   assert.deepEqual(signals(boss), []);
   await got(boss, "silent");
-  assert.match(boss.texts[0], /\nnothing heard for 2\d minutes in turn /);
+  // Counted from the last write, not from the turn's start. How late the report is depends on the machine.
+  const most = Math.floor((Date.now() - last) / MINUTE);
+  const heard = Number(/\nnothing heard for (\d+) minutes in turn /.exec(boss.texts[0])?.[1]);
+  assert.ok(heard >= 20 && heard <= most, `${heard} minutes, and the last write was ${most} ago`);
 });
 
 test("a worker whose host has died is not reported as silent", async t => {
