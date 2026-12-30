@@ -1,5 +1,6 @@
 //! Reads an agent's transcript when somebody asks: whose text it is, and one page of it.
 //! See docs/research/2026-12-23-agents-history.md and specs/history.spock.
+pub mod full;
 mod lines;
 mod record;
 mod redact;
