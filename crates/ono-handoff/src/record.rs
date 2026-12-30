@@ -46,7 +46,10 @@ pub struct Contents {
 /// One attempt to have something done. It goes unchanged into every later revision.
 ///
 /// Publish it before you make the attempt. If the process dies in between, the next holder at least knows that there may have
-/// been one.
+/// been one. It is held then, and for good if it was a prompt that was never sent: ono cannot say that it never will be.
+///
+/// If one was forgotten, do not add it with an `against` that is not true. Put what is known of it into the evidence, and tell the
+/// owner. Nothing here holds the item because of it then.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Start {
@@ -117,6 +120,26 @@ impl Record {
         })
     }
 
+    /// The very bytes that are stored, and that every digest of a record is of.
+    pub(crate) fn to_stored(&self) -> Result<Vec<u8>, String> {
+        stored(self)
+    }
+
+    pub(crate) fn from_stored(bytes: &[u8]) -> Result<Self, Unreadable> {
+        /// The rest can look different in another version.
+        #[derive(Deserialize)]
+        struct Versioned {
+            version: u32,
+        }
+        let text = |error: serde_json::Error| Unreadable::Text(error.to_string());
+        let Versioned { version } = serde_json::from_slice(bytes).map_err(text)?;
+        if version != VERSION {
+            return Err(Unreadable::Invalid(Invalid::Version(version)));
+        }
+        let stored: Stored = serde_json::from_slice(bytes).map_err(text)?;
+        Self::try_from(stored).map_err(Unreadable::Invalid)
+    }
+
     pub fn item(&self) -> &Item {
         &self.item
     }
@@ -132,6 +155,18 @@ impl Record {
     pub fn contents(&self) -> &Contents {
         &self.contents
     }
+}
+
+/// Every file that is stored has this form.
+pub(crate) fn stored(value: &impl Serialize) -> Result<Vec<u8>, String> {
+    let mut bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+pub(crate) enum Unreadable {
+    Text(String),
+    Invalid(Invalid),
 }
 
 /// Why something is no record.

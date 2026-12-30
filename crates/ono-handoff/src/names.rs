@@ -4,6 +4,7 @@ use std::fmt;
 use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 /// A text that is no such name.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -174,6 +175,16 @@ name!(
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 );
+
+impl Digest {
+    pub(crate) fn of(bytes: &[u8]) -> Self {
+        Self(hex(&Sha256::digest(bytes)))
+    }
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
 
 /// Whoever holds it answers for the item. It is never a session, since a role goes from one to the next.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

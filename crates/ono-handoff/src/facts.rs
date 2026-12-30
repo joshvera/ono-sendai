@@ -1,11 +1,14 @@
 //! What is asked about a record, and what follows from the answers.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
 use crate::names::{FieldName, SessionAddress, StartId, Timestamp};
-use crate::record::{ContentRef, Item, Record, Start};
+use crate::record::{ContentRef, How, Item, Record, Start};
+use crate::replies::{self, Named};
+use crate::store::Latest;
 
 /// Something that was seen, and the span in which it was so.
 ///
@@ -13,14 +16,36 @@ use crate::record::{ContentRef, Item, Record, Start};
 /// span, and this says nothing of any other: a prompt that was taken when somebody looked may have been waiting a second before,
 /// and a content that matched may have changed before the answer was there.
 ///
-/// An unknown fact without an answer that counts has the time at which the record was read, twice.
+/// An unknown fact without an answer that counts has the time at which the record was read, twice. So has an action of which the
+/// product has evidence for both.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Observed<T> {
     pub fact: T,
     /// When the question was asked.
     pub asked_at: Timestamp,
-    /// When the answer was there. Never before `asked_at`, and by the same clock.
+    /// When the answer was there. By the same clock, and never before `asked_at`: otherwise the two are wrong, nobody knows how, and
+    /// it does not count.
     pub answered_at: Timestamp,
+}
+
+/// Whether what was asked for then can only have been seen after `began`.
+fn counts(asked_at: Timestamp, answered_at: Timestamp, began: Timestamp) -> bool {
+    asked_at > began && answered_at >= asked_at
+}
+
+impl<T> Observed<T> {
+    /// Whether it was looked for after the caller had begun.
+    pub(crate) fn is_since(&self, began: Timestamp) -> bool {
+        counts(self.asked_at, self.answered_at, began)
+    }
+
+    fn unread(fact: T, read_at: Timestamp) -> Self {
+        Self {
+            fact,
+            asked_at: read_at,
+            answered_at: read_at,
+        }
+    }
 }
 
 impl<T: Lasts> Observed<T> {
@@ -29,7 +54,8 @@ impl<T: Lasts> Observed<T> {
     /// Only what [lasts](Lasts) is known of any given moment, and only of one after the answer. Two things in one millisecond can
     /// have come in either order, so that of the answer itself is not after it.
     pub fn as_of(&self, moment: Timestamp) -> Option<&T> {
-        (self.answered_at < moment && self.fact.lasts()).then_some(&self.fact)
+        let is_known = self.asked_at <= self.answered_at && self.answered_at < moment;
+        (is_known && self.fact.lasts()).then_some(&self.fact)
     }
 }
 
@@ -44,8 +70,8 @@ pub struct Reply {
     /// When the call was made. The answer counts only if this is later than when the record was read. The same millisecond is not
     /// later.
     pub asked_at: Timestamp,
-    /// When its answer came. The `updatedAt` of a prompt is no substitute: it is by another clock, and ono keeps no earlier
-    /// states.
+    /// When its answer came. One from before `asked_at` does not count. The `updatedAt` of a prompt is no substitute: it is by
+    /// another clock, and ono keeps no earlier states.
     pub answered_at: Timestamp,
     /// The `structuredContent` of the result, also if that is an error. The text of `agents_submission` can have a line after
     /// its JSON, so do not parse that.
@@ -61,7 +87,7 @@ pub struct OnoFacts {
     /// on naming a session that has ended. It counts only if it was asked for when the answer of `project` was there, or later.
     /// An earlier one can be of a session that has ended since.
     pub holder: Option<Reply>,
-    /// One for each start that was a prompt.
+    /// One for each start that was a prompt. One for any other start is ignored.
     pub starts: BTreeMap<StartId, AboutPrompt>,
 }
 
@@ -89,7 +115,17 @@ pub trait ProductFacts {
     fn content(&self, item: &Item, content: &ContentRef) -> Observed<ContentFact>;
 
     /// Every piece of evidence that the product has on what this start asked for, also if they contradict each other. Empty if it
-    /// has none. `assess` weighs them, so leave nothing out.
+    /// has none. `assess` weighs them, so leave nothing out:
+    ///
+    /// - If anything says that it was started, wholly or in part, and anything that it never can be, that is
+    ///   [`Why::Contradictory`]. What does not count, since it was asked for too early, proves nothing. But it still speaks against
+    ///   the opposite, so that work which was seen to run is never called "not started" by a later look.
+    /// - Otherwise it is what a look says that counts. If several say so, the span is that of the one which was answered first,
+    ///   since the fact is known from then on.
+    /// - If none of them proves anything, the reason and the span are those of the first match in part, or else of the first
+    ///   look, in the order given here.
+    ///
+    /// What to say:
     ///
     /// - [`ActionFact::Started`] only by something that is bound to this very attempt.
     /// - [`ActionFact::NotStarted`] only if you have made sure that it never ran and never can. That there is no receipt, that
@@ -309,10 +345,12 @@ pub struct Assessment {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Hold {
-    /// The content is not the one that the record means.
+    /// The content is not known to be the one that the record means. With [`ContentFact::Unknown`], nobody knows: the look failed,
+    /// or was too early.
     Content(ContentRef, ContentFact),
-    /// Something about this start is not cleared up. It is held if the product's evidence contradicts itself, and otherwise
-    /// unless this is so:
+    /// Something about this start is not cleared up. It is held if the product's evidence contradicts itself, or if it proves that
+    /// a prompt was started which ono says was refused: one of the two is wrong, and nobody here can tell which. Otherwise it is
+    /// held unless this is so:
     ///
     /// - A prompt: ono will not deliver it any more, **and** it is known what became of it.
     ///   - The first is so only if ono says now that it was taken, `cancelled`, `failed` with `unknown`, or refused by a machine
@@ -324,7 +362,184 @@ pub enum Hold {
     /// - An `agents_create`: the product has proof that it was started. That it never can be is not enough: ono sends one without
     ///   an answer again whenever the machine connects, and no tool shows that.
     /// - A start by the product: it has proof that this was started, or never can be.
+    ///
+    /// No later answer can clear these, so they are held for good:
+    ///
+    /// - A prompt whose agent was erased, also one that took it and finished. So archive an agent that an open item names, and do
+    ///   not erase it.
+    /// - A prompt that was unconfirmed when its session ended.
+    /// - A prompt that was published here and never sent, since the writer died in between.
+    /// - A prompt that ended as `busy`, if nobody vouches for the machine.
+    /// - A prompt that stays `not_linked`, as long as its session lives.
+    /// - An `agents_create` that never opened an agent. To repeat it with the same key and arguments is safe in ono, and it is a
+    ///   decision that is never made here.
+    ///
+    /// Only the product's word that the work is over takes such an item off the [pending list](crate::pending::rebuild). That is a
+    /// decision, and no proof of what became of the start.
     Start(StartId),
     /// Nobody is known to hold the role.
     Holder,
+}
+
+/// What the answers prove of the latest revision. It asks the product, and ono only through what the caller has asked already.
+///
+/// An answer counts only if it was asked for in a later millisecond than the one in which `latest` was read. It must be about this
+/// project, this session and this request. The role is that of the record.
+pub fn assess(latest: &Latest, ono: &OnoFacts, product: &impl ProductFacts) -> Assessment {
+    let Latest {
+        record, read_at, ..
+    } = latest;
+    let contents = record.contents();
+    let mut holds = Vec::new();
+
+    let refs: Vec<&ContentRef> = [&contents.decision, &contents.acceptance]
+        .into_iter()
+        .chain(&contents.evidence)
+        .collect();
+    let seen: Vec<Observed<ContentFact>> = refs
+        .iter()
+        .map(|content| {
+            let seen = product.content(record.item(), content);
+            if seen.is_since(*read_at) {
+                seen
+            } else {
+                Observed::unread(ContentFact::Unknown, *read_at)
+            }
+        })
+        .collect();
+    for (content, seen) in refs.into_iter().zip(&seen) {
+        if seen.fact != ContentFact::Matches {
+            holds.push(Hold::Content(content.clone(), seen.fact));
+        }
+    }
+
+    let mut starts = Vec::new();
+    for start in &contents.starts {
+        let evidence = product.start(record.item(), start);
+        let state = StartState {
+            prompt: prompt(start, ono.starts.get(&start.id), *read_at),
+            action: action(&evidence, *read_at),
+        };
+        if !is_clear(start, &state, &evidence) {
+            holds.push(Hold::Start(start.id.clone()));
+        }
+        starts.push(state);
+    }
+
+    let (holder, account_revision) = holder(record, ono, *read_at);
+    if !matches!(holder.fact, Holder::Session(_)) {
+        holds.push(Hold::Holder);
+    }
+    Assessment {
+        record: record.clone(),
+        holder,
+        account_revision,
+        contents: seen,
+        starts,
+        holds,
+    }
+}
+
+fn holder(record: &Record, ono: &OnoFacts, read_at: Timestamp) -> (Observed<Holder>, Option<u64>) {
+    let unread = Holder::Unknown(WhyNoHolder::Unread);
+    let project = match &ono.project {
+        Some(reply) if counts(reply.asked_at, reply.answered_at, read_at) => reply,
+        _ => return (Observed::unread(unread, read_at), None),
+    };
+    let role = &record.contents().owner;
+    let (named, revision) = replies::holder(&project.content, &record.item().project, role);
+    let fact = match named {
+        Named::Known(holder) => holder,
+        Named::IfItLives(session) => match &ono.holder {
+            // Whoever lived in the millisecond of the first answer had the role then as well, so the two can share it.
+            Some(reply)
+                if reply.asked_at >= project.answered_at && reply.answered_at >= reply.asked_at =>
+            {
+                replies::if_it_lives(&reply.content, session)
+            }
+            _ => unread,
+        },
+    };
+    let holder = Observed {
+        fact,
+        asked_at: project.asked_at,
+        answered_at: project.answered_at,
+    };
+    (holder, revision)
+}
+
+/// None if the start was no prompt, whatever the caller has asked.
+fn prompt(
+    start: &Start,
+    about: Option<&AboutPrompt>,
+    read_at: Timestamp,
+) -> Option<Observed<PromptFact>> {
+    let How::Prompt { session, request } = &start.how else {
+        return None;
+    };
+    Some(match about {
+        Some(AboutPrompt { reply, busy }) if counts(reply.asked_at, reply.answered_at, read_at) => {
+            Observed {
+                fact: replies::prompt(&reply.content, session, request, *busy),
+                asked_at: reply.asked_at,
+                answered_at: reply.answered_at,
+            }
+        }
+        _ => Observed::unread(PromptFact::Unknown(Why::Unread), read_at),
+    })
+}
+
+/// A receipt that matches in part does so as well.
+fn speaks_for_it(seen: &Observed<ActionFact>) -> bool {
+    matches!(
+        seen.fact,
+        ActionFact::Started | ActionFact::Unknown(Why::MatchedInPart(_) | Why::Contradictory)
+    )
+}
+
+fn speaks_against_it(seen: &Observed<ActionFact>) -> bool {
+    matches!(
+        seen.fact,
+        ActionFact::NotStarted | ActionFact::Unknown(Why::Contradictory)
+    )
+}
+
+/// What all of the evidence proves together: see [`ProductFacts::start`].
+fn action(evidence: &[Observed<ActionFact>], read_at: Timestamp) -> Observed<ActionFact> {
+    let unknown = |why| Observed::unread(ActionFact::Unknown(why), read_at);
+    if evidence.iter().any(speaks_for_it) && evidence.iter().any(speaks_against_it) {
+        return unknown(Why::Contradictory);
+    }
+    let new = || evidence.iter().filter(|seen| seen.is_since(read_at));
+    let proof = new()
+        .filter(|seen| !matches!(seen.fact, ActionFact::Unknown(_)))
+        .min_by_key(|seen| (seen.answered_at, Reverse(seen.asked_at)));
+    let in_part = || new().find(|seen| speaks_for_it(seen));
+    match proof.or_else(in_part).or_else(|| new().next()) {
+        Some(seen) => seen.clone(),
+        None if evidence.is_empty() => unknown(Why::NoEvidence),
+        None => unknown(Why::Unread),
+    }
+}
+
+/// Whether nothing about this start is left to clear up: see [`Hold::Start`].
+fn is_clear(start: &Start, state: &StartState, evidence: &[Observed<ActionFact>]) -> bool {
+    let action = &state.action.fact;
+    if matches!(action, ActionFact::Unknown(Why::Contradictory)) {
+        return false;
+    }
+    let is_proved = !matches!(action, ActionFact::Unknown(_));
+    match (&start.how, &state.prompt) {
+        (How::Create { .. }, _) => *action == ActionFact::Started,
+        (How::Product { .. }, _) => is_proved,
+        (How::Prompt { .. }, None) => false,
+        (How::Prompt { .. }, Some(prompt)) => match &prompt.fact {
+            PromptFact::Taken { .. } => true,
+            // Not even by a look that was too early to count.
+            PromptFact::Refused => !evidence.iter().any(speaks_for_it),
+            PromptFact::Unknown(Why::Cancelled | Why::EndedUnknown) => is_proved,
+            // ono can still deliver it, or nobody can tell.
+            PromptFact::Queued | PromptFact::Unknown(_) => false,
+        },
+    }
 }
