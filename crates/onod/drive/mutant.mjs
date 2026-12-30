@@ -293,7 +293,7 @@ const rules = {
   a_tab_that_turns_up_is_not_read: ["status", "(s.searched, s.retry_at) = (false, now);", "(s.searched, s.retry_at) = (true, now);"],
   one_answer_speaks_for_all: ["status", "if !absent.contains(tab)", "if absent.is_empty()"],
   // Hooks that onod gets to late.
-  onod_looks_when_it_gets_to_the_hook: ["caller", "    let Caller(chain) = caller;\n    if chain.is_empty() {", "    let now = caller.0.first().filter(|a| a.process.is_running()).map(|a| Caller::of(a.process)).unwrap_or_default();\n    let Caller(chain) = &now;\n    if chain.is_empty() {"],
+  onod_looks_when_it_gets_to_the_hook: ["caller", "    let Caller(chain) = caller;\n    if chain.is_empty() {\n        return Err(Refusal::Unidentified);\n    }\n    let mut programs", "    let now = caller.0.first().filter(|a| a.process.is_running()).map(|a| Caller::of(a.process)).unwrap_or_default();\n    let Caller(chain) = &now;\n    if chain.is_empty() {\n        return Err(Refusal::Unidentified);\n    }\n    let mut programs"],
   a_late_hook_never_counts: ["input", "let credited = s.credited_by(prompt);", "let credited: Vec<Unresolved> = vec![];"],
   a_late_hook_frees_the_tab: ["input", "self.update(id, |s| s.confirmation(report, false, clock.awake_ms()))?;\n            }\n        }\n        Ok(true)", "self.update(id, |s| { s.slot = Slot::Free; Ok(()) })?;\n            }\n        }\n        Ok(true)"],
   a_turn_that_ran_proves_the_turn: ["input", "                    s.ran_unexplained = false;\n                }\n                // The agent has the message of the next attempt already.", "                }\n                // The agent has the message of the next attempt already."],
