@@ -38,7 +38,7 @@ const files = {
 };
 // [module, unique expression, replacement]
 const rules = {
-  // What an agent reports of its turn, from RFD 0013. The last eight, and `a_blocked_turn_takes_no_report`, are not in its table: rules that it only states.
+  // What an agent reports of its turn, from RFD 0013. The last seven, and `a_blocked_turn_takes_no_report`, are not in its list of mutants: rules that it only states.
   any_process_in_the_tab_reports: ["saying", "caller::started_by(caller, roots)", "caller::session_of(caller, roots)"],
   a_report_goes_by_the_pid_alone: ["caller", "|(_, root)| **root == a.process", "|(_, root)| root.pid == a.process.pid"],
   one_process_may_be_in_between: ["caller", "chain.get(1).and_then(tab_of)", "chain.iter().skip(1).take(2).find_map(tab_of)"],
