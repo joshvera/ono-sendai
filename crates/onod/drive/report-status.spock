@@ -882,6 +882,21 @@ test an_old_worker_hears_the_report {
     expect = diverges;
 }
 
+// onod waits for the stray `idle` of an `agy` during its first turn here (RFD 0001, "While `agy` starts").
+test a_starting_agy_cannot_report {
+    model = served;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["served", "a_starting_agy_cannot_report"];
+    coverage = strict;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 16;
+    expect = diverges;
+}
+
 test done_leaves_the_rest_owed {
     model = owed;
     mode = drive;

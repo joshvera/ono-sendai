@@ -79,7 +79,13 @@ All of this is one step under the engine's lock, as when a prompt's hook comes:
 **Two prompts can share one turn in the log**, for reports as for everything else (RFD 0001):
 
 - if the hook comes later than the five seconds;
-- if Rex goes on to say `working` during a rest, as it does for `agy` and for jobs of Claude Code that `onod` does not know. A person can type a prompt then, and it begins no turn of its own.
+- if Rex goes on to say `working` during a rest, as it does for `agy` and for jobs of Claude Code that `onod` does not know. A person can type a prompt then, and it begins no turn of its own;
+- if a person types a prompt within 15 seconds after an `idle` that `onod` takes for the stray one of a start. That can be the end of the launch prompt's turn if a gap has hidden the stray one, or `agy` has lost that prompt.
+
+**While `agy` starts** ([RFD 0001](RFD0001-ono-sendai-architecture.md#while-agy-starts)), the same steps apply. `onod` does not refuse a report because of the start, as it does with a stop: only a prompt that `agy` has sent makes its agent call.
+
+- **With a launch prompt,** the read of step 1 can find the `working` that ends the start, and then the report is of the launch prompt's turn. If a gap has hidden the stray `idle`, `onod` still waits for that while the agent works, and takes its reports.
+- **Without one** there is no turn before the first `idle`. If a gap hides that `idle` and a person has begun a turn meanwhile, `onod` does not know of that turn, and refuses its reports.
 
 ### One connection for each call
 

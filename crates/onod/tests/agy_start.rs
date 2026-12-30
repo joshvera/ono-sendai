@@ -3,9 +3,14 @@
 //! drive/agy-start.spock.
 mod common;
 use common::*;
-use ono_harnesses::event::*;
+use ono_harnesses::{Moment, event::*};
 use ono_rex::{Change, RecordId, Removal, Status};
-use onod::{delivery::Unrest, log::Log, process::ProcessIdentity};
+use onod::{
+    delivery::Unrest,
+    log::Log,
+    process::ProcessIdentity,
+    report::{Refused, Summary},
+};
 use std::fs;
 
 const PROMPT: Option<&str> = Some("Review the branch.");
@@ -33,6 +38,8 @@ fn told(h: &Host) -> String {
         Lifecycle::TurnEnded { outcome, .. } => format!("{outcome:?}").to_lowercase(),
         Lifecycle::Ended { stranded: true, .. } => "stranded".to_owned(),
         Lifecycle::Ended { .. } => "ended".to_owned(),
+        Lifecycle::Reported { .. } => "reported".to_owned(),
+        Lifecycle::Resting { .. } => "resting".to_owned(),
         other => panic!("unexpected event {other:?}"),
     };
     let events: Vec<_> = h.s().events().iter().map(|e| word(&e.event)).collect();
@@ -310,4 +317,79 @@ fn a_session_file_from_before_has_no_start() {
     h.read();
     h.report(Status::Idle);
     assert_eq!(told(&h), "working interrupted ready");
+}
+
+/// Its agent says this of its turn (RFD 0013).
+fn says(h: &mut Host, state: ReportState) -> Result<(), Refused> {
+    let summary = Summary::new("No write access to the bucket.").unwrap();
+    h.log
+        .report("s", state, &summary, &mut h.tab, &h.time, || true)
+        .unwrap()
+}
+
+#[test]
+fn a_report_is_of_the_launch_prompt_once_agy_has_sent_that() {
+    for before in [vec![Status::Working, Status::Idle], vec![Status::Idle]] {
+        let mut h = prompted();
+        for status in before {
+            h.report(status);
+        }
+        assert_eq!(says(&mut h, ReportState::Blocked), Err(Refused::NoTurn));
+        // The `working` that ends the start is on its way. The report finds it.
+        h.queue(RecordId::Main, Status::Working);
+        assert_eq!(says(&mut h, ReportState::Blocked), Ok(()));
+        let turn = h.s().turn().unwrap().to_owned();
+        let is_of_it = |event: &Lifecycle| matches!(event, Lifecycle::Reported { turn: of, .. } if *of == turn);
+        assert!(h.s().events().iter().any(|e| is_of_it(&e.event)));
+        h.report(Status::Done);
+        assert_eq!(told(&h), "working reported completed ready");
+    }
+}
+
+#[test]
+fn an_agy_that_loads_without_a_launch_prompt_has_no_turn_to_report_of() {
+    let mut h = Host::launched(Harness::Agy, None);
+    h.report(Status::Working);
+    assert_eq!(says(&mut h, ReportState::Done), Err(Refused::NoTurn));
+    h.report(Status::Idle);
+    h.report(Status::Working);
+    assert_eq!(says(&mut h, ReportState::Done), Ok(()));
+    assert_eq!(told(&h), "ready working reported");
+}
+
+/// A restart hides the stray `idle`, so onod waits for it while `agy` is at work already.
+/// `agy` says `working` when it rests, and only its hook tells.
+#[test]
+fn an_agent_reports_and_rests_while_onod_still_waits_for_its_start() {
+    let mut h = prompted();
+    h.report(Status::Working);
+    let mut h = h.reopen();
+    h.queue(RecordId::Main, Status::Working);
+    h.tab.pending.clear();
+    h.read();
+    let rests = |h: &mut Host| {
+        let moment = Moment::Stopped { background: true };
+        h.log.hook("s", moment, None, &mut h.tab, &h.time).unwrap();
+    };
+    assert_eq!(h.send("a"), busy(BusyState::Starting));
+    assert_eq!(says(&mut h, ReportState::Blocked), Ok(()));
+    rests(&mut h);
+    h.tick(15_000);
+    assert_eq!(h.send("a"), busy(BusyState::Working), "the start is over");
+    h.tick(584_999);
+    assert_eq!(told(&h), "working working reported");
+    h.tick(1);
+    assert_eq!(told(&h), "working working reported resting");
+
+    // Without trouble no second rest is told, and with it one is.
+    rests(&mut h);
+    h.tick(600_000);
+    assert_eq!(told(&h), "working working reported resting");
+    assert_eq!(says(&mut h, ReportState::Failed), Ok(()));
+    rests(&mut h);
+    h.tick(600_000);
+    assert_eq!(
+        told(&h),
+        "working working reported resting reported resting"
+    );
 }

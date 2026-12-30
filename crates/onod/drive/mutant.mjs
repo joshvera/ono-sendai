@@ -38,7 +38,7 @@ const files = {
 };
 // [module, unique expression, replacement]
 const rules = {
-  // What an agent reports of its turn, from RFD 0013. The last seven, and `a_blocked_turn_takes_no_report`, are not in its list of mutants: rules that it only states.
+  // What an agent reports of its turn, from RFD 0013. The last eight, and `a_blocked_turn_takes_no_report`, are not in its list of mutants: rules that it only states.
   any_process_in_the_tab_reports: ["saying", "caller::started_by(caller, roots)", "caller::session_of(caller, roots)"],
   a_report_goes_by_the_pid_alone: ["caller", "|(_, root)| **root == a.process", "|(_, root)| root.pid == a.process.pid"],
   one_process_may_be_in_between: ["caller", "chain.get(1).and_then(tab_of)", "chain.iter().skip(1).take(2).find_map(tab_of)"],
@@ -69,6 +69,8 @@ const rules = {
   an_unadopted_agent_reports: ["saying", "if !session.is_managed() {", "if false {"],
   an_old_worker_is_not_noticed: ["reporting", "if self.has_connection() && !self.questions.takes_reports {", "if false {"],
   an_old_worker_hears_the_report: ["outgoing", 'Lifecycle::Reported { .. } if !self.tells_reports => Some("onod/reported"),', ""],
+  // As for a stop. But only a prompt that `agy` has sent makes its agent call.
+  a_starting_agy_cannot_report: ["reported", "if s.may_work_for_another() {", "if s.may_work_for_another() || s.start.is_some() {"],
   // The effect of a late or lost Rex answer.
   close_breaks_the_link: ["engine", 'self.note(&format!("no answer closing {session}: {e}"));', "self.disconnect(&e)?;"],
   no_answer_means_failure: ["engine", "Err(CloseError::Unanswered(e)) => {", "Err(CloseError::Unanswered(e)) => { return Ok(Some(report(&request, &session, HostResult::Failed { reason: e.to_string() })));"],
