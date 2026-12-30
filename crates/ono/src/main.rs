@@ -12,6 +12,7 @@ mod launchd;
 mod link;
 mod local;
 mod mcp;
+mod report_server;
 mod restart;
 mod sessions;
 mod settle;
@@ -36,6 +37,7 @@ usage: ono <command>
   daemon   install, restart, check or remove onod, or run it here
   doctor   check that everything ono needs is in place
   hook     what the harnesses run; not for people
+  mcp      the same, for what an agent reports of its turn
 
 Run `ono <command> --help` for its options.";
 
@@ -49,6 +51,7 @@ fn main() -> ExitCode {
         Some("hook") => return hook::run(args),
         // onod runs this in a tab of its own, see `onod::placeholder`.
         Some("placeholder") => return onod::placeholder::run(),
+        Some("mcp") => report_server::run(args),
         Some("open") => sessions::open(args),
         Some("ls") => sessions::list(args),
         Some("adopt") => adopt::run(args),

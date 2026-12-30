@@ -1,0 +1,392 @@
+//! `ono mcp` as a harness runs it: against an onod that a test scripts, and at the end
+//! against the real one, below an agent that has a tab in Rex.
+#![cfg(unix)]
+mod support;
+
+use ono_harnesses::event::{Harness, Lifecycle, ReportState};
+use onod::{
+    ipc::{self, Receiver, Request, Response},
+    report::Mark,
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
+    path::PathBuf,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc::{self, Receiver as Lines},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use support::{ONO, Rig};
+
+const LIMIT: Duration = Duration::from_secs(10);
+const SUMMARY: &str = "No write access to the release bucket.";
+
+/// `ono mcp`, and the socket where it looks for onod.
+struct Mcp {
+    child: Child,
+    input: Option<ChildStdin>,
+    said: Lines<Value>,
+    onod: UnixListener,
+    socket: PathBuf,
+}
+impl Mcp {
+    fn start() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        // A socket's path must be short.
+        let (id, next) = (std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let socket = PathBuf::from(format!("/tmp/ono-mcp-{id}-{next}.sock"));
+        let onod = UnixListener::bind(&socket).unwrap();
+        onod.set_nonblocking(true).unwrap();
+        let mut child = Command::new(ONO)
+            .arg("mcp")
+            .env("ONO_SOCKET", &socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let (tell, said) = mpsc::channel();
+        thread::spawn(move || {
+            for line in output.lines() {
+                let line = serde_json::from_str(&line.unwrap()).unwrap();
+                if tell.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            input: child.stdin.take(),
+            child,
+            said,
+            onod,
+            socket,
+        }
+    }
+
+    fn write(&mut self, text: &str) {
+        let input = self.input.as_mut().unwrap();
+        input.write_all(text.as_bytes()).unwrap();
+        input.flush().unwrap();
+    }
+    fn say(&mut self, message: &Value) {
+        self.write(&format!("{message}\n"));
+    }
+    fn hear(&self) -> Value {
+        self.said.recv_timeout(LIMIT).expect("an answer")
+    }
+    fn ask(&mut self, id: u32, method: &str, params: Value) -> Value {
+        self.say(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        let answer = self.hear();
+        assert_eq!(
+            (&answer["jsonrpc"], &answer["id"]),
+            (&json!("2.0"), &json!(id))
+        );
+        answer
+    }
+    fn call(&mut self, id: u32, state: &str) {
+        self.say(&call(id, state));
+    }
+    /// What the model reads as the answer to this call, and whether it is an error.
+    fn told(&self, id: u32) -> (bool, String) {
+        let answer = self.hear();
+        assert_eq!(answer["id"], id, "{answer}");
+        let result = &answer["result"];
+        let text = result["content"][0]["text"].as_str().unwrap();
+        (result["isError"].as_bool().unwrap(), text.to_owned())
+    }
+
+    /// The next connection to onod.
+    fn accept(&self) -> UnixStream {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            match self.onod.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    // macOS refuses this if the caller has gone already. Then no read waits.
+                    let _ = stream.set_read_timeout(Some(LIMIT));
+                    return stream;
+                }
+                Err(e) => assert!(Instant::now() < deadline, "nobody asks onod: {e}"),
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn nobody_asks_onod(&self) {
+        let error = self.onod.accept().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+    }
+}
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        self.child.wait().unwrap();
+        fs::remove_file(&self.socket).unwrap();
+    }
+}
+
+fn call(id: u32, state: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+        "name": "report_status", "arguments": {"state": state, "summary": SUMMARY},
+    }})
+}
+fn cancel(id: u32) -> Value {
+    json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}})
+}
+
+/// None if the caller has hung up before it said anything.
+fn asked(stream: &UnixStream) -> Option<(ReportState, String, Vec<Mark>)> {
+    match Receiver::new(stream).receive().unwrap()? {
+        Request::ReportStatus {
+            state,
+            summary,
+            marks,
+        } => Some((state, summary, marks)),
+        other => panic!("another request: {other:?}"),
+    }
+}
+/// Waits for the end of the connection.
+fn is_closed(mut stream: &UnixStream) -> bool {
+    matches!(stream.read(&mut [0]), Ok(0))
+}
+
+#[test]
+fn a_harness_finds_the_one_tool_whichever_way_it_begins() {
+    let mut mcp = Mcp::start();
+    // Claude Code asks for this first, and takes the refusal for an older server.
+    let refused = mcp.ask(1, "server/discover", json!({}));
+    assert_eq!(refused["error"]["code"], -32601);
+    for (id, asked, spoken) in [
+        (2, "2025-06-18", "2025-06-18"),
+        (3, "2099-01-01", "2025-11-25"),
+    ] {
+        let params = json!({"protocolVersion": asked, "capabilities": {}, "clientInfo": {}});
+        let result = &mcp.ask(id, "initialize", params)["result"];
+        assert_eq!(result["protocolVersion"], spoken);
+        assert_eq!(result["capabilities"], json!({"tools": {}}));
+    }
+    mcp.say(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    assert_eq!(mcp.ask(4, "ping", Value::Null)["result"], json!({}));
+
+    let tools = &mcp.ask(5, "tools/list", json!({}))["result"]["tools"];
+    let [tool] = &tools.as_array().unwrap()[..] else {
+        panic!("{tools}")
+    };
+    assert_eq!(tool["name"], "report_status");
+    let schema = &tool["inputSchema"];
+    assert_eq!(schema["required"], json!(["state", "summary"]));
+    // Each state that it offers is one that onod knows.
+    for state in schema["properties"]["state"]["enum"].as_array().unwrap() {
+        serde_json::from_value::<ReportState>(state.clone()).unwrap();
+    }
+}
+
+#[test]
+fn what_cannot_be_read_is_answered_and_the_next_message_is_heard() {
+    let mut mcp = Mcp::start();
+    mcp.write("{\n");
+    let answer = mcp.hear();
+    assert_eq!(
+        (&answer["error"]["code"], &answer["id"]),
+        (&json!(-32700), &Value::Null)
+    );
+    mcp.write("\n[]\n");
+    assert_eq!(mcp.hear()["error"]["code"], -32600);
+    let other = json!({"name": "another", "arguments": {}});
+    let answer = mcp.ask(1, "tools/call", other);
+    assert_eq!(answer["error"]["code"], -32602);
+    // The model has written these, so it reads why.
+    for arguments in [
+        json!({"state": "finished", "summary": SUMMARY}),
+        json!({"state": "done"}),
+        json!({"state": "done", "summary": SUMMARY, "turn": "another"}),
+    ] {
+        let params = json!({"name": "report_status", "arguments": arguments});
+        let result = &mcp.ask(2, "tools/call", params)["result"];
+        assert_eq!(result["isError"], true, "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("Not reported: "), "{text}");
+    }
+    mcp.nobody_asks_onod();
+}
+
+#[test]
+fn onod_hears_what_the_model_said_and_the_model_hears_what_onod_says() {
+    let mut mcp = Mcp::start();
+    let mut marked = call(1, "blocked");
+    marked["params"]["_meta"] = json!({
+        "antigravity.google/conversation_id": "one",
+        "antigravity.google/parent_conversation_id": "two",
+        "progressToken": 1,
+    });
+    mcp.say(&marked);
+    let onod = mcp.accept();
+    let (state, summary, marks) = asked(&onod).unwrap();
+    assert_eq!((state, summary.as_str()), (ReportState::Blocked, SUMMARY));
+    assert_eq!(marks, [Mark::Conversation, Mark::ParentConversation]);
+    let message = "a subagent called this".to_owned();
+    ipc::send(&onod, &Response::Error { message }).unwrap();
+    let refused = "Not reported: a subagent called this.".to_owned();
+    assert_eq!(mcp.told(1), (true, refused));
+
+    // Each call has a connection of its own, and two can wait at once.
+    mcp.call(2, "done");
+    let second = mcp.accept();
+    mcp.call(3, "failed");
+    let third = mcp.accept();
+    assert_eq!(asked(&third).unwrap().0, ReportState::Failed);
+    ipc::send(&third, &Response::Done).unwrap();
+    assert!(!mcp.told(3).0);
+    assert_eq!(asked(&second).unwrap().0, ReportState::Done);
+    ipc::send(&second, &Response::Done).unwrap();
+    assert!(!mcp.told(2).0);
+}
+
+/// Or onod would take the report for the turn after the one that was stopped.
+#[test]
+fn a_cancelled_call_closes_its_connection_and_the_next_call_works() {
+    let mut mcp = Mcp::start();
+    mcp.call(1, "blocked");
+    let stopped = mcp.accept();
+    assert_eq!(asked(&stopped).unwrap().0, ReportState::Blocked);
+    mcp.say(&cancel(1));
+    let start = Instant::now();
+    assert!(is_closed(&stopped), "onod would think that it still waits");
+    assert!(start.elapsed() < Duration::from_secs(2));
+
+    mcp.call(2, "done");
+    let next = mcp.accept();
+    assert_eq!(asked(&next).unwrap().0, ReportState::Done);
+    ipc::send(&next, &Response::Done).unwrap();
+    // The first answer that it gives: none belongs to the call that was cancelled.
+    assert!(!mcp.told(2).0);
+}
+
+/// It may not have a connection yet.
+#[test]
+fn a_call_that_is_cancelled_at_once_leaves_nothing_open() {
+    let mut mcp = Mcp::start();
+    let next = call(2, "done");
+    mcp.write(&format!("{}\n{}\n{next}\n", call(1, "blocked"), cancel(1)));
+    let next = loop {
+        let stream = mcp.accept();
+        match asked(&stream) {
+            Some((ReportState::Done, ..)) => break stream,
+            Some(_) => assert!(is_closed(&stream)),
+            None => {}
+        }
+    };
+    ipc::send(&next, &Response::Done).unwrap();
+    assert!(!mcp.told(2).0);
+}
+
+#[test]
+fn it_ends_with_its_input_and_takes_back_the_calls_that_wait() {
+    let mut mcp = Mcp::start();
+    mcp.call(1, "blocked");
+    let onod = mcp.accept();
+    asked(&onod).unwrap();
+    drop(mcp.input.take());
+    assert!(is_closed(&onod));
+    assert!(mcp.child.wait().unwrap().success());
+    assert!(mcp.said.recv_timeout(LIMIT).is_err(), "nobody listens");
+}
+
+/// Nor is anything sent a second time, which could be another turn by then.
+#[test]
+fn without_an_answer_it_says_that_it_does_not_know() {
+    let mut mcp = Mcp::start();
+    let start = Instant::now();
+    mcp.call(1, "blocked");
+    let onod = mcp.accept();
+    asked(&onod).unwrap();
+    let (is_error, text) = mcp.told(1);
+    assert!(start.elapsed() >= Duration::from_secs(4));
+    assert!(is_error && text.contains("not known"), "{text}");
+    assert!(is_closed(&onod));
+    mcp.nobody_asks_onod();
+}
+
+#[test]
+fn an_onod_that_hangs_up_or_is_not_there_is_named() {
+    let mut mcp = Mcp::start();
+    mcp.call(1, "done");
+    let onod = mcp.accept();
+    asked(&onod).unwrap();
+    drop(onod);
+    let (is_error, text) = mcp.told(1);
+    assert!(is_error && text.contains("too old for reports"), "{text}");
+    mcp.nobody_asks_onod();
+
+    let away = mcp.socket.with_extension("away");
+    fs::rename(&mcp.socket, &away).unwrap();
+    mcp.call(2, "done");
+    let (is_error, text) = mcp.told(2);
+    fs::rename(&away, &mcp.socket).unwrap();
+    assert!(is_error && text.contains("does not answer"), "{text}");
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn an_agent_in_a_tab_reports_and_a_script_of_its_own_does_not() {
+    let rig = Rig::scripted();
+    let id = rig.open();
+    rig.until_ready(&id);
+    // onod has told the tab where it listens.
+    let server = format!("{ONO} mcp");
+    let script = rig.file("server");
+    fs::write(&script, format!("#!/bin/sh\n{server}\n:\n")).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(rig.harness(), Harness::Claude);
+
+    let answers = |count: usize| {
+        rig.wait(&id, "the answer to a report", || {
+            let said = fs::read_to_string(rig.file("reports.jsonl")).unwrap_or_default();
+            let said: Vec<Value> = said.lines().flat_map(serde_json::from_str).collect();
+            (said.len() == count).then_some(said)
+        })
+    };
+    let reported = || -> Vec<_> {
+        let events = rig.events(&id).into_iter();
+        let report = events.filter(|e| matches!(e.event, Lifecycle::Reported { .. }));
+        report.map(|e| e.event).collect()
+    };
+    let ended = |count: usize| {
+        rig.wait(&id, "the turn to end", || {
+            let events = rig.events(&id).into_iter();
+            let ends = events.filter_map(|e| match e.event {
+                Lifecycle::TurnEnded { turn, .. } => Some(turn),
+                _ => None,
+            });
+            let ends: Vec<_> = ends.collect();
+            (ends.len() == count && rig.session(&id, |s| s.gate_open())).then_some(ends)
+        })
+    };
+
+    rig.say(&id, &format!("REPORT {}", script.display()));
+    let result = &answers(1)[0]["result"];
+    assert_eq!(result["isError"], true, "{result}");
+    let why = result["content"][0]["text"].as_str().unwrap();
+    assert!(why.contains("has not started this itself"), "{why}");
+    ended(1);
+    assert_eq!(reported(), []);
+
+    rig.say(&id, &format!("REPORT {server}"));
+    let result = &answers(2)[1]["result"];
+    assert_eq!(result["isError"], false, "{result}");
+    let turns = ended(2);
+    let expected = Lifecycle::Reported {
+        turn: turns[1].clone(),
+        state: ReportState::Blocked,
+        summary: SUMMARY.into(),
+    };
+    assert_eq!(reported(), [expected]);
+}
