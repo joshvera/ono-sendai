@@ -127,3 +127,28 @@ It takes one text at a time. So a secret that is named in one text and stands al
 - A machine that loses power. "Written" means that another process can read it.
 - Whether a harness ever writes a file anew soon after its last line. None was seen to.
 - Compression in Codex as it happens. What is said here is from the source and from the files that are there.
+
+## Added later the same day: several files, folders, long results
+
+Found by the review of the full readers, and counted again on the same Mac, a few files later. Counts and names of fields only.
+
+**A Codex session can be in several files at once.** 5,218 files belong to 5,207 sessions: 9 of these have two or three files, all in `archived_sessions` at the same time. The name of a second file has the session's ID and then one of its own. Its first line has the same `id`, and the time of the rewind.
+
+- Each line has an `ordinal`, except in the 64 oldest files. In these 20 files it grows by one with each line, without a gap.
+- The first file begins with 0. Each later one begins at most 8 before the last number of the file ahead of it, or with 0 again (twice), and does not repeat the turns before that.
+
+**Who the parent is.** Of 3,203 Codex files with a parent 926 name it in both places, 1,759 only in `parent_thread_id` and 518 only in `source.subagent.thread_spawn`. Of 73 subagents of `agy` 39 have the parent's message in the first line. In the other 34 it is the second, behind that of a `SessionStart` hook. So the 43 files above were not all.
+
+**`agy` and folders.** No transcript has a folder, a branch or a workspace. `conversation_summaries.db`, in the same directory as `brain`, has `workspace_uris` for 1,372 of 1,373 conversations with a transcript: a JSON list with one `file:` URI, or two in about 130. The first is the `workspace` that `history.jsonl` has for each of 2,005 prompts. All 73 subagents have the same list as their parent. For 616 of all 1,381 rows the folder is gone, and for 410 of these a directory above it is still in a repository.
+
+**Where Claude Code names a long result.** 5,235 results and events name 5,246 files. 11 of them name two: a script returned a long result of a call, and that was cut once more. 5,098 of the 5,114 text files in `tool-results` are named.
+
+| | Names |
+|---|--:|
+| `toolUseResult.persistedOutputPath`, always on a line with a single result | 3,067 |
+| Only in the text: `Output too large (…). Full output saved to: …`, on the line behind `<persisted-output>` | 277 |
+| Only in the text: `<log>Part of this output was cut. The uncut text is saved to: …</log>`, as a line of its own | 1,652 |
+| One of these two with `&lt;` for `<`, in what a script returned from other calls | 41 |
+| Events of scripts, in an attachment of the type `poll_events` | 209 |
+
+Lines of the type `api-request-blob` have copies of some of these and are not counted.

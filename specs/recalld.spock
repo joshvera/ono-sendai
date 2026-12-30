@@ -1,9 +1,11 @@
 // RFD 0015: what `recalld` must hold to when it keeps the transcripts of agents. Design: docs/rfds/RFD0015-recalld.md.
 //
-// There are five parts, each with its own models. The first four are steps 1 to 3 of the RFD, `Roles` is step 4:
+// There are six parts, each with its own models. The first five are steps 1 to 3 of the RFD, `Roles` is step 4:
 //
-// `Store`:  one transcript. The harness writes its file, and may delete it, compress it or write it anew. `recalld` copies it
-//           into the record, indexes the record, crashes, makes its index again, and forgets.
+// `Store`:  one transcript in one file. The harness writes it, and may delete it, compress it or write it anew. `recalld`
+//           copies it into the record, indexes the record, crashes, makes its index again, and forgets.
+// `Files`:  one session in several files that are all there, as Codex leaves them after a rewind. Which source each goes on
+//           with, and which lines were given up.
 // `Cleans`: one session with a secret that is named in one line and repeated in another. New rules, `recalld redact`, the
 //           index made again, forgetting, searches that are still running, and what a deletion leaves in the files.
 // `Family`: a session, its subagent, and the subagent's own. The person forgets the first.
@@ -512,6 +514,9 @@ model store {
     const REBUILDS_IN_PLACE = true;
     const LEAVES_THE_INDEX_FIRST = true;
     const ONE_WRITER = true;
+    const FILES = 3;
+    const COMPARES_WITH_EACH_SOURCE = true;
+    const LOOKS_BACK_AND_AHEAD = true;
     const GATHERS_FROM_THE_BEGINNING = true;
     const REDACTS_A_SESSION_AT_ONCE = true;
     const WAITS_UNTIL_THE_LOG_IS_EMPTY = true;
@@ -605,6 +610,298 @@ model a_loss_can_be_excused {
     expect = invariant(Store::nothing_is_ever_excused);
 }
 
+// ─── A session in several files ──────────────────────────────────────────────
+
+const FILES: Int;
+const COMPARES_WITH_EACH_SOURCE: Bool;
+const LOOKS_BACK_AND_AHEAD: Bool;
+
+// In the order in which they were begun. Each has its time in its first line.
+type File = 1..=FILES;
+
+// Codex counts the lines of a session through all its files. A second file begins with the number that the person went back
+// to, so two lines can have the same one.
+struct Numbered {
+    file: File,
+    number: Line,
+}
+
+// One more than there can be if none is made without need.
+type Source = 1..=FILES + REWRITES + 1;
+
+struct Files {
+    // ─── The harness ───
+    // Empty if it was not begun.
+    files: Map<File, Seq<Numbered>>,
+    rewrites: Generation,
+    // ─── `record.db` ───
+    record: Map<Source, Seq<Numbered>>,
+    // ─── `index.db` ───
+    indexed: Map<Source, 0..=LINES>,
+    // By source and place.
+    marked: Set<(Source, Line)>,
+    // ─── History ───
+    written: Set<Numbered>,
+    given_up: Set<Numbered>,
+}
+
+impl Files {
+    action init() -> Files {
+        Files {
+            files: {f -> if f == 1 { [Numbered { file: 1, number: 1 }] } else { [] } for f: File},
+            rewrites: 0,
+            record: {s -> [] for s: Source},
+            indexed: {s -> 0 for s: Source},
+            marked: {},
+            written: {Numbered { file: 1, number: 1 }},
+            given_up: {},
+        }
+    }
+
+    fn begins_with(q: Seq<Numbered>, start: Seq<Numbered>) -> Bool {
+        q.len() >= start.len()
+        && all p: Line {
+            p <= start.len() ==> q[p - 1] == start[p - 1]
+        }
+    }
+
+    fn is_last(self, f: File) -> Bool {
+        self.files[f] != []
+        && all g: File {
+            g > f ==> self.files[g] == []
+        }
+    }
+
+    // ─── The harness ─────────────────────────────────────────────────────────
+
+    fn with(self, line: Numbered) -> Files {
+        Files {
+            ..self,
+            files: self.files.update(line.file, self.files[line.file].push(line)),
+            written: self.written | {line},
+        }
+    }
+
+    action harness_writes(self, f: File) -> Files {
+        require self.is_last(f);
+        let last = self.files[f][self.files[f].len() - 1].number;
+        require last < LINES;
+        self.with(Numbered { file: f, number: last + 1 })
+    }
+
+    // The files before stay as they are.
+    action person_goes_back(self, f: File, to: Line) -> Files {
+        require self.is_last(f) && f < FILES;
+        require to <= self.files[f][self.files[f].len() - 1].number;
+        let now = self.with(Numbered { file: f + 1, number: to });
+        Files {
+            ..now,
+            given_up: self.given_up | {l for l in self.written if l.number >= to},
+        }
+    }
+
+    // In a newer format, which leaves a line out.
+    action harness_writes_it_anew(self, f: File) -> Files {
+        require self.files[f].len() > 2 && self.rewrites < REWRITES;
+        Self {
+            ..self,
+            files: self.files.update(f, [self.files[f].head()] ++ self.files[f].tail().tail()),
+            rewrites: self.rewrites + 1,
+        }
+    }
+
+    // ─── `recalld` ───────────────────────────────────────────────────────────
+
+    // The first lines of the file are all that was read into this source.
+    fn is_of(self, f: File, s: Source) -> Bool {
+        let is_newest = all t: Source {
+            t > s ==> self.record[t] == []
+        };
+        self.record[s] != []
+        && Files::begins_with(self.files[f], self.record[s])
+        && (COMPARES_WITH_EACH_SOURCE || is_newest)
+    }
+
+    // A pass looks at one file after the other, in any order. What it has in its memory only saves it the comparing.
+    action pass_goes_on(self, f: File, s: Source) -> Files {
+        require self.is_of(f, s);
+        require all t: Source {
+            self.is_of(f, t) ==> self.record[t].len() <= self.record[s].len()
+        };
+        Self {
+            ..self,
+            record: self.record.update(s, self.files[f]),
+        }
+    }
+
+    action pass_begins_a_source(self, f: File, s: Source) -> Files {
+        require self.files[f] != [] && self.record[s] == [];
+        require all t: Source {
+            !self.is_of(f, t) && (t < s ==> self.record[t] != [])
+        };
+        Self {
+            ..self,
+            record: self.record.update(s, self.files[f]),
+        }
+    }
+
+    // `s` is of a file that was begun later, and that begins with this line's number or a smaller one.
+    fn gives_up(self, s: Source, line: Numbered) -> Bool {
+        let first = self.record[s].head();
+        first.file > line.file && first.number <= line.number
+    }
+
+    // New lines ask the files that are in the index already. The first line of a file asks the lines that are.
+    action indexes(self, s: Source) -> Files {
+        require self.indexed[s] < self.record[s].len();
+        let indexed = self.indexed.update(s, self.record[s].len());
+        let ahead = {
+            (s, p) for p: Line if p > self.indexed[s]
+            && p <= indexed[s]
+            && LOOKS_BACK_AND_AHEAD
+            && exists t: Source {
+                indexed[t] > 0 && self.gives_up(t, self.record[s][p - 1])
+            }
+        };
+        let back = {
+            (t, p) for t: Source,
+            p: Line if self.indexed[s] == 0
+            && p <= indexed[t]
+            && self.gives_up(s, self.record[t][p - 1])
+        };
+        Self {
+            ..self,
+            indexed,
+            marked: self.marked | ahead | back,
+        }
+    }
+
+    action next(self) -> Files {
+        any {
+            any f: File {
+                self.harness_writes(f),
+                any to: Line { self.person_goes_back(f, to), },
+                self.harness_writes_it_anew(f),
+                any s: Source { self.pass_goes_on(f, s), self.pass_begins_a_source(f, s), },
+            },
+            any s: Source { self.indexes(s), },
+        }
+    }
+
+    // ─── Properties ──────────────────────────────────────────────────────────
+
+    // Two files that each take the other for a new version of itself would make one with every pass.
+    fn no_source_is_made_without_need(self) -> Bool {
+        let begun = {f for f: File if self.files[f] != []};
+        let made = {s for s: Source if self.record[s] != []};
+        made.len() <= begun.len() + self.rewrites
+    }
+
+    fn a_source_has_the_lines_of_one_file(self) -> Bool {
+        all s: Source,
+        p: Line,
+        q: Line {
+            p < q
+            && q <= self.record[s].len()
+            ==> self.record[s][p - 1].file == self.record[s][q - 1].file
+            && self.record[s][p - 1].number < self.record[s][q - 1].number
+        }
+    }
+
+    // An address opens the same line for good.
+    fn a_source_only_grows(self, next: Files) -> Bool {
+        all s: Source {
+            Files::begins_with(next.record[s], self.record[s])
+        }
+    }
+
+    fn only_what_was_given_up_is_marked(self) -> Bool {
+        all (s, p) in self.marked {
+            self.record[s][p - 1] in self.given_up
+        }
+    }
+
+    fn is_caught_up(self) -> Bool {
+        all f: File {
+            self.files[f] == []
+            || exists s: Source {
+                self.record[s] == self.files[f] && self.indexed[s] == self.record[s].len()
+            }
+        }
+    }
+
+    // In whatever order the files were copied and indexed. `recalld` begins with the newest.
+    fn all_that_was_given_up_is_marked(self) -> Bool {
+        self.is_caught_up()
+        ==> all s: Source,
+        p: Line {
+            p <= self.indexed[s] && self.record[s][p - 1] in self.given_up ==> (s, p) in self.marked
+        }
+    }
+
+    // ─── Witnesses ───────────────────────────────────────────────────────────
+
+    fn no_later_file_comes_first(self) -> Bool {
+        !(
+            self.is_caught_up() && self.record[2] != []
+            && self.record[1].head().file > self.record[2].head().file
+        )
+    }
+
+    // The third file goes back to before the second, and so gives up all of it.
+    fn no_file_is_given_up_whole(self) -> Bool {
+        !(
+            self.is_caught_up() && self.files[2].len() > 1 && self.files[3] != []
+            && self.files[3].head().number < self.files[2].head().number
+        )
+    }
+}
+
+model files {
+    ..store;
+    init = Files::init;
+    next = Files::next;
+    invariants = [
+        Files::no_source_is_made_without_need,
+        Files::a_source_has_the_lines_of_one_file,
+        Files::only_what_was_given_up_is_marked,
+        Files::all_that_was_given_up_is_marked,
+    ];
+    step_properties = [Files::a_source_only_grows];
+}
+
+// As the RFD was: a session has one transcript, and a file that does not go on with the last one has replaced it.
+model a_session_has_only_one_transcript {
+    ..files;
+    const COMPARES_WITH_EACH_SOURCE = false;
+    invariants = [Files::no_source_is_made_without_need];
+    step_properties = [];
+    expect = invariant(Files::no_source_is_made_without_need);
+}
+
+// Enough for a rewind in one file, where the lines that are given up are always there first.
+model only_lines_that_are_indexed_already_are_marked {
+    ..files;
+    const LOOKS_BACK_AND_AHEAD = false;
+    invariants = [Files::all_that_was_given_up_is_marked];
+    step_properties = [];
+    expect = invariant(Files::all_that_was_given_up_is_marked);
+}
+
+model a_later_file_can_be_copied_first {
+    ..files;
+    invariants = [Files::no_later_file_comes_first];
+    step_properties = [];
+    expect = invariant(Files::no_later_file_comes_first);
+}
+
+model a_file_can_be_given_up_whole {
+    ..files;
+    invariants = [Files::no_file_is_given_up_whole];
+    step_properties = [];
+    expect = invariant(Files::no_file_is_given_up_whole);
+}
+
 // ─── A secret, and what is left of it ────────────────────────────────────────
 
 const GATHERS_FROM_THE_BEGINNING: Bool;
@@ -612,7 +909,7 @@ const REDACTS_A_SESSION_AT_ONCE: Bool;
 const WAITS_UNTIL_THE_LOG_IS_EMPTY: Bool;
 const A_SEARCH_RUNS_UNTIL_ITS_ANSWER: Bool;
 
-// Two lines, or a line and a long result beside the transcript.
+// Two lines, also of two files, or a line and a long result beside the transcript.
 type Spot =
     | NamesIt
     // Nothing marks it there. It is known only from the other one.
@@ -1140,7 +1437,8 @@ impl Family {
         }
     }
 
-    // The first line names the parent. All that `recalld` knows of a parent is in the record or among the tombstones.
+    // A file is looked at once it is known whether it has a parent. In `agy` that can take some lines. All that `recalld` knows
+    // of a parent is in the record or among the tombstones.
     action pass_sees(self, m: Member) -> Family {
         require m in self.files && !(m in self.record) && !(m in self.tombstones);
         match Family::parent(m) {
