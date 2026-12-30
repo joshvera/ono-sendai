@@ -2,13 +2,14 @@
 
 Measured on 2026-12-29 on macOS with Claude Code 2.1.358 (and 2.1.357 for the version change), Rex 1.1.0-preview.4 (API
 revision 69) and Codex 0.180.0. It covers the unmeasured assumptions in findings H3, H4 and M1 of the review of
-`specs/idle-parking.spock` at `8e1e542`. Times are UTC. One run of each case, unless it says otherwise.
+`specs/idle-parking.spock` at `8e1e542`. Times are UTC. One run of each case, unless it says otherwise. **Section 6 and the part on
+transcripts in section 2 were added on 2026-12-30**, with a setup of their own.
 
 **Everything ran apart from the user's setup:** a private Rex server, a private `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, and a
 stand-in model service on `127.0.0.1` that recorded each request. No real model answered, and `onod` and the ono daemon were not
 involved. The user's Rex server was only read, for section 5: its API description, its client list, and the view and size of the
-probing session's own pane. Claude Code used a dummy API key with `DISABLE_TELEMETRY=1`, so **subscription behaviour and feature
-flags that come from a real account are not covered.**
+probing session's own pane. Claude Code used a dummy API key with `DISABLE_TELEMETRY=1`, so subscription behaviour and feature
+flags are not covered by sections 1 to 5. Section 6 is about them.
 
 ## Results
 
@@ -22,9 +23,12 @@ flags that come from a real account are not covered.**
 | Model and effort changed in the tab, resumed with ono's flags | **Reverted** to the flags |
 | Permission mode (`acceptEdits`) | Kept |
 | Directory added with `/add-dir` | **Lost** |
+| Permission granted "during this session" | **Lost** |
+| Do `/model`, `/effort`, `/add-dir` and such a permission show in the transcript? | Yes, each has an entry |
 | MCP server from the configuration, on or turned off with `/mcp` | Kept that way |
 | Mods: from `CLAUDE_CODE_PLUGIN_DIRS`, or written in the session | Load again. Timers and plain `$.state` are lost |
-| Resume stops on a question | Folder trust removed: yes. Version or API key change: no. Old and large session: not with an API key; documented for subscriptions |
+| Resume stops on a question | Folder trust removed: yes. Version or API key change: no. **A large, old conversation on a subscription: yes, in two cases** (section 6) |
+| An idle tab that stays open for an hour | **From 200,000 tokens Claude Code compacts it at minute 54.** Rex keeps saying `done`, and a later resume asks nothing (section 6) |
 | `block.close` on a tab that was moved, hidden by ⌘W or already closed | `not_found`, the same in all three |
 | Closing one pane of a split | The neighbour's program goes on |
 | Codex effort on a plain resume | Kept, also one changed in the tab |
@@ -176,6 +180,31 @@ and a `$.clock.after` of 45 s. It reported over HTTP to the stand-in.
 
 A pending mod timer was not in `session_crons`.
 
+### What the transcript says of a choice in the tab
+
+Each command writes two entries of type `user`, the command and its answer:
+
+```json
+{"type":"user","message":{"role":"user","content":"<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args>sonnet</command-args>"},"rowSource":"local","promptId":"…"}
+{"type":"user","message":{"role":"user","content":"<local-command-stdout>Set model to `Sonnet 5.6` and saved as your default for new sessions</local-command-stdout>"}}
+```
+
+| Command | Its answer |
+|---|---|
+| `/effort high` | `Set effort level to high (saved as your default for new sessions): …` |
+| `/add-dir PATH` | `Added \u001b[1mPATH\u001b[22m as a working directory for this session …` |
+| `/mcp disable NAME` | `Turned off MCP server "NAME"` |
+
+**A permission for the session.** A `Read` outside the folder asked "1. Yes / 2. Yes, allow reading from PATH during this session /
+3. No". After 2 the next `Read` did not ask. After a close and `--resume` it asked again. The entry of the tool result says it:
+
+```json
+"permissionDecision": {"decision":"accept","source":"user_temporary","grantScope":"session","reasonCode":"workingDir"}
+"permissionDecision": {"decision":"accept","source":"config","reasonType":"rule","ruleSource":"session"}
+```
+
+The first is the grant, the second a later use of it.
+
 ### Questions at a resume
 
 | Change before the resume | What the tab showed |
@@ -190,12 +219,11 @@ A pending mod timer was not in `session_crons`.
 The age was **simulated** by editing the throwaway transcript. In a new configuration a one-time "Make auto mode your default
 permission mode?" dialog also appeared, after a first turn, and it takes the keyboard.
 
-**From the documentation, not measured** ([sessions](https://code.claude.com/docs/en/sessions)): "On Pro, Max, and Ultra plans, the
-dialog can appear when you resume a long conversation after a long break or on a different model." It is "Resume this
-conversation?", and another one offers **Resume from summary**, with **Don't ask again**. The page gives no thresholds. The user's
-`~/.claude.json` had no key that starts with `resume`; whether that means neither was ever dismissed is an inference.
-The same pages say that directories and `--mcp-config` are not restored, and that a `/loop` must be run again after a resume
-([scheduled tasks](https://code.claude.com/docs/en/scheduled-tasks)).
+**The two rows about size and age do not hold for a subscription.** `DISABLE_TELEMETRY=1` turns off the feature flags that bring those
+questions. Section 6 has the runs with the flags.
+
+From the documentation: directories and `--mcp-config` are not restored ([sessions](https://code.claude.com/docs/en/sessions)), and a
+`/loop` must be run again after a resume ([scheduled tasks](https://code.claude.com/docs/en/scheduled-tasks)).
 
 ## 3. `block.close` in real Rex
 
@@ -328,6 +356,159 @@ process.stdout.write('\x1b[?1004h\x1b[?2004h ready\r\n');
 
 Also not found: the `block.event` payload for a focus-out (four guesses delivered nothing).
 
+## 6. Does a resume ask a question first?
+
+**On a subscription, yes, in two cases.** Both depend on how large the conversation is and how long ago its last reply came.
+
+### Method
+
+Claude Code 2.1.358 in another private setup: a made-up login that says "Claude Max" (invalid tokens), **no `DISABLE_TELEMETRY`**, and
+a copy of the feature flags that Claude Code had cached on this machine.
+
+- Every Claude Code ran in `sandbox-exec`: network only to this machine, no writes to the user's `~/.claude`, `~/.claude.json`,
+  `~/.config`, `~/.local` or `~/Library`, no reads of their transcripts, login or keychain. Its tabs were in a private Rex server.
+- One stand-in was behind `ANTHROPIC_BASE_URL`. A second one answered as `api.anthropic.com`, through a proxy with a throwaway
+  certificate, since the default window of 400,000 tokens and the background summary do not come with another base URL.
+- **Sizes are what the stand-in reported as usage. Ages were made by setting back the times in throwaway transcripts.** No real model,
+  account or hour was involved, except that the idle tabs at the end did wait. One run of each case.
+- The conversations of the first two tables had only a few lines of real text. That turned out to hide idle compaction, so the
+  decisive cases were repeated with as much text as the usage says ("With real text" below).
+- Scripts and captures are in `/private/tmp/claude-501/s/773209872563/scratchpad/rig`, which a reboot can clear.
+
+### "Resume this conversation?"
+
+```text
+This conversation has been inactive for 1h 10m and is 400k tokens long. Resuming it will use about 3% of your 5-hour usage limit.
+❯ 1. Resume
+  2. Start a new conversation (Claude can look this one up if you refer to it later)
+enter to confirm · esc to resume
+```
+
+| Resumed | Question |
+|---|---|
+| Fable 5.2 after 90 min, 374,000 and 376,000 tokens | no, **yes** |
+| Fable 5.1 after 90 min, 299,000 and 301,000 | no, **yes** |
+| Fable 5.2, 400,000, after 5, 30, 50, 54, 56, 59 min | no |
+| Fable 5.2, 400,000, after 61 min | **yes** |
+| Last turn on Opus 4.8, resumed with Fable 5.2 after 5 min, 330,000 and 400,000 | no, **yes** |
+| After 90 min: Opus 5.6 with 980,000, 1,300,000 and 1,350,000, Sonnet 5.6, Opus 4.6 and Haiku 5.5 with 980,000 | no |
+
+So it needs a size, and either an hour or another model. The size is a share of the plan's five-hour limit, from the flag
+`tengu_amber_tally`: tokens times the model's credits per million, at least 2.5% of the plan's credits. The flag names two plans, Max 5x
+with 100,000 and Max 20x with 400,000 credits. The measured sizes are those of the made-up login, Max 5x.
+
+| Credits per million | Asks from, Max 5x | Max 20x |
+|---|---|---|
+| Fable 5.1 and 5: 8,333 | 300,000 | 1,200,000 |
+| Fable 5.2: 6,667 | 375,000 | 1,500,000 |
+| Opus 4.6: 5,000. Opus 4.7: 3,338. Opus 4.8: 2,750 | 500,000. 749,000. 909,000 | above 1,900,000 |
+| Opus 5: 2,333. Opus 5.6 and 5.5: 1,867. Sonnet 5 to 5.6: 1,283 | above 1,000,000 | above 4,000,000 |
+
+Opus 4.6 did not ask at 980,000, where this says that it would. Its window is 200,000 without `[1m]`, so the size may be capped by the
+window (inference). Two variables that the program has for this, `CLAUDE_CODE_RESUME_THRESHOLD_MINUTES` and
+`CLAUDE_CODE_RESUME_TOKEN_THRESHOLD`, did not stop this question, nor did `idleCompaction`, `precomputeCompactionEnabled` or
+`autoCompactEnabled` set to false. `CLAUDE_CODE_DISABLE_FEATURE_FLAGS=1` and `DISABLE_TELEMETRY=1` did.
+
+### "Resume from summary"
+
+```text
+This session is 1h 30m old and 330k tokens. Resuming the full session uses a lot of your usage limits. Resuming from a summary uses less.
+❯ 1. Resume from summary (instant, recommended)
+  2. Resume full session as-is
+  3. Don't ask again
+enter to confirm · esc to cancel
+```
+
+**It needs a summary that Claude Code has made in advance**, in `<session id>/precompact.json` beside `<session id>.jsonl`. Claude Code
+writes it after a turn, once the context has passed about 320,000 tokens of the default 400,000: 320,000 no, 325,000 yes on Opus 5.6,
+330,000 yes on Fable 5.2. The first turn of a conversation did not write one. A `PreCompact` hook with the trigger `auto` runs then.
+
+| Resumed, Opus 5.6 unless named | Question |
+|---|---|
+| with the file, 330,000 tokens, after 30, 56, 61, 65, 69 min | no |
+| with the file, 330,000, after 71 and 90 min | **yes** |
+| with the file, after 90 min, 60,000 and 99,000 | no |
+| with the file, after 90 min, 101,000, 150,000 and 250,000 | **yes** |
+| with the file, Fable 5.2, after 90 min, 330,000 and 400,000 | **yes** |
+| with the file, last turn on another model, after 5 min | no |
+| without the file, 200,000 and 330,000 after 90 min, 400,000 after 25 hours | no |
+
+So it needs the file, 70 minutes and 100,000 tokens. With both, this question comes and not the other.
+
+Either of the two variables above, set very high, stops this one, and so does `precomputeCompactionEnabled: false`.
+**Enter compacts the conversation** with the summary, so the agent loses the detail (hooks: `PreCompact` with `manual`, `SessionStart`
+with `compact`, `PostCompact`). 2 and Esc keep all of it. "Don't ask again" was not tried, since it is stored.
+
+### With real text
+
+A third stand-in answered with 100,000 characters at a time, so that 250,000 tokens were a million characters.
+
+| Resumed | What came |
+|---|---|
+| Opus 5.6, 250,000 tokens after 30 and 90 min, 150,000 and 325,000 after 90 min; Fable 5.2, 250,000 after 90 min; all without the file | No question. **The next prompt sent the whole conversation** |
+| Opus 5.6, 325,000 with the file, after 90 min | "Resume from summary" |
+| Fable 5.2, usage of 380,000, after 90 min | "Resume this conversation?" |
+| Opus 5.6 with 250,000 and Fable 5.2 with 390,000, after `/compact`, then closed, after 90 min | No question |
+
+After a compaction the size that counts is `compactMetadata.postTokens` of the `compact_boundary` entry (29,912 here), and no longer the
+`usage` of the last reply, which stays in the transcript above it.
+
+### Both
+
+- `SessionStart` with the source `resume` runs **before** the answer. Its `context_tokens` and `seconds_since_last_response` would let
+  a hook foresee the first question, but not hold it back.
+- Rex reports `state: blocked, msg: "dialog open"`, without a kind. So `onod` would say `blocked` and not `ready`.
+- Esc resumes with the full conversation in both, and stores nothing.
+- **A prompt as an argument, `claude --resume ID … -- PROMPT`, suppresses both**, and the turn has the full conversation (three cases).
+- The `context_window` of the `Stop` hook has only `context_window_size`. The size in use has to come from the transcript: the `usage` of
+  the last assistant entry, or `postTokens` of a compaction after it.
+
+### A tab that stays open for an hour
+
+**At minute 54 Claude Code compacts an idle conversation from 200,000 tokens by itself**, before the one-hour prompt cache runs out. That
+is documented (`idleCompaction`, on by default) for a computer that stays awake. Measured with real text and a real hour, and with a
+summary that takes 20 s:
+
+| Tab, idle since its last turn | At 54 min 0 s |
+|---|---|
+| 250,000 tokens, Opus 5.6 (twice) and Sonnet 5.6 | Compacts for 20 s, then shows `Compacted while idle, before the prompt cache expired` |
+| 325,000 with a summary made in advance, Opus 5.6 (twice) | The same within a second, with that summary. **`precompact.json` is gone** |
+| 250,000, Fable 5.2, **closed 7 s into it** | No `compact_boundary` in the transcript. A resume has the whole conversation |
+| 150,000; 250,000 with `idleCompaction: false` | Nothing |
+| 150,000 and 250,000, resumed at minute 52, without a turn since | Nothing |
+
+- **Rex keeps `done` with its old time**, during the compaction and after it. The hooks are `PreCompact` (`auto`), `SessionStart`
+  (`compact`) and `PostCompact` (`auto`). So `onod` hears of no turn, and adds the assignment again.
+- After that and a close, a resume after 90 min asked nothing, with and without the earlier summary. The next prompt sent the compacted
+  conversation.
+- In the tabs that stayed open, a prompt after 61 min met no question either. It sent the compacted conversation, and the whole one at
+  150,000 tokens or with `idleCompaction: false`.
+- **Real text matters.** Seven tabs whose stand-in only reported 150,000 to 900,000 tokens were not compacted. The timer had fired after
+  54 min with the outcome `small`, as Claude Code's own telemetry on disk says.
+
+**The same in real transcripts of ono's workers** (read only, totals only, seven days, a real account): 66 compactions between 53.8 and
+57.9 min after the last reply, from 202,000 to 370,000 tokens (median 288,000) down to 18,000 to 54,000 (median 21,000). 40 of the 240
+workers ended with one, and none of those has a `precompact.json`. Of 30 pauses at rest of more than an hour from 200,000 tokens, 23 were
+compacted and 7 were not. Why not was not looked into.
+
+### How often it matters for ono
+
+Read only, and totals only: the 240 transcripts of ono's workers of the last seven days (165 on Opus 5.6, 72 on Sonnet 5.6, 3 on Fable
+5.2).
+
+| Context at the last reply | below 100,000 | 150,000 | 200,000 | 250,000 | 300,000 | 320,000 | 375,000 |
+|---|---|---|---|---|---|---|---|
+| Share of the workers | 6% | 23% | 43% | 60% | 79% | 86% | 100% |
+
+- 21 (9%) have a summary beside the transcript, all of them with 300,000 tokens or more.
+- The last turn began with the opening prompt in 112 (47%), with a later ono prompt in 79, with a task notification in 9, and with
+  something else in 40.
+- `/effort` was used in 1, `/model` and `/add-dir` in none, and `CronCreate` in 2.
+- **166 (69%) pass all of it:** an ono prompt, no such command, no schedule, no summary, and a context below 300,000 tokens, counted after
+  the last compaction. Without the rules on size and summary it would be 189 (79%). A result that nobody read, a job in the background or
+  a tab that somebody has closed does not show there, so these are upper bounds.
+- The 17 Claude Code processes that were running then used 249 MB each on average.
+
 ## What follows (inference, not measured)
 
 - **A park stops every schedule.** No process means nothing fires. A resume brings crons back, but only something else can cause
@@ -335,16 +516,21 @@ Also not found: the `block.event` payload for a focus-out (four guesses delivere
 - **`session_crons` is needed and is not enough.** It misses durable crons and mod timers. The hooks for a failed or interrupted
   turn carry no list in the existing fixtures (`hooks-claude.jsonl`, lines 12 and 13). After Esc it can list a wakeup that is
   gone. `onod` could read `.claude/scheduled_tasks.json` for the durable ones.
-- **A resume is not transparent**: a model or effort chosen in the tab is reverted, and an added directory is gone.
-- **A resume need not end at an empty prompt**: folder trust, a missed durable one-shot and, on a subscription, the resume dialog.
+- **A resume is not transparent**: a model or effort chosen in the tab is reverted, and an added directory or a permission for the session
+  is gone. The transcript shows that there was one.
+- **A resume need not end at an empty prompt**: folder trust, a missed durable one-shot and, on a subscription, the two questions of
+  section 6. Both can be foreseen before a close, from the size of the context and from `precompact.json`.
+- **A close after an hour loses nothing of the conversation that an open tab would have kept**, since a large one has been compacted by
+  then. A close before minute 54 keeps more of it than an open tab does.
 - **`not_found` does not say that the tab is gone.** `onod` has to look for it, as `close_wherever` does, and can lose that race.
 - **The spec cannot promise to spare a focused or typed-into tab.**
 
 ## Not measured
 
-- A real subscription account: both resume dialogs, their thresholds, and whether feature flags change any result here. It needs
-  the user's own configuration, which this run was not to change, and a long real conversation.
-- Real elapsed time of an hour or a day, a login change, and real models.
+- The two questions of section 6 with a real subscription account and a real conversation of that size. Pro, Team and Enterprise plans:
+  the flag does not name them. What decides both questions is sent by the server and is not documented, so it can change on any day.
+- What Claude Code does with an idle conversation after the computer has slept.
+- Resuming after a real hour or day, a login change, and real models.
 - A real ⌘W in the app, and the size change of a split's neighbour there.
 - What the real app does about focus and input (section 5), and whether a close loses a draft left in the composer.
 - Crons past their expiry, crons of subagents or teammates, a durable cron taken up by another session in the same folder.
