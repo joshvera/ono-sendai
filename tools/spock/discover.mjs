@@ -55,6 +55,9 @@ export const specs = find("specs/**/*.spock");
 // These take minutes each. All others together take about three.
 const largeSpecs = ["specs/delivery.spock", "specs/ono-otp.spock", "specs/pr-bundles.spock", "specs/role-timer.spock", "specs/waiting-prompts.spock"];
 
+// Takes so long that nothing else fits beside it under the job's time limit.
+const aloneDrives = ["crates/onod/drive/agy-start.spock"];
+
 const RUST_DRIVE_SHARDS = 3;
 const SLOW_SPEC_DRIVE_SHARDS = 2;
 
@@ -81,10 +84,12 @@ function shards(files, alone) {
 
 /** Group slow drives into balanced shards so each shares its build cache and CI stays under the runner cap. */
 function driveShards(files) {
-  const rust = files.filter(file => rustDrives.includes(file));
+  const alone = files.filter(file => aloneDrives.includes(file));
+  const rust = files.filter(file => rustDrives.includes(file) && !aloneDrives.includes(file));
   const slow = files.filter(file => slowSpecDrives.includes(file));
   const rest = files.filter(file => !rustDrives.includes(file) && !slowSpecDrives.includes(file));
   return [
+    ...alone.map(file => ({ name: basename(file, ".spock"), files: file })),
     ...groupShards(rust, "rust", RUST_DRIVE_SHARDS),
     ...groupShards(slow, "slow", SLOW_SPEC_DRIVE_SHARDS),
     ...(rest.length ? [{ name: "rest", files: rest.join(" ") }] : []),
