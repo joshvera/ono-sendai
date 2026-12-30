@@ -21,6 +21,8 @@ A harness says that a turn ended. It does not say whether the work is done. A wo
 
 A report is a claim by a model. It ends no turn, clears no block, settles no prompt and counts as no evidence.
 
+**A report says what it covers.** `done` without its limits reads as "everything was checked". So the worker is asked to say in the summary what it checked and what it did not. The words are still a claim, and nothing acts on them.
+
 "Trouble" below is a report that says `blocked` or `failed`.
 
 ## 1. Whose report it is
@@ -230,7 +232,7 @@ The server must not be called `ono`: that is the orchestrator's.
 
 The assignment gets one line, for workers only:
 
-> Before you end a turn, call `mcp__onoreport__report_status` once: `done`, `blocked` or `failed`, and one or two sentences. Only the main agent calls it.
+> Before you end a turn, call `mcp__onoreport__report_status` once: `done`, `blocked` or `failed`, and one or two plain sentences. Say what you checked and what you did not, for example "3 of 5 files read, tests not run". Only the main agent calls it.
 
 **It has the exact name for that harness.** `agy` guessed a wrong one in a probe and gave up. `assignment_text` therefore gets the tool's name or nothing as a second argument. It is called by the adapters and by `delivery/input.rs`, which pastes the assignment.
 
@@ -372,6 +374,7 @@ Each has to make a drive diverge:
 - How often a worker is told to try again because it has just gone on after a rest, and whether it does.
 - Remote hosts and adopted agents.
 - Whether workers call the tool when told to, and whether what they say is true. If they often do not, all of this is worth little. Lane 6 should count it before anybody relies on it.
+- Whether workers say what they did not check, and whether that helps the reader. The reason to ask is [a study of small models that search a maze together](https://arxiv.org/abs/2611.08615) (appendix K): teams in which an agent had read a false "exhausted" report about the exit's branch succeeded 61% of the time, others 89%. That is a correlation, and far from this use. Lane 6 should look at a sample of summaries.
 - What an orchestrator does with a hostile summary. Only that it stays inside its quotes can be tested.
 
 ## 10. Later
