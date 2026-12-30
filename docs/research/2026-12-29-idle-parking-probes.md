@@ -491,6 +491,22 @@ summary that takes 20 s:
 workers ended with one, and none of those has a `precompact.json`. Of 30 pauses at rest of more than an hour from 200,000 tokens, 23 were
 compacted and 7 were not. Why not was not looked into.
 
+**What a compaction writes** (2026-12-30, read only, types and totals only: the 119 transcripts under `~/.claude/projects` whose folder
+is an ono-sendai checkout). They have 150 `compact_boundary` entries. After each, the first entry of type `user` or `assistant` is the
+summary, of type `user` with `isCompactSummary`. 125 came while the agent worked, and its next reply follows. 25 came at rest, after a
+reply without a tool call: 11 are followed by a prompt and 14 by nothing, and none by a reply. Between a boundary and the next reply
+there are entries of other types, such as `attachment`, `last-prompt`, `ai-title` and `mode`. So an idle tab's transcript grows, but
+not by an entry of type `assistant`.
+
+**Is the reply in the transcript when `Stop` runs?** (2026-12-30) Yes, 14 of 14. Claude Code 2.1.358 with a stand-in, a dummy API key and
+the limits of the method above, in a terminal without Rex: 12 short prompts, and a `Stop` hook that first copied the transcript. Each
+copy ended with a whole line and had the reply of that turn. Twice the hook answered `decision: block`. The agent went on, and its next
+reply came after the place of the first `Stop`, whose `session_crons` and `background_tasks` had both been `[]`.
+
+Real workers fit that: of 1,234 finished turns that `onod` had linked (read only, totals only), none has an entry of type `assistant`
+between the length that `onod` noted at the turn's end and the next entry of type `user`. That end comes 20 to 60 ms after the `Stop`, so
+this alone does not show it. Not measured: long replies from the real service at the moment of the `Stop`.
+
 ### How often it matters for ono
 
 Read only, and totals only: the 240 transcripts of ono's workers of the last seven days (165 on Opus 5.6, 72 on Sonnet 5.6, 3 on Fable

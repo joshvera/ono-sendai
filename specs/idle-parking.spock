@@ -16,6 +16,8 @@
 //   (specs/open.spock), and types a prompt at most once (specs/delivery.spock). Events arrive in order and count once. A command comes on
 //   each connection until it is answered, after the assignment.
 // - Turns end, a draft is sent, a move or an undo in Rex comes to an end, and a host comes back.
+// - A hook that onod hears in time comes while its agent still waits for the answer: `ono hook` waits 3 s and Claude Code 10. So the
+//   transcript ends then where that `Stop` found it. And the `background_tasks` of a `Stop` name whatever still runs for the agent.
 //
 // Tabs have names, and the worker's ID is the name of tab 0. So a name alone does not say whether a worker or its first tab is meant.
 // A host names tabs. A person at the web names workers. A host command, its answer and a person's decision each carry the name that
@@ -40,6 +42,8 @@ const COMPARES_THE_SEQUENCE: Bool;
 const READS_THE_SCREEN: Bool;
 const LOOKS_FOR: Set<Extra>;
 const A_STOP_IS_OF_ITS_TURN: Bool;
+const A_STOP_BESIDE_A_JOB_SAYS_NOTHING: Bool;
+const A_LIST_IS_AS_OLD_AS_ITS_STOP: Bool;
 const LOOKS_TWICE: Bool;
 const LOOKS_BEFORE_EACH_CLOSE: Bool;
 const ONLY_A_FOUND_TAB_REFUSES: Bool;
@@ -68,6 +72,7 @@ const STAYS_PARKED_AFTER_A_FAILURE: Bool;
 // What needs a tab, so that nothing has to be remembered until there is one.
 const NEEDS_A_TAB: Set<Happening>;
 const NO_SECOND_WORKER: Bool;
+const A_TAB_NAMES_ITS_WORKER: Bool;
 // Where the name of a tab becomes the worker.
 const FINDS_A_COMMAND: Finding;
 const TRANSLATES_A_DECISION: Door;
@@ -82,6 +87,7 @@ const KINDS: Set<Kind>;
 const HELPS: Set<Bool>;
 const READERS: Set<Reader>;
 const HAPPENS: Set<Happening>;
+const EARLY: Set<Early>;
 // How often a person or bad luck interferes.
 const ACTS: Int;
 // A model that runs out of tabs leaves a prompt waiting, so there have to be enough for its prompts and interferences.
@@ -97,6 +103,16 @@ type Happening =
     | Wake
     | Downgrade
     | SecondWorker
+
+// What a `Stop` can be that is not the last of its turn. Claude Code runs the hook whenever the agent stops. The first kind lists a job
+// that the agent started and now rests beside. When the job is over, the agent goes on in the same turn.
+type Early =
+    | BesideAJob
+    // Or the job's end is the turn's end, without another word of the agent's and so without another `Stop`.
+    | QuietEnd
+    // It lists nothing, and the agent goes on all the same, of which onod hears nothing: another `Stop` hook has told it to, or a
+    // prompt that waited in its composer goes in and Rex reports nothing in between.
+    | AndGoesOn
 
 type Kind =
     | Claude
@@ -143,6 +159,10 @@ type Agent =
     // It has a prompt, and no hook has said so yet. The composer is empty again.
     | Begins(Option<Mail>)
     | InTurn(Option<Mail>)
+    // In a turn, beside a job, after a `Stop` that listed it.
+    | Rests(Option<Mail>)
+    // In a turn, at work again after a `Stop`.
+    | WentOn(Option<Mail>)
 
 type Event =
     | Ready
@@ -229,6 +249,8 @@ struct Real {
     // Who is to have the last result and does not have it yet.
     unread: Set<Reader>,
     extra: Extra,
+    // The transcript has a reply of the agent's after the place where it ended at the `Stop` that onod has on file.
+    wrote: Bool,
     // Another process has the conversation.
     outside: Bool,
 }
@@ -274,9 +296,11 @@ struct Onod {
     sent: Bool,
     // Its log has gone past the event that the park names.
     news: Bool,
-    // Whether the last `Stop` hook that it heard of the newest tab listed a schedule. None if it heard no `Stop` of this tab.
+    // Whether the last `Stop` hook that it heard of the newest tab listed a schedule. None if it heard no `Stop` of this tab, or if the
+    // last one says nothing.
     listed: Option<Bool>,
-    // The turn that ended last is the one that this `Stop` came in. onod writes the turn down beside the list.
+    // The turn that ended last is the one that this `Stop` came in. onod writes the turn down beside the list, and where the
+    // transcript ended then.
     of_the_last_turn: Bool,
     // It has said that the open failed, and says so again when it is asked again.
     refused: Bool,
@@ -296,12 +320,25 @@ impl Onod {
         && self.news
         || READS_THE_SCREEN && tab.agent in {Starting, Asks, Drafting}
         || tab.extra in LOOKS_FOR - {Schedule}
-        || Schedule in LOOKS_FOR && !self.knows_of_no_schedule()
+        || Schedule in LOOKS_FOR && !self.knows_of_no_schedule(tab)
     }
 
-    // A list that is empty says so only of the turn that its `Stop` came in.
-    fn knows_of_no_schedule(self) -> Bool {
-        self.listed == Some(false) && (self.of_the_last_turn || !A_STOP_IS_OF_ITS_TURN)
+    // A list that is empty says so only of the turn that its `Stop` came in, and only of the moment of that `Stop`. So the agent must
+    // have written nothing since, which a read of the transcript from that place on shows.
+    fn knows_of_no_schedule(self, tab: Real) -> Bool {
+        self.listed == Some(false)
+        && (self.of_the_last_turn || !A_STOP_IS_OF_ITS_TURN)
+        && (!tab.wrote || !A_LIST_IS_AS_OLD_AS_ITS_STOP)
+    }
+
+    // A `Stop` that it hears in time, in the open turn. One that lists a job is not the end of the turn, and what is left running can
+    // still make a schedule.
+    fn hears_a_stop(self, lists: Bool, beside: Bool) -> Onod {
+        Self {
+            ..self,
+            listed: if beside && A_STOP_BESIDE_A_JOB_SAYS_NOTHING { None } else { Some(lists) },
+            of_the_last_turn: true,
+        }
     }
 
     fn starts_over(self) -> Onod {
@@ -614,6 +651,8 @@ struct World {
     swept: Bool,
     // A resume failed although nothing stood in its way.
     needless: Bool,
+    // A second worker was started on the conversation while this one had not ended.
+    shared: Bool,
 }
 
 impl World {
@@ -632,6 +671,7 @@ impl World {
                     last,
                     unread: readers_of(last),
                     extra,
+                    wrote: false,
                     outside: false,
                 },
             onod:
@@ -681,6 +721,7 @@ impl World {
             lost: false,
             swept: false,
             needless: false,
+            shared: false,
         }
     }
 
@@ -898,13 +939,30 @@ impl World {
 
     action a_turn_ends(self) -> World {
         require let InTurn(by) = self.real.agent;
+        self.the_turn_is_over(by, false, true)
+    }
+
+    action a_turn_that_went_on_ends(self) -> World {
+        require let WentOn(by) = self.real.agent;
+        self.the_turn_is_over(by, true, true)
+    }
+
+    // The job is over and so is the turn. What the job made is there.
+    action a_rest_ends(self) -> World {
+        require QuietEnd in EARLY;
+        require let Rests(by) = self.real.agent;
+        self.the_turn_is_over(by, true, false)
+    }
+
+    // Rex says that the turn is over. Its last `Stop` hook can come too late for onod, which drops it then (specs/late-hook.spock), or
+    // not at all. A turn that ends while onod cannot see the tab is not here: onod does not know its subagents, so it never counts as
+    // finished. `early`: onod has heard a `Stop` of this turn before. `spoke`: the agent has written since that one, or there was none.
+    action the_turn_is_over(self, by: Option<Mail>, early: Bool, spoke: Bool) -> World {
         let last = one_of(if by == None { {ByHand} } else { LASTS - {Never, ByHand} });
         let extra = one_of(EXTRAS);
         require extra == Unseen ==> self.otp.kind == OtherHarness;
-        // Rex says that the turn is over. Its `Stop` hook can come too late for onod, which drops it then (specs/late-hook.spock). A turn
-        // that ends while onod cannot see the tab is not here: onod does not know its subagents, so it never counts as finished.
-        let stop_comes = one_of({true, false});
-        require stop_comes || self.may_interfere();
+        let stop_comes = one_of(if spoke { {true, false} } else { {false} });
+        require stop_comes || !spoke || self.may_interfere();
         let ended = Self {
             ..self,
             real:
@@ -914,15 +972,58 @@ impl World {
                     last,
                     unread: readers_of(last),
                     extra,
+                    wrote: !stop_comes && self.onod.listed != None && (self.real.wrote || spoke),
                 },
             onod:
-                Onod {
-                    ..self.onod,
-                    listed: if stop_comes { Some(extra == Schedule) } else { self.onod.listed },
-                    of_the_last_turn: stop_comes,
+                if stop_comes {
+                    self.onod.hears_a_stop(extra == Schedule, false)
+                } else {
+                    Onod {
+                        ..self.onod,
+                        of_the_last_turn: early,
+                    }
                 },
         }.onod_says(TurnEnded(last));
-        if stop_comes { ended } else { ended.one_more_act() }
+        if stop_comes || !spoke { ended } else { ended.one_more_act() }
+    }
+
+    // ─── A `Stop` before the end of its turn ───────────────────────────────
+
+    // It lists what was scheduled before. Whatever this turn schedules comes after it.
+    action the_agent_rests_beside_a_job(self) -> World {
+        require BesideAJob in EARLY;
+        require let InTurn(by) = self.real.agent;
+        Self {
+            ..self,
+            real:
+                Real {
+                    ..self.real,
+                    agent: Rests(by),
+                    wrote: false,
+                },
+            onod: self.onod.hears_a_stop(self.real.extra == Schedule, true),
+        }
+    }
+
+    // onod hears that as `continued`.
+    action the_agent_goes_on(self) -> World {
+        require let Rests(by) = self.real.agent;
+        self.agent_is(WentOn(by))
+    }
+
+    action the_agent_stops_and_goes_on(self) -> World {
+        require AndGoesOn in EARLY;
+        require let InTurn(by) = self.real.agent;
+        Self {
+            ..self,
+            real:
+                Real {
+                    ..self.real,
+                    agent: WentOn(by),
+                    wrote: false,
+                },
+            onod: self.onod.hears_a_stop(self.real.extra == Schedule, false),
+        }
     }
 
     // ─── onod and its tab ──────────────────────────────────────────────────
@@ -948,6 +1049,8 @@ impl World {
             Starting => found,
             Asks => found.onod_says(Blocked),
             InTurn(by) => found.onod_says(Working(by)),
+            Rests(by) => found.onod_says(Working(by)),
+            WentOn(by) => found.onod_says(Working(by)),
             _ => found.onod_says(Ready),
         }
     }
@@ -1109,6 +1212,7 @@ impl World {
                     away: false,
                     agent: Starting,
                     extra,
+                    wrote: false,
                 },
             onod:
                 Onod {
@@ -1373,14 +1477,22 @@ impl World {
         }
     }
 
-    // `agents_create` with the worker's ID as `sessionId`. onod knows that ID as the first tab, which has ended.
-    action somebody_starts_another_on_it(self) -> World {
-        require SecondWorker in HAPPENS && (self.otp.compute == Over || !NO_SECOND_WORKER);
-        require self.online && self.onod.log[0] == IsOver && !self.real.outside;
-        self.with_real(Real {
-            ..self.real,
-            outside: true,
-        })
+    // `agents_create` with a `sessionId`: the worker's ID, which is the name of its first tab, or the name of a later tab, as
+    // `ono ls` shows it. onod knows either as a tab that has ended, and no process has the conversation while the worker is parked.
+    action somebody_starts_another_on_it(self, named: Tab) -> World {
+        let is_known = named == 0 || A_TAB_NAMES_ITS_WORKER;
+        require SecondWorker in HAPPENS && named <= self.otp.tab;
+        require self.otp.compute == Over || !(NO_SECOND_WORKER && is_known);
+        require self.online && self.onod.log[named] == IsOver && !self.real.outside;
+        Self {
+            ..self,
+            real:
+                Real {
+                    ..self.real,
+                    outside: true,
+                },
+            shared: self.shared || self.otp.compute != Over,
+        }
     }
 
     // ─── All steps ─────────────────────────────────────────────────────────
@@ -1395,6 +1507,11 @@ impl World {
             self.the_agent_asks_first(),
             self.a_hook_tells_of_the_prompt(),
             self.a_turn_ends(),
+            self.a_turn_that_went_on_ends(),
+            self.a_rest_ends(),
+            self.the_agent_rests_beside_a_job(),
+            self.the_agent_goes_on(),
+            self.the_agent_stops_and_goes_on(),
             self.onod_misses_the_tab(),
             self.onod_finds_the_tab(),
             self.onod_ends_the_session(),
@@ -1424,7 +1541,9 @@ impl World {
             self.somebody_promotes_it(),
             self.somebody_moves_it_out(),
             self.somebody_deletes_it(),
-            self.somebody_starts_another_on_it(),
+            any named: Tab {
+                self.somebody_starts_another_on_it(named)
+            },
             any reader: Reader {
                 self.a_reader_gets_it(reader)
             },
@@ -1459,6 +1578,11 @@ impl World {
     // An older onod does not look for another process, as today.
     fn one_process_has_the_conversation(self) -> Bool {
         self.real.tabs.len() + (if self.real.outside { 1 } else { 0 }) <= 1 || !self.onod.knows_park
+    }
+
+    // Whichever of its names somebody gives `agents_create`.
+    fn no_second_worker_has_the_conversation(self) -> Bool {
+        !self.shared
     }
 
     fn no_tab_without_an_owner(self) -> Bool {
@@ -1570,7 +1694,7 @@ impl World {
 
 // ─── The design ──────────────────────────────────────────────────────────────
 
-// Whatever the worker did last and has running, with one prompt after the park.
+// Whatever the worker did last and has running, with one prompt after the park, and a `Stop` before the end of a turn.
 model whatever_it_did {
     const COUNTS_AS_FINISHED = {Done, DoneQuietly};
     const MAY_BE_PARKED = {Claude};
@@ -1585,6 +1709,8 @@ model whatever_it_did {
     const READS_THE_SCREEN = true;
     const LOOKS_FOR = {Job, Schedule, Choice, Large};
     const A_STOP_IS_OF_ITS_TURN = true;
+    const A_STOP_BESIDE_A_JOB_SAYS_NOTHING = true;
+    const A_LIST_IS_AS_OLD_AS_ITS_STOP = true;
     const LOOKS_TWICE = true;
     const LOOKS_BEFORE_EACH_CLOSE = true;
     const ONLY_A_FOUND_TAB_REFUSES = true;
@@ -1610,6 +1736,7 @@ model whatever_it_did {
     const STAYS_PARKED_AFTER_A_FAILURE = true;
     const NEEDS_A_TAB = {Promotion, Move};
     const NO_SECOND_WORKER = true;
+    const A_TAB_NAMES_ITS_WORKER = true;
     const FINDS_A_COMMAND = ByItsRequest;
     const TRANSLATES_A_DECISION = WhereAHostAsks;
     type Mail = {m1};
@@ -1619,6 +1746,7 @@ model whatever_it_did {
     const HELPS = {true, false};
     const READERS = {Role, Lead};
     const HAPPENS = {};
+    const EARLY = {BesideAJob, QuietEnd, AndGoesOn};
     const ACTS = 1;
     const LAST_TAB = 2;
     init = World::init;
@@ -1628,6 +1756,7 @@ model whatever_it_did {
         World::a_park_ends_nobody,
         World::a_deleted_worker_is_not_parked,
         World::one_process_has_the_conversation,
+        World::no_second_worker_has_the_conversation,
         World::no_tab_without_an_owner,
         World::onod_has_the_newest_assignment,
         World::every_result_waits_for_its_reader,
@@ -1654,6 +1783,7 @@ model whatever_comes_between {
     const HELPS = {false};
     const READERS = {Role};
     const HAPPENS = {Edit, Promotion, Move, Delete, Wake, Downgrade, SecondWorker};
+    const EARLY = {};
     const ACTS = 2;
 }
 
@@ -1784,10 +1914,39 @@ model a_schedule_is_closed {
     expect = invariant(World::nothing_is_lost);
 }
 
-// A turn makes a wakeup, and its `Stop` comes too late for onod. The `Stop` of the turn before had listed none.
+// A turn makes a wakeup, and its `Stop` comes too late for onod. The `Stop` of the turn before had listed none. The later turn has
+// written to the transcript since, so the rule of the place would catch this as well, and both are off here. The rule of the turn has no
+// control of its own: it is for a turn that wrote to another file, and there is only one here.
 model an_earlier_stop_hides_a_schedule {
     ..whatever_it_did;
     const A_STOP_IS_OF_ITS_TURN = false;
+    const A_LIST_IS_AS_OLD_AS_ITS_STOP = false;
+    const EARLY = {};
+    expect = invariant(World::nothing_is_lost);
+}
+
+// The finding of the fourth review, with the rules as they were then: a list counted for the turn that its `Stop` came in. The agent
+// rests beside a job after a `Stop` that lists nothing, goes on in the same turn and makes a wakeup, and its second `Stop` comes too late.
+model a_wakeup_after_a_rest_is_closed {
+    ..whatever_it_did;
+    const A_STOP_BESIDE_A_JOB_SAYS_NOTHING = false;
+    const A_LIST_IS_AS_OLD_AS_ITS_STOP = false;
+    const EARLY = {BesideAJob};
+    expect = invariant(World::nothing_is_lost);
+}
+
+// The job that the agent rests beside makes a cron, and the turn ends without another word of the agent's.
+model a_rest_counts_as_the_end {
+    ..whatever_it_did;
+    const A_STOP_BESIDE_A_JOB_SAYS_NOTHING = false;
+    expect = invariant(World::nothing_is_lost);
+}
+
+// The agent stops with nothing running and goes on all the same, unheard. It makes a wakeup, and no `Stop` after that reaches onod in
+// time. No turn has ended in between and nothing was heard, so only the transcript shows that the list is old.
+model a_stop_before_the_end_hides_a_schedule {
+    ..whatever_it_did;
+    const A_LIST_IS_AS_OLD_AS_ITS_STOP = false;
     expect = invariant(World::nothing_is_lost);
 }
 
@@ -2010,7 +2169,14 @@ model a_parked_worker_leaves_its_project {
 model a_second_worker_gets_the_conversation {
     ..whatever_comes_between;
     const NO_SECOND_WORKER = false;
-    expect = invariant(World::one_process_has_the_conversation);
+    expect = invariant(World::no_second_worker_has_the_conversation);
+}
+
+// `agents_create` with the name of a later tab. ono-otp looks for it among the workers' IDs and finds nobody.
+model a_later_tabs_name_starts_a_second_worker {
+    ..whatever_comes_between;
+    const A_TAB_NAMES_ITS_WORKER = false;
+    expect = invariant(World::no_second_worker_has_the_conversation);
 }
 
 // ─── Witnesses ───────────────────────────────────────────────────────────────
