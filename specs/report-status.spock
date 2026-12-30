@@ -2,7 +2,7 @@
 // turn, and puts `reported` into the log of that session. `ono-otp` tells it with the signal of that turn.
 //
 // Three machines, since each has a question of its own:
-//   - `Binding`: whose report is it, and of which turn? `onod` sees processes and what Rex has told it. Who really called is history.
+//   - `Binding`: whose report is it, and of which turn? `onod` sees processes, hooks, and what Rex has told it. Who really called is history.
 //   - `Telling`: which signal has it, and does the supervisor get it? Events come once and in order (`ono-otp.spock`).
 //   - `Room`: what does a wake show? Which signals wait and when one is due is `wake-batching.spock`.
 //
@@ -15,53 +15,50 @@
 type Rule =
     // The agent of the tab, as a process, has itself started the caller.
     | StartedByTheAgent
-    // The nearest agent above it has the name of the session's harness, and there is no second one with that name.
-    | NameOfTheAgent
-    // `Engine::agent_of` of today: somewhere below the tab's root, and not below a second program with the same name.
+    // As for hooks: somewhere below the agent. `Engine::agent_of` also refuses what runs below a second program with the same name, but a script or
+    // another harness has another one.
     | SomewhereInTheTab
     // The caller says which session it is.
     | WhatItSays
+
+// When `onod` looks whether the caller still waits.
+type Look =
+    | AfterItAskedRex
+    | BeforeItAsksRex
+    | Never
 
 const RULE: Rule;
 // How many of the agent's last changes Rex may not have yet when a call comes.
 const REX_LAGS_BY: Int;
 // It asks Rex when the call comes. `Engine::catch_up` of today does not: it waits for what was read after a gap, and else goes by what it knows.
 const ASKS_REX: Bool;
-const NEEDS_AN_OPEN_TURN: Bool;
+const LOOKS: Look;
+// There has to be an open turn, and the agent has to be at work in it.
+const NEEDS_WORK: Bool;
+// The agent works again after a rest, and nothing has said yet whether that is a prompt's turn (`Session::may_work_for_another`).
+const DOUBT_IS_REFUSED: Bool;
+// The conversation goes on in a process of Claude Code's daemon (`Session::goes_on_elsewhere`).
+const AWAY_IS_REFUSED: Bool;
 const MARKED_SUBAGENTS_ARE_REFUSED: Bool;
-const ONE_THAT_HUNG_UP_IS_DROPPED: Bool;
+const LATER_ONES_ARE_REFUSED: Bool;
 // Not a rule of ono's: a harness that leaves a call cancels it, and `ono mcp` then hangs up on `onod`.
 const HARNESSES_CANCEL: Bool;
 
 type Harness =
     | Claude
-    | Codex
-    // Its program is a child of npm's launcher, which is the root of the tab.
-    | CodexOfNpm
     | Agy
-    | Pi
-
-// The name of the program file, as the kernel has it.
-type Name =
-    | NamedClaude
-    | NamedCodex
-    | NamedAgy
-    // `agy.<digits>.old`: it has updated itself while it ran.
-    | NamedOldAgy
-    // Pi, npm's launcher of Codex, and any script for Node.
-    | NamedNode
-    | NamedShell
+    // Codex and Pi, which the first version refuses.
+    | OneForLater
 
 type Process =
-    | Launcher
+    // The tab's agent, by its number and start time. `onod` opens a tab without a shell, and of an agent that a person started it knows the process.
     | Agent
     | Shell
-    // For Node, in the agent's shell.
     | Script
     // Another agent, in the agent's shell or in its place: a shell that runs one command can become that command.
     | InShell
     | InPlace
-    // In another tab, and in none, as the daemon of Codex.
+    // In another tab, and in none.
     | OtherAgent
     | Outside
 
@@ -69,62 +66,76 @@ type Session =
     | Mine
     | Other
 
-// Who really makes a call. Each starts an `ono mcp` of its own, but a subagent uses that of its agent, or has one that is the agent's child too.
+// Who really makes a call. Each starts an `ono mcp` of its own, but a subagent uses that of its agent.
 type Caller =
     | TheAgent
     | ItsSubagent
     | ItsScript
     | NestedInShell
     | NestedInPlace
+    // The tab's own process, which only shows a conversation that goes on in a daemon, and the process where it does.
+    | WhatIsLeftInTheTab
+    | TheDaemons
     | TheOther
-    | TheDaemon
 
-type Step = 0..=4;
+// What the agent does, and what Rex says of it.
+type Status =
+    | Done
+    | Works
+    // Its turn is open, and only jobs of its own run. Of these two, only Claude Code does that.
+    | Rests
+
+type Turn = 1..=2;
+
+// `turn` is history. Rex does not say it.
+struct News {
+    status: Status,
+    turn: Turn,
+}
 
 struct Call {
     by: Caller,
-    // The agent's turn at that time, or 0.
+    // The agent's turn, or 0 if it did not work then.
     made_in: 0..=2,
     waits: Bool,
+    // `onod` has it, and whether the caller waited then.
+    waited: Option<Bool>,
 }
 
 struct Reported {
     session: Session,
-    turn: 1..=2,
+    // Of `onod`'s log.
+    turn: Turn,
     by: Caller,
     made_in: 0..=2,
 }
 
 struct Binding {
     harness: Harness,
-    nested: Harness,
-    has_updated: Bool,
-    // The agent begins and ends two turns, so it is in one at every odd step. `seen` is how far `onod` is.
-    at: Step,
-    seen: Step,
+    // The agent.
+    status: Status,
+    turn: 0..=2,
+    has_gone_on: Bool,
+    is_away: Bool,
+    // The hook of a prompt that came during a rest is on its way.
+    hook: Bool,
+    // It works again after a rest, and neither a hook nor five seconds have settled why.
+    is_unexplained: Bool,
     call: Option<Call>,
+    coming: Seq<News>,
+    // `onod`: Rex's last word, the open turn of its log or 0, how many there were, and `went_on`.
+    known: Status,
+    open: 0..=2,
+    opened: 0..=2,
+    is_in_doubt: Bool,
+    // History: which turn of the log each turn of the agent is in, or 0 as long as `onod` has not heard of it. A turn that no hook has told of is in
+    // the one before, for `onod` and for all that hear of it.
+    place: Map<Turn, 0..=2>,
+    has_split: Bool,
     // The last one in the logs.
     logged: Option<Reported>,
-    // The agent itself was told that it is not the agent of its tab.
+    // The agent was refused although nothing spoke against it.
     is_turned_away: Bool,
-}
-
-fn turn_at(step: Step) -> 0..=2 {
-    if step == 1 { 1 } else { if step == 3 { 2 } else { 0 } }
-}
-
-fn last_turn_at(step: Step) -> 0..=2 {
-    if step == 0 { 0 } else { if step <= 2 { 1 } else { 2 } }
-}
-
-fn name_of(harness: Harness, has_updated: Bool) -> Name {
-    match harness {
-        Claude => NamedClaude,
-        Codex => NamedCodex,
-        CodexOfNpm => NamedCodex,
-        Agy => if has_updated { NamedOldAgy } else { NamedAgy },
-        Pi => NamedNode,
-    }
 }
 
 // Which process has started the `ono mcp` that this call comes from.
@@ -135,164 +146,229 @@ fn starter(by: Caller) -> Process {
         ItsScript => Script,
         NestedInShell => InShell,
         NestedInPlace => InPlace,
+        WhatIsLeftInTheTab => Agent,
+        TheDaemons => Outside,
         TheOther => OtherAgent,
-        TheDaemon => Outside,
     }
+}
+
+fn parent(p: Process) -> Option<Process> {
+    match p {
+        Agent => None,
+        Shell => Some(Agent),
+        Script => Some(Shell),
+        InShell => Some(Shell),
+        InPlace => Some(Agent),
+        OtherAgent => None,
+        Outside => None,
+    }
+}
+
+fn top(p: Process) -> Process {
+    match parent(p) {
+        None => p,
+        Some(above) => top(above),
+    }
+}
+
+fn session_at(p: Process) -> Option<Session> {
+    match p {
+        Agent => Some(Mine),
+        OtherAgent => Some(Other),
+        _ => None,
+    }
+}
+
+fn a_turn(n: 0..=2) -> Turn {
+    if n == 2 { 2 } else { 1 }
 }
 
 impl Binding {
     action init() -> Binding {
-        let harness = one_of({Claude, Codex, CodexOfNpm, Agy, Pi});
-        let nested = one_of({Claude, Codex, Agy, Pi});
-        let has_updated = one_of({false, true});
-        require !has_updated || harness == Agy;
+        let harness = one_of({Claude, Agy, OneForLater});
         Binding {
-            harness: harness, nested: nested, has_updated: has_updated, at: 0, seen: 0, call: None, logged: None, is_turned_away: false,
+            harness: harness, status: Done, turn: 0, has_gone_on: false, is_away: false, hook: false, is_unexplained: false, call: None, coming: [],
+            known: Done, open: 0, opened: 0, is_in_doubt: false, place: {t -> 0 for t: Turn}, has_split: false, logged: None, is_turned_away: false,
         }
     }
 
-    // ─── What `onod` sees of the processes ───────────────────────────────────
+    // ─── The agent ───────────────────────────────────────────────────────────
 
-    fn parent(self, p: Process) -> Option<Process> {
-        match p {
-            Launcher => None,
-            Agent => if self.harness == CodexOfNpm { Some(Launcher) } else { None },
-            Shell => Some(Agent),
-            Script => Some(Shell),
-            InShell => Some(Shell),
-            InPlace => Some(Agent),
-            OtherAgent => None,
-            Outside => None,
-        }
-    }
-
-    fn name(self, p: Process) -> Name {
-        match p {
-            Launcher => NamedNode,
-            Agent => name_of(self.harness, self.has_updated),
-            Shell => NamedShell,
-            Script => NamedNode,
-            InShell => name_of(self.nested, false),
-            InPlace => name_of(self.nested, false),
-            OtherAgent => NamedClaude,
-            Outside => NamedCodex,
-        }
-    }
-
-    fn root(self) -> Process {
-        if self.harness == CodexOfNpm { Launcher } else { Agent }
-    }
-
-    // The process and those above it.
-    fn chain(self, p: Process) -> Seq<Process> {
-        match self.parent(p) {
-            None => [p],
-            Some(above) => [p] ++ self.chain(above),
-        }
-    }
-
-    fn is_nested(self, chain: Seq<Process>) -> Bool {
-        exists p in {chain[i] for i in 1..chain.len()} { self.name(p) == self.name(chain.head()) }
-    }
-
-    fn session_of(self, by: Caller) -> Option<Session> {
-        let p = starter(by);
-        let chain = self.chain(p);
-        let top = chain[chain.len() - 1];
-        let tab = if top == self.root() { Some(Mine) } else { if top == OtherAgent { Some(Other) } else { None } };
-        // `onod` knows that the session is one of Codex, and what the root's program is called. npm's launcher starts nothing but Codex.
-        let is_codex = self.harness == Codex || self.harness == CodexOfNpm;
-        let is_launched = self.name(top) == NamedNode && is_codex && tab == Some(Mine);
-        let is_named = match tab {
-            Some(Mine) => self.name(p) == name_of(self.harness, false),
-            _ => true,
-        };
-        let counts = match RULE {
-            StartedByTheAgent => chain.len() == (if is_launched { 2 } else { 1 }),
-            NameOfTheAgent => is_named && !self.is_nested(chain),
-            SomewhereInTheTab => !self.is_nested(chain),
-            WhatItSays => true,
-        };
-        if counts { tab } else { None }
-    }
-
-    // `_meta` of the call says so.
-    fn is_marked(self, by: Caller) -> Bool {
-        by == ItsSubagent && (self.harness == Codex || self.harness == CodexOfNpm || self.harness == Agy)
-    }
-
-    // ─── Steps ───────────────────────────────────────────────────────────────
-
-    action turn_begins(self) -> Binding {
-        require self.at == 0 || self.at == 2;
-        Self { ..self, at: self.at + 1 }
-    }
-
-    // The agent waits for the answer to its call. So if one is on its way, somebody has pressed Esc.
-    action turn_ends(self) -> Binding {
-        require self.at == 1 || self.at == 3;
+    // The agent waits for the answer to its call. So if it stops with one on its way, somebody has pressed Esc.
+    fn becomes(self, status: Status) -> Binding {
         let call = match self.call {
             None => None,
-            Some(c) => Some(Call { ..c, waits: c.waits && !(c.by == TheAgent && HARNESSES_CANCEL) }),
+            Some(c) => Some(Call { ..c, waits: c.waits && !(c.by == TheAgent && HARNESSES_CANCEL && status != Works) }),
         };
-        Self { ..self, at: self.at + 1, call: call }
+        Self { ..self, status: status, call: call, coming: self.coming.push(News { status: status, turn: a_turn(self.turn) }) }
     }
 
-    action onod_hears(self) -> Binding {
-        require self.seen < self.at;
-        Self { ..self, seen: self.seen + 1 }
+    // During a rest it comes from outside, and its hook says so, sooner or later or never.
+    action prompt_comes(self) -> Binding {
+        require self.status != Works && self.turn < 2;
+        let was_resting = self.status == Rests;
+        Self { ..self, turn: self.turn + 1, hook: was_resting, is_unexplained: was_resting }.becomes(Works)
+    }
+
+    action turn_ends(self) -> Binding {
+        require self.status != Done;
+        Self { ..self, hook: false, is_unexplained: false }.becomes(Done)
+    }
+
+    action comes_to_rest(self) -> Binding {
+        require self.status == Works && self.harness == Claude;
+        Self { ..self, hook: false, is_unexplained: false }.becomes(Rests)
+    }
+
+    // One of its jobs has ended.
+    action goes_on(self) -> Binding {
+        require self.status == Rests && !self.has_gone_on;
+        Self { ..self, has_gone_on: true, is_unexplained: true }.becomes(Works)
+    }
+
+    action moves_to_the_background(self) -> Binding {
+        require self.harness == Claude && !self.is_away && self.call == None && self.turn > 0;
+        Self { ..self, is_away: true }
     }
 
     // A subagent can outlive the turn that started it.
     action calls(self, by: Caller) -> Binding {
-        require self.call == None && self.at > 0;
-        require by != TheAgent || turn_at(self.at) > 0;
-        Self { ..self, call: Some(Call { by: by, made_in: turn_at(self.at), waits: true }) }
+        require self.call == None && self.turn > 0;
+        require by != TheAgent || (self.status == Works && !self.is_away);
+        require by != ItsSubagent || !self.is_away;
+        require (by != WhatIsLeftInTheTab && by != TheDaemons) || self.is_away;
+        let made_in = if self.status == Works { self.turn } else { 0 };
+        Self { ..self, call: Some(Call { by: by, made_in: made_in, waits: true, waited: None }) }
     }
 
+    // ─── What `onod` hears (`status.rs`) ─────────────────────────────────────
+
+    fn opens(self, turn: Turn) -> Binding {
+        let n: Turn = if self.opened == 0 { 1 } else { 2 };
+        Self { ..self, open: n, opened: n, is_in_doubt: false, place: self.place.update(turn, n) }
+    }
+
+    fn hears_one(self) -> Binding {
+        let news = self.coming.head();
+        let s = Self { ..self, coming: self.coming.tail(), known: news.status };
+        match news.status {
+            Done => Self { ..s, open: 0, is_in_doubt: false },
+            Rests => Self { ..s, is_in_doubt: false },
+            Works => if self.open == 0 { s.opens(news.turn) } else {
+                Self {
+                    ..s, is_in_doubt: self.known == Rests,
+                    place: if self.place[news.turn] == 0 { self.place.update(news.turn, self.open) } else { self.place },
+                }
+            },
+        }
+    }
+
+    // Until this many are left.
+    fn hears(self, left: Int) -> Binding {
+        if self.coming.len() <= left { self } else { self.hears_one().hears(left) }
+    }
+
+    action onod_hears(self) -> Binding {
+        require self.coming != [];
+        self.hears_one()
+    }
+
+    // `onod` reads the tab first. The prompt ends a turn that rests or has gone on.
+    action hook_comes(self) -> Binding {
+        require self.hook;
+        let behind = one_of(0..=REX_LAGS_BY);
+        let s = self.hears(behind);
+        let is_over = s.open != 0 && (s.known == Rests || s.is_in_doubt);
+        let ended = Self {
+            ..s, hook: false, is_unexplained: false, is_in_doubt: false, open: if is_over { 0 } else { s.open }, has_split: is_over,
+        };
+        if is_over && s.known == Works { ended.opens(a_turn(self.turn)) } else { ended }
+    }
+
+    // Five seconds. A hook that comes later than that begins no turn (`late-hook.spock`). If Rex has more to say, that can bring a new doubt.
+    action a_while_passes(self) -> Binding {
+        require self.is_in_doubt;
+        let has_more = self.coming != [];
+        Self { ..self, is_in_doubt: false, hook: self.hook && has_more, is_unexplained: self.is_unexplained && has_more }
+    }
+
+    // ─── The call ────────────────────────────────────────────────────────────
+
+    // Only one that tells `onod` who it is can name another session than its own.
+    fn session_of(self, by: Caller, said: Session) -> Option<Session> {
+        match RULE {
+            StartedByTheAgent => session_at(starter(by)),
+            SomewhereInTheTab => session_at(top(starter(by))),
+            WhatItSays => Some(said),
+        }
+    }
+
+    // `_meta` of the call says so.
+    fn is_marked(self, by: Caller) -> Bool {
+        by == ItsSubagent && self.harness == Agy
+    }
+
+    action onod_takes_it(self) -> Binding {
+        require let Some(call) = self.call;
+        require call.waited == None;
+        Self { ..self, call: Some(Call { ..call, waited: Some(call.waits) }) }
+    }
+
+    // It asks Rex, handles all that the answer includes, looks whether the caller waits, and decides.
     action onod_answers(self) -> Binding {
         require let Some(call) = self.call;
+        require let Some(waited) = call.waited;
         let behind = one_of(0..=REX_LAGS_BY);
-        let known = self.at - behind;
-        let is_behind = known <= self.seen;
-        let now: Step = if !ASKS_REX || is_behind { self.seen } else { known };
-        // Only one that tells `onod` who it is can name another session than its own.
         let said = one_of({Mine, Other});
         require RULE == WhatItSays || said == Mine;
-        let session = if RULE == WhatItSays { Some(said) } else { self.session_of(call.by) };
-        let open = match session {
-            // The other one is in its first turn all the time.
-            Some(Other) => 1,
-            _ => if NEEDS_AN_OPEN_TURN { turn_at(now) } else { last_turn_at(now) },
+        let s = if ASKS_REX { self.hears(behind) } else { self };
+        let is_gone = match LOOKS {
+            AfterItAskedRex => !call.waits,
+            BeforeItAsksRex => !waited,
+            Never => false,
         };
-        let is_refused = session == None || open == 0
-            || (MARKED_SUBAGENTS_ARE_REFUSED && self.is_marked(call.by))
-            || (ONE_THAT_HUNG_UP_IS_DROPPED && !call.waits);
+        let session = self.session_of(call.by, said);
+        // The other one is in its first turn all the time.
+        let turn = match session {
+            Some(Other) => 1,
+            _ => if NEEDS_WORK && s.known != Works { 0 } else { if NEEDS_WORK || s.open != 0 { s.open } else { s.opened } },
+        };
+        let is_refused = session == None || turn == 0 || is_gone
+            || (session == Some(Mine) && (
+                (DOUBT_IS_REFUSED && s.is_in_doubt)
+                    || (AWAY_IS_REFUSED && self.is_away)
+                    || (LATER_ONES_ARE_REFUSED && self.harness == OneForLater)
+                    || (MARKED_SUBAGENTS_ARE_REFUSED && self.is_marked(call.by))
+            ));
         let logged = match session {
             None => self.logged,
-            Some(s) => if is_refused { self.logged } else {
-                Some(Reported { session: s, turn: if open == 2 { 2 } else { 1 }, by: call.by, made_in: call.made_in })
+            Some(of) => if is_refused { self.logged } else {
+                Some(Reported { session: of, turn: a_turn(turn), by: call.by, made_in: call.made_in })
             },
         };
-        Self {
-            ..self, seen: now, call: None, logged: logged,
-            is_turned_away: self.is_turned_away || (session == None && call.by == TheAgent),
-        }
+        let is_clear = call.by == TheAgent && self.harness != OneForLater && call.waits && behind == 0 && !self.is_unexplained;
+        Self { ..s, call: None, logged: logged, is_turned_away: self.is_turned_away || (is_clear && is_refused) }
     }
 
     action next(self) -> Binding {
         any {
-            self.turn_begins(),
+            self.prompt_comes(),
             self.turn_ends(),
-            self.onod_hears(),
+            self.comes_to_rest(),
+            self.goes_on(),
+            self.moves_to_the_background(),
             any by: Caller { self.calls(by) },
+            self.onod_hears(),
+            self.hook_comes(),
+            self.a_while_passes(),
+            self.onod_takes_it(),
             self.onod_answers(),
         }
     }
 
     // ─── Properties ──────────────────────────────────────────────────────────
 
-    // No other agent speaks for a session, and no script either. Claude Code and Pi do not tell whether a subagent calls.
+    // No other agent speaks for a session, no script, and nothing that is left in the tab. Claude Code does not tell whether a subagent calls.
     fn a_report_is_its_agents(self) -> Bool {
         match self.logged {
             None => true,
@@ -308,65 +384,108 @@ impl Binding {
     fn a_known_subagent_reports_nothing(self) -> Bool {
         match self.logged {
             None => true,
-            Some(r) => r.by != ItsSubagent || self.harness == Claude || self.harness == Pi,
+            Some(r) => r.by != ItsSubagent || self.harness == Claude,
         }
+    }
+
+    fn a_harness_for_later_reports_nothing(self) -> Bool {
+        match self.logged {
+            None => true,
+            Some(r) => r.session == Other || self.harness != OneForLater,
+        }
+    }
+
+    // In the log. If `onod` hears of that turn later than of the report, this says so then.
+    fn is_of_its_turn(self, r: Reported) -> Bool {
+        r.made_in == 0 || self.place[a_turn(r.made_in)] == 0 || self.place[a_turn(r.made_in)] == r.turn
     }
 
     fn a_report_is_of_its_turn(self) -> Bool {
         match self.logged {
             None => true,
-            Some(r) => r.by != TheAgent || r.turn == r.made_in,
+            Some(r) => r.by != TheAgent || self.is_of_its_turn(r),
         }
     }
 
+    // The agent of a harness that has the tool waits for its answer, Rex has told all, and it is clear whose turn it is.
     fn the_agent_is_heard(self) -> Bool {
         !self.is_turned_away
     }
 
-    // Witnesses. The last one is a limit: with Claude Code the worker answers for its subagents.
-    fn no_agent_reports_in_its_second_turn(self) -> Bool {
+    // Witnesses.
+    fn reports_in_its_second_turn(self, harness: Harness) -> Bool {
         match self.logged {
-            None => true,
-            Some(r) => !(r.by == TheAgent && r.turn == 2),
+            None => false,
+            Some(r) => self.harness == harness && r.by == TheAgent && r.turn == 2,
         }
     }
 
-    fn no_codex_of_npm_reports(self) -> Bool {
-        self.harness != CodexOfNpm || self.logged == None
+    fn no_claude_reports_in_its_second_turn(self) -> Bool {
+        !self.reports_in_its_second_turn(Claude)
     }
 
+    fn no_agy_reports_in_its_second_turn(self) -> Bool {
+        !self.reports_in_its_second_turn(Agy)
+    }
+
+    // The turn before never ended by itself: it rested, and the prompt's hook has ended it.
+    fn no_agent_reports_after_a_prompt_in_a_rest(self) -> Bool {
+        match self.logged {
+            None => true,
+            Some(r) => !(r.by == TheAgent && r.made_in == 2 && r.turn == 2 && self.has_split),
+        }
+    }
+
+    // `onod` takes both turns for one, and so does everybody who hears of them.
+    fn no_report_is_in_a_turn_of_two_prompts(self) -> Bool {
+        match self.logged {
+            None => true,
+            Some(r) => !(r.by == TheAgent && r.made_in == 2 && r.turn == 1),
+        }
+    }
+
+    // Limits: with Claude Code the worker answers for its subagents, also for one that an earlier turn has started.
     fn no_subagent_is_taken_for_its_agent(self) -> Bool {
         match self.logged {
             None => true,
             Some(r) => r.by != ItsSubagent,
         }
     }
+
+    fn no_subagent_reports_into_a_later_turn(self) -> Bool {
+        match self.logged {
+            None => true,
+            Some(r) => r.by != ItsSubagent || self.is_of_its_turn(r),
+        }
+    }
 }
 
 // ─── Telling ─────────────────────────────────────────────────────────────────
 
-const TROUBLE_IS_LOUD: Bool;
-const DONE_IS_QUIET: Bool;
+// Which reports a rule is for.
+type Which =
+    | OnlyTrouble
+    | AnyReport
+    | NoReport
+
+// These make a completion more than a plain one, as a question does. So `quiet` does not mute it, a receipt or a delete does not strike it, and
+// it does not gather (RFD 0004).
+const COUNT_AS_A_QUESTION: Which;
+// These are told whatever the supervision's `on` says.
+const PASS_ON: Which;
 const ONLY_ITS_OWN_TURN: Bool;
 const LAST_ONE_COUNTS: Bool;
 const REST_TAKES_THE_REPORT: Bool;
-const CRASH_TAKES_THE_REPORT: Bool;
-const FAILURE_TAKES_THE_REPORT: Bool;
-const SUBAGENTS_TAKE_NONE: Bool;
-const TOLD_IS_NOT_REPEATED: Bool;
-const THE_SAME_IS_NO_NEWS: Bool;
+// `onod` tells of one rest in a turn. After news of trouble it tells of the next one too.
+const TROUBLE_RENEWS_THE_REST: Bool;
 const LINES_ARE_FIXED: Bool;
-const A_READ_LEAVES_REPORTS: Bool;
 const HEADING_IS_THE_OUTCOME: Bool;
-const TROUBLE_IS_NOT_PLAIN: Bool;
 const KEPT_AFTER_THE_TURN: Bool;
 
-type Turn = 1..=2;
-
 type Said =
-    | Done
-    | Blocked
-    | Failed
+    | SaysDone
+    // `blocked` or `failed`. Only the words differ.
+    | SaysTrouble
 
 // What a worker has said, the first or the second thing in that turn.
 struct Report {
@@ -377,13 +496,14 @@ struct Report {
 
 type Phase =
     | Idle
-    | Works
+    | Working
     // Its turn is open, and only jobs of its own run.
-    | Rests
+    | Resting
     | Gone
 
 type Event =
     | Rested
+    | RestedAgain
     | Ended
     | SubagentsEnded
     | Crashed
@@ -399,26 +519,26 @@ struct Line {
     // `plainTurn`: nothing more to say than that the turn is over.
     is_plain: Bool,
     report: Option<Report>,
-}
-
-struct Told {
-    report: Report,
-    // A signal has it.
-    is_told: Bool,
+    // History: whether it would be plain if nobody had reported anything, and the last that the worker had said in this turn by then.
+    was_plain: Bool,
+    said: Option<Report>,
 }
 
 struct Telling {
-    // What the supervisor wants to hear: with `on: [blocked, failed]`, no completions.
+    // One supervision with any `on`. Nothing that is kept for the worker depends on who hears of it, so several do not differ.
     wants_completions: Bool,
+    wants_failures: Bool,
     turn: 0..=2,
     phase: Phase,
     // A prompt with `quiet` began this turn.
     is_quiet: Bool,
-    has_rested: Bool,
+    has_gone_on: Bool,
+    // `onod`: this turn's rest is told, and the worker has said since that it is in trouble.
+    rest_is_told: Bool,
+    owes_a_rest: Bool,
     left_subagents: Option<Turn>,
-    is_deleted: Bool,
     // `Session.report`, which `agents_get` shows.
-    report: Option<Told>,
+    report: Option<Report>,
     waiting: Set<Line>,
     // The wake that is typed, as its text is.
     open: Set<Line>,
@@ -427,8 +547,8 @@ struct Telling {
     read: Set<Line>,
     last_of: Map<Turn, Option<Report>>,
     last: Option<Report>,
+    completed: Set<Turn>,
     failed: Set<Turn>,
-    over: Set<Turn>,
     // What it would have been told of if nobody had reported anything.
     due: Set<(Turn, Event)>,
 }
@@ -436,16 +556,26 @@ struct Telling {
 fn is_trouble(report: Option<Report>) -> Bool {
     match report {
         None => false,
-        Some(r) => r.said != Done,
+        Some(r) => r.said != SaysDone,
+    }
+}
+
+fn is_for(which: Which, report: Option<Report>) -> Bool {
+    match which {
+        OnlyTrouble => is_trouble(report),
+        AnyReport => report != None,
+        NoReport => false,
     }
 }
 
 impl Telling {
     action init() -> Telling {
-        let wants = one_of({false, true});
+        let completions = one_of({false, true});
+        let failures = one_of({false, true});
         Telling {
-            wants_completions: wants, turn: 0, phase: Idle, is_quiet: false, has_rested: false, left_subagents: None, is_deleted: false, report: None,
-            waiting: {}, open: {}, stored: {}, read: {}, last_of: {t -> None for t: Turn}, last: None, failed: {}, over: {}, due: {},
+            wants_completions: completions, wants_failures: failures, turn: 0, phase: Idle, is_quiet: false, has_gone_on: false,
+            rest_is_told: false, owes_a_rest: false, left_subagents: None, report: None, waiting: {}, open: {}, stored: {}, read: {},
+            last_of: {t -> None for t: Turn}, last: None, completed: {}, failed: {}, due: {},
         }
     }
 
@@ -459,14 +589,15 @@ impl Telling {
     action begins(self, is_quiet: Bool) -> Telling {
         require self.phase == Idle && self.turn < 2;
         Self {
-            ..self, turn: self.turn + 1, phase: Works, is_quiet: is_quiet, has_rested: false,
+            ..self, turn: self.turn + 1, phase: Working, is_quiet: is_quiet, has_gone_on: false, rest_is_told: false, owes_a_rest: false,
             report: if KEPT_AFTER_THE_TURN { self.report } else { None },
         }
     }
 
+    // The same words again are a report like any other.
     action reports(self, said: Said) -> Telling {
-        require self.phase == Works;
-        let turn: Turn = if self.turn == 2 { 2 } else { 1 };
+        require self.phase == Working;
+        let turn = a_turn(self.turn);
         let n = match self.last_of[turn] {
             None => 1,
             Some(_) => 2,
@@ -476,107 +607,74 @@ impl Telling {
             Some(r) => r.n == 1,
         };
         let new = Report { turn: turn, n: n, said: said };
-        let is_first = n == 1;
-        let report = if LAST_ONE_COUNTS || is_first { Some(Told { report: new, is_told: !LINES_ARE_FIXED && self.has_line(turn) }) } else { self.report };
         // Without the rule, one that waits gets the new words, also if they were typed before.
         let waiting = if LINES_ARE_FIXED { self.waiting } else {
             {if l.turn == turn { Line { ..l, report: Some(new) } } else { l } for l in self.waiting}
         };
         Self {
-            ..self, report: report, waiting: waiting, last_of: self.last_of.update(turn, Some(new)), last: Some(new),
-            stored: if LINES_ARE_FIXED { self.stored } else { (self.stored - self.waiting) | waiting },
+            ..self, report: if LAST_ONE_COUNTS || n == 1 { Some(new) } else { self.report }, owes_a_rest: said != SaysDone, waiting: waiting,
+            last_of: self.last_of.update(turn, Some(new)), last: Some(new),
         }
-    }
-
-    fn has_line(self, turn: Turn) -> Bool {
-        exists l in self.waiting { l.turn == turn }
-    }
-
-    // The same words again in the same turn, for example because the answer was lost.
-    action repeats(self) -> Telling {
-        require self.phase == Works;
-        require let Some(told) = self.report;
-        require told.report.turn == self.turn && told.is_told;
-        Self { ..self, report: Some(Told { ..told, is_told: THE_SAME_IS_NO_NEWS }) }
     }
 
     // ─── Signals ─────────────────────────────────────────────────────────────
 
-    // The report that goes with a signal of this turn.
+    // The report that goes with a signal of this turn: only with one that the turn has completed or rests.
     fn report_for(self, turn: Turn, event: Event, has_failed: Bool) -> Option<Report> {
+        let takes = match event {
+            Rested => REST_TAKES_THE_REPORT,
+            RestedAgain => REST_TAKES_THE_REPORT,
+            Ended => !has_failed,
+            _ => false,
+        };
         match self.report {
             None => None,
-            Some(told) => {
-                let fits = !ONLY_ITS_OWN_TURN || told.report.turn == turn;
-                let is_news = !TOLD_IS_NOT_REPEATED || !told.is_told;
-                let takes = match event {
-                    Rested => REST_TAKES_THE_REPORT,
-                    Crashed => CRASH_TAKES_THE_REPORT,
-                    Ended => !has_failed || FAILURE_TAKES_THE_REPORT,
-                    SubagentsEnded => false,
-                };
-                if fits && is_news && takes { Some(told.report) } else { None }
-            },
+            Some(r) => if takes && (!ONLY_ITS_OWN_TURN || r.turn == turn) { Some(r) } else { None },
         }
     }
 
-    // RFD 0002 and 0008, without reports. A rest, and subagents that are done, are more than a plain completion.
-    fn is_due(self, event: Event, has_failed: Bool, has_subagents: Bool) -> Bool {
-        has_failed || (self.wants_completions && (event != Ended || has_subagents || !self.is_quiet))
-    }
-
-    fn notes_due(self, turn: Turn, event: Event, has_failed: Bool, has_subagents: Bool) -> Telling {
-        if self.is_due(event, has_failed, has_subagents) { Self { ..self, due: self.due | {(turn, event)} } } else { self }
-    }
-
-    // `has_more`: this completion says more than that the turn is over, whatever the report says.
-    fn signals(self, turn: Turn, event: Event, has_failed: Bool, has_more: Bool, report: Option<Report>) -> Telling {
-        let has_news = if TROUBLE_IS_LOUD { is_trouble(report) } else { false };
-        let is_loud = has_news || (!DONE_IS_QUIET && report != None);
-        let is_plain = !has_failed && !has_more && !(TROUBLE_IS_NOT_PLAIN && is_trouble(report));
-        let is_wanted = has_failed || self.wants_completions || is_loud;
-        let is_muted = !has_failed && !has_more && self.is_quiet && !is_loud;
-        let said_failed = match report {
-            None => false,
-            Some(r) => r.said == Failed,
+    // `has_more`: this completion says more than that the turn is over, whatever the report says. A rest and subagents that are done always do.
+    fn signals(self, turn: Turn, event: Event, has_failed: Bool, has_more: Bool) -> Telling {
+        let report = self.report_for(turn, event, has_failed);
+        let was_plain = !has_failed && !has_more;
+        let is_plain = was_plain && !is_for(COUNT_AS_A_QUESTION, report);
+        let was_wanted = if has_failed { self.wants_failures } else { self.wants_completions };
+        let is_told = (was_wanted || is_for(PASS_ON, report)) && !(is_plain && self.is_quiet);
+        // The second rest is told for the report only.
+        let was_told = was_wanted && !(was_plain && self.is_quiet) && event != RestedAgain;
+        let line = Line {
+            turn: turn, event: event, heading: if has_failed || (!HEADING_IS_THE_OUTCOME && is_trouble(report)) { FailedTurn } else { Completed },
+            is_plain: is_plain, report: report, was_plain: was_plain, said: self.last_of[turn],
         };
-        let heading = if has_failed || (!HEADING_IS_THE_OUTCOME && said_failed) { FailedTurn } else { Completed };
-        let line = Line { turn: turn, event: event, heading: heading, is_plain: is_plain, report: report };
-        if is_muted || !is_wanted { self } else {
-            Self {
-                ..self, waiting: self.waiting | {line}, stored: self.stored | {line},
-                report: match self.report {
-                    None => None,
-                    Some(told) => Some(Told { ..told, is_told: told.is_told || report == Some(told.report) }),
-                },
-            }
+        Self {
+            ..self, waiting: if is_told { self.waiting | {line} } else { self.waiting }, stored: if is_told { self.stored | {line} } else { self.stored },
+            due: if was_told { self.due | {(turn, event)} } else { self.due },
         }
     }
 
-    fn now(self) -> Turn {
-        if self.turn == 2 { 2 } else { 1 }
-    }
-
+    // `onod` waits ten minutes before it tells, which is not here.
     action rests(self) -> Telling {
-        require self.phase == Works && !self.has_rested;
-        let s = self.notes_due(self.now(), Rested, false, false)
-            .signals(self.now(), Rested, false, true, self.report_for(self.now(), Rested, false));
-        Self { ..s, phase: Rests, has_rested: true }
+        require self.phase == Working;
+        let turn = a_turn(self.turn);
+        let s = if !self.rest_is_told { self.signals(turn, Rested, false, true) } else {
+            if self.owes_a_rest && TROUBLE_RENEWS_THE_REST { self.signals(turn, RestedAgain, false, true) } else { self }
+        };
+        Self { ..s, phase: Resting, rest_is_told: true, owes_a_rest: false }
     }
 
     action goes_on(self) -> Telling {
-        require self.phase == Rests;
-        Self { ..self, phase: Works }
+        require self.phase == Resting && !self.has_gone_on;
+        Self { ..self, phase: Working, has_gone_on: true }
     }
 
     action ends(self, has_failed: Bool, has_subagents: Bool) -> Telling {
-        require self.phase == Works || self.phase == Rests;
+        require self.phase == Working || self.phase == Resting;
         require !has_subagents || (self.turn == 1 && !has_failed);
-        let turn = self.now();
-        let s = self.notes_due(turn, Ended, has_failed, has_subagents)
-            .signals(turn, Ended, has_failed, has_subagents, self.report_for(turn, Ended, has_failed));
+        let turn = a_turn(self.turn);
         Self {
-            ..s, phase: Idle, over: self.over | {turn}, failed: if has_failed { self.failed | {turn} } else { self.failed },
+            ..self.signals(turn, Ended, has_failed, has_subagents), phase: Idle,
+            completed: if has_failed { self.completed } else { self.completed | {turn} },
+            failed: if has_failed { self.failed | {turn} } else { self.failed },
             left_subagents: if has_subagents { Some(turn) } else { self.left_subagents },
         }
     }
@@ -584,28 +682,20 @@ impl Telling {
     // They can end after the next turn has begun.
     action subagents_end(self) -> Telling {
         require let Some(turn) = self.left_subagents;
-        let report = if SUBAGENTS_TAKE_NONE { None } else {
-            match self.report {
-                None => None,
-                Some(told) => Some(told.report),
-            }
-        };
-        let s = self.notes_due(turn, SubagentsEnded, false, false).signals(turn, SubagentsEnded, false, true, report);
-        Self { ..s, left_subagents: None }
+        Self { ..self.signals(turn, SubagentsEnded, false, true), left_subagents: None }
     }
 
-    // In a turn. Without one there is nothing new to say of it.
     action crashes(self) -> Telling {
-        require self.phase == Works || self.phase == Rests;
-        let turn = self.now();
-        let s = self.notes_due(turn, Crashed, true, false).signals(turn, Crashed, true, true, self.report_for(turn, Crashed, true));
-        Self { ..s, phase: Gone, over: self.over | {turn}, failed: self.failed | {turn} }
+        require self.phase != Gone && self.turn > 0;
+        let turn = a_turn(self.turn);
+        let is_cut_off = self.phase != Idle;
+        Self { ..self.signals(turn, Crashed, true, true), phase: Gone, failed: if is_cut_off { self.failed | {turn} } else { self.failed } }
     }
 
     // `agents_delete`. Whoever does that knows that the worker is done, and hears no plain completion of it (RFD 0004, section 5).
     action is_deleted_at_rest(self) -> Telling {
         require self.phase == Idle && self.turn > 0;
-        Self { ..self, phase: Gone, is_deleted: true, waiting: {l for l in self.waiting if !l.is_plain || l in self.open} }
+        Self { ..self, phase: Gone, waiting: {l for l in self.waiting if !l.is_plain || l in self.open} }
     }
 
     // ─── The supervisor ──────────────────────────────────────────────────────
@@ -631,11 +721,10 @@ impl Telling {
         Self { ..self, read: if is_read { self.read | self.open } else { self.read }, open: {} }
     }
 
-    // A receipt for `agents_submission`: the supervisor knows how the turn ended, and nothing else. That a line in an open wake stays is
-    // RFD 0002's rule and makes no difference to reports.
+    // A receipt for `agents_submission`: the supervisor knows how the turn ended. That a line in an open wake stays is RFD 0002's rule and makes no
+    // difference to reports.
     action outcome_is_read(self, turn: Turn) -> Telling {
-        let gone = {l for l in self.waiting if l.turn == turn && l.event == Ended && l.is_plain
-            && !(l in self.open) && (l.report == None || !A_READ_LEAVES_REPORTS)};
+        let gone = {l for l in self.waiting if l.turn == turn && l.event == Ended && l.is_plain && !(l in self.open)};
         require gone != {};
         Self { ..self, waiting: self.waiting - gone }
     }
@@ -644,7 +733,6 @@ impl Telling {
         any {
             any is_quiet: Bool { self.begins(is_quiet) },
             any said: Said { self.reports(said) },
-            self.repeats(),
             self.rests(),
             self.goes_on(),
             any has_failed: Bool, has_subagents: Bool { self.ends(has_failed, has_subagents) },
@@ -665,41 +753,21 @@ impl Telling {
         exists l in self.waiting | self.read { l.report == Some(report) }
     }
 
-    // The worker does nothing more in this turn, or not until a job of its own has ended, which can be never.
-    fn has_stopped(self, turn: Turn) -> Bool {
-        turn in self.over || (self.phase == Rests && turn == self.turn)
-    }
-
+    // Whatever the supervision asks for. A turn that failed is told as that, and only to those who want to hear of it.
     fn trouble_is_never_silent(self) -> Bool {
         all turn: Turn {
-            !self.has_stopped(turn) || match self.last_of[turn] {
+            !(turn in self.completed || (self.phase == Resting && turn == self.turn)) || match self.last_of[turn] {
                 None => true,
-                Some(r) => r.said == Done || self.reaches(r),
+                Some(r) => r.said == SaysDone || self.reaches(r),
             }
         }
     }
 
-    // If a turn is told to be over, or at rest now, so is the last thing that the worker said in it.
-    fn the_last_word_is_told(self) -> Bool {
-        self.is_deleted || all l in self.stored {
-            (l.event == Rested && !(self.phase == Rests && l.turn == self.turn)) || l.event == SubagentsEnded || match self.last_of[l.turn] {
-                None => true,
-                Some(r) => self.reaches(r),
-            }
-        }
-    }
-
-    fn a_signal_has_its_own_turns_report(self) -> Bool {
+    // A completion or a rest has the last word of its own turn, and nothing else has one.
+    fn a_signal_has_the_last_word_of_its_turn(self) -> Bool {
         all l in self.stored {
-            match l.report {
-                None => true,
-                Some(r) => r.turn == l.turn,
-            }
+            l.report == (if l.event == SubagentsEnded || l.event == Crashed || l.turn in self.failed && l.event == Ended { None } else { l.said })
         }
-    }
-
-    fn a_report_is_stored_once(self) -> Bool {
-        all a in self.stored { all b in self.stored { a == b || a.report == None || a.report != b.report } }
     }
 
     // Also if a wake was given up on after the agent had read it.
@@ -712,37 +780,76 @@ impl Telling {
         all l in self.stored { (l.turn, l.event) in self.due || is_trouble(l.report) }
     }
 
+    // Not because of trouble that the rest before has told.
+    fn a_rest_is_told_again_only_for_news(self) -> Bool {
+        all a in self.stored { all b in self.stored {
+            !(a.event == Rested && b.event == RestedAgain && a.turn == b.turn && a.report == b.report)
+        } }
+    }
+
     fn a_report_takes_no_signal_away(self) -> Bool {
         all (turn, event) in self.due { exists l in self.stored { l.turn == turn && l.event == event } }
     }
 
+    // `done` makes no difference to when a completion is told and what strikes it.
+    fn only_trouble_counts_as_a_question(self) -> Bool {
+        all l in self.stored { l.is_plain == (l.was_plain && !is_trouble(l.said)) }
+    }
+
+    // It does not wait any more, and nobody has read it.
+    fn is_struck(self, l: Line) -> Bool {
+        !(l in self.waiting) && !(l in self.read)
+    }
+
+    fn only_good_news_is_struck(self) -> Bool {
+        all l in self.stored { !self.is_struck(l) || (l.was_plain && !is_trouble(l.said)) }
+    }
+
     fn the_heading_is_what_the_harness_saw(self) -> Bool {
-        all l in self.stored { (l.heading == FailedTurn) == ((l.event == Ended || l.event == Crashed) && l.turn in self.failed) }
+        all l in self.stored { (l.heading == FailedTurn) == (l.event == Crashed || (l.event == Ended && l.turn in self.failed)) }
     }
 
     // `agents_get`
     fn the_last_report_can_be_read(self) -> Bool {
-        match self.report {
-            None => self.last == None,
-            Some(told) => Some(told.report) == self.last,
-        }
+        self.report == self.last
     }
 
     // Witnesses.
-    fn trouble_never_wakes_one_who_muted_completions(self) -> Bool {
-        !(exists l in self.read { l.event == Ended && l.heading == Completed && !self.wants_completions })
+    fn trouble_never_wakes_one_who_wants_to_hear_nothing(self) -> Bool {
+        self.wants_completions || self.wants_failures || self.read == {}
     }
 
     fn trouble_never_breaks_a_quiet_turn(self) -> Bool {
-        !(self.turn == 1 && self.is_quiet && (exists l in self.read { l.event == Ended && l.heading == Completed && is_trouble(l.report) }))
+        !(self.turn == 1 && self.is_quiet && (exists l in self.read { l.event == Ended && is_trouble(l.report) }))
     }
 
     fn no_turn_is_told_with_two_reports(self) -> Bool {
         !(exists a in self.read { exists b in self.read { a.turn == b.turn && a.report != None && b.report != None && a.report != b.report } })
     }
 
+    fn no_second_rest_is_told(self) -> Bool {
+        all l in self.read { l.event != RestedAgain }
+    }
+
     fn nothing_is_told_without_a_report(self) -> Bool {
         all l in self.read { l.event != Ended || l.report != None }
+    }
+
+    // Limits: a turn that failed after the worker had said that it is in trouble, trouble that is over, and a `done` that went with its line.
+    fn no_failure_hides_trouble(self) -> Bool {
+        all l in self.read { l.report == l.said }
+    }
+
+    // One who does not want to hear of completions was told of trouble at a rest. That it is over is in `agents_get` only.
+    fn no_trouble_ends_silently(self) -> Bool {
+        all l in self.read {
+            !(l.event == Rested && is_trouble(l.report) && l.turn in self.completed && !is_trouble(self.last_of[l.turn]))
+                || (exists e in self.stored { e.turn == l.turn && e.event == Ended })
+        }
+    }
+
+    fn no_done_is_struck(self) -> Bool {
+        all l in self.stored { !self.is_struck(l) || l.report == None }
     }
 }
 
@@ -753,30 +860,39 @@ const SIGNALS_COME_FIRST: Bool;
 const REPORTS_KEEP_TO_THE_ROOM: Bool;
 const LEFT_OUT_IS_SAID: Bool;
 const TROUBLE_COMES_FIRST: Bool;
-const RANK_IS_BY_OUTCOME: Bool;
+// Where a completion with news of trouble goes: 1 is the place of a question.
+const PLACE_OF_TROUBLE: Rank;
 
-// What gives a worker its place, the most urgent first: a block or failure that the harness saw, a completion.
-type Rank = 0..=1;
+// What gives a worker its place, the most urgent first: a block or failure that the harness saw, a completion that is due or asked something, and a
+// plain one that still gathers.
+type Rank = 0..=2;
+type Place = 0..=2;
 
 struct Extra {
     size: 1..=3,
     is_trouble: Bool,
 }
 
-// One worker's line, and what its report would add.
+// One worker's line, and what its report would add. `rank` is what it would be if nobody had reported anything.
 struct Entry {
     rank: Rank,
     size: 1..=7,
     extra: Option<Extra>,
 }
 
+type Wake =
+    | NotYet
+    // Nothing is due.
+    | Held
+    | Told
+
 struct Room {
     // In the order in which they came.
     waiting: Seq<Entry>,
-    is_told: Bool,
+    wake: Wake,
     // By place in `waiting`.
-    shown: Set<0..=2>,
-    with_report: Set<0..=2>,
+    shown: Set<Place>,
+    with_report: Set<Place>,
     says_left_out: Bool,
 }
 
@@ -798,47 +914,47 @@ impl Room {
     action init() -> Room {
         let extras = {None} | {Some(Extra { size: s, is_trouble: t }) for s in 1..=3, t in {false, true}};
         // The last one is longer than a whole wake.
-        let entries = {Entry { rank: r, size: s, extra: x } for r in 0..=1, s in {1, 2, 3, 7}, x in extras};
+        let entries = {Entry { rank: r, size: s, extra: x } for r in 0..=2, s in {1, 3, 7}, x in extras};
         let a = one_of(entries);
         let b = one_of(entries);
         let c = one_of(entries);
-        Room { waiting: [a, b, c], is_told: false, shown: {}, with_report: {}, says_left_out: false }
+        Room { waiting: [a, b, c], wake: NotYet, shown: {}, with_report: {}, says_left_out: false }
     }
 
-    fn part(self, i: 0..=2, shown: Set<0..=2>, with_report: Set<0..=2>) -> Int {
+    fn part(self, i: Place, shown: Set<Place>, with_report: Set<Place>) -> Int {
         (if i in shown { self.waiting[i].size } else { 0 }) + (if i in with_report { size_of(self.waiting[i]) } else { 0 })
     }
 
-    fn length(self, shown: Set<0..=2>, with_report: Set<0..=2>) -> Int {
+    fn length(self, shown: Set<Place>, with_report: Set<Place>) -> Int {
         self.part(0, shown, with_report) + self.part(1, shown, with_report) + self.part(2, shown, with_report)
     }
 
-    // Without the rule, a worker is as urgent as it says.
-    fn rank_of(self, i: 0..=2) -> Int {
+    // What is more urgent already stays that.
+    fn rank_of(self, i: Place) -> Int {
         let e = self.waiting[i];
-        if !RANK_IS_BY_OUTCOME && is_trouble_of(e) { 0 } else { e.rank }
+        if is_trouble_of(e) && PLACE_OF_TROUBLE < e.rank { PLACE_OF_TROUBLE } else { e.rank }
     }
 
-    fn goes_before(self, i: 0..=2, j: 0..=2) -> Bool {
+    fn goes_before(self, i: Place, j: Place) -> Bool {
         self.rank_of(i) < self.rank_of(j) || (self.rank_of(i) == self.rank_of(j) && i < j)
     }
 
-    fn next_of(self, left: Set<0..=2>) -> 0..=2 {
+    fn next_of(self, left: Set<Place>) -> Place {
         choose i in left { all j in left { i == j || self.goes_before(i, j) } }
     }
 
     // RFD 0004: in order, until one does not fit. The first goes in anyway.
-    fn choose_signals(self, shown: Set<0..=2>, left: Set<0..=2>) -> Set<0..=2> {
+    fn choose_signals(self, shown: Set<Place>, left: Set<Place>) -> Set<Place> {
         if left == {} { shown } else {
             let i = self.next_of(left);
             let more = shown | {i};
-            let reports: Set<0..=2> = if SIGNALS_COME_FIRST { {} } else { more };
+            let reports: Set<Place> = if SIGNALS_COME_FIRST { {} } else { more };
             if shown != {} && self.length(more, reports) > ROOM { shown } else { self.choose_signals(more, left - {i}) }
         }
     }
 
     // Each that still fits, those of trouble first.
-    fn choose_reports(self, shown: Set<0..=2>, chosen: Set<0..=2>, left: Set<0..=2>) -> Set<0..=2> {
+    fn choose_reports(self, shown: Set<Place>, chosen: Set<Place>, left: Set<Place>) -> Set<Place> {
         if left == {} { chosen } else {
             let trouble = {i for i in left if is_trouble_of(self.waiting[i])};
             let i = self.next_of(if TROUBLE_COMES_FIRST && trouble != {} { trouble } else { left });
@@ -848,27 +964,49 @@ impl Room {
         }
     }
 
-    action wake_is_written(self) -> Room {
-        require !self.is_told;
-        let shown = self.choose_signals({}, {0, 1, 2});
+    // Young completions open none.
+    action alarm_looks(self) -> Room {
+        require self.wake == NotYet;
+        let is_due = exists i in {0, 1, 2} { self.rank_of(i) < 2 };
+        let shown: Set<Place> = if is_due { self.choose_signals({}, {0, 1, 2}) } else { {} };
         let have = {i for i in shown if self.waiting[i].extra != None};
         let with_report = self.choose_reports(shown, {}, have);
-        Self { ..self, is_told: true, shown: shown, with_report: with_report, says_left_out: LEFT_OUT_IS_SAID && with_report != have }
+        Self {
+            ..self, wake: if is_due { Told } else { Held }, shown: shown, with_report: with_report,
+            says_left_out: LEFT_OUT_IS_SAID && with_report != have,
+        }
     }
 
     action next(self) -> Room {
-        self.wake_is_written()
+        self.alarm_looks()
     }
 
     // ─── Properties ──────────────────────────────────────────────────────────
 
-    // Of a worker that waits for the next wake, none could have been told if nobody had reported anything.
+    // Whether `i` would be told before `j` if nobody had reported anything, and each worker in trouble had asked a question.
+    fn is_ahead(self, i: Place, j: Place) -> Bool {
+        let a = self.waiting[i];
+        let b = self.waiting[j];
+        let a_waits = a.rank == 2 && !is_trouble_of(a);
+        let b_waits = b.rank == 2 && !is_trouble_of(b);
+        if (a.rank == 0) != (b.rank == 0) { a.rank == 0 } else { if a_waits != b_waits { b_waits } else { i < j } }
+    }
+
+    // Trouble opens a wake as a question does, and good news does not.
+    fn a_wake_goes_when_one_is_due(self) -> Bool {
+        self.wake == NotYet || (self.wake == Told) == exists i in {0, 1, 2} { self.waiting[i].rank < 2 || is_trouble_of(self.waiting[i]) }
+    }
+
+    // What the harness saw decides who is told first. Of trouble a worker can only say that it is like a question.
+    fn nobody_jumps_the_queue(self) -> Bool {
+        self.wake != Told || all i in {0, 1, 2} - self.shown { all j in self.shown { self.is_ahead(j, i) } }
+    }
+
+    // The first that waits for the next wake would have had no room either if nobody had reported anything.
     fn a_report_defers_no_signal(self) -> Bool {
-        !self.is_told || self.shown.len() == 3 || (
-            self.shown != {} && all i in {0, 1, 2} - self.shown {
-                self.length(self.shown | {i}, {}) > ROOM || exists j in {0, 1, 2} - self.shown {
-                    j != i && (self.waiting[j].rank < self.waiting[i].rank || (self.waiting[j].rank == self.waiting[i].rank && j < i))
-                }
+        self.wake != Told || self.shown.len() == 3 || (
+            self.shown != {} && exists i in {0, 1, 2} - self.shown {
+                self.length(self.shown | {i}, {}) > ROOM && all j in {0, 1, 2} - self.shown { i == j || self.is_ahead(i, j) }
             }
         )
     }
@@ -877,30 +1015,21 @@ impl Room {
         self.with_report == {} || self.length(self.shown, self.with_report) <= ROOM
     }
 
-    fn a_missing_report_is_mentioned(self) -> Bool {
-        self.says_left_out || all i in self.shown { i in self.with_report || self.waiting[i].extra == None }
+    fn a_missing_report_is_mentioned_and_no_other(self) -> Bool {
+        self.says_left_out == exists i in self.shown - self.with_report { self.waiting[i].extra != None }
     }
 
-    fn a_report_is_left_out_only_for_room(self) -> Bool {
+    // Trouble before good news, and else in the order of the lines.
+    fn is_shown_first(self, i: Place, j: Place) -> Bool {
+        let a = is_trouble_of(self.waiting[i]);
+        let b = is_trouble_of(self.waiting[j]);
+        if a != b { a } else { self.is_ahead(i, j) }
+    }
+
+    // One is left out only if it does not fit beside those that go first.
+    fn reports_go_in_order(self) -> Bool {
         all i in self.shown - self.with_report {
-            self.waiting[i].extra == None || self.length(self.shown, self.with_report | {i}) > ROOM
-        }
-    }
-
-    // A good report takes no room that one of trouble could have had.
-    fn trouble_is_shown_before_good_news(self) -> Bool {
-        all i in self.shown - self.with_report {
-            !is_trouble_of(self.waiting[i]) || {j for j in self.with_report if !is_trouble_of(self.waiting[j])} == {}
-                || self.length(self.shown, {j for j in self.with_report if is_trouble_of(self.waiting[j])} | {i}) > ROOM
-        }
-    }
-
-    // What the harness saw decides who is told first, and not what a worker says about itself.
-    fn nobody_jumps_the_queue(self) -> Bool {
-        !self.is_told || all i in {0, 1, 2} - self.shown {
-            all j in self.shown {
-                self.waiting[i].rank > self.waiting[j].rank || (self.waiting[i].rank == self.waiting[j].rank && i > j)
-            }
+            self.waiting[i].extra == None || self.length(self.shown, {j for j in self.with_report if self.is_shown_first(j, i)} | {i}) > ROOM
         }
     }
 
@@ -912,6 +1041,10 @@ impl Room {
     fn no_wake_is_full_of_reports(self) -> Bool {
         !(self.with_report.len() == 3)
     }
+
+    fn trouble_opens_no_wake(self) -> Bool {
+        self.wake != Told || exists i in {0, 1, 2} { self.waiting[i].rank < 2 }
+    }
 }
 
 // ─── Models ──────────────────────────────────────────────────────────────────
@@ -920,36 +1053,34 @@ model binding {
     const RULE = StartedByTheAgent;
     const REX_LAGS_BY = 1;
     const ASKS_REX = true;
-    const NEEDS_AN_OPEN_TURN = true;
+    const LOOKS = AfterItAskedRex;
+    const NEEDS_WORK = true;
+    const DOUBT_IS_REFUSED = true;
+    const AWAY_IS_REFUSED = true;
     const MARKED_SUBAGENTS_ARE_REFUSED = true;
-    const ONE_THAT_HUNG_UP_IS_DROPPED = true;
+    const LATER_ONES_ARE_REFUSED = true;
     const HARNESSES_CANCEL = true;
-    const TROUBLE_IS_LOUD = true;
-    const DONE_IS_QUIET = true;
+    const COUNT_AS_A_QUESTION = OnlyTrouble;
+    const PASS_ON = OnlyTrouble;
     const ONLY_ITS_OWN_TURN = true;
     const LAST_ONE_COUNTS = true;
     const REST_TAKES_THE_REPORT = true;
-    const CRASH_TAKES_THE_REPORT = true;
-    const FAILURE_TAKES_THE_REPORT = true;
-    const SUBAGENTS_TAKE_NONE = true;
-    const TOLD_IS_NOT_REPEATED = true;
-    const THE_SAME_IS_NO_NEWS = true;
+    const TROUBLE_RENEWS_THE_REST = true;
     const LINES_ARE_FIXED = true;
-    const A_READ_LEAVES_REPORTS = true;
     const HEADING_IS_THE_OUTCOME = true;
-    const TROUBLE_IS_NOT_PLAIN = true;
     const KEPT_AFTER_THE_TURN = true;
     const ROOM = 6;
     const SIGNALS_COME_FIRST = true;
     const REPORTS_KEEP_TO_THE_ROOM = true;
     const LEFT_OUT_IS_SAID = true;
     const TROUBLE_COMES_FIRST = true;
-    const RANK_IS_BY_OUTCOME = true;
+    const PLACE_OF_TROUBLE = 1;
     init = Binding::init;
     next = Binding::next;
     invariants = [
         Binding::a_report_is_its_agents,
         Binding::a_known_subagent_reports_nothing,
+        Binding::a_harness_for_later_reports_nothing,
         Binding::a_report_is_of_its_turn,
         Binding::the_agent_is_heard,
     ];
@@ -962,12 +1093,13 @@ model telling {
     next = Telling::next;
     invariants = [
         Telling::trouble_is_never_silent,
-        Telling::the_last_word_is_told,
-        Telling::a_signal_has_its_own_turns_report,
-        Telling::a_report_is_stored_once,
+        Telling::a_signal_has_the_last_word_of_its_turn,
         Telling::what_was_read_stays_true,
         Telling::only_trouble_adds_a_signal,
+        Telling::a_rest_is_told_again_only_for_news,
         Telling::a_report_takes_no_signal_away,
+        Telling::only_trouble_counts_as_a_question,
+        Telling::only_good_news_is_struck,
         Telling::the_heading_is_what_the_harness_saw,
         Telling::the_last_report_can_be_read,
     ];
@@ -978,12 +1110,12 @@ model room {
     init = Room::init;
     next = Room::next;
     invariants = [
+        Room::a_wake_goes_when_one_is_due,
+        Room::nobody_jumps_the_queue,
         Room::a_report_defers_no_signal,
         Room::a_report_makes_no_wake_too_long,
-        Room::a_missing_report_is_mentioned,
-        Room::a_report_is_left_out_only_for_room,
-        Room::trouble_is_shown_before_good_news,
-        Room::nobody_jumps_the_queue,
+        Room::a_missing_report_is_mentioned_and_no_other,
+        Room::reports_go_in_order,
     ];
 }
 
@@ -992,50 +1124,70 @@ model room {
 model any_program_in_the_tab_reports {
     ..binding;
     const RULE = SomewhereInTheTab;
-    expect = invariant(Binding::a_report_is_its_agents);
-}
-
-model a_name_makes_the_agent {
-    ..binding;
-    const RULE = NameOfTheAgent;
     invariants = [Binding::a_report_is_its_agents];
     expect = invariant(Binding::a_report_is_its_agents);
-}
-
-model an_updated_agent_is_turned_away {
-    ..binding;
-    const RULE = NameOfTheAgent;
-    invariants = [Binding::the_agent_is_heard];
-    expect = invariant(Binding::the_agent_is_heard);
 }
 
 model a_caller_names_its_session {
     ..binding;
     const RULE = WhatItSays;
+    invariants = [Binding::a_report_is_its_agents];
+    expect = invariant(Binding::a_report_is_its_agents);
+}
+
+model what_is_left_in_the_tab_reports {
+    ..binding;
+    const AWAY_IS_REFUSED = false;
+    invariants = [Binding::a_report_is_its_agents];
     expect = invariant(Binding::a_report_is_its_agents);
 }
 
 model a_marked_subagent_reports {
     ..binding;
     const MARKED_SUBAGENTS_ARE_REFUSED = false;
+    invariants = [Binding::a_known_subagent_reports_nothing];
     expect = invariant(Binding::a_known_subagent_reports_nothing);
+}
+
+model codex_and_pi_report_too {
+    ..binding;
+    const LATER_ONES_ARE_REFUSED = false;
+    invariants = [Binding::a_harness_for_later_reports_nothing];
+    expect = invariant(Binding::a_harness_for_later_reports_nothing);
 }
 
 model onod_goes_by_what_it_knew {
     ..binding;
     const ASKS_REX = false;
+    invariants = [Binding::a_report_is_of_its_turn];
     expect = invariant(Binding::a_report_is_of_its_turn);
 }
 
-model without_a_turn_the_last_one_has_it {
+model without_work_the_last_turn_has_it {
     ..binding;
-    const NEEDS_AN_OPEN_TURN = false;
+    const NEEDS_WORK = false;
+    invariants = [Binding::a_report_is_of_its_turn];
+    expect = invariant(Binding::a_report_is_of_its_turn);
+}
+
+model a_prompt_in_a_rest_is_overlooked {
+    ..binding;
+    const DOUBT_IS_REFUSED = false;
+    invariants = [Binding::a_report_is_of_its_turn];
     expect = invariant(Binding::a_report_is_of_its_turn);
 }
 
 model a_stopped_call_still_counts {
     ..binding;
-    const ONE_THAT_HUNG_UP_IS_DROPPED = false;
+    const LOOKS = Never;
+    invariants = [Binding::a_report_is_of_its_turn];
+    expect = invariant(Binding::a_report_is_of_its_turn);
+}
+
+model onod_looks_too_early {
+    ..binding;
+    const LOOKS = BeforeItAsksRex;
+    invariants = [Binding::a_report_is_of_its_turn];
     expect = invariant(Binding::a_report_is_of_its_turn);
 }
 
@@ -1043,38 +1195,64 @@ model a_stopped_call_still_counts {
 model a_harness_does_not_cancel {
     ..binding;
     const HARNESSES_CANCEL = false;
+    invariants = [Binding::a_report_is_of_its_turn];
     expect = invariant(Binding::a_report_is_of_its_turn);
 }
 
 model rex_misses_a_whole_turn {
     ..binding;
     const REX_LAGS_BY = 2;
+    invariants = [Binding::a_report_is_of_its_turn];
     expect = invariant(Binding::a_report_is_of_its_turn);
 }
 
-model trouble_is_muted {
+model on_mutes_trouble {
     ..telling;
-    const TROUBLE_IS_LOUD = false;
+    const PASS_ON = NoReport;
+    invariants = [Telling::trouble_is_never_silent];
     expect = invariant(Telling::trouble_is_never_silent);
 }
 
 model any_report_wakes {
     ..telling;
-    const DONE_IS_QUIET = false;
+    const PASS_ON = AnyReport;
+    invariants = [Telling::only_trouble_adds_a_signal];
     expect = invariant(Telling::only_trouble_adds_a_signal);
+}
+
+model quiet_mutes_trouble {
+    ..telling;
+    const COUNT_AS_A_QUESTION = NoReport;
+    invariants = [Telling::trouble_is_never_silent];
+    expect = invariant(Telling::trouble_is_never_silent);
+}
+
+model trouble_goes_with_a_deleted_worker {
+    ..telling;
+    const COUNT_AS_A_QUESTION = NoReport;
+    invariants = [Telling::only_good_news_is_struck];
+    expect = invariant(Telling::only_good_news_is_struck);
+}
+
+model good_news_does_not_gather {
+    ..telling;
+    const COUNT_AS_A_QUESTION = AnyReport;
+    invariants = [Telling::only_trouble_counts_as_a_question];
+    expect = invariant(Telling::only_trouble_counts_as_a_question);
 }
 
 model a_later_turn_takes_the_report {
     ..telling;
     const ONLY_ITS_OWN_TURN = false;
-    expect = invariant(Telling::a_signal_has_its_own_turns_report);
+    invariants = [Telling::a_signal_has_the_last_word_of_its_turn];
+    expect = invariant(Telling::a_signal_has_the_last_word_of_its_turn);
 }
 
 model the_first_report_stays {
     ..telling;
     const LAST_ONE_COUNTS = false;
-    invariants = [Telling::the_last_word_is_told];
-    expect = invariant(Telling::the_last_word_is_told);
+    invariants = [Telling::a_signal_has_the_last_word_of_its_turn];
+    expect = invariant(Telling::a_signal_has_the_last_word_of_its_turn);
 }
 
 model a_rest_forgets_the_report {
@@ -1084,48 +1262,9 @@ model a_rest_forgets_the_report {
     expect = invariant(Telling::trouble_is_never_silent);
 }
 
-model trouble_goes_with_a_deleted_worker {
+model only_the_first_rest_is_told {
     ..telling;
-    const TROUBLE_IS_NOT_PLAIN = false;
-    expect = invariant(Telling::trouble_is_never_silent);
-}
-
-model a_crash_forgets_the_report {
-    ..telling;
-    const CRASH_TAKES_THE_REPORT = false;
-    invariants = [Telling::trouble_is_never_silent];
-    expect = invariant(Telling::trouble_is_never_silent);
-}
-
-model a_failure_forgets_the_report {
-    ..telling;
-    const FAILURE_TAKES_THE_REPORT = false;
-    invariants = [Telling::trouble_is_never_silent];
-    expect = invariant(Telling::trouble_is_never_silent);
-}
-
-model late_subagents_take_the_report {
-    ..telling;
-    const SUBAGENTS_TAKE_NONE = false;
-    invariants = [Telling::a_signal_has_its_own_turns_report];
-    expect = invariant(Telling::a_signal_has_its_own_turns_report);
-}
-
-model the_end_repeats_the_rest {
-    ..telling;
-    const TOLD_IS_NOT_REPEATED = false;
-    expect = invariant(Telling::a_report_is_stored_once);
-}
-
-model the_same_words_are_news {
-    ..telling;
-    const THE_SAME_IS_NO_NEWS = false;
-    expect = invariant(Telling::a_report_is_stored_once);
-}
-
-model a_typed_line_changes {
-    ..telling;
-    const LINES_ARE_FIXED = false;
+    const TROUBLE_RENEWS_THE_REST = false;
     invariants = [Telling::trouble_is_never_silent];
     expect = invariant(Telling::trouble_is_never_silent);
 }
@@ -1137,67 +1276,86 @@ model two_tellings_differ {
     expect = invariant(Telling::what_was_read_stays_true);
 }
 
-model a_read_strikes_the_report {
-    ..telling;
-    const A_READ_LEAVES_REPORTS = false;
-    expect = invariant(Telling::the_last_word_is_told);
-}
-
 model the_worker_writes_the_heading {
     ..telling;
     const HEADING_IS_THE_OUTCOME = false;
+    invariants = [Telling::the_heading_is_what_the_harness_saw];
     expect = invariant(Telling::the_heading_is_what_the_harness_saw);
 }
 
 model the_next_turn_clears_the_report {
     ..telling;
     const KEPT_AFTER_THE_TURN = false;
+    invariants = [Telling::the_last_report_can_be_read];
     expect = invariant(Telling::the_last_report_can_be_read);
 }
 
 model reports_push_signals_out {
     ..room;
     const SIGNALS_COME_FIRST = false;
+    invariants = [Room::a_report_defers_no_signal];
     expect = invariant(Room::a_report_defers_no_signal);
 }
 
 model reports_ignore_the_room {
     ..room;
     const REPORTS_KEEP_TO_THE_ROOM = false;
+    invariants = [Room::a_report_makes_no_wake_too_long];
     expect = invariant(Room::a_report_makes_no_wake_too_long);
 }
 
 model a_report_is_left_out_silently {
     ..room;
     const LEFT_OUT_IS_SAID = false;
-    expect = invariant(Room::a_missing_report_is_mentioned);
+    invariants = [Room::a_missing_report_is_mentioned_and_no_other];
+    expect = invariant(Room::a_missing_report_is_mentioned_and_no_other);
 }
 
 model good_news_takes_the_room {
     ..room;
     const TROUBLE_COMES_FIRST = false;
-    expect = invariant(Room::trouble_is_shown_before_good_news);
+    invariants = [Room::reports_go_in_order];
+    expect = invariant(Room::reports_go_in_order);
 }
 
 model a_worker_jumps_the_queue {
     ..room;
-    const RANK_IS_BY_OUTCOME = false;
+    const PLACE_OF_TROUBLE = 0;
+    invariants = [Room::nobody_jumps_the_queue];
+    expect = invariant(Room::nobody_jumps_the_queue);
+}
+
+model trouble_waits_behind_young_completions {
+    ..room;
+    const PLACE_OF_TROUBLE = 2;
     invariants = [Room::nobody_jumps_the_queue];
     expect = invariant(Room::nobody_jumps_the_queue);
 }
 
 // ─── It does happen ──────────────────────────────────────────────────────────
 
-model an_agent_reports_in_its_second_turn {
+model claude_reports_in_its_second_turn {
     ..binding;
-    invariants = [Binding::no_agent_reports_in_its_second_turn];
-    expect = invariant(Binding::no_agent_reports_in_its_second_turn);
+    invariants = [Binding::no_claude_reports_in_its_second_turn];
+    expect = invariant(Binding::no_claude_reports_in_its_second_turn);
 }
 
-model a_codex_of_npm_reports {
+model agy_reports_in_its_second_turn {
     ..binding;
-    invariants = [Binding::no_codex_of_npm_reports];
-    expect = invariant(Binding::no_codex_of_npm_reports);
+    invariants = [Binding::no_agy_reports_in_its_second_turn];
+    expect = invariant(Binding::no_agy_reports_in_its_second_turn);
+}
+
+model an_agent_reports_after_a_prompt_in_a_rest {
+    ..binding;
+    invariants = [Binding::no_agent_reports_after_a_prompt_in_a_rest];
+    expect = invariant(Binding::no_agent_reports_after_a_prompt_in_a_rest);
+}
+
+model a_report_is_in_a_turn_of_two_prompts {
+    ..binding;
+    invariants = [Binding::no_report_is_in_a_turn_of_two_prompts];
+    expect = invariant(Binding::no_report_is_in_a_turn_of_two_prompts);
 }
 
 model a_subagent_of_claude_is_taken_for_the_worker {
@@ -1206,10 +1364,16 @@ model a_subagent_of_claude_is_taken_for_the_worker {
     expect = invariant(Binding::no_subagent_is_taken_for_its_agent);
 }
 
-model trouble_wakes_one_who_muted_completions {
+model a_subagent_of_claude_reports_into_a_later_turn {
+    ..binding;
+    invariants = [Binding::no_subagent_reports_into_a_later_turn];
+    expect = invariant(Binding::no_subagent_reports_into_a_later_turn);
+}
+
+model trouble_wakes_one_who_wants_to_hear_nothing {
     ..telling;
-    invariants = [Telling::trouble_never_wakes_one_who_muted_completions];
-    expect = invariant(Telling::trouble_never_wakes_one_who_muted_completions);
+    invariants = [Telling::trouble_never_wakes_one_who_wants_to_hear_nothing];
+    expect = invariant(Telling::trouble_never_wakes_one_who_wants_to_hear_nothing);
 }
 
 model trouble_breaks_a_quiet_turn {
@@ -1224,10 +1388,34 @@ model a_turn_is_told_with_two_reports {
     expect = invariant(Telling::no_turn_is_told_with_two_reports);
 }
 
+model a_second_rest_is_told {
+    ..telling;
+    invariants = [Telling::no_second_rest_is_told];
+    expect = invariant(Telling::no_second_rest_is_told);
+}
+
 model a_turn_without_a_report_is_told {
     ..telling;
     invariants = [Telling::nothing_is_told_without_a_report];
     expect = invariant(Telling::nothing_is_told_without_a_report);
+}
+
+model a_failure_hides_trouble {
+    ..telling;
+    invariants = [Telling::no_failure_hides_trouble];
+    expect = invariant(Telling::no_failure_hides_trouble);
+}
+
+model trouble_ends_silently {
+    ..telling;
+    invariants = [Telling::no_trouble_ends_silently];
+    expect = invariant(Telling::no_trouble_ends_silently);
+}
+
+model a_done_is_struck {
+    ..telling;
+    invariants = [Telling::no_done_is_struck];
+    expect = invariant(Telling::no_done_is_struck);
 }
 
 model a_report_has_no_room {
@@ -1240,4 +1428,10 @@ model a_wake_has_three_reports {
     ..room;
     invariants = [Room::no_wake_is_full_of_reports];
     expect = invariant(Room::no_wake_is_full_of_reports);
+}
+
+model trouble_opens_a_wake {
+    ..room;
+    invariants = [Room::trouble_opens_no_wake];
+    expect = invariant(Room::trouble_opens_no_wake);
 }
