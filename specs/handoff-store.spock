@@ -1,0 +1,574 @@
+// Where the revisions of a handoff are, and who may add one (`Store` in crates/ono-handoff, by default in Git). What a new
+// holder makes of the latest one is specs/handoff-recovery.spock. What Git does was probed:
+// docs/research/2026-12-30-git-as-a-store.md.
+//
+// Each item has a ref, and each revision is a commit whose only parent is the revision before. A commit names all that came
+// before it, so here it is that history: `Seq<Entry>`. An item's ref is its history, and an empty one is no ref.
+//
+// A writer reads the tip, and asks for one more revision under an operation ID that it has written down. It looks whether that
+// operation is in the history already. If not, and if the tip is still the one that it read, it starts git, which moves the ref
+// from that tip to the new commit or does nothing. The writer can die at any time. git may still move the ref then, and whoever
+// tries the same request again finds out.
+//
+// `known` is the latest history that anybody can speak of: a receipt or a wake has its digest. If the ref does not continue it,
+// something was lost. A loss that nobody knows of cannot be seen, and nothing here claims otherwise.
+//
+// Not here, so it needs tests with real Git: the lock that a killed git leaves, which stops only writers of that item until a
+// person removes it, how names become refs, and which damage counts as `broken`.
+
+const REVISIONS: Int;
+const POWER_FAILURES: Int;
+const DAMAGES: Int;
+const BOTH_ITEMS: Bool;
+// Each is a rule of the code. A control turns one off.
+const MOVES_ONLY_FROM_THE_EXPECTED_TIP: Bool;
+const LOSES_IF_STALE: Bool;
+const LOOKS_FOR_THE_OPERATION: Bool;
+const COMPARES_THE_BODY: Bool;
+const REFUSES_A_LOST_START: Bool;
+const HEEDS_WHAT_IS_KNOWN: Bool;
+const HOLDS_WHAT_IS_BROKEN: Bool;
+const ITEMS_ARE_APART: Bool;
+const LISTS_WHAT_IS_BROKEN: Bool;
+const VIEW_IS_FROM_THE_REFS: Bool;
+
+type Item =
+    | One
+    | Two
+
+type Writer;
+
+type Operation;
+
+type Body =
+// Every start of the revision before is in it. Revision 1 always has one.
+    | WithTheStart
+    | WithoutTheStart
+
+struct Entry {
+    operation: Operation,
+    body: Body,
+}
+
+type History = Seq<Entry>;
+
+// Also after its writer has died: the product has written it down.
+struct Request {
+    item: Item,
+    expected: History,
+    entry: Entry,
+}
+
+struct Shelf {
+    refs: Map<Item, History>,
+    // Something about it is wrong, such as bytes that are not those of their object ID.
+    broken: Set<Item>,
+    requests: Map<Writer, Option<Request>>,
+    // A git that was started, and has not looked at the ref yet.
+    moving: Map<Writer, Bool>,
+    // The items that somebody has noted as pending. It can be deleted at any time.
+    cache: Set<Item>,
+    // ─── History ───
+    known: Map<Item, History>,
+    // Somebody was told what is not so, or amended what they had not read.
+    got_a_wrong_receipt: Bool,
+    was_wrongly_denied: Bool,
+    went_on_unread: Bool,
+    undone: Set<Item>,
+    power_failures: 0..=POWER_FAILURES,
+    damages: 0..=DAMAGES,
+}
+
+type Answer =
+    | Empty
+    | At(History)
+    | Held
+
+impl Shelf {
+    action init() -> Shelf {
+        Shelf {
+            refs: {i -> [] for i: Item},
+            broken: {},
+            requests: {w -> None for w: Writer},
+            moving: {w -> false for w: Writer},
+            cache: {},
+            known: {i -> [] for i: Item},
+            got_a_wrong_receipt: false,
+            was_wrongly_denied: false,
+            went_on_unread: false,
+            undone: {},
+            power_failures: 0,
+            damages: 0,
+        }
+    }
+
+    fn first(q: History, n: Int) -> History {
+        if n <= 0 || q.len() == 0 { [] } else { [q.head()] ++ Shelf::first(q.tail(), n - 1) }
+    }
+
+    fn continues(q: History, start: History) -> Bool {
+        q.len() >= start.len() && Shelf::first(q, start.len()) == start
+    }
+
+    // ─── Reading ─────────────────────────────────────────────────────────────
+
+    fn is_broken(self, i: Item) -> Bool {
+        i in self.broken || !ITEMS_ARE_APART && self.broken != {}
+    }
+
+    fn read(self, i: Item) -> Answer {
+        let chain = self.refs[i];
+        let is_lost = HEEDS_WHAT_IS_KNOWN && !Shelf::continues(chain, self.known[i]);
+        if self.is_broken(i) {
+            if HOLDS_WHAT_IS_BROKEN || chain.len() < 2 {
+                Held
+            } else {
+                At(Shelf::first(chain, chain.len() - 1))
+            }
+        } else if is_lost {
+            Held
+        } else if chain == [] {
+            Empty
+        } else {
+            At(chain)
+        }
+    }
+
+    // The items that are not finished. That the product can say that one is over is left out.
+    fn view(self) -> Set<Item> {
+        let listed = {
+            i for i: Item if self.refs[i] != [] && (LISTS_WHAT_IS_BROKEN || !(i in self.broken))
+        };
+        if VIEW_IS_FROM_THE_REFS {
+            listed | {i for i: Item if self.known[i] != []}
+        } else {
+            self.cache
+        }
+    }
+
+    action somebody_reads(self, i: Item) -> Shelf {
+        require let At(chain) = self.read(i);
+        require self.known[i] != chain;
+        Self {
+            ..self,
+            known: self.known.update(i, chain),
+        }
+    }
+
+    action the_cache_is_deleted(self) -> Shelf {
+        require self.cache != {};
+        Self {
+            ..self,
+            cache: {},
+        }
+    }
+
+    // ─── Publishing ──────────────────────────────────────────────────────────
+
+    // Any operation, so also one that was used before, by mistake or not.
+    action writer_asks(self, w: Writer, i: Item, operation: Operation, body: Body) -> Shelf {
+        require self.requests[w] == None && !self.moving[w] && (i == One || BOTH_ITEMS);
+        let answer = self.read(i);
+        require answer != Held;
+        let expected = match answer {
+            At(chain) => chain,
+            Empty => [],
+            Held => [],
+        };
+        require expected.len() < REVISIONS && (body == WithTheStart || expected != []);
+        let entry = Entry { operation, body };
+        Self {
+            ..self,
+            requests: self.requests.update(w, Some(Request { item: i, expected, entry })),
+        }
+    }
+
+    // If a git of this request still runs, it cannot succeed any more: the tip is not the one that it expects.
+    fn is_answered(self, w: Writer) -> Shelf {
+        Shelf {
+            ..self,
+            requests: self.requests.update(w, None),
+            moving: self.moving.update(w, false),
+        }
+    }
+
+    fn gets_a_receipt(self, w: Writer, r: Request) -> Shelf {
+        let published = r.expected.push(r.entry);
+        let is_later = published.len() > self.known[r.item].len();
+        Shelf {
+            ..self.is_answered(w),
+            got_a_wrong_receipt:
+                self.got_a_wrong_receipt || !Shelf::continues(self.refs[r.item], published),
+            known: if is_later { self.known.update(r.item, published) } else { self.known },
+            cache: self.cache | {r.item},
+        }
+    }
+
+    // The first try and every other one are the same. Nobody knows here whether there was one before.
+    action writer_tries(self, w: Writer) -> Shelf {
+        require let Some(r) = self.requests[w];
+        let i = r.item;
+        let chain = self.refs[i];
+        let published = r.expected.push(r.entry);
+        let same = {
+            n for n: 1..=REVISIONS if n <= chain.len()
+            && chain[n - 1].operation == r.entry.operation
+        };
+        if self.read(i) == Held || !Shelf::continues(chain, r.expected) {
+            // Nobody can say, or what the writer had read is lost. The product may try again later.
+            require !self.moving[w];
+            self.is_answered(w)
+        } else if LOOKS_FOR_THE_OPERATION && same != {} {
+            if Shelf::continues(chain, published) || !COMPARES_THE_BODY {
+                self.gets_a_receipt(w, r)
+            } else {
+                self.is_denied(w, i, published)
+            }
+        } else if chain != r.expected && LOSES_IF_STALE {
+            self.is_denied(w, i, published)
+        } else if r.entry.body == WithoutTheStart && chain != [] && REFUSES_A_LOST_START {
+            self.is_denied(w, i, published)
+        } else {
+            Shelf {
+                ..self,
+                moving: self.moving.update(w, true),
+            }
+        }
+    }
+
+    fn is_denied(self, w: Writer, i: Item, published: History) -> Shelf {
+        Shelf {
+            ..self.is_answered(w),
+            was_wrongly_denied:
+                self.was_wrongly_denied || Shelf::continues(self.refs[i], published),
+        }
+    }
+
+    // One step, by git. Whoever started it can be dead by now.
+    action git_moves_the_ref(self, w: Writer) -> Shelf {
+        require self.moving[w];
+        require let Some(r) = self.requests[w];
+        let chain = self.refs[r.item];
+        let done = Shelf {
+            ..self,
+            moving: self.moving.update(w, false),
+        };
+        let is_expected = chain == r.expected;
+        // It fails without a word on why. The next try finds that out.
+        if !is_expected && MOVES_ONLY_FROM_THE_EXPECTED_TIP && LOSES_IF_STALE {
+            done
+        } else {
+            require chain.len() < REVISIONS;
+            let base = if LOSES_IF_STALE { r.expected } else { chain };
+            Shelf {
+                ..done,
+                went_on_unread: self.went_on_unread || !is_expected && !LOSES_IF_STALE,
+                refs: self.refs.update(r.item, base.push(r.entry)),
+            }
+        }
+    }
+
+    // git was killed before it moved the ref.
+    action git_is_killed(self, w: Writer) -> Shelf {
+        require self.moving[w];
+        Self {
+            ..self,
+            moving: self.moving.update(w, false),
+        }
+    }
+
+    // Nobody tries again. git may have moved the ref.
+    action writer_never_returns(self, w: Writer) -> Shelf {
+        require self.requests[w] != None && !self.moving[w];
+        self.is_answered(w)
+    }
+
+    // ─── Trouble ─────────────────────────────────────────────────────────────
+
+    // git syncs what it writes, and not the directory that names it. So the last step can be gone, also one with a receipt.
+    action power_fails(self, i: Item) -> Shelf {
+        require self.power_failures < POWER_FAILURES && self.refs[i] != [];
+        Self {
+            ..self,
+            power_failures: self.power_failures + 1,
+            moving: {w -> false for w: Writer},
+            undone: self.undone | {i},
+            refs: self.refs.update(i, Shelf::first(self.refs[i], self.refs[i].len() - 1)),
+        }
+    }
+
+    action somebody_damages(self, i: Item) -> Shelf {
+        require self.damages < DAMAGES && self.refs[i] != [];
+        Self {
+            ..self,
+            damages: self.damages + 1,
+            broken: self.broken | {i},
+        }
+    }
+
+    action next(self) -> Shelf {
+        any {
+            any w: Writer {
+                any i: Item,
+                operation: Operation,
+                body: Body {
+                    self.writer_asks(w, i, operation, body)
+                },
+                self.writer_tries(w),
+                self.git_moves_the_ref(w),
+                self.git_is_killed(w),
+                self.writer_never_returns(w),
+            },
+            any i: Item { self.somebody_reads(i), self.power_fails(i), self.somebody_damages(i), },
+            self.the_cache_is_deleted(),
+        }
+    }
+
+    // ─── What has to hold ────────────────────────────────────────────────────
+
+    // One winner for each revision, and nobody ever takes its place.
+    fn what_is_known_stays(self) -> Bool {
+        all i: Item {
+            i in self.undone || Shelf::continues(self.refs[i], self.known[i])
+        }
+    }
+
+    fn a_receipt_is_for_what_was_asked(self) -> Bool {
+        !self.got_a_wrong_receipt
+    }
+
+    // Nobody is told that a request has failed if it is in the history.
+    fn what_was_published_is_not_denied(self) -> Bool {
+        !self.was_wrongly_denied
+    }
+
+    fn an_operation_is_there_once(self) -> Bool {
+        all i: Item,
+        n: 1..=REVISIONS,
+        m: 1..=REVISIONS {
+            n < m
+            && m <= self.refs[i].len()
+            ==> self.refs[i][n - 1].operation != self.refs[i][m - 1].operation
+        }
+    }
+
+    fn nobody_amends_what_they_have_not_read(self) -> Bool {
+        !self.went_on_unread
+    }
+
+    fn the_start_is_kept(self) -> Bool {
+        all i: Item,
+        n: 2..=REVISIONS {
+            n <= self.refs[i].len() ==> self.refs[i][n - 1].body != WithoutTheStart
+        }
+    }
+
+    // Whatever has happened: the latest that anybody knows of, or one that continues it, or none.
+    fn no_superseded_revision_is_read(self) -> Bool {
+        all i: Item {
+            match self.read(i) {
+                At(chain) => Shelf::continues(chain, self.known[i]),
+                Empty => self.known[i] == [],
+                Held => true,
+            }
+        }
+    }
+
+    fn what_is_broken_holds(self) -> Bool {
+        all i in self.broken {
+            self.read(i) == Held
+        }
+    }
+
+    fn only_its_own_trouble_holds_an_item(self) -> Bool {
+        all i: Item {
+            !(i in self.broken | self.undone) ==> self.read(i) != Held
+        }
+    }
+
+    // With no cache, after a writer that died, and also if it is broken.
+    fn no_item_is_missing_from_the_view(self) -> Bool {
+        all i: Item {
+            self.refs[i] != [] ==> i in self.view()
+        }
+    }
+
+    // ─── Witnesses ───────────────────────────────────────────────────────────
+
+    // git moved the ref, the writer never heard of it, somebody else went on, and the next try still gets the receipt.
+    fn no_receipt_is_recovered_later(self) -> Bool {
+        !(
+            exists w: Writer {
+                match self.requests[w] {
+                    Some(r) => !self.moving[w]
+                    && self.read(r.item) == At(self.refs[r.item])
+                    && self.refs[r.item].len() == r.expected.len() + 2
+                    && Shelf::continues(self.refs[r.item], r.expected.push(r.entry)),
+                    None => false,
+                }
+            }
+        )
+    }
+
+    fn no_operation_is_reused(self) -> Bool {
+        all w: Writer {
+            match self.requests[w] {
+                Some(r) => all n: 1..=REVISIONS {
+                    n <= r.expected.len() ==> r.expected[n - 1].operation != r.entry.operation
+                },
+                None => true,
+            }
+        }
+    }
+
+    fn no_item_goes_on_beside_a_broken_one(self) -> Bool {
+        !(
+            self.read(One) == Held && self.refs[Two].len() == 2
+            && self.read(Two) == At(self.refs[Two])
+        )
+    }
+}
+
+model store {
+    const REVISIONS = 3;
+    type Writer = {w1, w2};
+    type Operation = {o1, o2, o3};
+    const POWER_FAILURES = 0;
+    const DAMAGES = 0;
+    const BOTH_ITEMS = false;
+    const MOVES_ONLY_FROM_THE_EXPECTED_TIP = true;
+    const LOSES_IF_STALE = true;
+    const LOOKS_FOR_THE_OPERATION = true;
+    const COMPARES_THE_BODY = true;
+    const REFUSES_A_LOST_START = true;
+    const HEEDS_WHAT_IS_KNOWN = true;
+    const HOLDS_WHAT_IS_BROKEN = true;
+    const ITEMS_ARE_APART = true;
+    const LISTS_WHAT_IS_BROKEN = true;
+    const VIEW_IS_FROM_THE_REFS = true;
+    init = Shelf::init;
+    next = Shelf::next;
+    invariants = [
+        Shelf::what_is_known_stays,
+        Shelf::a_receipt_is_for_what_was_asked,
+        Shelf::what_was_published_is_not_denied,
+        Shelf::an_operation_is_there_once,
+        Shelf::nobody_amends_what_they_have_not_read,
+        Shelf::the_start_is_kept,
+        Shelf::no_superseded_revision_is_read,
+        Shelf::what_is_broken_holds,
+        Shelf::only_its_own_trouble_holds_an_item,
+        Shelf::no_item_is_missing_from_the_view,
+    ];
+    symmetry = [
+        Writer,
+        Operation,
+    ];
+    deadlock = false;
+}
+
+model trouble {
+    ..store;
+    const POWER_FAILURES = 1;
+    const DAMAGES = 1;
+}
+
+model two_items {
+    ..trouble;
+    const REVISIONS = 2;
+    type Operation = {o1, o2};
+    const POWER_FAILURES = 0;
+    const BOTH_ITEMS = true;
+}
+
+// Controls. Each one has to fail.
+model git_replaces_what_is_there {
+    ..store;
+    const MOVES_ONLY_FROM_THE_EXPECTED_TIP = false;
+    expect = invariant(Shelf::what_is_known_stays);
+}
+
+model a_stale_writer_goes_on_from_the_new_tip {
+    ..store;
+    const LOSES_IF_STALE = false;
+    invariants = [Shelf::nobody_amends_what_they_have_not_read];
+    expect = invariant(Shelf::nobody_amends_what_they_have_not_read);
+}
+
+model does_not_look_for_the_operation {
+    ..store;
+    const LOOKS_FOR_THE_OPERATION = false;
+    invariants = [Shelf::what_was_published_is_not_denied];
+    expect = invariant(Shelf::what_was_published_is_not_denied);
+}
+
+model an_operation_can_be_reused {
+    ..store;
+    const LOOKS_FOR_THE_OPERATION = false;
+    invariants = [Shelf::an_operation_is_there_once];
+    expect = invariant(Shelf::an_operation_is_there_once);
+}
+
+model any_body_gets_the_receipt {
+    ..store;
+    const COMPARES_THE_BODY = false;
+    invariants = [Shelf::a_receipt_is_for_what_was_asked];
+    expect = invariant(Shelf::a_receipt_is_for_what_was_asked);
+}
+
+model a_start_can_be_left_out {
+    ..store;
+    const REFUSES_A_LOST_START = false;
+    expect = invariant(Shelf::the_start_is_kept);
+}
+
+model does_not_miss_what_is_known {
+    ..trouble;
+    const HEEDS_WHAT_IS_KNOWN = false;
+    expect = invariant(Shelf::no_superseded_revision_is_read);
+}
+
+model falls_back_to_what_is_whole {
+    ..trouble;
+    const HOLDS_WHAT_IS_BROKEN = false;
+    invariants = [Shelf::what_is_broken_holds];
+    expect = invariant(Shelf::what_is_broken_holds);
+}
+
+model one_broken_item_holds_all {
+    ..two_items;
+    const ITEMS_ARE_APART = false;
+    expect = invariant(Shelf::only_its_own_trouble_holds_an_item);
+}
+
+// As `git for-each-ref` does with a ref that it cannot read. It only warns.
+model leaves_a_broken_item_out {
+    ..trouble;
+    const LISTS_WHAT_IS_BROKEN = false;
+    expect = invariant(Shelf::no_item_is_missing_from_the_view);
+}
+
+model the_view_is_what_was_noted {
+    ..store;
+    const VIEW_IS_FROM_THE_REFS = false;
+    expect = invariant(Shelf::no_item_is_missing_from_the_view);
+}
+
+// Witnesses.
+model a_receipt_can_be_recovered_later {
+    ..store;
+    invariants = [Shelf::no_receipt_is_recovered_later];
+    expect = invariant(Shelf::no_receipt_is_recovered_later);
+}
+
+model somebody_can_reuse_an_operation {
+    ..store;
+    invariants = [Shelf::no_operation_is_reused];
+    expect = invariant(Shelf::no_operation_is_reused);
+}
+
+model an_item_goes_on_beside_a_broken_one {
+    ..two_items;
+    invariants = [Shelf::no_item_goes_on_beside_a_broken_one];
+    expect = invariant(Shelf::no_item_goes_on_beside_a_broken_one);
+}

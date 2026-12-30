@@ -3,9 +3,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use ono_handoff::files::Wake;
 use ono_handoff::names::{Digest, ProjectId, Revision, Role, RoleName, Scope, SessionAddress};
 use ono_handoff::record::{How, Invalid, Reaches, Record};
+use ono_handoff::store::Wake;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -132,7 +132,7 @@ fn the_replies_are_those_of_the_falsifier() {
 }
 
 #[test]
-fn a_file_that_says_less_or_more_is_no_record() {
+fn a_text_that_says_less_or_more_is_no_record() {
     assert!(changed(|_| ()).is_ok());
     for field in [
         "version",

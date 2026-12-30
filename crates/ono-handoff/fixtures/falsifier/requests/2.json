@@ -1,0 +1,42 @@
+{
+  "item": {
+    "project": "project-example",
+    "scope": "example-item"
+  },
+  "operation": "publish-2",
+  "expected": {
+    "revision": 1,
+    "record": "c16793a351a2ef703ff6d16c9a1ef1eae2e85aad70de1120cf7ba28cf508896a",
+    "position": "86ba8ae72e241499f83ca49b96e28ac24b3eb1f9"
+  },
+  "next": {
+    "owner": "lead",
+    "decision": {
+      "locator": "contents/decision-1.md",
+      "sha256": "3082101445f622c289a2fb7f6b02bf0ac2b1643ff40dc1c1cfcdcf29e1cfc555"
+    },
+    "acceptance": {
+      "locator": "contents/acceptance-2.md",
+      "sha256": "d37c0f04a88bd155ceca56b88e73e487dce9e86b9c14add66812c578fe39209f"
+    },
+    "evidence": [
+      {
+        "locator": "contents/evidence-1.md",
+        "sha256": "8cba2550867328e77db444b6485a01abf64bcd1df5c0a04bab9dd465c7e9b836"
+      }
+    ],
+    "starts": [
+      {
+        "id": "s",
+        "against": 1,
+        "how": {
+          "prompt": {
+            "session": "h:session-a",
+            "request": "request-s",
+            "reaches": "session"
+          }
+        }
+      }
+    ]
+  }
+}

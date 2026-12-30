@@ -75,6 +75,17 @@ pub trait ProductFacts {
     /// Say [`StartFact::NotStarted`] only if you have made sure that it can never start: that there is no receipt yet is not
     /// enough. It settles a prompt only where ono will never say more.
     fn start(&self, item: &Item, start: &Start) -> Option<Observed<StartFact>>;
+
+    /// Whether the item needs anybody any more, by the product's own decision. That every turn has ended does not say so.
+    fn work(&self, record: &Record) -> Observed<WorkFact>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkFact {
+    Open,
+    /// The item leaves the pending view.
+    Over,
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -31,7 +31,8 @@ pub struct ContentRef {
 
 /// What the product decides about a revision. Whether the work was accepted or declined is not here: that stays in the
 /// product's own record, to which `decision` leads.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Contents {
     pub owner: Role,
     pub decision: ContentRef,
@@ -93,7 +94,7 @@ pub struct Record {
 }
 
 impl Record {
-    /// `previous` is the digest of the file of the revision before.
+    /// `previous` is the digest of the record before, as it is stored.
     pub fn new(
         item: Item,
         revision: Revision,
@@ -141,7 +142,8 @@ impl Record {
 }
 
 /// Why something is no record.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Invalid {
     /// Written by a later version of this crate.
     Version(u32),
@@ -171,7 +173,7 @@ impl fmt::Display for Invalid {
 
 impl std::error::Error for Invalid {}
 
-/// A record as it is in its file.
+/// A record as it is stored.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
@@ -179,7 +181,7 @@ struct Stored {
     project: ProjectId,
     scope: Scope,
     revision: Revision,
-    /// Always there, so that a file that has lost it is no first revision.
+    /// Always there, so that a record that has lost it is no first revision.
     #[serde(deserialize_with = "Option::deserialize")]
     previous: Option<Digest>,
     owner: Role,

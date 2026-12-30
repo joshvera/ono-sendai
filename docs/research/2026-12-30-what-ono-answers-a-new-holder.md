@@ -60,7 +60,7 @@ Somebody takes over a role, with no transcript of the holder before. The record 
 | "Not found" | `unknownSubmission` and `unknownAgent` | Finding 5 |
 | A product fact can say "not started" | It means "can never start". It settles a prompt only if ono has no such prompt, or says that it was cancelled | An unconfirmed prompt can still be taken |
 | `ProductFacts::content(ref)`, `start(start)` | Both also get the item | IDs of starts are only unique within an item |
-| `publish` takes the next record | It takes the contents, and numbers the revision itself | The caller cannot name a wrong one |
+| `publish` takes the next record | It takes the contents, the tip that was read and an operation ID, and numbers the revision itself | The caller cannot name a wrong one, and can try again after a lost answer |
 | | Each record has the digest of the one before | So that a changed file in the middle shows |
 | Replies have a time | They have two: when it was asked, and when the answer came. Each fact has the second one, also those of the product | See "Earlier moments" |
 | A product fact is one of the four | It can also be unknown because a receipt matches in part | See "What the product has to tell apart" |
@@ -84,5 +84,5 @@ The time is that of the answer and not of the question, since the state can have
 
 - **A person who releases or resends a prompt that the agent had.** If it is then cancelled, `assess` says "not started" of a prompt to one session, and is wrong. ono would have to keep that there was an earlier attempt. The control `a_person_releases_what_was_typed` in `specs/handoff-recovery.spock` shows it.
 - **`reaches` is what the sender believed.** If the session got the orchestrator role just before the prompt came, `session` was wrong. If in doubt, it is `role`.
-- **The last file of a history can vanish without a trace.** Only a wake that names it, or a later one, shows that.
+- **The end of a history can be lost.** Only somebody who knows of it, such as by a wake, shows that. See [Git as a store of handoffs](2026-12-30-git-as-a-store.md).
 - **How onod behaves was not probed**, such as whether it always reports `busy` before it types.

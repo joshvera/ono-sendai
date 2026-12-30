@@ -1,0 +1,118 @@
+blob
+mark :1
+original-oid e549048b019814a94638f27dba55e7e0c0d58e37
+data 111
+{
+  "operation": "publish-1",
+  "record": "c16793a351a2ef703ff6d16c9a1ef1eae2e85aad70de1120cf7ba28cf508896a"
+}
+
+blob
+mark :2
+original-oid f13fbc690f24787a6094f6e6427fc5065cf249e7
+data 805
+{
+  "version": 1,
+  "project": "project-example",
+  "scope": "example-item",
+  "revision": 1,
+  "previous": null,
+  "owner": "lead",
+  "decision": {
+    "locator": "contents/decision-1.md",
+    "sha256": "3082101445f622c289a2fb7f6b02bf0ac2b1643ff40dc1c1cfcdcf29e1cfc555"
+  },
+  "acceptance": {
+    "locator": "contents/acceptance-1.md",
+    "sha256": "862c380b649513ed41fefc6d455dab7ab341f434de4f01d78ea3c6f566645e9b"
+  },
+  "evidence": [
+    {
+      "locator": "contents/evidence-1.md",
+      "sha256": "8cba2550867328e77db444b6485a01abf64bcd1df5c0a04bab9dd465c7e9b836"
+    }
+  ],
+  "starts": [
+    {
+      "id": "s",
+      "against": 1,
+      "how": {
+        "prompt": {
+          "session": "h:session-a",
+          "request": "request-s",
+          "reaches": "session"
+        }
+      }
+    }
+  ]
+}
+
+reset refs/ono-handoff/v1/project-example/example-item
+commit refs/ono-handoff/v1/project-example/example-item
+mark :3
+original-oid 86ba8ae72e241499f83ca49b96e28ac24b3eb1f9
+author ono-handoff <> 0 +0000
+committer ono-handoff <> 0 +0000
+data 0
+M 100644 :1 operation.json
+M 100644 :2 record.json
+
+blob
+mark :4
+original-oid 89c7bfb40bb67757e2e0daf1feb93d6311ea25e6
+data 111
+{
+  "operation": "publish-2",
+  "record": "03590fe261c44b058b0ee65f37de08cf8e8d0f4bad9d7f57cbb547bdbc483fe8"
+}
+
+blob
+mark :5
+original-oid afef3ab9831832e6d0c891abc15c6077852d9238
+data 867
+{
+  "version": 1,
+  "project": "project-example",
+  "scope": "example-item",
+  "revision": 2,
+  "previous": "c16793a351a2ef703ff6d16c9a1ef1eae2e85aad70de1120cf7ba28cf508896a",
+  "owner": "lead",
+  "decision": {
+    "locator": "contents/decision-1.md",
+    "sha256": "3082101445f622c289a2fb7f6b02bf0ac2b1643ff40dc1c1cfcdcf29e1cfc555"
+  },
+  "acceptance": {
+    "locator": "contents/acceptance-2.md",
+    "sha256": "d37c0f04a88bd155ceca56b88e73e487dce9e86b9c14add66812c578fe39209f"
+  },
+  "evidence": [
+    {
+      "locator": "contents/evidence-1.md",
+      "sha256": "8cba2550867328e77db444b6485a01abf64bcd1df5c0a04bab9dd465c7e9b836"
+    }
+  ],
+  "starts": [
+    {
+      "id": "s",
+      "against": 1,
+      "how": {
+        "prompt": {
+          "session": "h:session-a",
+          "request": "request-s",
+          "reaches": "session"
+        }
+      }
+    }
+  ]
+}
+
+commit refs/ono-handoff/v1/project-example/example-item
+mark :6
+original-oid 747c0e13491a46708efcbecdc4acb05d245a2f8f
+author ono-handoff <> 0 +0000
+committer ono-handoff <> 0 +0000
+data 0
+from :3
+M 100644 :4 operation.json
+M 100644 :5 record.json
+

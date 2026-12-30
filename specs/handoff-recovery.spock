@@ -9,7 +9,7 @@
 //
 // Not here, so it needs tests: that a reply is about this project, this session and this request, the digests of the
 // contents, and starts of other kinds, for which ono has no evidence at all. There a match in part leaves the start unknown as
-// well. The files are specs/handoff-files.spock.
+// well. Where the records are is specs/handoff-store.spock.
 
 const AMENDMENTS: Int;
 const MOVES: Int;

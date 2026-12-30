@@ -3,5 +3,6 @@
     "project": "project-example",
     "scope": "example-item"
   },
-  "revision": 1
+  "revision": 1,
+  "record": "c16793a351a2ef703ff6d16c9a1ef1eae2e85aad70de1120cf7ba28cf508896a"
 }

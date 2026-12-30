@@ -8,9 +8,12 @@ Revision 1 has the start `s`, a prompt to A (`h:session-a`). Revision 2 has anot
 
 | | |
 |---|---|
-| `records/` | Both revisions, as they are published. `2.json` names the digest of `1.json` |
+| `records/` | Both revisions, byte for byte as they are stored. `2.json` names the digest of `1.json` |
+| `requests/` | What the writer asked for, once for each revision |
+| `store.fast-import` | The store after both, for `git fast-import` into an empty bare repository. `original-oid` is the ID that each object has to get |
+| `receipt.json` | The answer to the second request, also if it is tried again |
 | `contents/` | What the locators lead to |
-| `wake.json` | Names revision 1 |
+| `wake.json` | Names revision 1 and its digest |
 | `replies/project.json` | `projects_get` |
 | `replies/holder.json` | `agents_get` of B |
 | `replies/start.json` | `agents_submission` for `s`, with A |
@@ -22,7 +25,9 @@ The replies are results of `tools/call`, recorded from the real tools:
 pnpm install && node crates/ono-handoff/fixtures/probe.mjs --write
 ```
 
-From these files alone, with every reply asked for after the record was read, contents that match, and a product that says nothing of `s`:
+`git-probe.sh` shows what Git does with the refs of a store. It needs only Git, and works in a directory of its own.
+
+From the store, the wake and the replies alone, with every reply asked for after the record was read, contents that match, and a product that says nothing of `s`:
 
 | | |
 |---|---|

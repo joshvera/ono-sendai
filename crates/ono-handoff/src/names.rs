@@ -70,6 +70,11 @@ fn is_id(text: &str, min: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
 }
 
+fn stored_length(text: &str) -> usize {
+    let is_plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-';
+    text.bytes().map(|b| if is_plain(b) { 1 } else { 3 }).sum()
+}
+
 /// Lowercase letters, digits, `_` and `-`, and the first of them passes `is_first`.
 fn is_slug(text: &str, max: usize, is_first: fn(u8) -> bool) -> bool {
     let is_part = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-';
@@ -77,13 +82,14 @@ fn is_slug(text: &str, max: usize, is_first: fn(u8) -> bool) -> bool {
 }
 
 name!(
-    /// ono's ID of a project. It is also the name of a directory.
+    /// ono's ID of a project. It is also part of a name in the store, where each letter in uppercase and each `.` or `:` takes
+    /// three characters. A file name has at most 255, so one that is longer than 200 there is refused.
     ProjectId,
     "a project ID",
-    |text| is_id(text, 1) && !text.starts_with('.')
+    |text| is_id(text, 1) && !text.starts_with('.') && stored_length(text) <= 200
 );
 name!(
-    /// One item of work in a project. It is also the name of a directory, and lowercase since a disk may not tell case apart.
+    /// One item of work in a project. It is also part of a name in the store, and lowercase since a disk may not tell case apart.
     Scope,
     "a scope",
     |text| is_slug(text, 64, |b| b.is_ascii_lowercase() || b.is_ascii_digit())
@@ -119,6 +125,18 @@ name!(
     /// Given to a start by the product, and never to another one of the same item.
     StartId,
     "a start ID",
+    |text| is_id(text, 1)
+);
+name!(
+    /// Given to a request by its writer, and never to another one of the same item.
+    OperationId,
+    "an operation ID",
+    |text| is_id(text, 8)
+);
+name!(
+    /// What a store calls one revision, such as the ID of a commit. Only that store can read it.
+    Position,
+    "a position",
     |text| is_id(text, 1)
 );
 name!(

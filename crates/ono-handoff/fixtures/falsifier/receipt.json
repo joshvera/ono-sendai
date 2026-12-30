@@ -1,0 +1,12 @@
+{
+  "item": {
+    "project": "project-example",
+    "scope": "example-item"
+  },
+  "operation": "publish-2",
+  "tip": {
+    "revision": 2,
+    "record": "03590fe261c44b058b0ee65f37de08cf8e8d0f4bad9d7f57cbb547bdbc483fe8",
+    "position": "747c0e13491a46708efcbecdc4acb05d245a2f8f"
+  }
+}
