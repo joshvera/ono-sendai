@@ -215,3 +215,139 @@ saved that for the whole repository: the `ono-sendai` entry in `~/.claude.json` 
 `hasClaudeMdExternalIncludesApproved: false` and `hasClaudeMdExternalIncludesWarningShown: true`. The repository has no
 `CLAUDE.md` or `.claude/rules` of its own, so nothing should load differently today (inferred). A later `CLAUDE.md` there with
 an import from outside would be left out without a question until those two keys are removed.
+
+## Lane 0 of RFD 0013
+
+2026-12-30, claude 2.1.358, agy 1.6.6, Rex 1.1.0-preview.4, the installed `ono` 0.1.0 (built 2026-12-29 08:54). The four
+questions are those of [RFD 0013](../rfds/RFD0013-report-status.md), section 8. No product code was written.
+
+**One result contradicts the RFD.** Section 5 says that `agy` takes the permission with `--settings`, the same way as
+Claude Code. It does take it, but `permissions` there **replaces** the user's rules. The RFD is not changed, since what to do
+instead is a design choice (see 3).
+
+| | Question | claude | agy |
+|---|---|---|---|
+| 1 | What a call that is abandoned gets | `notifications/cancelled` | `notifications/cancelled` |
+| 2 | Both flags, at start and with `--resume` | work, and the user's servers and rules stay | |
+| 3a | `permissions.allow` in `--settings` | adds | **replaces** |
+| 3b | `mcp(onoreport/report_status)` for a server outside a plugin | | works, except in `strict` |
+| 3c | `mcpServers` in `--settings` | | **no: `agy` does not start** |
+| 4 | `onod` has the right turn open at the call | in every case run | in every case run |
+
+### Rig
+
+- A Rex server of its own (`rex server run`, started with an empty environment) and an `onod` of its own
+  (`ono daemon run --rex SOCK --state DIR`), linked to no worker. Each tab got `ONO_SOCKET` for that `onod`, so the harness's
+  `ono` hooks went to it and not to the one in use. The tabs ran the harness directly (`--shell=none`). `onod` took each for an
+  agent that a person started.
+- A throwaway stdio server `onoreport` with the one tool. It logged every message and signal, held its answer when the summary
+  said `sleep=N`, and at each call read `onod`'s session file for its tab, seven times over 2.5 s.
+
+```sh
+claude --model claude-sonnet-5-6 --effort low --permission-mode default [--resume ID] \
+  --mcp-config '{"mcpServers":{"onoreport":{"command":"PYTHON","args":["server.py","LOG","ONOD_STATE"]}}}' \
+  --settings '{"permissions":{"allow":["mcp__onoreport__report_status"]}}' [-- PROMPT]
+
+# agy: the server is in DIR/.agents/mcp_config.json, and DIR is its own git repository
+agy --model gemini-helium-medium [--mode accept-edits] [--prompt-interactive PROMPT] \
+  --settings '{"trustedWorkspaces":["DIR"],"permissions":{"allow":["mcp(onoreport/report_status)"]}}'
+```
+
+### 1. An abandoned call (measured)
+
+A call was held open and the key was sent into the tab.
+
+| | Esc | Ctrl+C |
+|---|---|---|
+| claude | `notifications/cancelled`, `AbortError: user-cancel`, 36 ms | the same, 46 ms |
+| agy | `notifications/cancelled`, `context canceled`, 44 ms | the same, 89 ms |
+
+The server's input stayed open, and in Claude Code the next call worked on the same process. So what RFD 0013 assumes under
+"One connection for each call" holds for these two keys. `onod` stops a turn with Esc (`Driver::escape`).
+
+### 2. Claude Code's two flags (measured)
+
+At the start and with `--resume`, in `--permission-mode default`:
+
+- `report_status` ran without a question.
+- `/mcp` listed 22 servers: `onoreport` and the user's 21. After the resume the list could not be scrolled to its end. It had
+  the same count and first entries, and the call reached `onoreport`.
+- `/permissions` showed all 27 allow rules and 3 deny rules of the user's `settings.json`, and ours.
+- A command that the user's rules allow (`uv --version`) ran without a question. One that they do not (`touch`) asked, at the
+  start. It was not repeated after the resume.
+
+### 3. agy's `--settings` (measured)
+
+**`permissions` replaces.** `/permissions`, Global, showed 98 allow rules without the flag and 1 with it (ours). The same
+command, which the user's rules allow (`command(python3)`), in `--mode accept-edits`:
+
+| Started with | the allowed command | `touch`, which no rule allows |
+|---|---|---|
+| no `permissions` in `--settings` | ran | asked |
+| `permissions.allow` with our rule only | **asked** | not run |
+
+So a worker started that way would ask for everything its user has allowed. The user has no deny rules in `agy`, so whether
+those are dropped too was not measured. It should be expected.
+
+**The rule's name is `mcp(onoreport/report_status)`** for a server outside a plugin. It was in the workspace's
+`.agents/mcp_config.json`. A server in the global file was not tried, since that is the user's file; the user's own rules for
+the global server `ono` have the same form (`mcp(ono/agents_get)`). In the default mode the call ran without a question with
+the rule, and asked without it. **With `"toolPermission":"strict"` it asked in spite of the rule**, and so did the user's
+allowed command without any flag rule.
+
+**`mcpServers` is refused:** `Error: --settings: unknown setting "mcpServers"`, and `agy` does not start. So the server needs
+the entry that section 5 names as the other way.
+
+**What this leaves open for section 5.** The permission needs another way too:
+
+| Way | For | Against |
+|---|---|---|
+| `ono hooks install` adds the one rule to `permissions.allow` in `agy`'s `settings.json`, beside the server entry | no rule of the user's is replaced; `onod` passes no `--settings` | every `agy` of the user gets the rule; `onod` and `doctor` have to check it |
+| `onod` reads the user's rules at each start and passes them all, and ours | nothing more is written | a running session does not get the user's later rules; if `agy` saves a "Persist to settings.json" answer from its own list, it may write ours into the user's file (not measured) |
+
+The first is the smaller risk. It is not measured: it needs a change to the user's file.
+
+### 4. `onod`'s view at the call (measured)
+
+| The call | claude | agy |
+|---|---|---|
+| first turn, typed | open | open |
+| first turn, from a launch prompt | open (with `--resume`) | open |
+| a later turn | a new turn, open | a new turn, open |
+| after a rest, when the job ends | the turn that rested | the turn that rested |
+| a prompt typed during a rest | a new turn | **the turn that rested** |
+| after that prompt, when the job ends | a new turn | not run |
+
+At the first read after each call of the table, within 0.1 s of it, the turn was open and published, Rex's record said `Working`, and
+there was no `doubt` and no `went_on`. So none of these calls would have been refused by steps 2 or 3 of section 2. The shared
+turn of `agy` is the limit that section 2 already states.
+
+**What this is not.** The sessions were ones that `onod` found, not ones that it opened, and no worker had them. The stub read
+what `onod` had saved; it did not run the `catch_up` and `checked_read` of step 1. `onod` refused one `SessionStart` hook of
+Claude Code, sent 250 ms before it had found the tab, which an opened tab does not risk in this way.
+
+### Also seen, for lane 3
+
+- The server was a direct child of `claude` and of `agy`, also after the resume, as the rule of section 1 needs.
+- Claude Code and `agy` both send `server/discover` (protocol `2026-07-28`) before `initialize`. Both went on to `initialize`
+  after the answer "method not found".
+- When Claude Code quits, the server gets SIGINT and 0.1 s later SIGTERM. When `agy` quits, its input ends.
+- `agy` loads a server from the workspace's `.agents/mcp_config.json`, which the earlier probe did with a plugin.
+- `agy`'s default mode ran `touch` with no rule for it, also with `"toolPermission":"request-review"` in `--settings`.
+
+### Not measured
+
+- Other ways to abandon a call than Esc and Ctrl+C: a time limit of the harness, `/clear`, a rewind.
+- Claude Code's other permission modes with the rule, and a policy that forbids servers from the command line.
+- `agy` with a server in the global file, with `--conversation`, or on a shared server (`agy server status` said inactive).
+- Step 1 of section 2 itself, and a tab that `onod` opened.
+
+### Side effects
+
+- `agy` kept the stub's tool schema in `~/.gemini/antigravity-cli/mcp/onoreport/`. It is still there, since no file under
+  `~/.gemini` was to be changed by hand.
+- Two `agy` sessions called `hosts_list` of the user's `ono` server, which only reads.
+- No dialog was answered with anything but Esc. The `ono-sendai` entries in `~/.claude.json` and the harnesses' settings files
+  are as before, except `agy`'s `settings.json`, which was written at 06:16:45, two minutes before the first `agy` of these
+  probes. It has no probe folder or rule.
+- The harnesses wrote their usual transcripts. The Rex server, `onod`, the tabs and the probe folders are gone.
