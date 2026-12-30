@@ -1,1235 +1,2018 @@
-// Idle parking / auto-sweeping for finished workers with transparent resume.
+// RFD 0013: the tab of a finished worker is closed after an hour, and the next mail opens a new one on the same conversation.
 //
-// Motivation:
-// - Finished workers left open indefinitely keep Rex tabs + agent processes alive
-//   and bloat `onod`'s `Outgoing::begin` / `Log::replay` and `ono-otp`'s
-//   `host.connect` bursts on every WebSocket reconnect.
-// - Hearth uses a 1h idle default (`idleParkAfterMinutes`, default 60, `null` to
-//   disable). Eligible idle workers are automatically parked (closing their Rex
-//   tab while keeping the logical session alive in `ono-otp` and conversation +
-//   transcript parts on `onod`), and transparently resumed under the SAME stable
-//   session ID on the next `agents_prompt`, `agents_wake`, or `projects_orchestrate`.
+// The worker's ID stays the same and is only ono-otp's. onod gets an ordinary new session for each tab, numbered here from 0, and an
+// ended one stays ended. So a restart of onod, a lost Rex or an older onod cannot end a parked worker: onod has nothing open for it.
 //
-// Core state model:
-// - `compute` tracks compute attachment independently of `ended`:
-//     Attached -> Parking -> Parked -> Resuming -> Attached (or Ended).
-// - Parked sessions are NOT `ended`: they preserve stable session ID, project
-//   membership, `roleBindings` (custom worker roles), `supervisions`, composed
-//   assignment, and session history (`onod` keeps `conversation` + `parts` on disk).
-// - Parked sessions have NO open Rex tab and emit ZERO per-session replay frames
-//   during `Outgoing::begin` / `Log::replay` or `host.connect`.
-// - On `onod`, `agents_park` reuses `reopen_refusal` + `unrest` (RFD 0010) to
-//   refuse parking if a local draft, background job, or unresumable conversation
-//   exists, closes over the dedicated `Own` close connection (`slow-close.spock`),
-//   and retires the tab immediately on close without triggering `closing.spock`'s
-//   10s/120s search loop or `Lifecycle::Ended`.
-// - On `onod`, `agents_resume` reattaches the new Rex tab to the existing parked
-//   `Session` via `Opens` (`open.spock`, preventing double-open), preserves
-//   monotonic `sequence` and `parts`, and resets `injected = None` so the latest
-//   composed assignment (including custom-role edits made while parked) is
-//   guaranteed to be injected on `SessionStart` / first `UserPromptSubmit`.
+// Three things are kept apart. `tabs`, `agent`, `last`, `extra`, `chosen`, `helper`, `folder` and `outside` are what really is.
+// `log`, `looked`, `closing` and `result` are onod's. `compute` and all that begins with `k_` is what ono-otp believes. Events reach it
+// later (`unheard`), and it hears them in order, so one step takes it to the newest state.
+//
+// `lost`, `stale`, `needless`, `swept`, `wanted` and `unparsed` are history. `lost` is worked out from what really is at the moment that Rex closes the tab, or
+// that a new one starts. It does not look at why onod or ono-otp thought that this was fine.
+//
+// Assumptions, not checked here:
+// - Nobody types between the second look and the close (RFD 0010 has the same one). Rex has no close with a condition.
+// - onod ends a tab only if it is really gone (specs/closing.spock), opens one at most once for a request (specs/open.spock), and types a
+//   prompt at most once (specs/delivery.spock). A host command is sent again until it is answered. An answer belongs to one request.
+// - Turns end, a draft is sent or cleared (or RFD 0007 reports the prompt behind it), a move or an undo in Rex comes to an end, and a host
+//   comes back. Rex need not answer a close.
+// - The `Stop` hook lists all wakeups and crons but the durable ones, and says the model and the effort. Measured, see the RFD.
+//
+// The hour, and several workers on one host, are in specs/idle-parking-clock.spock.
 
-// ─── Rules (each negative control flips one) ─────────────────────────────────
-const CHECK_NOT_ACTIVE_OR_BLOCKED: Bool;
-const CHECK_NO_SUBAGENTS: Bool;
-const CHECK_NOT_ORCHESTRATOR: Bool;
-const CHECK_NO_PENDING_PROMPT: Bool;
-const CHECK_IDLE_THRESHOLD: Bool;
-const CHECK_NOT_ADOPTED: Bool;
-const CHECK_ONOD_UNREST_AND_RESUMABLE: Bool;
-const PRESERVE_ROLE_AND_SUPERVISION_ON_PARK: Bool;
-const REFRESH_ASSIGNMENT_ON_RESUME_AND_ABORT: Bool;
-const GATE_CLOSE_DURING_PARKING: Bool;
-const DEFER_RESUME_UNTIL_PARK_FINISHES: Bool;
-const DEFER_DELETE_UNTIL_INFLIGHT_FINISHES: Bool;
-const CLOSE_RESUMED_TAB_IF_DELETE_RACED: Bool;
-const FAIL_PROMPT_ON_RESUME_FAILURE: Bool;
-const SKIP_PARKED_IN_RECONNECT_REPLAY: Bool;
-const KEEP_HISTORY_ON_PARK: Bool;
+// ─── Rules, which the negative controls break one by one ─────────────────────
 
-const MAX_PROMPTS: Int;
-const MAX_TROUBLES: Int;
+// ono-otp, before it asks for a park.
+const NOT_IF_IT_ASKED: Bool;
+const NOT_IF_IT_FAILED: Bool;
+const ONLY_AFTER_A_PROMPT_OF_ONO: Bool;
+const ONLY_ONCE_READ: Bool;
+const NOT_WHILE_MAIL_WAITS: Bool;
+const NOT_WHILE_A_HELPER_WORKS: Bool;
+const NOT_THE_ORCHESTRATOR: Bool;
+const NOT_ADOPTED: Bool;
+const ONLY_CLAUDE_CODE: Bool;
+const ASKS_FOR_THE_FEATURE: Bool;
+// onod, at each look.
+const SEES_LATER_EVENTS: Bool;
+const SEES_THE_SCREEN: Bool;
+const SEES_JOBS: Bool;
+const SEES_WAKEUPS: Bool;
+const SEES_DURABLE_CRONS: Bool;
+const SEES_ADDED_DIRECTORIES: Bool;
+const SEES_A_LATER_MODEL: Bool;
+const SEES_THAT_THE_FOLDER_IS_GONE: Bool;
+const LOOKS_TWICE: Bool;
+const LOOKS_AGAIN_WHEN_ASKED_AGAIN: Bool;
+// The close and its end.
+const NOT_FOUND_IS_NOT_CLOSED: Bool;
+const SETTLES_AN_UNANSWERED_CLOSE: Bool;
+const ANY_END_OF_A_PARK_IS_A_PARK: Bool;
+const A_NEW_TURN_SPEAKS_AGAINST_A_PARK: Bool;
+const A_DOWNGRADE_WAITS_FOR_THE_TAB: Bool;
+const GIVES_UP_AFTER_A_DOWNGRADE: Bool;
+const WAITS_FOR_THE_END: Bool;
+const TELLS_TABS_APART: Bool;
+const KEEPS_THE_ROLE_BINDING: Bool;
+const KEEPS_THE_SUPERVISION: Bool;
+// The resume.
+const RESUMES_FOR_ANY_MAIL: Bool;
+const REMEMBERS_A_WAKE: Bool;
+const SENDS_THE_NEW_ASSIGNMENT: Bool;
+const TAKES_THE_LAST_MODEL: Bool;
+const SEES_A_PROCESS_BY_HAND: Bool;
+const RESUMES_FROM_A_TAB_THAT_WAS: Bool;
+const FAILS_WHAT_WAITS: Bool;
+const TELLS_OF_A_FAILURE: Bool;
+const STAYS_PARKED_AFTER_A_FAILURE: Bool;
+const AN_EARLY_END_IS_A_FAILED_RESUME: Bool;
+const TELLS_OF_A_QUESTION_AT_THE_START: Bool;
+// Delete and the role.
+const DELETE_WAITS_FOR_THE_OPEN: Bool;
+const ERASES_EVERY_TAB: Bool;
+const NO_ROLE_WITHOUT_A_TAB: Bool;
+// ─── What a model lets happen ────────────────────────────────────────────────
+
+const LASTS: Set<Last>;
+const EXTRAS: Set<Extra>;
+const KINDS: Set<Kind>;
+const HELPS: Set<Bool>;
+const WISHES: Set<Wish>;
+const MAILS: Int;
+const EDITS: Bool;
+const PROMOTES: Bool;
+const WAKES: Bool;
+const DOWNGRADES: Bool;
+// How often a person or bad luck interferes.
+const ACTS: Int;
+// Enough for one resume, and for another each time that something goes wrong.
+const LAST_TAB: Int = ACTS + 1;
+
+type Tab = 0..=LAST_TAB;
+
+type Mail = 0..MAILS;
+
+type Kind =
+    | Claude
+    | Adopted
+    | OtherHarness
+
+// How the last turn ended.
+type Last =
+    | Never
+    | Done
+    | Asked
+    | Failure
+    | ByHand
+
+// What a close would end besides the program.
+type Extra =
+    | Nothing
+    | Job
+    | Wakeup
+    | DurableCron
+    | Directory
+    // Of a harness whose jobs nobody has measured.
+    | Unseen
+
+type Agent =
+    | Resting
+    | InTurn
+    | InTurnByHand
+    // Text in the composer. No hook says so.
+    | Drafting
+    // Folder trust or a dialog about the subscription, before anything else.
+    | AsksAtStart
+
+type Loss =
+    | ATurn
+    | ADraft
+    | AQuestion
+    | AFailure
+    | APersonsWork
+    | AResult
+    | AJob
+    | ASchedule
+    | ADirectory
+    | AModel
+    | AWait
+    | AConversation
+    | AShell
+
+type Record =
+    | Unknown
+    | Follows
+    | Ended
+    | Erased
+
+type Command =
+    | NoCommand
+    | Park
+    | Open
+    | Close
+    | Erase
+
+type Result =
+    | NoResult
+    | Fine
+    | Refused
 
 type Compute =
     | Attached
     | Parking
     | Parked
     | Resuming
-    | Ended
+    | Over
 
-type Role =
-    | Worker
-    | CustomRole
-    | Orchestrator
-
-type PromptState =
-    | NoPrompt
+type Post =
+    | Unsent
     | Queued
-    | InFlight
-    | Unresolved
-    | Delivered
+    | Taken
     | Failed
+    | Cancelled
 
-type DeletePending =
-    | NoDelete
-    | PendingArchive
-    | PendingErase
+type Wish =
+    | Stay
+    | Archive
+    | Wipe
 
-type TabState =
-    | TabOpen
-    | TabClosing
-    | TabClosed
-    | TabOpening
-
-type OnodSession =
-    | OnodOpen
-    | OnodParked
-    | OnodEnded
-
-type OnodUnrest =
-    | AtRest
-    | LocalDraft
-    | LocalBackground
-    | Unresumable
-
-type HostCmd =
-    | NoCmd
-    | CmdPark
-    | CmdResume
-    | CmdDelete
-
-type Rev = 1..=2;
+type Notice =
+    | Quiet
+    | Told
+    | Heard
 
 struct World {
-    // ─── ono-otp logical session state ───────────────────────────────────────
+    // ─── What really is ────────────────────────────────────────────────────
+    kind: Kind,
+    tabs: Set<Tab>,
+    // Rex does not find the tab: it moves, or somebody closed it and can still undo that.
+    away: Bool,
+    agent: Agent,
+    last: Last,
+    read: Bool,
+    extra: Extra,
+    // Of the conversation, and what the last `Stop` said of it.
+    chosen: 0..=1,
+    stop_said: 0..=1,
+    // A helper that this worker started, and whose report it waits for.
+    helper: Bool,
+    folder: Bool,
+    // A person resumed the conversation in a terminal of their own.
+    outside: Bool,
+    // What the agent in the tab was told of its assignment.
+    has_revision: 0..=1,
+    has_role: Bool,
+
+    // ─── onod ──────────────────────────────────────────────────────────────
+    log: Map<Tab, Record>,
+    online: Bool,
+    knows_park: Bool,
+    // It has begun with the command that this connection brought. It does so once.
+    begun: Bool,
+    looked: Bool,
+    // The tab does not answer. onod looks for it.
+    closing: Bool,
+    tried: Bool,
+    crashed: Bool,
+    result: Result,
+
+    // ─── On the way ────────────────────────────────────────────────────────
+    unheard: Bool,
+    // Among them is a newer turn.
+    turned: Bool,
+
+    // ─── ono-otp ───────────────────────────────────────────────────────────
     compute: Compute,
-    adopted: Bool,
-    role: Role,
-    role_rev: Rev,
-    supervised: Bool,
-    ready: Bool,
-    active_turn: Bool,
-    blocked: Bool,
-    subagents: Bool,
-    idle_elapsed: Bool,
-    prompt: PromptState,
-    prompts_sent: 0..=MAX_PROMPTS,
-    wake_asked: Bool,
-    archived: Bool,
-    delete_pending: DeletePending,
-    erased: Bool,
-    cmd_in_flight: HostCmd,
-    host_online: Bool,
-    troubles: 0..=MAX_TROUBLES,
+    command: Command,
+    tab: Tab,
+    // The tab whose conversation the next one goes on with.
+    from: Tab,
+    // A resume that has not taken a turn yet.
+    fresh: Bool,
+    // The log has events that are newer than the ones on which the park was decided.
+    later: Bool,
+    k_last: Last,
+    k_busy: Bool,
+    k_read: Bool,
+    k_chosen: 0..=1,
+    revision: 0..=1,
+    bound: Bool,
+    watched: Bool,
+    orchestrator: Bool,
+    mail: Map<Mail, Post>,
+    wake: Bool,
+    wish: Wish,
+    failure: Notice,
+    question: Notice,
+    acts: 0..=ACTS,
 
-    // ─── onod + Rex physical tab state ───────────────────────────────────────
-    tab: TabState,
-    onod_state: OnodSession,
-    onod_role: Role,
-    onod_rev: Rev,
-    onod_unrest: OnodUnrest,
-    history_preserved: Bool,
-
-    // ─── Safety & witness history flags ──────────────────────────────────────
-    parked_ineligible: Bool,
-    lost_role_or_supervision: Bool,
-    stale_assignment_on_delivery: Bool,
-    typed_into_closing: Bool,
-    double_close: Bool,
-    double_open: Bool,
-    parked_replay_burst: Bool,
-    // Witnesses.
-    has_parked: Bool,
-    edited_while_parked: Bool,
-    did_park_and_resume_custom_role: Bool,
-    prompted_during_closing: Bool,
-    did_resume_after_slow_close_prompt: Bool,
-    deleted_during_resuming: Bool,
-    promoted_during_parking: Bool,
-    did_resume_as_orch_after_park: Bool,
+    // ─── History ───────────────────────────────────────────────────────────
+    lost: Set<Loss>,
+    stale: Bool,
+    needless: Bool,
+    // The last tab was closed by a park.
+    swept: Bool,
+    // Somebody asked to see the worker again, and has neither got a tab nor heard why not.
+    wanted: Bool,
+    unparsed: Bool,
 }
 
 impl World {
     action init() -> World {
-        let adopted = one_of({false, true});
+        let last = one_of(LASTS);
+        let kind = one_of(KINDS);
+        let extra = one_of(EXTRAS);
+        let helper = one_of(HELPS);
+        require extra == Unseen ==> kind == OtherHarness;
         World {
+            kind: kind,
+            tabs: {0},
+            away: false,
+            agent: Resting,
+            last: last,
+            read: false,
+            extra: extra,
+            chosen: 0,
+            stop_said: 0,
+            helper: helper,
+            folder: true,
+            outside: false,
+            has_revision: 0,
+            has_role: true,
+            log: {t -> if t == 0 { Follows } else { Unknown } for t: Tab},
+            online: true,
+            knows_park: true,
+            begun: false,
+            looked: false,
+            closing: false,
+            tried: false,
+            crashed: false,
+            result: NoResult,
+            unheard: false,
+            turned: false,
             compute: Attached,
-            adopted,
-            role: Worker,
-            role_rev: 1,
-            supervised: true,
-            ready: true,
-            active_turn: false,
-            blocked: false,
-            subagents: false,
-            idle_elapsed: false,
-            prompt: NoPrompt,
-            prompts_sent: 0,
-            wake_asked: false,
-            archived: false,
-            delete_pending: NoDelete,
-            erased: false,
-            cmd_in_flight: NoCmd,
-            host_online: true,
-            troubles: 0,
-            tab: TabOpen,
-            onod_state: OnodOpen,
-            onod_role: Worker,
-            onod_rev: 1,
-            onod_unrest: AtRest,
-            history_preserved: true,
-            parked_ineligible: false,
-            lost_role_or_supervision: false,
-            stale_assignment_on_delivery: false,
-            typed_into_closing: false,
-            double_close: false,
-            double_open: false,
-            parked_replay_burst: false,
-            has_parked: false,
-            edited_while_parked: false,
-            did_park_and_resume_custom_role: false,
-            prompted_during_closing: false,
-            did_resume_after_slow_close_prompt: false,
-            deleted_during_resuming: false,
-            promoted_during_parking: false,
-            did_resume_as_orch_after_park: false,
+            command: NoCommand,
+            tab: 0,
+            from: 0,
+            fresh: false,
+            later: false,
+            k_last: last,
+            k_busy: false,
+            k_read: false,
+            k_chosen: 0,
+            revision: 0,
+            bound: true,
+            watched: true,
+            orchestrator: false,
+            mail: {m -> Unsent for m: Mail},
+            wake: false,
+            wish: Stay,
+            failure: Quiet,
+            question: Quiet,
+            acts: 0,
+            lost: {},
+            stale: false,
+            needless: false,
+            swept: false,
+            wanted: false,
+            unparsed: false,
         }
     }
 
-    // ─── Helpers ─────────────────────────────────────────────────────────────
-
-    fn has_pending_prompt(self) -> Bool {
-        self.prompt == Queued || self.prompt == InFlight || self.prompt == Unresolved
+    fn is_here(self) -> Bool {
+        self.tab in self.tabs
     }
 
-    fn truly_idle_on_worker(self) -> Bool {
-        self.compute == Attached
-        && self.ready
-        && !self.active_turn
-        && !self.blocked
-        && !self.subagents
-        && !self.has_pending_prompt()
-        && !self.archived
-        && self.delete_pending == NoDelete
-        && self.cmd_in_flight == NoCmd
-    }
-
-    fn truly_eligible_to_park(self) -> Bool {
-        self.truly_idle_on_worker()
-        && !self.adopted
-        && self.role != Orchestrator
-        && self.idle_elapsed
-        && self.host_online
-    }
-
-    fn wants_resume(self) -> Bool {
-        self.delete_pending == NoDelete
-        && (self.prompt == Queued || self.wake_asked)
-    }
-
-    fn sync_assignment(self) -> World {
-        World {
-            ..self,
-            onod_role: self.role,
-            onod_rev: self.role_rev,
+    fn is_queued(self) -> Bool {
+        exists m: Mail {
+            self.mail[m] == Queued
         }
     }
 
-    fn fail_queued_prompt(self) -> PromptState {
-        if self.prompt == Queued { Failed } else { self.prompt }
-    }
+    // ─── People, and bad luck ──────────────────────────────────────────────
 
-    fn fail_all_open_prompts(self) -> PromptState {
-        if self.has_pending_prompt() { Failed } else { self.prompt }
-    }
-
-    fn begin_resume(self) -> World {
-        let is_double = self.tab != TabClosed || self.cmd_in_flight == CmdResume;
-        let base = World {
+    action a_person_types(self) -> World {
+        require self.acts < ACTS && self.is_here() && !self.away && self.agent == Resting;
+        Self {
             ..self,
-            compute: Resuming,
-            ready: false,
-            idle_elapsed: false,
-            wake_asked: false,
-            cmd_in_flight: CmdResume,
-            double_open: self.double_open || is_double,
-        };
-        if REFRESH_ASSIGNMENT_ON_RESUME_AND_ABORT {
-            base.sync_assignment()
+            agent: Drafting,
+            acts: self.acts + 1,
+        }
+    }
+
+    action a_person_sends_it_or_not(self) -> World {
+        require self.is_here() && self.agent == Drafting;
+        any {
+            Self {
+                ..self,
+                agent: Resting,
+            },
+            Self {
+                ..self,
+                agent: InTurnByHand,
+                later: self.compute == Parking,
+                unheard: true,
+                turned: true,
+            },
+        }
+    }
+
+    // `/model` or `/effort` in the tab. No hook says so before the next turn ends.
+    action a_person_picks_a_model(self) -> World {
+        require self.acts < ACTS
+        && self.is_here()
+        && !self.away
+        && self.agent == Resting
+        && self.chosen == 0;
+        Self {
+            ..self,
+            chosen: 1,
+            acts: self.acts + 1,
+        }
+    }
+
+    // It is moved to another Rex session, or closed with ⌘W.
+    action a_person_takes_the_tab_away(self) -> World {
+        require self.acts < ACTS && self.is_here() && !self.away;
+        Self {
+            ..self,
+            away: true,
+            closing: true,
+            looked: false,
+            acts: self.acts + 1,
+        }
+    }
+
+    action the_tab_comes_back_or_is_gone(self) -> World {
+        require self.away;
+        any {
+            Self {
+                ..self,
+                away: false,
+            },
+            Self {
+                ..self,
+                away: false,
+                tabs: self.tabs - {self.tab},
+                agent: Resting,
+            },
+        }
+    }
+
+    action the_program_dies(self) -> World {
+        require self.acts < ACTS && self.is_here() && !self.away;
+        Self {
+            ..self,
+            tabs: self.tabs - {self.tab},
+            agent: Resting,
+            closing: true,
+            looked: false,
+            acts: self.acts + 1,
+        }
+    }
+
+    // `claude --resume` by hand, once ono's tab has gone.
+    action a_person_resumes_by_hand(self) -> World {
+        require self.acts < ACTS && self.tabs == {} && !self.outside;
+        Self {
+            ..self,
+            outside: true,
+            acts: self.acts + 1,
+        }
+    }
+
+    action the_worktree_is_removed(self) -> World {
+        require self.acts < ACTS && self.folder;
+        Self {
+            ..self,
+            folder: false,
+            acts: self.acts + 1,
+        }
+    }
+
+    action a_person_answers_at_the_start(self) -> World {
+        require self.is_here() && self.agent == AsksAtStart;
+        Self {
+            ..self,
+            agent: Resting,
+            unheard: true,
+        }
+    }
+
+    // Answers on the way are lost.
+    action the_connection_drops(self) -> World {
+        require self.acts < ACTS && self.online;
+        Self {
+            ..self,
+            online: false,
+            result: NoResult,
+            acts: self.acts + 1,
+        }
+    }
+
+    // Whatever onod had begun is forgotten, and every tab that is not known to be there counts as missing.
+    action onod_restarts(self) -> World {
+        require self.acts < ACTS;
+        let knows = one_of(if DOWNGRADES { {self.knows_park, false} } else { {self.knows_park} });
+        Self {
+            ..self,
+            online: false,
+            knows_park: knows,
+            looked: false,
+            result: NoResult,
+            closing: self.log[self.tab] == Follows,
+            crashed: !ANY_END_OF_A_PARK_IS_A_PARK && self.log[self.tab] == Follows,
+            acts: self.acts + 1,
+        }
+    }
+
+    // An older onod does not get a `park` that waits for an answer. It may have closed the tab before.
+    action the_host_connects(self) -> World {
+        require !self.online;
+        if self.command == Park && !self.knows_park && ASKS_FOR_THE_FEATURE {
+            Self {
+                ..self,
+                online: true,
+                begun: false,
+                command: NoCommand,
+                compute: if A_DOWNGRADE_WAITS_FOR_THE_TAB { Parking } else { Attached },
+            }
         } else {
-            base
+            Self {
+                ..self,
+                online: true,
+                begun: self.looked,
+            }
         }
     }
 
-    fn finalize_ended(self, is_erase: Bool) -> World {
-        World {
+    // ─── The agent ─────────────────────────────────────────────────────────
+
+    action a_turn_ends(self) -> World {
+        require self.is_here() && (self.agent == InTurn || self.agent == InTurnByHand);
+        let how = one_of(
+            if self.agent == InTurnByHand { {ByHand} } else { LASTS - {Never, ByHand} }
+        );
+        let extra = one_of(EXTRAS);
+        require extra == Unseen ==> self.kind == OtherHarness;
+        Self {
             ..self,
-            compute: Ended,
-            ready: false,
-            active_turn: false,
-            blocked: false,
-            subagents: false,
-            idle_elapsed: false,
-            wake_asked: false,
-            supervised: false,
-            role: if is_erase && self.role == CustomRole { Worker } else { self.role },
-            erased: self.erased || is_erase,
-            delete_pending: NoDelete,
-            cmd_in_flight: NoCmd,
-            prompt: self.fail_all_open_prompts(),
-            tab: TabClosed,
-            onod_state: OnodEnded,
+            agent: Resting,
+            last: how,
+            read: false,
+            extra: extra,
+            stop_said: self.chosen,
+            later: self.compute == Parking,
+            unheard: true,
+            turned: true,
         }
     }
 
-    // ─── Normal worker lifecycle & idle clock ────────────────────────────────
+    // ─── onod: the park ────────────────────────────────────────────────────
 
-    // Idle threshold (default 1h) elapses since the worker last became idle.
-    action idle_threshold_elapses(self) -> World {
-        require self.compute == Attached
-        && self.ready
-        && !self.active_turn
-        && !self.blocked
-        && !self.archived
-        && !self.idle_elapsed;
-        Self { ..self, idle_elapsed: true }
+    fn speaks_against(self) -> Bool {
+        SEES_LATER_EVENTS
+        && self.later
+        || SEES_THE_SCREEN && self.agent != Resting
+        || SEES_JOBS && self.extra == Job
+        || SEES_WAKEUPS && self.extra == Wakeup
+        || SEES_DURABLE_CRONS && self.extra == DurableCron
+        || SEES_ADDED_DIRECTORIES && self.extra == Directory
+        || SEES_A_LATER_MODEL && self.chosen != self.stop_said
+        || SEES_THAT_THE_FOLDER_IS_GONE && !self.folder
     }
 
-    // A person starts a turn directly in the tab (or a background continuation fires),
-    // which may arrive right as the idle alarm is about to evaluate.
-    action human_starts_turn(self) -> World {
-        require !self.adopted
+    fn may_look(self) -> Bool {
+        self.online
+        && self.command == Park
+        && self.result == NoResult
+        && self.log[self.tab] == Follows
+        && !self.closing
+    }
+
+    // An older onod cannot parse the command, and drops the connection over it, each time.
+    action an_old_onod_gets_a_park(self) -> World {
+        require self.may_look() && !self.knows_park && !self.unparsed;
+        Self {
+            ..self,
+            unparsed: true,
+        }
+    }
+
+    action onod_looks(self) -> World {
+        require self.may_look() && self.knows_park && !self.begun;
+        let begun = Self {
+            ..self,
+            begun: true,
+        };
+        if self.tried && !LOOKS_AGAIN_WHEN_ASKED_AGAIN {
+            begun.rex_gets_the_close()
+        } else {
+            if self.speaks_against() {
+                Self {
+                    ..begun,
+                    result: Refused,
+                }
+            } else {
+                Self {
+                    ..begun,
+                    looked: true,
+                }
+            }
+        }
+    }
+
+    action onod_looks_again_and_closes(self) -> World {
+        require self.may_look() && self.knows_park && self.looked;
+        if LOOKS_TWICE && self.speaks_against() {
+            Self {
+                ..self,
+                looked: false,
+                result: Refused,
+            }
+        } else {
+            self.rex_gets_the_close()
+        }
+    }
+
+    // What ends with the program, whatever anybody knew of it.
+    fn losses(self) -> Set<Loss> {
+        (
+            match self.agent {
+                Resting => ({}),
+                Drafting => ({ADraft}),
+                InTurn => ({ATurn}),
+                InTurnByHand => ({ATurn}),
+                AsksAtStart => ({}),
+            }
+        ) | (
+            match self.last {
+                Never => ({AConversation}),
+                Done => ({}),
+                Asked => ({AQuestion}),
+                Failure => ({AFailure}),
+                ByHand => ({APersonsWork}),
+            }
+        ) | (if self.last == Done && !self.read { {AResult} } else { {} }) | (
+            match self.extra {
+                Nothing => ({}),
+                Job => ({AJob}),
+                Unseen => ({AJob}),
+                Wakeup => ({ASchedule}),
+                DurableCron => ({ASchedule}),
+                Directory => ({ADirectory}),
+            }
+        ) | (if self.helper { {AWait} } else { {} }) | (
+            if !self.folder {
+                {AConversation}
+            } else {
+                {}
+            }
+        ) | (if self.kind == Adopted { {AShell} } else { {} })
+    }
+
+    // It closes the tab or does not, and may say nothing either way. Then onod looks for the tab. If Rex says that it did, onod passes that
+    // on at once, and ends the session some seconds later.
+    action rex_gets_the_close(self) -> World {
+        let closed = Self {
+            ..self,
+            tabs: self.tabs - {self.tab},
+            agent: Resting,
+            looked: false,
+            closing: true,
+            tried: !LOOKS_AGAIN_WHEN_ASKED_AGAIN,
+            swept: true,
+            lost: self.lost | self.losses(),
+        };
+        any {
+            Self {
+                ..closed,
+                result: Fine,
+            },
+            closed,
+            Self {
+                ..self,
+                looked: false,
+                closing: true,
+                tried: !LOOKS_AGAIN_WHEN_ASKED_AGAIN,
+            },
+        }
+    }
+
+    // Two minutes of searching, or a read that finds the tab. A tab that is away is neither.
+    action onod_finds_out(self) -> World {
+        require self.closing && self.log[self.tab] == Follows;
+        // Also if the tab went away between the two looks.
+        let was_asked = self.begun && (self.command == Park || self.command == Close);
+        if self.is_here() && (!self.away || !NOT_FOUND_IS_NOT_CLOSED) {
+            if self.away {
+                self.the_session_ends()
+            } else {
+                Self {
+                    ..self,
+                    closing: false,
+                    looked: false,
+                    crashed: false,
+                    result:
+                        if was_asked && SETTLES_AN_UNANSWERED_CLOSE {
+                            Refused
+                        } else {
+                            self.result
+                        },
+                }
+            }
+        } else {
+            require !self.away;
+            self.the_session_ends()
+        }
+    }
+
+    action the_session_ends(self) -> World {
+        Self {
+            ..self,
+            log: self.log.update(self.tab, Ended),
+            closing: false,
+            unheard: true,
+            result: if self.command == Park || self.command == Close { Fine } else { self.result },
+        }
+    }
+
+    // ─── onod: the resume, the delete and the erase ────────────────────────
+
+    action onod_opens(self) -> World {
+        require self.online && self.command == Open && self.result == NoResult;
+        match self.log[self.tab] {
+            // It did before the answer was lost.
+            Follows => Self {
+                ..self,
+                result: Fine,
+            },
+            Ended => Self {
+                ..self,
+                result: Fine,
+            },
+            Erased => Self {
+                ..self,
+                result: Fine,
+            },
+            Unknown => {
+                if self.log[self.from] != Ended {
+                    Self {
+                        ..self,
+                        result: Refused,
+                        needless: true,
+                    }
+                } else {
+                    if !self.folder || SEES_A_PROCESS_BY_HAND && self.outside {
+                        Self {
+                            ..self,
+                            result: Refused,
+                        }
+                    } else {
+                        any { self.a_tab_opens(Resting), self.bad_luck_at_the_open(), }
+                    }
+                }
+            },
+        }
+    }
+
+    action bad_luck_at_the_open(self) -> World {
+        require self.acts < ACTS;
+        let unlucky = Self {
+            ..self,
+            acts: self.acts + 1,
+        };
+        any {
+            unlucky.a_tab_opens(AsksAtStart),
+            // The program is not there, or Rex refuses.
+            Self {
+                ..unlucky,
+                result: Refused,
+            },
+        }
+    }
+
+    action a_tab_opens(self, agent: Agent) -> World {
+        let choice = if TAKES_THE_LAST_MODEL { self.k_chosen } else { 0 };
+        Self {
+            ..self,
+            tabs: self.tabs | {self.tab},
+            log: self.log.update(self.tab, Follows),
+            agent: agent,
+            extra: Nothing,
+            chosen: choice,
+            stop_said: choice,
+            has_revision: if SENDS_THE_NEW_ASSIGNMENT { self.revision } else { self.has_revision },
+            has_role: self.bound,
+            result: Fine,
+            unheard: agent == Resting,
+            crashed: false,
+            swept: false,
+            // A tab that ended by itself during a park is no loss by ono.
+            lost:
+                if choice == self.chosen || !self.swept { self.lost } else { self.lost | {AModel} },
+        }
+    }
+
+    // A delete that somebody asked for looks at nothing.
+    action onod_deletes(self) -> World {
+        require self.online
+        && self.command == Close
+        && self.result == NoResult
+        && !self.closing
+        && !self.begun;
+        if self.log[self.tab] == Follows {
+            let begun = Self {
+                ..self,
+                begun: true,
+                closing: true,
+            };
+            any {
+                Self {
+                    ..begun,
+                    tabs: self.tabs - {self.tab},
+                    agent: Resting,
+                },
+                begun.nothing_comes_of_it(),
+            }
+        } else {
+            Self {
+                ..self,
+                result: Fine,
+            }
+        }
+    }
+
+    action nothing_comes_of_it(self) -> World {
+        require self.acts < ACTS;
+        Self {
+            ..self,
+            acts: self.acts + 1,
+        }
+    }
+
+    action onod_erases(self) -> World {
+        require self.online && self.command == Erase && self.result == NoResult;
+        let named: Set<Tab> = if ERASES_EVERY_TAB { 0..=self.tab } else { {self.tab} };
+        Self {
+            ..self,
+            log:
+                {
+                    t -> if t in named && self.log[t] == Ended {
+                        Erased
+                    } else {
+                        self.log[t]
+                    } for t: Tab
+                },
+            result: Fine,
+        }
+    }
+
+    // ─── ono-otp hears ─────────────────────────────────────────────────────
+
+    action it_hears_the_events(self) -> World {
+        require self.online && self.unheard;
+        let now = Self {
+            ..self,
+            unheard: false,
+            turned: false,
+            fresh: self.fresh && !self.turned,
+            k_last: self.last,
+            k_busy: self.agent == InTurn || self.agent == InTurnByHand,
+            k_read: self.read,
+            k_chosen: self.stop_said,
+        };
+        if self.log[self.tab] == Ended {
+            now.hears_the_end()
+        } else {
+            if self.compute == Resuming && self.log[self.tab] == Follows {
+                Self {
+                    ..now,
+                    compute: Attached,
+                    from: self.tab,
+                    wake: false,
+                    wanted: false,
+                }
+            } else {
+                now
+            }
+        }
+    }
+
+    action hears_the_end(self) -> World {
+        let was_parked = self.compute == Parking
+        && (!self.later || !A_NEW_TURN_SPEAKS_AGAINST_A_PARK)
+        && (ANY_END_OF_A_PARK_IS_A_PARK || !self.crashed);
+        let command = if self.command == Erase { Erase } else { NoCommand };
+        let settled = Self {
+            ..self,
+            command: command,
+            begun: false,
+            result: NoResult,
+        };
+        if self.compute == Over || self.compute == Parked {
+            settled
+        } else {
+            if self.wish != Stay {
+                settled.it_is_over()
+            } else {
+                if was_parked {
+                    settled.it_is_parked()
+                } else {
+                    if self.fresh && AN_EARLY_END_IS_A_FAILED_RESUME {
+                        Self {
+                            ..settled,
+                            from: self.tab,
+                        }.the_resume_failed()
+                    } else {
+                        settled.it_is_over()
+                    }
+                }
+            }
+        }
+    }
+
+    action it_is_parked(self) -> World {
+        Self {
+            ..self,
+            compute: Parked,
+            tried: false,
+            crashed: false,
+            bound: self.bound && KEEPS_THE_ROLE_BINDING,
+            watched: self.watched && KEEPS_THE_SUPERVISION,
+        }
+    }
+
+    action it_is_over(self) -> World {
+        Self {
+            ..self,
+            compute: Over,
+            fresh: false,
+            bound: false,
+            watched: false,
+            orchestrator: false,
+            wake: false,
+            wanted: false,
+            mail: {m -> if self.mail[m] == Queued { Cancelled } else { self.mail[m] } for m: Mail},
+        }
+    }
+
+    action the_resume_failed(self) -> World {
+        let was_wanted = self.wake || self.is_queued();
+        let settled = Self {
+            ..self,
+            fresh: false,
+            wake: false,
+            mail:
+                {
+                    m -> if FAILS_WHAT_WAITS && self.mail[m] == Queued {
+                        Failed
+                    } else {
+                        self.mail[m]
+                    } for m: Mail
+                },
+            failure: if TELLS_OF_A_FAILURE && was_wanted { Told } else { self.failure },
+            wanted: self.wanted && !TELLS_OF_A_FAILURE,
+        };
+        if STAYS_PARKED_AFTER_A_FAILURE {
+            Self {
+                ..settled,
+                compute: Parked,
+            }
+        } else {
+            settled.it_is_over()
+        }
+    }
+
+    action it_hears_the_answer(self) -> World {
+        require self.online && self.result != NoResult;
+        let answered = Self {
+            ..self,
+            command: NoCommand,
+            begun: false,
+            result: NoResult,
+            tried: false,
+        };
+        match self.command {
+            Park => {
+                if self.result == Refused {
+                    Self {
+                        ..answered,
+                        compute: Attached,
+                        wake: false,
+                        wanted: false,
+                    }
+                } else {
+                    // The end is on its way, and settles it.
+                    if WAITS_FOR_THE_END { answered } else { answered.it_is_parked() }
+                }
+            },
+            Open => {
+                if self.result == Refused {
+                    if self.compute == Over { answered } else { answered.the_resume_failed() }
+                } else {
+                    Self {
+                        ..answered,
+                        from: self.tab,
+                    }
+                }
+            },
+            Close => answered,
+            Erase => answered,
+            NoCommand => Self {
+                ..self,
+                result: NoResult,
+            },
+        }
+    }
+
+    // onod sends again what was not acknowledged, here the end of the tab before this one.
+    action the_old_end_comes_again(self) -> World {
+        require !TELLS_TABS_APART
+        && self.online
+        && self.tab > 0
         && self.compute == Attached
-        && self.tab == TabOpen
-        && !self.active_turn
-        && !self.blocked
-        && self.delete_pending == NoDelete
-        && self.troubles < MAX_TROUBLES;
-        Self {
-            ..self,
-            active_turn: true,
-            ready: false,
-            troubles: self.troubles + 1,
-        }
+        && self.log[self.tab] == Follows;
+        self.it_is_over()
     }
 
-    // Turn finishes cleanly (optionally leaving background subagents running, per events.ts:74).
-    action turn_ends(self, leaves_subagents: Bool) -> World {
-        require self.compute == Attached && self.tab == TabOpen && self.active_turn && !self.blocked;
-        require !leaves_subagents || !self.subagents;
-        Self {
-            ..self,
-            active_turn: false,
-            subagents: self.subagents || leaves_subagents,
-            ready: self.delete_pending == NoDelete,
-            idle_elapsed: false,
-        }
+    // ─── ono-otp acts ──────────────────────────────────────────────────────
+
+    fn may_be_parked(self) -> Bool {
+        self.compute == Attached
+        && self.online
+        && self.command == NoCommand
+        && self.wish == Stay
+        && !self.k_busy
+        && !self.wake
+        && (!self.is_queued() || !NOT_WHILE_MAIL_WAITS)
+        && (self.knows_park || !ASKS_FOR_THE_FEATURE)
+        && (self.k_last != Asked || !NOT_IF_IT_ASKED)
+        && (self.k_last != Failure || !NOT_IF_IT_FAILED)
+        && (self.k_last != ByHand || !ONLY_AFTER_A_PROMPT_OF_ONO)
+        && (self.k_read || !ONLY_ONCE_READ)
+        && (!self.helper || !NOT_WHILE_A_HELPER_WORKS)
+        && (!self.orchestrator || !NOT_THE_ORCHESTRATOR)
+        && (self.kind != Adopted || !NOT_ADOPTED)
+        && (self.kind != OtherHarness || !ONLY_CLAUDE_CODE)
     }
 
-    action subagents_end(self) -> World {
-        require self.compute == Attached && self.tab == TabOpen && self.subagents;
-        Self {
-            ..self,
-            subagents: false,
-            idle_elapsed: false,
-        }
-    }
-
-    // Worker blocks waiting for human approval (either during a turn or outside one, contract.ts:178).
-    action worker_blocks(self) -> World {
-        require !self.adopted
-        && self.compute == Attached
-        && self.tab == TabOpen
-        && !self.blocked
-        && self.delete_pending == NoDelete
-        && self.troubles < MAX_TROUBLES;
-        Self {
-            ..self,
-            blocked: true,
-            ready: false,
-            troubles: self.troubles + 1,
-        }
-    }
-
-    action worker_unblocks(self) -> World {
-        require self.compute == Attached && self.tab == TabOpen && self.blocked;
-        Self {
-            ..self,
-            blocked: false,
-            ready: !self.active_turn && self.delete_pending == NoDelete && self.prompt != InFlight && self.prompt != Unresolved,
-            idle_elapsed: false,
-        }
-    }
-
-    // Local onod-only unrest appears or clears while the tab is open (human draft,
-    // background job, or conversation becomes unresumable).
-    action onod_unrest_changes(self, unrest: OnodUnrest) -> World {
-        require !self.adopted && self.compute == Attached && self.tab == TabOpen;
-        require unrest != self.onod_unrest;
-        require unrest == AtRest || self.troubles < MAX_TROUBLES;
-        Self {
-            ..self,
-            onod_unrest: unrest,
-            troubles: if unrest != AtRest { self.troubles + 1 } else { self.troubles },
-        }
-    }
-
-    // ─── Idle parking (alarm -> onod check -> Rex close) ─────────────────────
-
-    action start_park(self) -> World {
-        require self.compute == Attached
-        && !self.archived
-        && self.delete_pending == NoDelete
-        && self.cmd_in_flight == NoCmd
-        && self.host_online;
-        require CHECK_NOT_ACTIVE_OR_BLOCKED ==> (!self.active_turn && !self.blocked && self.ready);
-        require CHECK_NO_SUBAGENTS ==> !self.subagents;
-        require CHECK_NOT_ORCHESTRATOR ==> (self.role != Orchestrator);
-        require CHECK_NO_PENDING_PROMPT ==> !self.has_pending_prompt();
-        require CHECK_IDLE_THRESHOLD ==> self.idle_elapsed;
-        require CHECK_NOT_ADOPTED ==> !self.adopted;
-        let bad = !self.truly_eligible_to_park();
+    action it_asks_for_a_park(self) -> World {
+        require self.may_be_parked() && self.tab + 1 + ACTS - self.acts <= LAST_TAB;
         Self {
             ..self,
             compute: Parking,
-            ready: if GATE_CLOSE_DURING_PARKING { false } else { self.ready },
-            cmd_in_flight: CmdPark,
-            parked_ineligible: self.parked_ineligible || bad,
+            command: Park,
+            begun: false,
+            tried: false,
+            later: self.unheard,
         }
     }
 
-    // onod checks reopen_refusal + unrest before closing the Rex tab.
-    action onod_park_refuse(self) -> World {
-        require self.compute == Parking
-        && self.cmd_in_flight == CmdPark
-        && self.tab == TabOpen
-        && self.host_online
-        && CHECK_ONOD_UNREST_AND_RESUMABLE
-        && self.onod_unrest != AtRest;
-        if self.delete_pending != NoDelete {
-            // User requested delete during parking; park refused due to local unrest,
-            // so proceed to force-close via explicit delete.
-            Self {
-                ..self,
-                compute: Attached,
-                ready: false,
-                cmd_in_flight: CmdDelete,
-            }
-        } else {
-            let base = Self {
-                ..self,
-                compute: Attached,
-                ready: !self.active_turn && !self.blocked && self.prompt != InFlight && self.prompt != Unresolved,
-                idle_elapsed: false,
-                wake_asked: false,
-                cmd_in_flight: NoCmd,
-            };
-            if REFRESH_ASSIGNMENT_ON_RESUME_AND_ABORT {
-                base.sync_assignment()
-            } else {
-                base
-            }
-        }
-    }
-
-    // onod begins closing the Rex tab over the dedicated Own close connection.
-    action onod_park_begin_close(self) -> World {
-        require self.compute == Parking
-        && self.cmd_in_flight == CmdPark
-        && self.tab == TabOpen
-        && self.host_online;
-        require CHECK_ONOD_UNREST_AND_RESUMABLE ==> (self.onod_unrest == AtRest);
-        let bad = self.onod_unrest != AtRest;
+    // The park went to an onod that has been replaced by an older one, which does not know of it. If the tab had been closed, that one
+    // would have said so within two minutes. ono-otp waits for five.
+    action it_gives_up_the_park(self) -> World {
+        require GIVES_UP_AFTER_A_DOWNGRADE
+        && self.compute == Parking
+        && self.command == NoCommand
+        && self.online;
+        require !self.closing && !self.unheard;
         Self {
             ..self,
-            tab: TabClosing,
-            parked_ineligible: self.parked_ineligible || bad,
+            compute: Attached,
+            wake: false,
+            wanted: false,
         }
     }
 
-    // Rex finishes closing the tab; onod retires it cleanly to OnodParked (no Lifecycle::Ended).
-    action onod_park_close_ok(self) -> World {
-        require self.compute == Parking
-        && self.cmd_in_flight == CmdPark
-        && self.tab == TabClosing
-        && self.host_online;
-        if self.delete_pending != NoDelete {
-            let is_erase = self.delete_pending == PendingErase;
-            self.finalize_ended(is_erase)
-        } else {
-            let had_custom = self.role == CustomRole;
-            let had_sup = self.supervised;
-            let next_role = if PRESERVE_ROLE_AND_SUPERVISION_ON_PARK {
-                self.role
-            } else if self.role == CustomRole {
-                Worker
-            } else {
-                self.role
-            };
-            let next_sup = if PRESERVE_ROLE_AND_SUPERVISION_ON_PARK {
-                self.supervised
-            } else {
-                false
-            };
-            let parked = World {
-                ..self,
-                compute: Parked,
-                role: next_role,
-                supervised: next_sup,
-                ready: false,
-                active_turn: false,
-                blocked: false,
-                idle_elapsed: false,
-                cmd_in_flight: NoCmd,
-                tab: TabClosed,
-                onod_state: OnodParked,
-                onod_unrest: AtRest,
-                has_parked: true,
-                history_preserved: self.history_preserved && KEEP_HISTORY_ON_PARK,
-                lost_role_or_supervision:
-                    self.lost_role_or_supervision
-                    || (had_custom && next_role != CustomRole)
-                    || (had_sup && !next_sup),
-            };
-            if parked.wants_resume() {
-                parked.begin_resume()
-            } else {
-                parked
-            }
-        }
-    }
-
-    // Rex refused the close (tab remained open).
-    action onod_park_close_fail(self) -> World {
-        require self.compute == Parking
-        && self.cmd_in_flight == CmdPark
-        && self.tab == TabClosing
-        && self.host_online
-        && self.troubles < MAX_TROUBLES;
-        if self.delete_pending != NoDelete {
-            Self {
-                ..self,
-                compute: Attached,
-                ready: false,
-                tab: TabOpen,
-                cmd_in_flight: CmdDelete,
-                troubles: self.troubles + 1,
-            }
-        } else {
-            let base = Self {
-                ..self,
-                compute: Attached,
-                ready: !self.active_turn && !self.blocked && self.prompt != InFlight && self.prompt != Unresolved,
-                idle_elapsed: false,
-                wake_asked: false,
-                tab: TabOpen,
-                cmd_in_flight: NoCmd,
-                troubles: self.troubles + 1,
-            };
-            if REFRESH_ASSIGNMENT_ON_RESUME_AND_ABORT {
-                base.sync_assignment()
-            } else {
-                base
-            }
-        }
-    }
-
-    // ─── Prompting, waking, and transparent resume ───────────────────────────
-
-    action agents_prompt(self) -> World {
-        require !self.adopted
-        && self.compute != Ended
-        && !self.archived
-        && self.delete_pending == NoDelete
-        && (self.prompt == NoPrompt || self.prompt == Delivered || self.prompt == Failed)
-        && self.prompts_sent < MAX_PROMPTS;
-        let queued = World {
-            ..self,
-            prompt: Queued,
-            prompts_sent: self.prompts_sent + 1,
-            prompted_during_closing: self.prompted_during_closing || self.tab == TabClosing,
+    action it_opens_a_tab(self) -> World {
+        let calls = exists m: Mail {
+            self.mail[m] == Queued && (m == 0 || RESUMES_FOR_ANY_MAIL)
         };
-        if queued.compute == Parked && queued.host_online {
-            queued.begin_resume()
-        } else if queued.compute == Parking && queued.host_online && !DEFER_RESUME_UNTIL_PARK_FINISHES {
-            // Buggy control: starts resume without waiting for in-flight park close to finish.
-            queued.begin_resume()
-        } else {
-            queued
+        require self.compute == Parked
+        && self.command == NoCommand
+        && self.wish == Stay
+        && (calls || self.wake);
+        // A number that onod never had is as good as a new one.
+        let tab = if self.log[self.tab] == Unknown { self.tab } else { self.tab + 1 };
+        Self {
+            ..self,
+            compute: Resuming,
+            fresh: true,
+            command: Open,
+            result: NoResult,
+            tab: tab,
+            question: Quiet,
+            from: if RESUMES_FROM_A_TAB_THAT_WAS { self.from } else { self.tab },
         }
     }
 
-    // Explicit `agents_wake` on a parked or parking worker resumes in place (same ID).
-    action agents_wake(self) -> World {
-        require !self.adopted
-        && (self.compute == Parked || self.compute == Parking)
-        && !self.archived
-        && self.delete_pending == NoDelete
-        && !self.wake_asked;
-        if self.compute == Parked && self.host_online {
-            self.begin_resume()
-        } else if self.compute == Parking && self.host_online && !DEFER_RESUME_UNTIL_PARK_FINISHES {
-            self.begin_resume()
-        } else {
-            Self { ..self, wake_asked: true }
+    // `onod` types it only into a tab at rest.
+    action a_mail_is_taken(self, m: Mail) -> World {
+        require self.compute == Attached && self.online && self.mail[m] == Queued && !self.k_busy;
+        require self.log[self.tab] == Follows
+        && !self.closing
+        && self.is_here()
+        && self.agent == Resting;
+        Self {
+            ..self,
+            mail: self.mail.update(m, Taken),
+            agent: InTurn,
+            later: self.compute == Parking,
+            unheard: true,
+            turned: true,
+            stale: self.stale || self.has_revision != self.revision || !self.has_role,
         }
     }
 
-    // onod begins opening the resumed Rex tab (using `Opens` idempotency).
-    action onod_resume_begin_open(self) -> World {
-        require self.compute == Resuming
-        && self.cmd_in_flight == CmdResume
-        && self.tab == TabClosed
-        && self.host_online;
-        Self { ..self, tab: TabOpening }
-    }
-
-    // Rex opens the resumed tab; onod reattaches the existing Session in place.
-    action onod_resume_ok(self) -> World {
-        require self.compute == Resuming
-        && self.cmd_in_flight == CmdResume
-        && self.tab == TabOpening
-        && self.host_online;
-        if self.delete_pending != NoDelete {
-            if CLOSE_RESUMED_TAB_IF_DELETE_RACED {
-                // Close the tab that just finished opening, never delivering prompts to it.
-                Self {
-                    ..self,
-                    compute: Attached,
-                    ready: false,
-                    tab: TabOpen,
-                    onod_state: OnodOpen,
-                    cmd_in_flight: CmdDelete,
-                    prompt: self.fail_queued_prompt(),
-                }
-            } else {
-                // Buggy control: marks Ended without closing the newly opened Rex tab.
-                Self {
-                    ..self,
-                    compute: Ended,
-                    ready: false,
-                    supervised: false,
-                    delete_pending: NoDelete,
-                    cmd_in_flight: NoCmd,
-                    tab: TabOpen,
-                    onod_state: OnodOpen,
-                    prompt: self.fail_all_open_prompts(),
-                }
-            }
-        } else {
-            // Rex opened the tab; harness is now starting (`ready: false`) until
-            // `onod_resumed_ready` emits `Lifecycle::Ready`.
-            Self {
-                ..self,
-                compute: Attached,
-                ready: false,
-                idle_elapsed: false,
-                cmd_in_flight: NoCmd,
-                tab: TabOpen,
-                onod_state: OnodOpen,
-                onod_unrest: AtRest,
-                did_resume_as_orch_after_park:
-                    self.did_resume_as_orch_after_park
-                    || (self.promoted_during_parking && self.role == Orchestrator),
-            }
+    // After five minutes, as for any prompt that is stuck.
+    action it_tells_of_a_question_at_the_start(self) -> World {
+        require TELLS_OF_A_QUESTION_AT_THE_START && self.online;
+        require self.compute == Resuming && self.agent == AsksAtStart && self.question == Quiet;
+        Self {
+            ..self,
+            question: Told,
         }
     }
 
-    // Resumed harness finishes booting in the new Rex tab and emits `Lifecycle::Ready`.
-    action onod_resumed_ready(self) -> World {
-        require self.compute == Attached
-        && self.tab == TabOpen
-        && !self.ready
-        && !self.active_turn
-        && !self.blocked
-        && self.delete_pending == NoDelete
-        && self.cmd_in_flight == NoCmd
-        && self.prompt != InFlight
-        && self.prompt != Unresolved
-        && self.host_online;
-        Self { ..self, ready: true }
-    }
-
-    // Resume fails (e.g. Rex refused open / missing transcript / workspace gone).
-    // Preserves role bindings & supervisions in Parked, and visibly fails queued prompts.
-    action onod_resume_fail(self) -> World {
-        require self.compute == Resuming
-        && self.cmd_in_flight == CmdResume
-        && (self.tab == TabClosed || self.tab == TabOpening)
-        && self.host_online
-        && self.troubles < MAX_TROUBLES;
-        if self.delete_pending != NoDelete {
-            let is_erase = self.delete_pending == PendingErase;
-            self.finalize_ended(is_erase)
+    action it_deletes(self) -> World {
+        require self.wish != Stay && self.compute != Over;
+        if self.compute == Resuming && !DELETE_WAITS_FOR_THE_OPEN {
+            self.it_is_over()
         } else {
-            Self {
-                ..self,
-                compute: Parked,
-                ready: false,
-                cmd_in_flight: NoCmd,
-                tab: TabClosed,
-                onod_state: OnodParked,
-                prompt: if FAIL_PROMPT_ON_RESUME_FAILURE {
-                    self.fail_queued_prompt()
-                } else {
-                    self.prompt
+            require self.command == NoCommand;
+            match self.compute {
+                Parked => self.it_is_over(),
+                Parking => {
+                    require false;
+                    self
                 },
-                troubles: self.troubles + 1,
+                Attached => Self {
+                    ..self,
+                    command: Close,
+                    begun: false,
+                    result: NoResult,
+                    tried: false,
+                },
+                Resuming => Self {
+                    ..self,
+                    command: Close,
+                    begun: false,
+                    result: NoResult,
+                    tried: false,
+                },
+                Over => self,
             }
         }
     }
 
-    // ─── Prompt delivery & confirmation ──────────────────────────────────────
-
-    action dispatch_deliver(self) -> World {
-        require self.prompt == Queued
-        && self.ready
-        && self.host_online
-        && self.compute != Ended
-        && self.compute != Parked
-        && self.delete_pending == NoDelete;
-        let bad_tab = self.tab != TabOpen;
-        let bad_assign = self.onod_role != self.role || self.onod_rev != self.role_rev;
-        Self {
-            ..self,
-            prompt: InFlight,
-            ready: false,
-            idle_elapsed: false,
-            typed_into_closing: self.typed_into_closing || bad_tab,
-            stale_assignment_on_delivery: self.stale_assignment_on_delivery || bad_assign,
-        }
-    }
-
-    action deliver_confirmed(self) -> World {
-        require self.prompt == InFlight && self.host_online && self.compute == Attached && self.tab == TabOpen;
-        Self {
-            ..self,
-            prompt: Delivered,
-            active_turn: true,
-            ready: false,
-            idle_elapsed: false,
-            did_park_and_resume_custom_role:
-                self.did_park_and_resume_custom_role
-                || (self.has_parked && self.edited_while_parked && self.role == CustomRole && self.role_rev == 2 && self.onod_role == CustomRole && self.onod_rev == 2),
-            did_resume_after_slow_close_prompt:
-                self.did_resume_after_slow_close_prompt
-                || (self.has_parked && self.prompted_during_closing),
-        }
-    }
-
-    action deliver_unconfirmed(self) -> World {
-        require self.prompt == InFlight
-        && self.host_online
-        && self.compute == Attached
-        && self.tab == TabOpen
-        && self.troubles < MAX_TROUBLES;
-        Self {
-            ..self,
-            prompt: Unresolved,
-            ready: false,
-            idle_elapsed: false,
-            troubles: self.troubles + 1,
-        }
-    }
-
-    action settle_read(self) -> World {
-        require self.prompt == Unresolved && self.host_online && self.compute == Attached && self.tab == TabOpen;
-        Self {
-            ..self,
-            prompt: Delivered,
-            ready: !self.active_turn && !self.blocked,
-        }
-    }
-
-    // ─── Role & project mutations (can race with Parking / Parked / Resuming) ─
-
-    // `projects_role`: toggle custom worker role binding (allowed on non-ended, non-orchestrator).
-    action toggle_custom_role(self) -> World {
-        require !self.adopted
-        && self.compute != Ended
-        && !self.archived
-        && self.delete_pending == NoDelete
-        && self.role != Orchestrator;
-        let next_role = if self.role == CustomRole { Worker } else { CustomRole };
-        let base = World { ..self, role: next_role };
-        if (base.compute == Attached || base.compute == Resuming) && base.host_online {
-            base.sync_assignment()
-        } else {
-            base
-        }
-    }
-
-    // `projects_update`: edit custom-role / project instructions while attached, parking, parked, or resuming.
-    action edit_instructions(self) -> World {
-        require !self.adopted
-        && self.compute != Ended
-        && self.role == CustomRole
-        && self.role_rev == 1;
-        let base = World {
-            ..self,
-            role_rev: 2,
-            edited_while_parked: self.edited_while_parked || self.compute == Parked || self.compute == Parking,
+    action it_erases(self) -> World {
+        require self.wish == Wipe
+        && self.compute == Over
+        && self.command == NoCommand
+        && !self.unheard;
+        require self.log[self.tab] in {Ended, Unknown};
+        require exists t in (if ERASES_EVERY_TAB { 0..=self.tab } else { {self.tab} }) {
+            self.log[t] == Ended
         };
-        if (base.compute == Attached || base.compute == Resuming) && base.host_online {
-            base.sync_assignment()
-        } else {
-            base
-        }
-    }
-
-    // `projects_orchestrate`: promote to orchestrator (vacates custom role, auto-resumes if parked/parking).
-    action promote_orchestrator(self) -> World {
-        require !self.adopted
-        && self.compute != Ended
-        && !self.archived
-        && self.delete_pending == NoDelete
-        && self.role != Orchestrator;
-        let base = World {
-            ..self,
-            role: Orchestrator,
-            promoted_during_parking: self.promoted_during_parking || self.compute == Parking,
-        };
-        if base.compute == Parked && base.host_online {
-            base.begin_resume()
-        } else if base.compute == Parked {
-            World { ..base, wake_asked: true }
-        } else if base.compute == Parking {
-            if base.host_online && !DEFER_RESUME_UNTIL_PARK_FINISHES {
-                base.begin_resume()
-            } else {
-                World { ..base, wake_asked: true }
-            }
-        } else if base.host_online {
-            base.sync_assignment()
-        } else {
-            base
-        }
-    }
-
-    // Demote orchestrator back to worker (makes it eligible for idle parking again).
-    action demote_orchestrator(self) -> World {
-        require !self.adopted
-        && self.compute == Attached
-        && self.role == Orchestrator;
-        let base = World { ..self, role: Worker, idle_elapsed: false };
-        if base.host_online { base.sync_assignment() } else { base }
-    }
-
-    // ─── Deletion & unexpected crashes ───────────────────────────────────────
-
-    action agents_delete(self, erase: Bool) -> World {
-        require !self.adopted
-        && self.compute != Ended
-        && self.delete_pending == NoDelete
-        && self.role != Orchestrator;
-        let mode = if erase { PendingErase } else { PendingArchive };
-        if self.compute == Parked {
-            if DEFER_DELETE_UNTIL_INFLIGHT_FINISHES {
-                // No open Rex tab: finalize immediately without sending a close.
-                let base = World { ..self, archived: true };
-                base.finalize_ended(erase)
-            } else {
-                // Buggy control: sends a close for an already-closed parked tab.
-                Self {
-                    ..self,
-                    archived: true,
-                    delete_pending: mode,
-                    cmd_in_flight: CmdDelete,
-                    double_close: true,
-                }
-            }
-        } else if self.compute == Parking {
-            if DEFER_DELETE_UNTIL_INFLIGHT_FINISHES {
-                // Wait for in-flight park close; do not double-close.
-                Self {
-                    ..self,
-                    archived: true,
-                    delete_pending: mode,
-                    wake_asked: false,
-                    prompt: self.fail_queued_prompt(),
-                }
-            } else {
-                // Buggy control: sends a second close while CmdPark is already closing.
-                Self {
-                    ..self,
-                    archived: true,
-                    delete_pending: mode,
-                    cmd_in_flight: CmdDelete,
-                    double_close: true,
-                }
-            }
-        } else if self.compute == Resuming {
-            // Wait for in-flight resume to settle before deciding whether a tab needs closing.
-            Self {
-                ..self,
-                archived: true,
-                delete_pending: mode,
-                wake_asked: false,
-                prompt: self.fail_queued_prompt(),
-                deleted_during_resuming: true,
-            }
-        } else {
-            // Attached: normal delete requires online host.
-            require self.host_online && self.cmd_in_flight == NoCmd;
-            Self {
-                ..self,
-                archived: true,
-                ready: false,
-                delete_pending: mode,
-                cmd_in_flight: CmdDelete,
-                prompt: self.fail_queued_prompt(),
-            }
-        }
-    }
-
-    action onod_delete_complete(self) -> World {
-        require self.cmd_in_flight == CmdDelete && self.host_online;
-        let is_erase = self.delete_pending == PendingErase;
-        self.finalize_ended(is_erase)
-    }
-
-    // Unexpected crash / human tab close while tab is open (can race with Attached or Parking).
-    action tab_crashes(self) -> World {
-        require !self.adopted
-        && self.tab == TabOpen
-        && (self.compute == Attached || self.compute == Parking)
-        && self.host_online
-        && self.troubles < MAX_TROUBLES;
-        let base = World { ..self, troubles: self.troubles + 1 };
-        base.finalize_ended(false)
-    }
-
-    // ─── Host disconnect / reconnect (Outgoing::begin & host.connect) ─────────
-
-    action host_disconnect(self) -> World {
-        require !self.adopted && self.host_online && self.compute != Ended && self.troubles < MAX_TROUBLES;
         Self {
             ..self,
-            host_online: false,
-            troubles: self.troubles + 1,
+            command: Erase,
+            result: NoResult,
         }
     }
 
-    action host_reconnect(self) -> World {
-        require !self.host_online;
-        let up = World { ..self, host_online: true };
-        if up.compute == Parked {
-            let replayed = World {
-                ..up,
-                parked_replay_burst: up.parked_replay_burst || !SKIP_PARKED_IN_RECONNECT_REPLAY,
-            };
-            if replayed.wants_resume() {
-                replayed.begin_resume()
-            } else {
-                replayed
-            }
-        } else if up.compute == Attached || up.compute == Resuming {
-            up.sync_assignment()
-        } else {
-            up
+    // ─── Whoever uses ono ──────────────────────────────────────────────────
+
+    // A completion is taken by its reader, and a quiet prompt's result is fetched.
+    action the_result_is_read(self) -> World {
+        require self.watched
+        && !self.k_read
+        && self.k_last != Never
+        && !self.k_busy
+        && self.compute == Attached;
+        Self {
+            ..self,
+            k_read: true,
+            read: self.read || !self.turned,
         }
     }
 
-    // ─── Next-state relation ─────────────────────────────────────────────────
+    action somebody_sends(self, m: Mail) -> World {
+        require self.mail[m] == Unsent && self.compute != Over && self.wish == Stay && !self.helper;
+        Self {
+            ..self,
+            mail: self.mail.update(m, Queued),
+        }
+    }
+
+    // Its report is mail for this worker. The second mail stands for signals.
+    action the_helper_reports(self) -> World {
+        require self.helper;
+        let last = MAILS - 1;
+        let gets_it = self.compute != Over && self.mail[last] == Unsent && self.wish == Stay;
+        Self {
+            ..self,
+            helper: false,
+            mail: if gets_it { self.mail.update(last, Queued) } else { self.mail },
+        }
+    }
+
+    action somebody_wakes_it(self) -> World {
+        require WAKES && self.acts < ACTS && !self.wake && self.wish == Stay;
+        require self.compute == Parking || self.compute == Parked;
+        let is_kept = self.compute == Parked || REMEMBERS_A_WAKE;
+        Self {
+            ..self,
+            wake: is_kept,
+            wanted: true,
+            acts: self.acts + 1,
+        }
+    }
+
+    // The instructions of the project or of the role change, or the worker moves to another project.
+    action the_assignment_changes(self) -> World {
+        require EDITS && self.revision == 0 && self.compute != Over;
+        // Also during a park, which can be refused.
+        let is_told = self.compute != Parked && self.is_here();
+        Self {
+            ..self,
+            revision: 1,
+            has_revision: if is_told { 1 } else { self.has_revision },
+        }
+    }
+
+    action somebody_promotes_it(self) -> World {
+        require PROMOTES && !self.orchestrator && self.wish == Stay && self.compute != Over;
+        require self.compute == Attached || !NO_ROLE_WITHOUT_A_TAB;
+        Self {
+            ..self,
+            orchestrator: true,
+            fresh: false,
+        }
+    }
+
+    action somebody_deletes_it(self) -> World {
+        let wish = one_of(WISHES);
+        require wish != Stay && self.wish == Stay && self.compute != Over && !self.orchestrator;
+        Self {
+            ..self,
+            wish: wish,
+            wake: false,
+            wanted: false,
+            mail: {m -> if self.mail[m] == Queued { Cancelled } else { self.mail[m] } for m: Mail},
+        }
+    }
+
+    action the_role_hears(self) -> World {
+        require self.failure == Told || self.question == Told;
+        Self {
+            ..self,
+            failure: if self.failure == Told { Heard } else { self.failure },
+            question: if self.question == Told { Heard } else { self.question },
+        }
+    }
+
+    // ─── All steps ─────────────────────────────────────────────────────────
+
+    action the_wakeful_do_their_part(self) -> World {
+        any {
+            self.the_host_connects(),
+            self.the_tab_comes_back_or_is_gone(),
+            self.a_person_sends_it_or_not(),
+            self.a_turn_ends(),
+            self.onod_looks(),
+            self.onod_looks_again_and_closes(),
+            self.onod_finds_out(),
+            self.onod_opens(),
+            self.onod_deletes(),
+            self.onod_erases(),
+            self.it_hears_the_events(),
+            self.it_hears_the_answer(),
+            self.it_gives_up_the_park(),
+            self.it_opens_a_tab(),
+            any m: Mail {
+                self.a_mail_is_taken(m)
+            },
+            self.it_tells_of_a_question_at_the_start(),
+            self.it_deletes(),
+            self.it_erases(),
+            self.the_role_hears(),
+        }
+    }
+
+    action anything_else(self) -> World {
+        any {
+            self.a_person_types(),
+            self.a_person_picks_a_model(),
+            self.a_person_takes_the_tab_away(),
+            self.the_program_dies(),
+            self.a_person_resumes_by_hand(),
+            self.the_worktree_is_removed(),
+            self.a_person_answers_at_the_start(),
+            self.the_connection_drops(),
+            self.onod_restarts(),
+            self.an_old_onod_gets_a_park(),
+            self.the_old_end_comes_again(),
+            self.it_asks_for_a_park(),
+            self.the_result_is_read(),
+            any m: Mail {
+                self.somebody_sends(m)
+            },
+            self.the_helper_reports(),
+            self.somebody_wakes_it(),
+            self.the_assignment_changes(),
+            self.somebody_promotes_it(),
+            self.somebody_deletes_it(),
+        }
+    }
 
     action next(self) -> World {
-        any {
-            self.idle_threshold_elapses(),
-            self.human_starts_turn(),
-            any sub: Bool { self.turn_ends(sub) },
-            self.subagents_end(),
-            self.worker_blocks(),
-            self.worker_unblocks(),
-            any u: OnodUnrest { self.onod_unrest_changes(u) },
-            self.start_park(),
-            self.onod_park_refuse(),
-            self.onod_park_begin_close(),
-            self.onod_park_close_ok(),
-            self.onod_park_close_fail(),
-            self.agents_prompt(),
-            self.agents_wake(),
-            self.onod_resume_begin_open(),
-            self.onod_resume_ok(),
-            self.onod_resumed_ready(),
-            self.onod_resume_fail(),
-            self.dispatch_deliver(),
-            self.deliver_confirmed(),
-            self.deliver_unconfirmed(),
-            self.settle_read(),
-            self.toggle_custom_role(),
-            self.edit_instructions(),
-            self.promote_orchestrator(),
-            self.demote_orchestrator(),
-            any e: Bool { self.agents_delete(e) },
-            self.onod_delete_complete(),
-            self.tab_crashes(),
-            self.host_disconnect(),
-            self.host_reconnect(),
+        any { self.the_wakeful_do_their_part(), self.anything_else() }
+    }
+
+    // ─── What must hold ────────────────────────────────────────────────────
+
+    fn no_turn_is_cut_off(self) -> Bool {
+        !(ATurn in self.lost)
+    }
+
+    fn no_draft_is_lost(self) -> Bool {
+        !(ADraft in self.lost)
+    }
+
+    fn no_question_is_lost(self) -> Bool {
+        !(AQuestion in self.lost)
+    }
+
+    fn no_failure_is_swept_away(self) -> Bool {
+        !(AFailure in self.lost)
+    }
+
+    fn no_persons_work_is_closed(self) -> Bool {
+        !(APersonsWork in self.lost)
+    }
+
+    fn no_result_goes_unread(self) -> Bool {
+        !(AResult in self.lost)
+    }
+
+    fn no_job_is_killed(self) -> Bool {
+        !(AJob in self.lost)
+    }
+
+    fn no_schedule_is_lost(self) -> Bool {
+        !(ASchedule in self.lost)
+    }
+
+    fn no_directory_is_lost(self) -> Bool {
+        !(ADirectory in self.lost)
+    }
+
+    fn no_model_is_lost(self) -> Bool {
+        !(AModel in self.lost)
+    }
+
+    fn no_lead_is_closed(self) -> Bool {
+        !(AWait in self.lost)
+    }
+
+    fn no_conversation_is_lost(self) -> Bool {
+        !(AConversation in self.lost)
+    }
+
+    fn no_shell_is_closed(self) -> Bool {
+        !(AShell in self.lost)
+    }
+
+    // Otherwise it is an ordinary end, of which its supervisor hears.
+    fn whoever_is_parked_has_finished(self) -> Bool {
+        self.compute == Parked ==> self.last == Done && self.read && !self.helper
+    }
+
+    // A worker whose tab ono closed is only over if somebody deleted it.
+    fn a_park_ends_nobody(self) -> Bool {
+        self.swept && self.compute == Over ==> self.wish != Stay
+    }
+
+    fn a_parked_worker_ends_only_by_a_delete(self, next: World) -> Bool {
+        self.compute == Parked && next.compute == Over ==> self.wish != Stay
+    }
+
+    fn a_failed_resume_ends_nobody(self, next: World) -> Bool {
+        self.compute == Resuming && next.compute == Over ==> self.wish != Stay || self.turned
+    }
+
+    fn one_process_has_the_conversation(self) -> Bool {
+        self.tabs.len() + (if self.outside { 1 } else { 0 }) <= 1
+    }
+
+    // Nothing is left to do for ono, and still a tab is open.
+    fn no_tab_without_an_owner(self) -> Bool {
+        self.compute == Over && self.command == NoCommand ==> self.tabs == {}
+    }
+
+    fn a_prompt_meets_its_assignment(self) -> Bool {
+        !self.stale
+    }
+
+    // Whoever is to hear of a result still does, also after a park.
+    fn every_result_has_a_reader(self) -> Bool {
+        self.compute == Attached && self.last != Never && !self.read ==> self.watched
+    }
+
+    fn no_resume_fails_for_nothing(self) -> Bool {
+        !self.needless
+    }
+
+    fn whoever_has_the_role_has_a_tab(self) -> Bool {
+        self.orchestrator ==> self.compute == Attached
+    }
+
+    fn no_onod_gets_what_it_cannot_parse(self) -> Bool {
+        !self.unparsed
+    }
+
+    // ─── What must happen ──────────────────────────────────────────────────
+
+    fn every_mail_has_an_outcome() -> Temporal {
+        all m: Mail {
+            leads_to(
+                fn(w: World) {
+                    w.mail[m] == Queued
+                },
+                fn(w: World) {
+                    w.mail[m] != Queued || w.question == Heard
+                }
+            )
         }
     }
 
-    // ─── Invariants ──────────────────────────────────────────────────────────
-
-    // Never park active, blocked, orchestrator, pending-prompt, adopted, un-elapsed,
-    // or locally-unrested/unresumable workers.
-    fn never_park_ineligible(self) -> Bool {
-        !self.parked_ineligible
+    fn a_failure_is_heard() -> Temporal {
+        all m: Mail {
+            leads_to(fn(w: World) { w.mail[m] == Failed }, fn(w: World) { w.failure == Heard })
+        }
     }
 
-    // Role bindings, supervisions, and up-to-date assignment survive park + resume + park-abort.
-    fn role_bindings_and_supervision_preserved(self) -> Bool {
-        !self.lost_role_or_supervision && !self.stale_assignment_on_delivery
+    fn a_wake_is_answered() -> Temporal {
+        leads_to(fn(w: World) { w.wanted }, fn(w: World) { !w.wanted || w.question == Heard })
     }
 
-    // Never double-close or double-open across concurrent prompt/wake/promote/delete/reconnect.
-    fn no_double_close_or_double_open(self) -> Bool {
-        !self.double_close && !self.double_open
+    fn a_park_comes_to_an_end() -> Temporal {
+        leads_to(fn(w: World) { w.compute == Parking }, fn(w: World) { w.compute != Parking })
     }
 
-    // Never type into a closing or parked tab (`slow-close.spock`).
-    fn never_type_into_closing_or_parked_tab(self) -> Bool {
-        !self.typed_into_closing
-    }
-
-    // Parked sessions hold zero open Rex tabs and cause zero Outgoing::begin / host.connect replay bursts.
-    fn bounded_parked_resources(self) -> Bool {
-        !self.parked_replay_burst
-        && (self.compute == Parked ==> (self.tab == TabClosed && self.onod_state == OnodParked))
-    }
-
-    // Parking never discards conversation / transcript history.
-    fn history_preserved_across_park(self) -> Bool {
-        self.history_preserved
-    }
-
-    // Deletion racing with Parking or Resuming never leaks an open Rex tab.
-    fn no_orphan_tab_after_delete(self) -> Bool {
-        self.compute == Ended ==> self.tab == TabClosed
-    }
-
-    // ─── Liveness property ───────────────────────────────────────────────────
-
-    // Every queued prompt is eventually delivered or visibly failed (never stuck queued forever).
-    fn prompt_resolved() -> Temporal {
+    fn an_erase_erases() -> Temporal {
         leads_to(
-            fn(w: World) { w.prompt == Queued },
-            fn(w: World) { w.prompt == Delivered || w.prompt == Failed },
+            fn(w: World) {
+                w.wish == Wipe
+            },
+            fn(w: World) {
+                w.tabs == {}
+                && all t: Tab {
+                    w.log[t] == Unknown || w.log[t] == Erased
+                }
+            },
         )
     }
 
-    // ─── Witnesses (each must be reachable in the positive model) ────────────
+    // ─── Witnesses: what the models do reach ───────────────────────────────
 
-    fn no_park_and_resume_custom_role(self) -> Bool {
-        !self.did_park_and_resume_custom_role
+    fn nobody_comes_back(self) -> Bool {
+        !(
+            self.tab == 1
+            && self.agent == InTurn
+            && self.revision == 1
+            && self.chosen == 1
+            && self.acts == 1
+            && self.k_chosen == 1
+        )
     }
 
-    fn no_resume_after_slow_close_prompt(self) -> Bool {
-        !self.did_resume_after_slow_close_prompt
+    // Its only bad luck is that somebody chose another model, so ono closed both tabs.
+    fn nobody_is_parked_twice(self) -> Bool {
+        !(self.tab == 2 && self.agent == InTurn && self.acts == 1 && self.chosen == 1)
     }
 
-    fn no_delete_during_resuming(self) -> Bool {
-        !(self.deleted_during_resuming && self.compute == Ended && self.tab == TabClosed)
+    fn no_failed_resume_is_made_good(self) -> Bool {
+        !(self.failure == Heard && self.tab > 0 && self.agent == InTurn && self.acts == 1)
     }
 
-    fn no_promote_during_parking(self) -> Bool {
-        !self.did_resume_as_orch_after_park
+    fn nobody_is_deleted_while_it_resumes(self) -> Bool {
+        !(
+            self.compute == Resuming && self.command == Close && self.log[self.tab] == Ended
+            && self.acts == 0
+        )
+    }
+
+    fn no_older_onod_ends_a_park(self) -> Bool {
+        !(self.compute == Parked && !self.knows_park && self.swept)
     }
 }
 
-// ─── Positive models ─────────────────────────────────────────────────────────
+// ─── The design ──────────────────────────────────────────────────────────────
 
-model idle_parking {
-    const CHECK_NOT_ACTIVE_OR_BLOCKED = true;
-    const CHECK_NO_SUBAGENTS = true;
-    const CHECK_NOT_ORCHESTRATOR = true;
-    const CHECK_NO_PENDING_PROMPT = true;
-    const CHECK_IDLE_THRESHOLD = true;
-    const CHECK_NOT_ADOPTED = true;
-    const CHECK_ONOD_UNREST_AND_RESUMABLE = true;
-    const PRESERVE_ROLE_AND_SUPERVISION_ON_PARK = true;
-    const REFRESH_ASSIGNMENT_ON_RESUME_AND_ABORT = true;
-    const GATE_CLOSE_DURING_PARKING = true;
-    const DEFER_RESUME_UNTIL_PARK_FINISHES = true;
-    const DEFER_DELETE_UNTIL_INFLIGHT_FINISHES = true;
-    const CLOSE_RESUMED_TAB_IF_DELETE_RACED = true;
-    const FAIL_PROMPT_ON_RESUME_FAILURE = true;
-    const SKIP_PARKED_IN_RECONNECT_REPLAY = true;
-    const KEEP_HISTORY_ON_PARK = true;
-    const MAX_PROMPTS = 2;
-    const MAX_TROUBLES = 1;
+// Whatever the worker did last and has running, with one mail after the park.
+model whatever_it_did {
+    const NOT_IF_IT_ASKED = true;
+    const NOT_IF_IT_FAILED = true;
+    const ONLY_AFTER_A_PROMPT_OF_ONO = true;
+    const ONLY_ONCE_READ = true;
+    const NOT_WHILE_MAIL_WAITS = true;
+    const NOT_WHILE_A_HELPER_WORKS = true;
+    const NOT_THE_ORCHESTRATOR = true;
+    const NOT_ADOPTED = true;
+    const ONLY_CLAUDE_CODE = true;
+    const ASKS_FOR_THE_FEATURE = true;
+    const SEES_LATER_EVENTS = true;
+    const SEES_THE_SCREEN = true;
+    const SEES_JOBS = true;
+    const SEES_WAKEUPS = true;
+    const SEES_DURABLE_CRONS = true;
+    const SEES_ADDED_DIRECTORIES = true;
+    const SEES_A_LATER_MODEL = true;
+    const SEES_THAT_THE_FOLDER_IS_GONE = true;
+    const LOOKS_TWICE = true;
+    const LOOKS_AGAIN_WHEN_ASKED_AGAIN = true;
+    const NOT_FOUND_IS_NOT_CLOSED = true;
+    const SETTLES_AN_UNANSWERED_CLOSE = true;
+    const ANY_END_OF_A_PARK_IS_A_PARK = true;
+    const A_NEW_TURN_SPEAKS_AGAINST_A_PARK = true;
+    const A_DOWNGRADE_WAITS_FOR_THE_TAB = true;
+    const GIVES_UP_AFTER_A_DOWNGRADE = true;
+    const WAITS_FOR_THE_END = true;
+    const TELLS_TABS_APART = true;
+    const KEEPS_THE_ROLE_BINDING = true;
+    const KEEPS_THE_SUPERVISION = true;
+    const RESUMES_FOR_ANY_MAIL = true;
+    const REMEMBERS_A_WAKE = true;
+    const SENDS_THE_NEW_ASSIGNMENT = true;
+    const TAKES_THE_LAST_MODEL = true;
+    const SEES_A_PROCESS_BY_HAND = true;
+    const RESUMES_FROM_A_TAB_THAT_WAS = true;
+    const FAILS_WHAT_WAITS = true;
+    const TELLS_OF_A_FAILURE = true;
+    const STAYS_PARKED_AFTER_A_FAILURE = true;
+    const AN_EARLY_END_IS_A_FAILED_RESUME = true;
+    const TELLS_OF_A_QUESTION_AT_THE_START = true;
+    const DELETE_WAITS_FOR_THE_OPEN = true;
+    const ERASES_EVERY_TAB = true;
+    const NO_ROLE_WITHOUT_A_TAB = true;
+    const LASTS = {Never, Done, Asked, Failure, ByHand};
+    const EXTRAS = {Nothing, Job, Wakeup, DurableCron, Directory, Unseen};
+    const KINDS = {Claude, Adopted, OtherHarness};
+    const HELPS = {true, false};
+    const WISHES = {Stay};
+    const MAILS = 1;
+    const EDITS = false;
+    const PROMOTES = true;
+    const WAKES = false;
+    const DOWNGRADES = false;
+    const ACTS = 2;
     init = World::init;
     next = World::next;
     invariants = [
-        World::never_park_ineligible,
-        World::role_bindings_and_supervision_preserved,
-        World::no_double_close_or_double_open,
-        World::never_type_into_closing_or_parked_tab,
-        World::bounded_parked_resources,
-        World::history_preserved_across_park,
-        World::no_orphan_tab_after_delete,
+        World::no_turn_is_cut_off,
+        World::no_draft_is_lost,
+        World::no_question_is_lost,
+        World::no_failure_is_swept_away,
+        World::no_persons_work_is_closed,
+        World::no_result_goes_unread,
+        World::no_job_is_killed,
+        World::no_schedule_is_lost,
+        World::no_directory_is_lost,
+        World::no_model_is_lost,
+        World::no_lead_is_closed,
+        World::no_conversation_is_lost,
+        World::no_shell_is_closed,
+        World::whoever_is_parked_has_finished,
+        World::a_park_ends_nobody,
+        World::one_process_has_the_conversation,
+        World::no_tab_without_an_owner,
+        World::a_prompt_meets_its_assignment,
+        World::every_result_has_a_reader,
+        World::no_resume_fails_for_nothing,
+        World::whoever_has_the_role_has_a_tab,
+        World::no_onod_gets_what_it_cannot_parse,
+    ];
+    step_properties = [
+        World::a_parked_worker_ends_only_by_a_delete,
+        World::a_failed_resume_ends_nobody,
     ];
     deadlock = false;
 }
 
-model prompt_eventually_resolves {
-    ..idle_parking;
-    const MAX_PROMPTS = 1;
-    const MAX_TROUBLES = 1;
+// A finished worker, with all that can come between a park, a resume and a delete.
+model whatever_comes_between {
+    ..whatever_it_did;
+    const LASTS = {Done};
+    const EXTRAS = {Nothing};
+    const KINDS = {Claude};
+    const HELPS = {false};
+    const WISHES = {Archive, Wipe};
+    const MAILS = 1;
+    const EDITS = true;
+    const PROMOTES = true;
+    const WAKES = true;
+    const DOWNGRADES = true;
+    const ACTS = 3;
+}
+
+model two_mails_and_a_helper {
+    ..whatever_comes_between;
+    const HELPS = {true, false};
+    const MAILS = 2;
+    const ACTS = 2;
+}
+
+model whatever_waits_is_settled {
+    ..two_mails_and_a_helper;
+    const EDITS = false;
+    const PROMOTES = false;
     invariants = [];
-    properties = [World::prompt_resolved];
+    step_properties = [];
+    properties = [
+        World::every_mail_has_an_outcome,
+        World::a_failure_is_heard,
+        World::a_wake_is_answered,
+        World::a_park_comes_to_an_end,
+        World::an_erase_erases,
+    ];
     fairness = [
-        weakly_fair(fn(w: World) { w.host_reconnect() }),
-        weakly_fair(fn(w: World) { w.turn_ends(false) }),
-        weakly_fair(fn(w: World) { w.subagents_end() }),
-        weakly_fair(fn(w: World) { w.worker_unblocks() }),
-        weakly_fair(fn(w: World) { w.onod_park_refuse() }),
-        weakly_fair(fn(w: World) { w.onod_park_begin_close() }),
-        weakly_fair(fn(w: World) { w.onod_park_close_ok() }),
-        weakly_fair(fn(w: World) { w.onod_resume_begin_open() }),
-        weakly_fair(fn(w: World) { w.onod_resume_ok() }),
-        weakly_fair(fn(w: World) { w.onod_resumed_ready() }),
-        weakly_fair(fn(w: World) { w.onod_delete_complete() }),
-        weakly_fair(fn(w: World) { w.dispatch_deliver() }),
-        weakly_fair(fn(w: World) { w.deliver_confirmed() }),
-        weakly_fair(fn(w: World) { w.settle_read() }),
+        weakly_fair(fn(w: World) { w.the_host_connects() }),
+        weakly_fair(fn(w: World) { w.the_tab_comes_back_or_is_gone() }),
+        weakly_fair(fn(w: World) { w.a_person_sends_it_or_not() }),
+        weakly_fair(fn(w: World) { w.a_turn_ends() }),
+        weakly_fair(fn(w: World) { w.onod_looks() }),
+        weakly_fair(fn(w: World) { w.onod_looks_again_and_closes() }),
+        weakly_fair(fn(w: World) { w.onod_finds_out() }),
+        weakly_fair(fn(w: World) { w.onod_opens() }),
+        weakly_fair(fn(w: World) { w.onod_deletes() }),
+        weakly_fair(fn(w: World) { w.onod_erases() }),
+        weakly_fair(fn(w: World) { w.it_hears_the_events() }),
+        weakly_fair(fn(w: World) { w.it_hears_the_answer() }),
+        weakly_fair(fn(w: World) { w.it_gives_up_the_park() }),
+        weakly_fair(fn(w: World) { w.it_opens_a_tab() }),
+        all m: Mail {
+            weakly_fair(fn(w: World) { w.a_mail_is_taken(m) })
+        },
+        weakly_fair(fn(w: World) { w.it_tells_of_a_question_at_the_start() }),
+        weakly_fair(fn(w: World) { w.it_deletes() }),
+        weakly_fair(fn(w: World) { w.it_erases() }),
+        weakly_fair(fn(w: World) { w.the_role_hears() }),
     ];
 }
 
-// ─── Negative controls (each must fail on its target invariant/property) ─────
+// ─── Without one rule each ───────────────────────────────────────────────────
 
-model parks_active_or_blocked_worker {
-    ..idle_parking;
-    const CHECK_NOT_ACTIVE_OR_BLOCKED = false;
-    invariants = [World::never_park_ineligible];
-    expect = invariant(World::never_park_ineligible);
+model a_question_is_no_rest {
+    ..whatever_it_did;
+    const NOT_IF_IT_ASKED = false;
+    invariants = [World::no_question_is_lost];
+    step_properties = [];
+    expect = invariant(World::no_question_is_lost);
 }
 
-model parks_with_awaiting_subagents {
-    ..idle_parking;
-    const CHECK_NO_SUBAGENTS = false;
-    invariants = [World::never_park_ineligible];
-    expect = invariant(World::never_park_ineligible);
+model a_failure_counts_as_finished {
+    ..whatever_it_did;
+    const NOT_IF_IT_FAILED = false;
+    invariants = [World::no_failure_is_swept_away];
+    step_properties = [];
+    expect = invariant(World::no_failure_is_swept_away);
 }
 
-model parks_orchestrator {
-    ..idle_parking;
-    const CHECK_NOT_ORCHESTRATOR = false;
-    invariants = [World::never_park_ineligible];
-    expect = invariant(World::never_park_ineligible);
+model a_person_talked_to_it {
+    ..whatever_it_did;
+    const ONLY_AFTER_A_PROMPT_OF_ONO = false;
+    invariants = [World::no_persons_work_is_closed];
+    step_properties = [];
+    expect = invariant(World::no_persons_work_is_closed);
 }
 
-model parks_with_pending_prompt {
-    ..idle_parking;
-    const CHECK_NO_PENDING_PROMPT = false;
-    invariants = [World::never_park_ineligible];
-    expect = invariant(World::never_park_ineligible);
+model nobody_has_read_it {
+    ..whatever_it_did;
+    const ONLY_ONCE_READ = false;
+    invariants = [World::no_result_goes_unread];
+    step_properties = [];
+    expect = invariant(World::no_result_goes_unread);
 }
 
-model parks_before_idle_threshold {
-    ..idle_parking;
-    const CHECK_IDLE_THRESHOLD = false;
-    invariants = [World::never_park_ineligible];
-    expect = invariant(World::never_park_ineligible);
+model a_lead_is_parked {
+    ..whatever_it_did;
+    const NOT_WHILE_A_HELPER_WORKS = false;
+    invariants = [World::no_lead_is_closed];
+    step_properties = [];
+    expect = invariant(World::no_lead_is_closed);
 }
 
-model parks_adopted_worker {
-    ..idle_parking;
-    const CHECK_NOT_ADOPTED = false;
-    invariants = [World::never_park_ineligible];
-    expect = invariant(World::never_park_ineligible);
+model the_orchestrator_is_parked {
+    ..whatever_it_did;
+    const NOT_THE_ORCHESTRATOR = false;
+    invariants = [World::whoever_has_the_role_has_a_tab];
+    step_properties = [];
+    expect = invariant(World::whoever_has_the_role_has_a_tab);
 }
 
-model parks_despite_onod_unrest {
-    ..idle_parking;
-    const CHECK_ONOD_UNREST_AND_RESUMABLE = false;
-    invariants = [World::never_park_ineligible];
-    expect = invariant(World::never_park_ineligible);
+model an_adopted_agent_is_parked {
+    ..whatever_it_did;
+    const NOT_ADOPTED = false;
+    invariants = [World::no_shell_is_closed];
+    step_properties = [];
+    expect = invariant(World::no_shell_is_closed);
 }
 
-model park_drops_role_and_supervision {
-    ..idle_parking;
-    const PRESERVE_ROLE_AND_SUPERVISION_ON_PARK = false;
-    invariants = [World::role_bindings_and_supervision_preserved];
-    expect = invariant(World::role_bindings_and_supervision_preserved);
+model a_harness_nobody_measured {
+    ..whatever_it_did;
+    const ONLY_CLAUDE_CODE = false;
+    invariants = [World::no_job_is_killed];
+    step_properties = [];
+    expect = invariant(World::no_job_is_killed);
 }
 
-model resume_or_abort_delivers_stale_assignment {
-    ..idle_parking;
-    const REFRESH_ASSIGNMENT_ON_RESUME_AND_ABORT = false;
-    invariants = [World::role_bindings_and_supervision_preserved];
-    expect = invariant(World::role_bindings_and_supervision_preserved);
+model an_old_onod_is_asked {
+    ..whatever_comes_between;
+    const ASKS_FOR_THE_FEATURE = false;
+    invariants = [World::no_onod_gets_what_it_cannot_parse];
+    step_properties = [];
+    expect = invariant(World::no_onod_gets_what_it_cannot_parse);
 }
 
-model types_into_closing_tab {
-    ..idle_parking;
-    const GATE_CLOSE_DURING_PARKING = false;
-    invariants = [World::never_type_into_closing_or_parked_tab];
-    expect = invariant(World::never_type_into_closing_or_parked_tab);
+model a_turn_came_and_went {
+    ..whatever_it_did;
+    const SEES_LATER_EVENTS = false;
+    invariants = [World::no_persons_work_is_closed];
+    step_properties = [];
+    expect = invariant(World::no_persons_work_is_closed);
 }
 
-model double_opens_during_parking {
-    ..idle_parking;
-    const DEFER_RESUME_UNTIL_PARK_FINISHES = false;
-    invariants = [World::no_double_close_or_double_open];
-    expect = invariant(World::no_double_close_or_double_open);
+model a_draft_is_not_seen {
+    ..whatever_it_did;
+    const SEES_THE_SCREEN = false;
+    invariants = [World::no_draft_is_lost];
+    step_properties = [];
+    expect = invariant(World::no_draft_is_lost);
 }
 
-model double_closes_on_delete_race {
-    ..idle_parking;
-    const DEFER_DELETE_UNTIL_INFLIGHT_FINISHES = false;
-    invariants = [World::no_double_close_or_double_open];
-    expect = invariant(World::no_double_close_or_double_open);
+model a_turn_is_not_seen {
+    ..whatever_it_did;
+    const SEES_THE_SCREEN = false;
+    const SEES_LATER_EVENTS = false;
+    invariants = [World::no_turn_is_cut_off];
+    step_properties = [];
+    expect = invariant(World::no_turn_is_cut_off);
 }
 
-model delete_during_resume_leaks_tab {
-    ..idle_parking;
-    const CLOSE_RESUMED_TAB_IF_DELETE_RACED = false;
-    invariants = [World::no_orphan_tab_after_delete];
-    expect = invariant(World::no_orphan_tab_after_delete);
+model a_job_is_not_seen {
+    ..whatever_it_did;
+    const SEES_JOBS = false;
+    invariants = [World::no_job_is_killed];
+    step_properties = [];
+    expect = invariant(World::no_job_is_killed);
 }
 
-model resume_failure_strands_prompt {
-    ..prompt_eventually_resolves;
-    const FAIL_PROMPT_ON_RESUME_FAILURE = false;
-    expect = property(World::prompt_resolved);
+model a_wakeup_is_not_seen {
+    ..whatever_it_did;
+    const SEES_WAKEUPS = false;
+    invariants = [World::no_schedule_is_lost];
+    step_properties = [];
+    expect = invariant(World::no_schedule_is_lost);
 }
 
-model reconnect_replays_parked_session {
-    ..idle_parking;
-    const SKIP_PARKED_IN_RECONNECT_REPLAY = false;
-    invariants = [World::bounded_parked_resources];
-    expect = invariant(World::bounded_parked_resources);
+model a_durable_cron_is_not_seen {
+    ..whatever_it_did;
+    const SEES_DURABLE_CRONS = false;
+    invariants = [World::no_schedule_is_lost];
+    step_properties = [];
+    expect = invariant(World::no_schedule_is_lost);
 }
 
-model park_discards_history {
-    ..idle_parking;
-    const KEEP_HISTORY_ON_PARK = false;
-    invariants = [World::history_preserved_across_park];
-    expect = invariant(World::history_preserved_across_park);
+model an_added_directory_is_not_seen {
+    ..whatever_it_did;
+    const SEES_ADDED_DIRECTORIES = false;
+    invariants = [World::no_directory_is_lost];
+    step_properties = [];
+    expect = invariant(World::no_directory_is_lost);
 }
 
-// ─── Reachability witnesses ──────────────────────────────────────────────────
-
-model witness_park_and_resume_custom_role {
-    ..idle_parking;
-    invariants = [World::no_park_and_resume_custom_role];
-    expect = invariant(World::no_park_and_resume_custom_role);
+model a_later_model_is_not_seen {
+    ..whatever_it_did;
+    const SEES_A_LATER_MODEL = false;
+    invariants = [World::no_model_is_lost];
+    step_properties = [];
+    expect = invariant(World::no_model_is_lost);
 }
 
-model witness_slow_close_prompt_resumes {
-    ..idle_parking;
-    invariants = [World::no_resume_after_slow_close_prompt];
-    expect = invariant(World::no_resume_after_slow_close_prompt);
+model the_folder_was_gone {
+    ..whatever_it_did;
+    const SEES_THAT_THE_FOLDER_IS_GONE = false;
+    invariants = [World::no_conversation_is_lost];
+    step_properties = [];
+    expect = invariant(World::no_conversation_is_lost);
 }
 
-model witness_delete_during_resuming {
-    ..idle_parking;
-    invariants = [World::no_delete_during_resuming];
-    expect = invariant(World::no_delete_during_resuming);
+model one_look_is_enough {
+    ..whatever_it_did;
+    const LOOKS_TWICE = false;
+    invariants = [World::no_draft_is_lost];
+    step_properties = [];
+    expect = invariant(World::no_draft_is_lost);
 }
 
-model witness_promote_during_parking {
-    ..idle_parking;
-    invariants = [World::no_promote_during_parking];
-    expect = invariant(World::no_promote_during_parking);
+model a_repeated_park_does_not_look {
+    ..whatever_it_did;
+    const LOOKS_AGAIN_WHEN_ASKED_AGAIN = false;
+    invariants = [World::no_draft_is_lost];
+    step_properties = [];
+    expect = invariant(World::no_draft_is_lost);
+}
+
+model not_found_counts_as_closed {
+    ..whatever_it_did;
+    const NOT_FOUND_IS_NOT_CLOSED = false;
+    invariants = [World::one_process_has_the_conversation];
+    step_properties = [];
+    expect = invariant(World::one_process_has_the_conversation);
+}
+
+model a_restart_ends_a_parked_worker {
+    ..whatever_comes_between;
+    const ANY_END_OF_A_PARK_IS_A_PARK = false;
+    const ACTS = 1;
+    invariants = [World::a_park_ends_nobody];
+    step_properties = [];
+    expect = invariant(World::a_park_ends_nobody);
+}
+
+model a_new_turn_ends_as_a_park {
+    ..whatever_comes_between;
+    const A_NEW_TURN_SPEAKS_AGAINST_A_PARK = false;
+    const ACTS = 2;
+    invariants = [World::whoever_is_parked_has_finished];
+    step_properties = [];
+    expect = invariant(World::whoever_is_parked_has_finished);
+}
+
+model a_downgrade_ends_a_parked_worker {
+    ..whatever_comes_between;
+    const A_DOWNGRADE_WAITS_FOR_THE_TAB = false;
+    const ACTS = 1;
+    invariants = [World::a_park_ends_nobody];
+    step_properties = [];
+    expect = invariant(World::a_park_ends_nobody);
+}
+
+model an_answer_counts_as_the_end {
+    ..whatever_comes_between;
+    const WAITS_FOR_THE_END = false;
+    const ACTS = 0;
+    invariants = [World::no_resume_fails_for_nothing];
+    step_properties = [];
+    expect = invariant(World::no_resume_fails_for_nothing);
+}
+
+model the_old_tab_ends_the_worker {
+    ..whatever_comes_between;
+    const TELLS_TABS_APART = false;
+    const ACTS = 0;
+    invariants = [World::no_tab_without_an_owner];
+    step_properties = [];
+    expect = invariant(World::no_tab_without_an_owner);
+}
+
+model a_park_drops_the_role_binding {
+    ..whatever_comes_between;
+    const KEEPS_THE_ROLE_BINDING = false;
+    const ACTS = 0;
+    invariants = [World::a_prompt_meets_its_assignment];
+    step_properties = [];
+    expect = invariant(World::a_prompt_meets_its_assignment);
+}
+
+model a_park_drops_the_supervision {
+    ..whatever_comes_between;
+    const KEEPS_THE_SUPERVISION = false;
+    const ACTS = 0;
+    invariants = [World::every_result_has_a_reader];
+    step_properties = [];
+    expect = invariant(World::every_result_has_a_reader);
+}
+
+model the_old_assignment_comes_back {
+    ..whatever_comes_between;
+    const SENDS_THE_NEW_ASSIGNMENT = false;
+    const ACTS = 0;
+    invariants = [World::a_prompt_meets_its_assignment];
+    step_properties = [];
+    expect = invariant(World::a_prompt_meets_its_assignment);
+}
+
+model the_first_model_comes_back {
+    ..two_mails_and_a_helper;
+    const TAKES_THE_LAST_MODEL = false;
+    const ACTS = 1;
+    invariants = [World::no_model_is_lost];
+    step_properties = [];
+    expect = invariant(World::no_model_is_lost);
+}
+
+model two_processes_have_it {
+    ..whatever_comes_between;
+    const SEES_A_PROCESS_BY_HAND = false;
+    const ACTS = 1;
+    invariants = [World::one_process_has_the_conversation];
+    step_properties = [];
+    expect = invariant(World::one_process_has_the_conversation);
+}
+
+model it_resumes_from_a_tab_that_never_was {
+    ..two_mails_and_a_helper;
+    const RESUMES_FROM_A_TAB_THAT_WAS = false;
+    const ACTS = 1;
+    invariants = [World::no_resume_fails_for_nothing];
+    step_properties = [];
+    expect = invariant(World::no_resume_fails_for_nothing);
+}
+
+model a_delete_does_not_wait {
+    ..whatever_comes_between;
+    const DELETE_WAITS_FOR_THE_OPEN = false;
+    const ACTS = 0;
+    invariants = [World::no_tab_without_an_owner];
+    step_properties = [];
+    expect = invariant(World::no_tab_without_an_owner);
+}
+
+model a_parked_worker_gets_the_role {
+    ..whatever_comes_between;
+    const NO_ROLE_WITHOUT_A_TAB = false;
+    invariants = [World::whoever_has_the_role_has_a_tab];
+    step_properties = [];
+    expect = invariant(World::whoever_has_the_role_has_a_tab);
+}
+
+model a_failed_resume_ends_the_worker {
+    ..whatever_comes_between;
+    const STAYS_PARKED_AFTER_A_FAILURE = false;
+    const ACTS = 1;
+    invariants = [];
+    step_properties = [World::a_failed_resume_ends_nobody];
+    expect = step_property(World::a_failed_resume_ends_nobody);
+}
+
+model an_early_end_ends_the_worker {
+    ..whatever_comes_between;
+    const AN_EARLY_END_IS_A_FAILED_RESUME = false;
+    const ACTS = 1;
+    invariants = [];
+    step_properties = [World::a_failed_resume_ends_nobody];
+    expect = step_property(World::a_failed_resume_ends_nobody);
+}
+
+model a_park_gets_ahead_of_the_mail {
+    ..whatever_waits_is_settled;
+    const NOT_WHILE_MAIL_WAITS = false;
+    const ACTS = 0;
+    properties = [World::every_mail_has_an_outcome];
+    expect = property(World::every_mail_has_an_outcome);
+}
+
+model an_unanswered_close_lasts {
+    ..whatever_waits_is_settled;
+    const SETTLES_AN_UNANSWERED_CLOSE = false;
+    const ACTS = 0;
+    properties = [World::a_park_comes_to_an_end];
+    expect = property(World::a_park_comes_to_an_end);
+}
+
+model a_downgrade_lasts {
+    ..whatever_waits_is_settled;
+    const GIVES_UP_AFTER_A_DOWNGRADE = false;
+    const ACTS = 1;
+    properties = [World::a_park_comes_to_an_end];
+    expect = property(World::a_park_comes_to_an_end);
+}
+
+model only_prompts_resume {
+    ..whatever_waits_is_settled;
+    const RESUMES_FOR_ANY_MAIL = false;
+    const ACTS = 0;
+    properties = [World::every_mail_has_an_outcome];
+    expect = property(World::every_mail_has_an_outcome);
+}
+
+model a_wake_is_forgotten {
+    ..whatever_waits_is_settled;
+    const REMEMBERS_A_WAKE = false;
+    const ACTS = 1;
+    properties = [World::a_wake_is_answered];
+    expect = property(World::a_wake_is_answered);
+}
+
+model a_failed_resume_tries_for_ever {
+    ..whatever_waits_is_settled;
+    const FAILS_WHAT_WAITS = false;
+    const ACTS = 1;
+    properties = [World::every_mail_has_an_outcome];
+    expect = property(World::every_mail_has_an_outcome);
+}
+
+model nobody_hears_of_a_failure {
+    ..whatever_waits_is_settled;
+    const TELLS_OF_A_FAILURE = false;
+    const ACTS = 1;
+    properties = [World::a_failure_is_heard];
+    expect = property(World::a_failure_is_heard);
+}
+
+model nobody_hears_of_a_question {
+    ..whatever_waits_is_settled;
+    const TELLS_OF_A_QUESTION_AT_THE_START = false;
+    const ACTS = 1;
+    properties = [World::every_mail_has_an_outcome];
+    expect = property(World::every_mail_has_an_outcome);
+}
+
+model an_erase_forgets_older_tabs {
+    ..whatever_waits_is_settled;
+    const ERASES_EVERY_TAB = false;
+    const ACTS = 0;
+    properties = [World::an_erase_erases];
+    expect = property(World::an_erase_erases);
+}
+
+// ─── Witnesses ───────────────────────────────────────────────────────────────
+
+model comes_back_with_role_and_model {
+    ..two_mails_and_a_helper;
+    invariants = [World::nobody_comes_back];
+    step_properties = [];
+    expect = invariant(World::nobody_comes_back);
+}
+
+model is_parked_twice {
+    ..two_mails_and_a_helper;
+    invariants = [World::nobody_is_parked_twice];
+    step_properties = [];
+    expect = invariant(World::nobody_is_parked_twice);
+}
+
+model a_failed_resume_is_made_good {
+    ..two_mails_and_a_helper;
+    invariants = [World::no_failed_resume_is_made_good];
+    step_properties = [];
+    expect = invariant(World::no_failed_resume_is_made_good);
+}
+
+model is_deleted_while_it_resumes {
+    ..whatever_comes_between;
+    invariants = [World::nobody_is_deleted_while_it_resumes];
+    step_properties = [];
+    expect = invariant(World::nobody_is_deleted_while_it_resumes);
+}
+
+model an_older_onod_ends_a_park {
+    ..whatever_comes_between;
+    invariants = [World::no_older_onod_ends_a_park];
+    step_properties = [];
+    expect = invariant(World::no_older_onod_ends_a_park);
 }

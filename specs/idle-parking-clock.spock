@@ -1,0 +1,260 @@
+// RFD 0013: when the tab of a finished worker is closed, with several workers on one host. specs/idle-parking.spock has one worker and
+// all that can go wrong with its tab.
+//
+// All workers here have finished, and their results have been read. ono-otp keeps an age for each and asks for one alarm. `seen` is what
+// really is: for how long a worker has been at rest while its host was connected. HOUR is counted in steps of time.
+
+const HOUR: Int;
+const BREAKS: Int;
+const STARTS_AT_THE_UPGRADE: Bool;
+const STARTS_OVER_AT_A_RECONNECT: Bool;
+const STARTS_OVER_AFTER_A_REFUSAL: Bool;
+const ONE_AT_A_TIME: Bool;
+const LOOKS_AGAIN_WHEN_ONE_IS_SETTLED: Bool;
+const NO_ALARM_FOR_WHAT_IS_OVERDUE: Bool;
+const WORKERS: Int;
+
+// In the order in which ono-otp goes through them. Of those that are due it takes the first.
+type Worker = 0..WORKERS;
+
+type Age = 0..=HOUR;
+
+type Place =
+    | IsOpen
+    | IsClosing
+    | IsClosed
+
+struct Host {
+    tab: Map<Worker, Place>,
+    // onod refuses each time, for example because of a cron.
+    refuses: Map<Worker, Bool>,
+    age: Map<Worker, Age>,
+    seen: Map<Worker, Age>,
+    // In how much time.
+    alarm: Option<Age>,
+    online: Bool,
+    breaks: 0..=BREAKS,
+    // Alarms since time last passed.
+    alarms: 0..=2,
+    // History.
+    early: Bool,
+}
+
+fn older(age: Age) -> Age {
+    if age == HOUR { HOUR } else { age + 1 }
+}
+
+impl Host {
+    action init() -> Host {
+        let refuses = one_of(maps({w for w: Worker}, {true, false}));
+        Host {
+            tab: {w -> IsOpen for w: Worker},
+            refuses: refuses,
+            age: {w -> if STARTS_AT_THE_UPGRADE { 0 } else { HOUR } for w: Worker},
+            seen: {w -> 0 for w: Worker},
+            alarm: Some(if STARTS_AT_THE_UPGRADE { HOUR } else { 0 }),
+            online: true,
+            breaks: 0,
+            alarms: 0,
+            early: false,
+        }
+    }
+
+    fn closing(self) -> Set<Worker> {
+        {w for w: Worker if self.tab[w] == IsClosing}
+    }
+
+    fn due(self) -> Set<Worker> {
+        {w for w: Worker if self.online && self.tab[w] == IsOpen && self.age[w] == HOUR}
+    }
+
+    fn with_an_alarm(self) -> Host {
+        let waits: Set<Int> = {
+            HOUR - self.age[w] for w: Worker if self.tab[w] == IsOpen
+            && (self.online && self.age[w] < HOUR || !NO_ALARM_FOR_WHAT_IS_OVERDUE)
+        };
+        Self {
+            ..self,
+            alarm: if waits == {} { None } else { Some(waits.min()) },
+        }
+    }
+
+    action it_sweeps(self) -> Host {
+        if self.due() == {} || ONE_AT_A_TIME && self.closing() != {} {
+            self.with_an_alarm()
+        } else {
+            let w = self.due().min();
+            Self {
+                ..self,
+                tab: self.tab.update(w, IsClosing),
+                early: self.early || self.seen[w] < HOUR,
+            }.with_an_alarm()
+        }
+    }
+
+    action time_passes(self) -> Host {
+        require self.alarm != Some(0);
+        Self {
+            ..self,
+            age: {w -> older(self.age[w]) for w: Worker},
+            seen: {w -> if self.online { older(self.seen[w]) } else { 0 } for w: Worker},
+            alarm:
+                match self.alarm {
+                    Some(t) => Some(t - 1),
+                    None => None
+                },
+            alarms: 0,
+        }
+    }
+
+    action the_alarm_comes(self) -> Host {
+        require self.alarm == Some(0) && self.alarms < 2;
+        Self {
+            ..self,
+            alarm: None,
+            alarms: self.alarms + 1,
+        }.it_sweeps()
+    }
+
+    action a_park_is_settled(self, w: Worker) -> Host {
+        require self.online && self.tab[w] == IsClosing;
+        let settled = if self.refuses[w] {
+            Self {
+                ..self,
+                tab: self.tab.update(w, IsOpen),
+                age: if STARTS_OVER_AFTER_A_REFUSAL { self.age.update(w, 0) } else { self.age },
+            }
+        } else {
+            Self {
+                ..self,
+                tab: self.tab.update(w, IsClosed),
+            }
+        };
+        if LOOKS_AGAIN_WHEN_ONE_IS_SETTLED { settled.it_sweeps() } else { settled.with_an_alarm() }
+    }
+
+    action the_host_goes(self) -> Host {
+        require self.online && self.breaks < BREAKS;
+        Self {
+            ..self,
+            online: false,
+            breaks: self.breaks + 1,
+            seen: {w -> 0 for w: Worker},
+        }.with_an_alarm()
+    }
+
+    action the_host_comes(self) -> Host {
+        require !self.online;
+        Self {
+            ..self,
+            online: true,
+            age: if STARTS_OVER_AT_A_RECONNECT { {w -> 0 for w: Worker} } else { self.age },
+        }.it_sweeps()
+    }
+
+    action next(self) -> Host {
+        any {
+            self.time_passes(),
+            self.the_alarm_comes(),
+            any w: Worker {
+                self.a_park_is_settled(w)
+            },
+            self.the_host_goes(),
+            self.the_host_comes(),
+        }
+    }
+
+    fn one_tab_closes_at_a_time(self) -> Bool {
+        self.closing().len() <= 1
+    }
+
+    // No tab is closed that ono has not seen at rest for an hour.
+    fn each_had_its_hour(self) -> Bool {
+        !self.early
+    }
+
+    // An alarm that is set for the past comes again at once, for ever.
+    fn the_alarm_does_not_spin(self) -> Bool {
+        self.alarms <= 1
+    }
+
+    fn whoever_may_be_parked_is() -> Temporal {
+        all w: Worker {
+            leads_to(fn(h: Host) { !h.refuses[w] }, fn(h: Host) { h.tab[w] == IsClosed })
+        }
+    }
+}
+
+model three_finished_workers {
+    const WORKERS = 3;
+    const HOUR = 2;
+    const BREAKS = 2;
+    const STARTS_AT_THE_UPGRADE = true;
+    const STARTS_OVER_AT_A_RECONNECT = true;
+    const STARTS_OVER_AFTER_A_REFUSAL = true;
+    const ONE_AT_A_TIME = true;
+    const LOOKS_AGAIN_WHEN_ONE_IS_SETTLED = true;
+    const NO_ALARM_FOR_WHAT_IS_OVERDUE = true;
+    init = Host::init;
+    next = Host::next;
+    invariants = [
+        Host::one_tab_closes_at_a_time,
+        Host::each_had_its_hour,
+        Host::the_alarm_does_not_spin,
+    ];
+    deadlock = false;
+}
+
+model each_gets_its_turn {
+    ..three_finished_workers;
+    const WORKERS = 2;
+    properties = [Host::whoever_may_be_parked_is];
+    fairness = [
+        weakly_fair(fn(h: Host) { h.time_passes() }),
+        weakly_fair(fn(h: Host) { h.the_alarm_comes() }),
+        all w: Worker {
+            weakly_fair(fn(h: Host) { h.a_park_is_settled(w) })
+        },
+        weakly_fair(fn(h: Host) { h.the_host_comes() }),
+    ];
+}
+
+model all_are_due_after_the_upgrade {
+    ..three_finished_workers;
+    const STARTS_AT_THE_UPGRADE = false;
+    invariants = [Host::each_had_its_hour];
+    expect = invariant(Host::each_had_its_hour);
+}
+
+model all_are_due_after_a_reconnect {
+    ..three_finished_workers;
+    const STARTS_OVER_AT_A_RECONNECT = false;
+    invariants = [Host::each_had_its_hour];
+    expect = invariant(Host::each_had_its_hour);
+}
+
+model all_close_at_once {
+    ..three_finished_workers;
+    const ONE_AT_A_TIME = false;
+    invariants = [Host::one_tab_closes_at_a_time];
+    expect = invariant(Host::one_tab_closes_at_a_time);
+}
+
+model an_alarm_spins {
+    ..three_finished_workers;
+    const NO_ALARM_FOR_WHAT_IS_OVERDUE = false;
+    invariants = [Host::the_alarm_does_not_spin];
+    expect = invariant(Host::the_alarm_does_not_spin);
+}
+
+model a_refusal_keeps_its_place {
+    ..each_gets_its_turn;
+    const STARTS_OVER_AFTER_A_REFUSAL = false;
+    expect = property(Host::whoever_may_be_parked_is);
+}
+
+model nobody_looks_for_the_next {
+    ..each_gets_its_turn;
+    const LOOKS_AGAIN_WHEN_ONE_IS_SETTLED = false;
+    expect = property(Host::whoever_may_be_parked_is);
+}

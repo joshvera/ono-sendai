@@ -390,6 +390,7 @@ The status is that of the code on `main`. The headers of RFDs 0001 to 0003 still
 | [0011](docs/rfds/RFD0011-heavy.md) | One queue for the large jobs of a machine | **Built.** Not yet installed anywhere |
 | [0012](docs/rfds/RFD0012-waiting-prompts.md) | The orchestrator hears of prompts that wait behind a long turn | **Built.** Not yet tried with a real long turn |
 | [0013](docs/rfds/RFD0013-report-status.md) | A worker says how its turn went | **Specified.** Nothing is built |
+| [0013](docs/rfds/RFD0013-idle-parking.md) | The tab of a finished worker is closed after an hour | **Draft.** Nothing is built |
 
 Research worth reading first. The rest is in [`docs/research/`](docs/research):
 
