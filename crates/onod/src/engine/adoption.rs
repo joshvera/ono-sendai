@@ -45,6 +45,8 @@ enum Reach {
     Silent {
         since: u64,
     },
+    /// It has said something without that.
+    Older,
     Knows,
 }
 /// How long a worker may take for its first message.
@@ -238,7 +240,7 @@ impl Engine {
         }
         let refusal = match self.asks.worker {
             Reach::Knows => None,
-            Reach::Silent { .. } => Some("the worker is too old to adopt an agent"),
+            Reach::Silent { .. } | Reach::Older => Some("the worker is too old to adopt an agent"),
             Reach::NotConnected => {
                 Some("onod is not connected to a worker, see `ono daemon status`")
             }
@@ -308,10 +310,15 @@ impl Engine {
     }
 
     /// A connection to the worker begins, which has not said what it knows.
-    pub(super) fn worker_begins(&mut self) {
+    pub(crate) fn worker_begins(&mut self) {
         let since = self.clock.awake_ms();
         self.asks.worker = Reach::Silent { since };
         self.end_questions();
+    }
+
+    /// It has spoken, and knows nothing of adoptions. Nobody has to wait for that any more.
+    pub(crate) fn worker_is_older(&mut self) {
+        self.asks.worker = Reach::Older;
     }
 
     /// The connection is over. Nothing is kept for the next one.

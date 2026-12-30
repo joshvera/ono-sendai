@@ -242,6 +242,7 @@ impl Connection {
         let is_hello = matches!(&heard, Heard::Message(message) if matches!(**message, WorkerMessage::Hello { .. }));
         if !is_hello && self.outgoing().awaits_hello() {
             change(&self.shared, |engine| {
+                engine.worker_is_older();
                 self.outgoing().not_greeted(engine);
                 Ok(())
             })?;
@@ -258,6 +259,8 @@ impl Connection {
                 // First, since it says whose events and renames are to be told.
                 if features.iter().any(|feature| feature == "adopt") {
                     engine.follow_hello(&adopted)?;
+                } else {
+                    engine.worker_is_older();
                 }
                 engine.worker_takes_decisions(features.iter().any(|f| f == "settle"));
                 engine.worker_takes_restarts(features.iter().any(|f| f == "restart"));
@@ -808,8 +811,8 @@ mod tests {
                 waiting: Mutex::default(),
             })
         };
-        let hello = || {
-            let features = vec!["recovery".into()];
+        let hello = |feature: &str| {
+            let features = vec![feature.into()];
             let adopted = vec![];
             Heard::Message(Box::new(WorkerMessage::Hello { features, adopted }))
         };
@@ -820,14 +823,24 @@ mod tests {
                 Some(HostMessage::Report(HostReport::ComposerRefusals { .. }))
             )
         };
+        // Whoever wants to know what it can do need not wait for that any longer.
+        let is_waited_for = || shared.engine().unwrap().awaits_hello();
+        let begins = || shared.engine().unwrap().worker_begins();
+        begins();
         let older = connection();
-        assert!(older.outgoing().awaits_hello());
+        assert!(older.outgoing().awaits_hello() && is_waited_for());
         older.take(&state, Heard::Pong).unwrap();
-        assert!(!older.outgoing().awaits_hello());
+        assert!(!older.outgoing().awaits_hello() && !is_waited_for());
         assert!(!refusals(&older));
+        for feature in ["recovery", "adopt"] {
+            begins();
+            assert!(is_waited_for());
+            connection().take(&state, hello(feature)).unwrap();
+            assert!(!is_waited_for(), "{feature}");
+        }
 
         let newer = connection();
-        newer.take(&state, hello()).unwrap();
+        newer.take(&state, hello("recovery")).unwrap();
         newer.take(&state, Heard::Pong).unwrap();
         assert!(refusals(&newer));
         drop((older, newer, shared));
