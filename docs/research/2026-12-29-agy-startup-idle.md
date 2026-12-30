@@ -32,8 +32,14 @@ This is for the 29 starts with a launch prompt that asked no question.
 
 **The hook always came after the stray `idle`, and after the `working` that follows it** (24 of 24). Four starts were stopped before any hook, and in one the test's own hook was not set up.
 
-**Other starts agree.** In 745 logs of other `agy` agents on this machine (1.6.2 to 1.6.5, up to this day) that have an input within 3 seconds of the start, 739 name a send after it: median 0.57 s, 99% within 1.54 s, longest 2.15 s. Of the other six, five have lines that are cut off, so they
-prove nothing. In the sixth, on 28 December, `agy` began to create the conversation and never did, while its service answered other requests with errors. It said no more of that prompt. The next input came 48 seconds later.
+**Other starts agree.** On 30 December 849 logs of other `agy` agents on this machine (1.6.2 to 1.6.6) had an input. Three things follow from them and from `onod`'s own files:
+
+- **From the input to the send:** median 0.55 s, 99% within 1.58 s, longest 2.15 s, however late the input came. In the 71 starts since `onod` passes `--add-dir` in linked worktrees the longest was 1.79 s. Five logs have lines that are cut off, so they prove nothing.
+  In one, on 28 December, `agy` began to create the conversation and never did, while its service answered other requests with errors. It said no more of that prompt. The next input came 48 seconds later.
+- **From the start to the input:** 6.2 s at most, except in 18 launches that took 12 to 534 s. All of those ran in folders that `onod` had not marked as trusted, and their logs show nothing until the input, so `agy` was probably asking about the folder. None of the 294 in marked folders took over 3 s.
+- **How often `idle` comes too early:** 703 agents had one prompt, which came within 3 s. 567 of them have exactly the events of one stray `idle` (473 with `working` first, 94 with `idle` first). A second stray `idle` would add three events.
+  43 had a reconnect during the turn, and 82 have one event more than usual. Eleven are other cases. For 64 of the 82 the count alone does not rule out an `idle`-first start with two stray ones,
+  but 62 of those 64 ran for over 10 minutes, and most `idle`-first agents did not. So the extra event belongs to long turns. In the 29 starts above there was always one.
 
 ## Cases
 
@@ -60,76 +66,112 @@ After an Esc `agy` often says `idle` once more within 0.6 s, with a new `updated
 - **No launch prompt:** `working`, `turn_ended { interrupted }`, `ready`. This is false as well, and no `working` or hook ever takes it back.
 - **A prompt that is typed into the open gate** runs in the turn of the launch prompt. `ono` then has one turn for two tasks.
 
-The events follow from the reports and the status table. `onod`'s own log of a start was not read.
+The events follow from the reports and the status table, and the counts in `onod`'s files agree (above).
 
 ## The proposed fix
 
-The proposal: for `agy`, hold an `idle` that would end the first turn while no `SessionStart` or `PreInvocation` hook of the main conversation has come. `working` cancels the hold. Any other report, an exit or a short deadline applies it.
+`onod` remembers on disk how it opened an `agy` tab, until the start is over: with a launch prompt, or without one.
 
-**Its core holds, and it needs five changes.** Each has a model that fails without it.
-
-| Proposal | Instead | Why |
+| `agy` was opened | Report | What `onod` makes of it |
 |---|---|---|
-| Hold an `idle` that ends a turn | With a launch prompt, hold every `idle` of the start, also with no turn open | 7 of 29 starts say `idle` first (`an_idle_without_a_turn_opens_the_gate`) |
-| The same for every start | Without a launch prompt hold nothing. The first `working` opens no turn, and the first `idle` opens the gate | the hold would only delay a false `interrupted`, and `ready` with it (`a_start_without_a_prompt_waits_for_the_deadline`) |
-| Any other report applies it | `blocked` cancels it. `done` and `error` end the turn as `completed` and `errored` | a question is no interruption (`a_block_applies_the_hold`) |
-| A hook ends the wait | It ends it for an `idle` that comes later. One that is already held waits for `working` or the deadline | an Esc just before the hook would be lost if the hook cancelled the hold (`a_hook_cancels_the_hold`) |
-| (not said) | The deadline reports an interrupted turn also if none was open | `agy` can lose its launch prompt without having said `working` (`a_lost_prompt_is_not_told`) |
+| with a prompt | `idle` | nothing. The turn stays as it is |
+| | `working` after an `idle` | the start is over. The turn goes on, or begins if none is open |
+| | `done`, `error` | the start is over. The turn ends as `completed` or `errored`, also if no `working` was seen |
+| | the first `working`, `blocked`, or its status is taken away | as today, and the start goes on |
+| | an exit | `ended`, with `stranded: true`. No end of a turn is made up |
+| | nothing more for 15 s after `idle` | `turn_ended { unknown }` and `ready`: the launch prompt is lost |
+| | nothing more for 15 s after `working` | the start is over, and nothing is told |
+| without one | `working` as the very first report | nothing. It only loads |
+| | `idle` | the start is over, and `ready` |
+| | anything else | the start is over, except with `blocked` |
 
-A hook counts only if `onod` has caught up with Rex by then, which `Engine::hook` tries for 300 ms already. Otherwise a stray `idle` that is still on its way would count as a real one.
+**While a start with a prompt lasts,** the gate is shut, `deliver` answers `starting`, and a stop is `unavailable`. `agy` ignores Esc then, `ono-otp` lets a stop be asked for again only after `unavailable`, and `onod` sends one Esc per turn.
 
-**Deadline: 5 seconds**, on the awake clock, from the first `idle` of the hold. That is over twice the longest of 739 sends. It delays only two things: an Esc within about 0.2 s before `onod` hears the first hook, and a launch prompt that `agy` has lost. A repeated `idle` must not start it anew.
+**There is no hold to keep.** It is the start with an `idle` as the last report. So `blocked`, a removal or an exit cannot leave one behind.
 
-**Gaps and restarts.** How the tab was opened and the hold are on disk with the session, and the deadline starts anew once Rex has been read. If the read finds the same `idle`, the hold goes on. A new one is held too, and is told as `unknown`, as after any gap. If it finds `working`, that is a turn with a new ID, as today.
+**The deadline: 15 seconds** on the awake clock, set anew by every `idle` and `working`, and by every read after a gap or a restart. That is seven times the longest send and over twice the longest loading. Too short types into a starting agent. Too long only delays the news of a lost prompt.
+When it comes, `onod` reads the tab with `checked_read`, as `settle_doubt` does, so that a `working` on its way still counts. Without an answer it asks again 5 s later. There is none while `agy` asks a person.
 
-**Limits that stay.** A start that is slower than the deadline is reported as today (`a_start_outlasts_the_deadline`). A start without a prompt that a gap falls into can still end as `unknown`. An agent that a person started by hand is not covered: `onod` does not know whether it had a prompt.
+**Gaps and restarts.** What a read finds changes the start as a live report does, compared with the last one before the gap. A new `idle` is held too. The turn that it may end keeps its ID, as in the table after a gap today.
+
+### Why no hook ends the start
+
+The first version waited for the first hook. The review showed what that costs, and Rex's reports already say it:
+
+- `agy` sends its prompt with the first `working` after the stray `idle`. An Esc before that does nothing (4 of 4), so every later `idle` is real. The hook only comes 86 to 214 ms after it, or never.
+- **A hook and a report come by different ways.** `Engine::catch_up` only knows of events that a read after a gap included, so in a new tab it says yes at once. The hook would have to read Rex itself, and a read that fails would leave the start open.
+- An Esc between that `working` and the hook was held for the whole deadline, and lost if a person typed again meanwhile. Now it is told at once.
+- After a resume the first hook is another one, and it can be lost.
+
+**What the simpler rule gives up:** if `onod` has not seen the stray `idle`, because of a gap or since the `working` came in the same millisecond, a hook could end the start sooner. Now the deadline does. For up to 15 s a stop is refused, and an Esc is told late and as `unknown` (`an_escape_is_held`).
+
+### Limits that stay
+
+- A start that is slower than the deadline is reported as today (`a_start_outlasts_the_deadline`). So is a second stray `idle`, which nobody has seen.
+- `agy` loses its launch prompt, and a person types another one within 15 s: `onod` takes both for one turn (`a_lost_prompt_is_typed_over`). The same goes for an Esc that is held after a gap.
+- Without a launch prompt, a turn that a person begins and ends while `onod` sees nothing can go untold.
+- An agent that a person started by hand is not covered: `onod` does not know whether it had a prompt.
 
 ## What the implementation needs
 
 **Where.**
-- `StatusState` gets the kind of start and the hold, and the table two observations: the first hook, and the deadline. `Session` keeps both on disk. A file without them means that the start is over. `Engine::follow` sets the kind for `agy` from the prompt in the plan. A blank one is none, as in `agy.rs`.
-- **The gate is not enough.** `Log::deliver` asks `Session::busy`, and `program_busy` takes `idle` for free. During the hold it has to say `starting`. A stop is refused as `unavailable` then, which is right, since `agy` ignores Esc there.
-- `ono-otp` needs no change, so item 2a of `specs/priority-wakes.spock` can go. RFD 0001, section 2, has to say all this.
+- **`ono-harnesses`:** `StatusState` gets `start: Option<Start>`, `Prompted` or `Bare`. None means that it is over. `reported` and `after_gap` share the rules above. `end` counts `Prompted` as `stranded`, and `gate_opens` wants None. One new observation, for the deadline.
+- **`Session`:** `start` is on disk, and a file without it means None. The time of the deadline is in memory only. `observe` clears it with every report and read, and `tick` sets it if it is missing, as with `wipe_due`. So no restart can lose it.
+- **`Log::tick`:** the deadline comes right after `settle_doubt`, before the return for `unavailable`.
+- **`Plan`:** also `start`, with `#[serde(default)]`, from the harness and the prompt, but not the prompt itself. A blank one is none, by the function that `agy.rs` uses for the flag. `Engine::follow` passes it on.
+- **`Session::busy`:** `starting` as long as `start` is set, unless `agy` asks something. `deliver`, `Engine::successor` and `Log::unrest_known` go by that, also while `agy` loads without a prompt, which counts as `working` today.
+- **`Log::stop`:** `unavailable` as long as `start` is set, and nothing is remembered.
+- Hooks and `ono-otp` stay as they are. RFD 0001, section 2, has to say all this.
 
 **Drive test:** `crates/onod/drive/agy-start.spock` with `crates/onod/examples/agy_start.rs`, the real log and the simulated Rex and clock of the other drives. Three models: with a launch prompt, without one, and another harness.
-- Actions: each report, a hook in time and one before `onod` has caught up, the deadline, a gap, a restart from disk, a block and its answer, an exit, and a delivery at any time.
-- Observed: the turn, the gate, what `deliver` answers, and the events.
-- Whether `onod` had caught up has to be an argument of the log's function, or the drive cannot reach that rule.
+- Actions: each report, two in one millisecond, a removal, the deadline with an answer from Rex, without one and with a report still on its way, a gap, a restart from disk, a question and its answer, an exit, a stop, and a delivery at any time.
+- Observed: the turn, the gate, what `deliver` and `stop` answer, the Escs sent, and the events with their `outcome` and `stranded`.
+- The tab's reads lag or fail in the simulated Rex, as in `drive/resting.spock`. Nothing tells the log from outside that it has caught up.
 
 **Mutants**, each of which has to diverge:
 
 | Mutant | Model in the spec |
 |---|---|
 | `idle` ends the turn at once, as today | `an_idle_ends_the_turn_at_once` |
-| the gate opens during the hold | `the_gate_opens_during_the_hold` |
+| the rule needs an open turn | `an_idle_without_a_turn_opens_the_gate` |
+| the gate opens during the start | `the_gate_opens_during_the_hold` |
 | the gate is shut, but `deliver` types | the same. The spec has one gate for both |
-| the hold needs an open turn | `an_idle_without_a_turn_opens_the_gate` |
-| no deadline | `the_hold_never_ends` |
+| `working` after `idle` does not end the start | `a_working_does_not_end_the_start` |
+| `done` without a `working` is not told | `an_end_without_a_working_is_dropped` |
+| `blocked` ends the turn | `a_block_applies_the_hold` |
+| a removed status ends the start | `a_removal_ends_the_start` |
+| an exit adds `interrupted` | `an_exit_applies_the_hold` |
+| an exit before any `working` is not `stranded` | `an_exit_forgets_the_launch_prompt` |
+| a stop during the start sends Esc | `a_stop_is_spent_on_the_start` |
+| no deadline | `the_hold_never_ends`, `what_waits_is_never_sent`, `a_turn_stays_open` |
 | the deadline says nothing without an open turn | `a_lost_prompt_is_not_told` |
-| a hook does not end the start | `a_hook_does_not_end_the_start` |
-| a hook counts before `onod` has caught up | `a_stray_idle_comes_after_the_hook` |
-| a hook cancels the hold | `a_hook_cancels_the_hold` |
-| later turns are held too | `later_turns_are_held` |
-| other harnesses are held too | `other_harnesses_are_held` |
-| `blocked` applies the hold | `a_block_applies_the_hold` |
-| an exit drops the hold | `an_exit_drops_the_hold` |
-| a gap or a restart forgets the hold | `a_gap_forgets_the_hold` |
-| an `idle` that a read finds is not held | `an_idle_from_a_gap_is_not_held` |
-| the kind of start is not known | `a_start_without_a_prompt_waits_for_the_deadline` |
+| the deadline says `interrupted` | none. The spec does not tell the two apart |
+| the deadline does not read Rex | `a_deadline_overtakes_a_report` |
+| the deadline ends the start although Rex did not answer | the same |
+| a report leaves the old deadline | `a_deadline_is_that_of_an_earlier_report` |
+| a read after a gap leaves the old deadline | `a_deadline_from_before_a_gap_counts` |
+| a read after a gap or a restart sets none | `a_gap_leaves_no_deadline` |
+| a restart forgets the start | `a_restart_forgets_the_start` |
+| an `idle` that a read finds ends the turn | `an_idle_from_a_gap_is_not_held` |
+| a start without a prompt is taken for one with a prompt | `a_start_without_a_prompt_is_held` |
 | loading opens a turn without a launch prompt | `a_start_without_a_prompt_has_a_turn` |
+| other harnesses are covered | `other_harnesses_are_held` |
 
 **Tests besides**, the first three red before the fix:
-- `working`, `idle`, `working`, hook, `done` gives one turn that completed, one `ready` and no `interrupted`.
-- `idle`, `working`, hook, `done` gives no `ready` before `done`.
+- `working`, `idle`, `working`, `done` gives one turn that completed, one `ready` and no `interrupted`.
+- `idle`, `working`, `done` gives no `ready` before `done`.
 - No launch prompt: `working`, `idle` gives `ready` alone.
-- With the clock: nothing at 4999 ms, `interrupted` and `ready` at 5000 ms, and no later with a repeated `idle` in between.
-- A subagent's hook does not end the start. A file from before the change loads.
-- With a real `agy`, on macOS, in `crates/ono/tests/live.rs`: a launch prompt with a second one queued gives two turns that completed.
+- `working`, `idle`, `working`, `idle` gives `interrupted` at once, without the deadline.
+- With the clock: nothing at 14,999 ms, `unknown` and `ready` at 15,000 ms. If Rex does not answer then, nothing until it does.
+- A blank launch prompt is none. An agent that was started by hand has no start. A session file and a `requests.json` from before the change load.
+- `Engine::successor` and `Log::unrest_known` say `starting` during the start, with and without a prompt.
+- With a real `agy`, on macOS, in `crates/ono/tests/live.rs`: a launch prompt with a second one queued gives two turns that completed, a start without a prompt gives `ready` alone, and a resume with a launch prompt gives one turn.
 
 ## Not measured
 
+- **A resume with a launch prompt.** The rule takes it to be like a new start. The live test above has to show it before this lands.
 - A start on a slow or broken connection, other than that one log, and one on Linux.
-- What `agy` says when it loses its launch prompt. The log has no status.
-- A question between the stray `idle` and the next `working`. The model has one.
-- Several folders or `--add-dir`, which `onod` passes in a linked worktree.
-- Versions of `agy` before 1.6.5, except for the delays in the logs.
+- What `agy` says when it loses its launch prompt. The log has no status. If it says `error`, that ends the turn. If it stays `working`, nothing does, as today.
+- A question between the stray `idle` and the next `working`. The model has one, with and without another `idle` after it.
+- Two reports in one millisecond. The shortest time from the stray `idle` to `working` was 15 ms.
+- Several folders, and whether each of the 71 starts above had `--add-dir`.
