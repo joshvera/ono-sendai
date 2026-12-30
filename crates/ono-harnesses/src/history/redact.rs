@@ -881,7 +881,9 @@ mod tests {
         let repeated = repeated.map(|(before, part)| (before, part, ""));
         for (before, part, after) in repeated.into_iter().chain(with_end) {
             let text = |length: usize| {
-                let (parts, end) = (part.repeat(length / part.len()), after.repeat(length));
+                // An end shares the length with the parts, so that four times is four times.
+                let each = if after.is_empty() { length } else { length / 2 };
+                let (parts, end) = (part.repeat(each / part.len()), after.repeat(each));
                 format!("{before}{parts}{end}")
             };
             let mut one = text(8 * 1024);
