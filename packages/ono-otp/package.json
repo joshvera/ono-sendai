@@ -10,6 +10,7 @@
     "./queries": "./src/queries.ts",
     "./queued": "./src/queued.ts",
     "./restart": "./src/restart.ts",
+    "./tabs": "./src/tabs.ts",
     "./label": "./src/label.ts"
   },
   "imports": { "#otp/*": "./src/*.ts", "#drive/*": "./drive/*.ts" },

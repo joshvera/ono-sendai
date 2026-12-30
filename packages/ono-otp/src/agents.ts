@@ -9,6 +9,7 @@ import { deliver, forget, isFull, place } from "#otp/mailbox";
 import { rests } from "#otp/queries";
 import { isOrchestrator, supervise, superviseByRole, unsupervise } from "#otp/roles";
 import * as silence from "#otp/silence";
+import { ownerOf, placementFor, tabFor, tabOf } from "#otp/tabs";
 
 type Args<K extends keyof Commands> = Commands[K]["args"];
 
@@ -21,9 +22,12 @@ export const isRefusal = (value: Session | Refusal): value is Refusal => value =
 
 const hostOf = (workspace: string) => /^file:\/\/([^/]+)\//.exec(workspace)?.[1];
 
-export function command(draft: Draft, effect: HostCommand): void {
-  draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(effect.request, { ...effect, confirmed: false });
-  draft.send(effect.session, effect);
+/** The effect names tabs. A repeat says the same, whatever has become of the worker's tabs. */
+export function command(draft: Draft, worker: string, effect: HostCommand): void {
+  draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(effect.request, {
+    ...effect, ...(worker !== effect.session && { worker }), confirmed: false,
+  });
+  draft.send(worker, effect);
 }
 
 // ─── Opening ─────────────────────────────────────────────────────────────────
@@ -57,9 +61,10 @@ function open(draft: Draft, plan: Plan, project: Project | null, opening: Openin
   });
   draft.next.revision += 1;
   draft.assign(id, {});
-  command(draft, {
+  command(draft, id, {
     type: "host_command", request: draft.id("request"), host, session: id, command: opening,
-    harness: plan.harness, workspace: plan.workspace, placement: plan.placement, resumedFrom: plan.resumedFrom,
+    harness: plan.harness, workspace: plan.workspace, placement: placementFor(draft.next, plan.placement),
+    resumedFrom: plan.resumedFrom === null ? null : tabFor(draft.next, plan.resumedFrom),
     label: labelOf(plan), role: "worker",
   });
   return id;
@@ -78,7 +83,8 @@ export function create(draft: Draft, opening: Extract<Command, { name: "agents_c
   const project = args.projectId === undefined ? null : draft.next.projects.get(args.projectId);
   if (project === undefined) return notFound("project", args.projectId ?? "");
   if (project?.archived) return { code: "archived" };
-  const resumed = args.sessionId === undefined ? undefined : draft.next.sessions.get(args.sessionId);
+  // `ono ls` shows the names of tabs, also of older ones.
+  const resumed = args.sessionId === undefined ? undefined : ownerOf(draft.next, args.sessionId);
   const refusal = resumed && cannotResume(resumed);
   if (refusal) return refusal;
   const harness = args.harness ?? resumed?.harness ?? project?.harness;
@@ -92,7 +98,7 @@ export function create(draft: Draft, opening: Extract<Command, { name: "agents_c
   }
   const id = open(draft, {
     harness, workspace, name: args.name ?? "", emoji: args.emoji ?? "",
-    placement: placementOf(args.placement, project), resumedFrom: args.sessionId ?? null, requested,
+    placement: placementOf(args.placement, project), resumedFrom: resumed?.id ?? args.sessionId ?? null, requested,
   }, project, opening);
   if (typeof id !== "string") return id;
   draft.next.creations = new Map(draft.next.creations).set(args.idempotencyKey, { session: id, digest: args.digest });
@@ -137,8 +143,8 @@ export function configure(draft: Draft, request: Extract<Command, { name: "agent
   const session = live(draft, request.args.agentId);
   if (isRefusal(session)) return session;
   if (!draft.online(session.id)) return { code: "host_offline", session: session.id };
-  command(draft, {
-    type: "host_command", request: draft.id("request"), host: session.host, session: session.id, command: request,
+  command(draft, session.id, {
+    type: "host_command", request: draft.id("request"), host: session.host, session: tabOf(session), command: request,
   });
   return undefined;
 }
@@ -163,8 +169,8 @@ export function remove(draft: Draft, request: Extract<Command, { name: "agents_d
   // It ends when onod says so. Its last signals still arrive.
   draft.session(agentId, { archived: true });
   silence.withdraw(draft, agentId);
-  command(draft, {
-    type: "host_command", request: draft.id("request"), host: session.host, session: agentId, command: request,
+  command(draft, agentId, {
+    type: "host_command", request: draft.id("request"), host: session.host, session: tabOf(session), command: request,
   });
   return undefined;
 }

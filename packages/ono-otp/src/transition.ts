@@ -12,6 +12,7 @@ import { submission } from "#otp/queries";
 import * as projects from "#otp/projects";
 import { waitsOn } from "#otp/queued";
 import * as stuck from "#otp/stuck";
+import { answerToOlder, fromHost, toHost } from "#otp/tabs";
 import * as timers from "#otp/timers";
 import * as waiting from "#otp/waiting";
 
@@ -26,7 +27,8 @@ export const empty: State = {
 /** Pure: the caller persists the state, then carries out the effects in order. */
 export const transition: Transition = (state, input, context) => {
   const draft = new Draft(state, context);
-  const error = apply(draft, input);
+  const heard = fromHost(state, input);
+  const error = heard ? apply(draft, heard) : undefined;
   if (error) return { ok: false, error };
   // Before anything is sent, so that no alert is sent that is over. dispatch then gives up on attempts that are too old.
   stuck.sync(draft);
@@ -45,7 +47,8 @@ export const transition: Transition = (state, input, context) => {
     };
   }
   schedule(draft, input.type === "alarm");
-  return { ok: true, value: { state: draft.next, effects: draft.effects, ...(draft.response && { response: draft.response }) } };
+  const effects = [...(heard ? [] : answerToOlder(input)), ...draft.effects.map(effect => toHost(draft, effect))];
+  return { ok: true, value: { state: draft.next, effects, ...(draft.response && { response: draft.response }) } };
 };
 
 function apply(draft: Draft, input: Input): Refusal {

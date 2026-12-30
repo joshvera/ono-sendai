@@ -38,7 +38,7 @@ export function adopt(draft: Draft, args: Args): Refusal {
   draft.next.revision += 1;
   if (project && orchestrator) promote(draft, project.id, agentId);
   else draft.assign(agentId, {});
-  command(draft, {
+  command(draft, agentId, {
     type: "host_command", request: draft.id("request"), host, session: agentId,
     command: { name: "agents_adopt", args: { agentId } }, label: found.label,
   });

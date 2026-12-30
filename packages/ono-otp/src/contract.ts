@@ -14,7 +14,8 @@ export type Placement =
 // names: it keeps the name of an agent and the label of its tab the same.
 // adopt: it tells which agents a person has started, and can hand one over.
 // recovery: `seen` in a delivery and `state` in a clear, which one from before that refuses.
-export type HostFeature = "effort" | "names" | "recovery" | "adopt";
+// park: it can close the tab of a finished worker (`agents_park`). An older one would never answer.
+export type HostFeature = "effort" | "names" | "recovery" | "adopt" | "park";
 // What ono-otp says that it knows. onod keeps the rest back, or an older ono-worker would close the connection.
 // causes: `failure_explained`.
 // settle: a person's decisions about unresolved prompts, which it takes from onod too.
@@ -62,6 +63,9 @@ export type Report = { turn: string; state: ReportState; summary: string; at: nu
 export type Session = {
   createdAt: number;
   id: string;
+  // The onod session of each of its tabs, oldest first. The last one is the current one, also once the worker has ended.
+  // Without it there is one, which has the worker's own ID.
+  tabs?: readonly string[];
   host: string;
   name: string;
   emoji: string;
@@ -256,7 +260,8 @@ export type State = {
   // Sent and uncertain prohibit another Esc for this ID. Lost retires the ID
   // without redirecting the request to the new active turn.
   readonly stops: readonly { stop: Stop; requestedAt: number; result: StopResult | null }[];
-  readonly pendingHostCommands: ReadonlyMap<string, HostCommand & { confirmed: boolean }>;
+  // Each with the tabs that it named when it was first sent. worker: whose it is, if that is not what its tab is called.
+  readonly pendingHostCommands: ReadonlyMap<string, HostCommand & { confirmed: boolean; worker?: string }>;
   readonly pendingSettles: readonly Settle[];
   readonly pendingClears: readonly Clear[];
   // The attempt in a session's tab whose composer onod could not empty.
@@ -419,7 +424,8 @@ export type Opening =
 // Retry with the same request ID. onod deduplicates by request and replays
 // the stored host_result so a lost reply cannot open a second tab.
 // session is the newly allocated ID on open, including wake. An existing log
-// or conversation belongs in the command args.
+// or conversation belongs in the command args. It names a tab, and so do
+// resumedFrom and splitWith. The args name workers, as whoever asked did.
 export type HostCommand = {
   type: "host_command";
   request: string;
@@ -438,6 +444,8 @@ export type HostCommand = {
       role?: Role;
     }
   | { command: Extract<Command, { name: "agents_delete" | "agents_configure" }> }
+  // Close the tab if nothing speaks against it. after is the last event of it that ono-otp has heard.
+  | { command: { name: "agents_park"; args: { after: number } } }
   // What the tab was called when onod found the agent. A label that differs by now is a rename.
   | { command: { name: "agents_adopt"; args: Agent }; label: string | null }
 );

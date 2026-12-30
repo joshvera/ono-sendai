@@ -10,6 +10,7 @@ import { end } from "#otp/roles";
 import { settleDoubt } from "#otp/runs";
 import * as silence from "#otp/silence";
 import * as stuck from "#otp/stuck";
+import { dropTab, workerOfCommand } from "#otp/tabs";
 import * as waiting from "#otp/waiting";
 
 // ─── Answers to deliveries ───────────────────────────────────────────────────
@@ -283,35 +284,42 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
   if (!pending || pending.confirmed || pending.session !== session) return undefined;
   draft.next.pendingHostCommands = without(draft.next.pendingHostCommands, request);
   const { command } = pending;
+  // Whose command it was, and not whose tab that is: the tab can be off the list by now.
+  const worker = workerOfCommand(pending);
   switch (command.name) {
     case "agents_create":
     case "agents_wake":
       if (result.type === "ok") return undefined;
+      if (worker !== session) {
+        dropTab(draft, worker, session);
+        return undefined;
+      }
       // The tab never opened. Forget the session, so that the same request can try again.
-      neverThere(draft, session);
+      neverThere(draft, worker);
       if (command.name === "agents_create") {
         draft.next.creations = without(draft.next.creations, command.args.idempotencyKey);
       }
       return undefined;
     case "agents_adopt":
       if (result.type === "ok") {
-        draft.session(session, { adoption: "done" });
+        draft.session(worker, { adoption: "done" });
         // What it did before this answer came did not count.
-        silence.begin(draft, session);
-      } else neverThere(draft, session);
+        silence.begin(draft, worker);
+      } else neverThere(draft, worker);
       return undefined;
     case "agents_delete":
       if (result.type === "failed") {
-        draft.session(session, { archived: false });
-        silence.renew(draft, session);
+        draft.session(worker, { archived: false });
+        silence.renew(draft, worker);
       } else if (command.args.mode === "erase") {
-        const target = draft.next.sessions.get(session);
+        const target = draft.next.sessions.get(worker);
         if (!target) return undefined;
-        if (target.ended) erase(draft, session);
+        if (target.ended) erase(draft, worker);
         else draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(request, { ...pending, confirmed: true });
       }
       return undefined;
     case "agents_configure":
+    case "agents_park":
       return undefined;
   }
 }
@@ -343,7 +351,7 @@ export function erase(draft: Draft, session: string): void {
 /** Consume a successful erase once the final signals have been stored. */
 export function eraseEnded(draft: Draft, session: string): void {
   for (const pending of draft.next.pendingHostCommands.values()) {
-    if (pending.session !== session || pending.command.name !== "agents_delete") continue;
+    if (workerOfCommand(pending) !== session || pending.command.name !== "agents_delete") continue;
     if (pending.confirmed && pending.command.args.mode === "erase") {
       draft.next.pendingHostCommands = without(draft.next.pendingHostCommands, pending.request);
       erase(draft, session);
@@ -356,6 +364,7 @@ export function eraseEnded(draft: Draft, session: string): void {
 /** An onod from before there was an effort would drop it without a word, and on a wake the model as well. */
 export function understands(host: Host, command: HostCommand["command"]): boolean {
   if (command.name === "agents_adopt") return host.features?.includes("adopt") === true;
+  if (command.name === "agents_park") return host.features?.includes("park") === true;
   if (command.name !== "agents_create" && command.name !== "agents_wake") return true;
   const { model, effort } = command.args;
   const isNew = (effort ?? null) !== null || (command.name === "agents_wake" && (model ?? null) !== null);
@@ -399,7 +408,7 @@ export function connect(draft: Draft, host: Host): Refusal {
     draft.name(id);
     draft.retries.add(id);
   }
-  for (const { confirmed, ...command } of draft.next.pendingHostCommands.values()) {
+  for (const { confirmed, worker: _worker, ...command } of draft.next.pendingHostCommands.values()) {
     // The answer may only have been lost, so an open that this onod would misread waits for the next one.
     if (!confirmed && command.host === host.id && understands(host, command.command)) draft.effects.push(command);
   }
