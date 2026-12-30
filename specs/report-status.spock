@@ -82,7 +82,8 @@ type Caller =
 type Status =
     | Done
     | Works
-    // Its turn is open, and only jobs of its own run. Of these two, only Claude Code does that.
+    // Its turn is open, and only jobs of its own run. Rex says so of Claude Code only. For `agy` it goes on to say `working`, so a prompt during such a
+    // rest stays in the same turn, and there is nothing to tell apart here.
     | Rests
 
 type Turn = 1..=2;

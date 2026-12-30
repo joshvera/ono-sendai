@@ -76,7 +76,10 @@ All of this is one step under the engine's lock, as when a prompt's hook comes:
 
 **Step 3 does not use `doubt.is_some()`.** After a prompt's hook in Claude Code, `Doubt::UpTo` stays on file until the next check, and it only says up to which event the hook speaks. To refuse then would refuse whole turns.
 
-A hook that comes later than the five seconds begins no turn of its own (RFD 0001). Then two prompts share one turn in the log, for reports as for everything else.
+**Two prompts can share one turn in the log**, for reports as for everything else (RFD 0001):
+
+- if the hook comes later than the five seconds;
+- if Rex goes on to say `working` during a rest, as it does for `agy` and for jobs of Claude Code that `onod` does not know. A person can type a prompt then, and it begins no turn of its own.
 
 ### One connection for each call
 
@@ -157,6 +160,8 @@ The turn ended normally and the worker says that it could not do the work. RFD 0
 `onod` tells of a rest once in a turn, after ten minutes. With reports that would lose news: a worker rests, goes on when a job ends, says `blocked`, and rests again beside a job that never ends. Nobody would hear of it.
 
 **So a rest is told again if the last report since the one before is trouble.** The turn on file gets a flag, `owes_rest`: trouble sets it, `done` and a told rest clear it. Three places ask `rest_told` today (`hook`, `await_rest` and the alarm that tells it), and all have to ask for both.
+
+[RFD 0002](RFD0002-supervision-and-model-selection.md) says that `resting` comes once in a turn. Lane 3 changes that sentence with the code. `supervision-v2.spock` lets an agent rest once in a turn, which stays right for turns without trouble. The second rest is in `telling`.
 
 ### `done`
 
