@@ -20,33 +20,53 @@ type Answered = { type: "page"; page: Page } | { type: "problem"; reason: Histor
 // ─── The tabs of one worker ──────────────────────────────────────────────────
 
 // onod gives each tab its own part of the transcript, and its cursors are hex numbers with a dash between them. In front of one goes
-// the place of the tab, with a dot, unless the worker has only had one tab. One without a place is about the first tab, since the
-// worker can have got another tab since. With nothing behind the dot, the tab has not been read yet.
+// the place of the tab, with a dot, unless the worker has one tab: then a cursor is onod's own, whatever it says. One without a
+// place is about the first tab, since the worker can have got another tab since.
+//
+// onod's cursors hold what has to stay the same from page to page: the tab, the end and the turn. Between two tabs there is none of
+// onod's, so what stands behind the dot there says the same.
 
 /** Where a read goes on: which tab, and onod's own cursor in it. */
 export type Place = { tab: number; cursor: string | null };
+/** What stays the same from page to page. */
+export type Reading = { tabs: readonly string[]; turn: string | null; from: HistoryEnd };
 
-export function placeIn(cursor: string): Place {
-  const [, tab, own] = /^(\d+)\.(.*)$/s.exec(cursor) ?? [];
-  return tab === undefined || own === undefined ? { tab: 0, cursor } : { tab: Number(tab), cursor: own === "" ? null : own };
-}
-
-const cursorAt = ({ tab, cursor }: Place, tabs: number) => tabs === 1 ? cursor : `${tab}.${cursor ?? ""}`;
+/** Instead of onod's cursor, for a tab that has not been read yet. None of onod's looks like it. */
+const unread = (tab: string, from: HistoryEnd) => `${from}-${tab}`;
+const isUnread = (own: string) => /^(start|end)-/.test(own);
 
 /** The tab in which a read begins. A turn has the name of its tab in front, and onod says no to one that it does not know. */
-export function beginning(tabs: readonly string[], turn: string | null, from: HistoryEnd): number {
+export function beginning({ tabs, turn, from }: Reading): number {
   if (turn !== null) return Math.max(0, tabs.findIndex(tab => turn.startsWith(`${tab}:`)));
   return from === "end" ? tabs.length - 1 : 0;
 }
 
-/** Where to go after this page, or null at the end. A turn is all in one tab. */
-export function following(tabs: number, { tab, turn, from }: { tab: number; turn: string | null; from: HistoryEnd }): Place | null {
-  const next = from === "end" ? tab - 1 : tab + 1;
-  return turn !== null || next < 0 || next >= tabs ? null : { tab: next, cursor: null };
+/** Null if the cursor is of another read. Whether one of onod's own is, onod says. */
+export function placeIn(cursor: string, reading: Reading): Place | null {
+  const { tabs, turn, from } = reading;
+  if (tabs.length === 1) return { tab: 0, cursor };
+  const [, place = "0", own = cursor] = /^(\d+)\.(.+)$/s.exec(cursor) ?? [];
+  const tab = Number(place);
+  const name = tabs[tab];
+  if (name === undefined || (turn !== null && tab !== beginning(reading))) return null;
+  if (!isUnread(own)) return { tab, cursor: own };
+  return turn === null && own === unread(name, from) ? { tab, cursor: null } : null;
 }
 
-export const nextCursor = (own: string | null, tab: number, next: Place | null, tabs: number): string | null =>
-  own !== null ? cursorAt({ tab, cursor: own }, tabs) : next && cursorAt(next, tabs);
+/** Where to go after this tab, or null at the end. A turn is all in one tab. */
+export function following({ tabs, turn, from }: Reading, tab: number): Place | null {
+  const next = from === "end" ? tab - 1 : tab + 1;
+  return turn !== null || tabs[next] === undefined ? null : { tab: next, cursor: null };
+}
+
+/** After a page of this tab that ended with onod's own cursor, or with none. */
+export function nextCursor(own: string | null, tab: number, reading: Reading): string | null {
+  const { tabs, from } = reading;
+  if (own !== null) return tabs.length === 1 ? own : `${tab}.${own}`;
+  const next = following(reading, tab);
+  const name = next && tabs[next.tab];
+  return next && name ? `${next.tab}.${unread(name, from)}` : null;
+}
 
 // ─── Requests ────────────────────────────────────────────────────────────────
 

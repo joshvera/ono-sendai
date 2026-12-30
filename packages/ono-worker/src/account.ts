@@ -9,6 +9,7 @@ import type {
 import { introduced, RECHECK_HEADER } from "#worker/access";
 import type { Principal } from "#worker/access";
 import { beginning, following, LONGEST_CURSOR, nextCursor, parseHistoryReply, placeIn, Reads } from "#worker/history";
+import type { Reading } from "#worker/history";
 import { Machine } from "#worker/machine";
 import type { Applied } from "#worker/machine";
 import { handleMcp } from "#worker/mcp";
@@ -403,9 +404,9 @@ export class Account extends DurableObject {
     if (!isAllowed()) return no("denied");
     if (cursor !== null && cursor.length > LONGEST_CURSOR) return no("stale_cursor");
     const tabs = tabsOf(session);
-    const begin = beginning(tabs, turnId, from);
-    let place = cursor === null ? { tab: begin, cursor: null } : placeIn(cursor);
-    if (turnId !== null && place.tab !== begin) return no("stale_cursor");
+    const reading: Reading = { tabs, turn: turnId, from };
+    let place = cursor === null ? { tab: beginning(reading), cursor: null } : placeIn(cursor, reading);
+    if (!place) return no("stale_cursor");
     let isMissing = false;
     // A page is of one tab. One with nothing in it is no page, as long as there is another tab to read.
     while (true) {
@@ -413,7 +414,7 @@ export class Account extends DurableObject {
       if (tab === undefined) return no("stale_cursor");
       const answered = await this.#reads.ask(session.host, { reader, session: tab, turn: turnId, from, cursor: place.cursor, limit },
         request => send(socket, request));
-      const next = following(tabs.length, { tab: place.tab, turn: turnId, from });
+      const next = following(reading, place.tab);
       // onod has no transcript of a tab before its agent's first hook. The other tabs can be read all the same.
       const isUnread = answered.type === "problem" && answered.reason === "unsupported" && turnId === null && place.cursor === null
         && tabs.length > 1 && place.tab === tabs.length - 1;
@@ -430,7 +431,7 @@ export class Account extends DurableObject {
         continue;
       }
       return { ok: true, value: {
-        cursor: nextCursor(own, place.tab, next, tabs.length), partial: isMissing, items: items.map(({ turn, message, ...item }) => {
+        cursor: nextCursor(own, place.tab, reading), partial: isMissing, items: items.map(({ turn, message, ...item }) => {
           const submission = message === null ? undefined : submissions.get(message);
           // One that was sent to another agent, such as the one that this one resumes, is not found under this one.
           return { ...item, turnId: turn, submissionId: submission?.agentId === agentId ? submission.id : null };

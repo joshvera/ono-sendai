@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { addTab } from "ono-otp/tabs";
 import { empty } from "ono-otp/transition";
 import { Draft } from "../../ono-otp/src/draft.ts";
-import { beginning, following, LONGEST_CURSOR, nextCursor, placeIn } from "../src/history.ts";
+import { LONGEST_CURSOR } from "../src/history.ts";
 import { featuresOf } from "../src/protocol.ts";
 import { Tab } from "./support/onod.ts";
 import { said, Transcripts } from "./support/transcripts.mjs";
@@ -311,8 +311,11 @@ test("a newest tab with nothing in it is passed over from the end, and read last
   // What onod says before the first hook, and after it.
   for (const third of ["unsupported", []]) {
     const { read } = await threeTabs(t, { third });
-    assert.deepEqual(texts(await read({ from: "end" }, 2)), ["b2"]);
-    assert.deepEqual(await read({ from: "start", cursor: "2." }), { items: [], ...(third === "unsupported" && { partial: true }) });
+    const isMissing = third === "unsupported" && { partial: true };
+    const { items, nextCursor: _next, ...more } = await read({ from: "end" }, 2);
+    assert.deepEqual([texts({ items }), more], [["b2"], { ...isMissing }], "what the newest tab lacks is missing from this page too");
+    const { nextCursor: cursor } = await read({ from: "start", cursor: "1.1" });
+    assert.deepEqual(await read({ from: "start", cursor }), { items: [], ...isMissing });
   }
   const { read } = await threeTabs(t, { third: "pending" });
   assert.equal(await read({ from: "end" }), "historyPending", "that tab has something to come");
@@ -355,9 +358,36 @@ test("the place of a tab counts against the longest cursor", async t => {
   assert.equal(await reading, "staleCursor");
 });
 
-test("a worker with one tab has onod's own cursors", () => {
-  assert.equal(nextCursor("1-ab-0", 0, following(1, { tab: 0, turn: null, from: "end" }), 1), "1-ab-0");
-  assert.equal(nextCursor(null, 0, following(1, { tab: 0, turn: null, from: "start" }), 1), null);
-  assert.deepEqual(placeIn("1-ab-0"), { tab: 0, cursor: "1-ab-0" });
-  assert.equal(beginning(["s"], "elsewhere:1", "end"), 0);
+test("a cursor between two tabs is of one worker, one end and no turn", async t => {
+  const { read, host } = await threeTabs(t);
+  for (const [from, other, last, items] of [["start", "end", "0.1", ["b1"]], ["end", "start", "2.0", ["b2"]]]) {
+    const { nextCursor: cursor } = await read({ from, cursor: last });
+    assert.deepEqual(texts(await read({ from, cursor })), items);
+    const count = host.asked.length;
+    assert.equal(await read({ from: other, cursor }, 0), "staleCursor");
+    assert.equal(await read({ from, cursor, turnId: "second:1" }, 0), "staleCursor");
+    assert.equal(await read({ from, cursor: cursor.replace("second", "another") }, 0), "staleCursor", "one of another worker's");
+    assert.equal(host.asked.length, count);
+  }
+});
+
+test("a worker with one tab has onod's own cursors, and onod gets whatever a caller says", async t => {
+  const { worker: cloud, crew: [worker] } = await team(t);
+  const host = await Transcripts.open(cloud, worker.agentId);
+  const reading = args => page(cloud, { agentId: worker.agentId, limit: 1, ...args });
+  const first = reading({});
+  host.page(await host.request(0), [said("a", "user", "a")], { cursor: "1-ab-0" });
+  assert.equal((await first).nextCursor, "1-ab-0");
+  const last = reading({ cursor: "1-ab-0" });
+  const request = await host.request(1);
+  assert.equal(request.cursor, "1-ab-0");
+  host.page(request, []);
+  assert.equal((await last).nextCursor, undefined);
+  for (const [n, cursor] of ["0.", "0.1-ab-0", "1.1-ab-0", `0.start-${worker.session}`, `0.end-${worker.session}`].entries()) {
+    const read = reading({ cursor });
+    const request = await host.request(2 + n);
+    assert.deepEqual([request.session, request.cursor], [worker.session, cursor]);
+    host.refuse(request, "stale_cursor");
+    assert.equal(await read, "staleCursor");
+  }
 });
