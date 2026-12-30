@@ -107,6 +107,9 @@ test("every field of a busy account is read back as it was, after every input", 
   account.tell(worker, { type: "blocked", on: "review", record: "sub/1" });
   assert.deepEqual([...account.state.sessions.get(worker).blocks.keys()], [null, "sub/1"]);
 
+  account.tell(worker, { type: "reported", turn: "earlier", state: "blocked", summary: '"No" \\ access 🔥' });
+  assert.equal(account.state.sessions.get(worker).report.turn, "earlier");
+
   // A turn that ends before anyone links it.
   account.ready(worker);
   account.prompt(worker, "short");

@@ -12,6 +12,7 @@ if (waits[model]) quietStuck();
 const { fixtures } = await import("./fixtures.ts");
 const make = model === "supervision" || model === "once" ? (await import("./supervision.mjs"))[model]
   : size ? await import("./wakes.mjs").then(({ wakes }) => () => wakes(size))
+  : model === "reports" ? (await import("./reports.mjs")).reports
   : model === "one_copy" ? (await import("./copies.mjs")).oneCopy
   : model === "role_instructions" ? await import("./role-instructions.mjs").then(({ roleInstructions }) => () => roleInstructions({ texts: 2 }))
   : model === "custom_worker_roles" ? await import("./custom-worker-roles.mjs").then(({ customWorkerRoles }) => customWorkerRoles)
@@ -29,5 +30,5 @@ for await (const line of createInterface({ input: process.stdin })) {
   let outcome;
   if (request.op === "reset") fixture = make();
   else outcome = fixture.step(request.action.split("::").pop(), request.args) ? "took" : "refused";
-  console.log(JSON.stringify({ outcome, state: fixture.snapshot() }));
+  console.log(JSON.stringify({ outcome, state: await fixture.snapshot() }));
 }

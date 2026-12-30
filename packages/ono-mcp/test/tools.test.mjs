@@ -66,6 +66,18 @@ test("an agent has Axo's shape, address, harness name and workspace URI", async 
   } });
 });
 
+test("only agents_get shows an agent's last report", async () => {
+  const otp = account();
+  const report = { turn: "w1:21", state: "blocked", summary: 'No "write" access', at: 5 };
+  otp.add({ id: "w1", report }, "p1");
+  const agentId = "mac:w1";
+  assert.deepEqual((await ok(otp, "agents_get", { agentId })).agent.report,
+    { state: "blocked", summary: 'No "write" access', turnId: "w1:21", reportedAt: 5 });
+  for (const [name, args] of [["agents_list"], ["projects_get", { projectId: "p1" }], ["agents_update", { agentId, name: "New" }]]) {
+    assert.doesNotMatch(JSON.stringify(await ok(otp, name, args)), /write/, name);
+  }
+});
+
 test("status follows the lifecycle state", async () => {
   const ended = { type: "ended", reason: "normal", stranded: false, evidence: null };
   const cases = [

@@ -1,7 +1,7 @@
 // Account-local domain interface. MCP owns external schemas and result formatting.
 import type {
   ActiveHold, Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, Effort, EndReason, Event, FailureCause,
-  FoundAgent, Harness, HistoryContent, HistoryEnd, HistoryRefusal, HostReport, Lifecycle, Outcome, Role, Settle, Stop, StopResult, Unresolved,
+  FoundAgent, Harness, HistoryContent, HistoryEnd, HistoryRefusal, HostReport, Lifecycle, Outcome, ReportState, Role, Settle, Stop, StopResult, Unresolved,
 } from "./generated/event";
 
 export type * from "./generated/event";
@@ -56,6 +56,9 @@ export type ProjectSnapshot = ProjectMembers & { revision: number; timers: reado
 // null leaves it to the agent's own configuration.
 export type Requested = { model: string | null; effort: Effort | null };
 
+/** What a worker itself said of how a turn went (RFD 0013): a claim, and no evidence. at is when ono-worker heard of it. */
+export type Report = { turn: string; state: ReportState; summary: string; at: number };
+
 export type Session = {
   createdAt: number;
   id: string;
@@ -94,6 +97,9 @@ export type Session = {
   // The last turn, if it failed and nobody knows why. eventId is what told of the failure, and run the failures that it
   // belongs to. null once the cause is known or another turn has begun. Older states do not have it.
   unexplained?: { turn: string; eventId: string; run: string; requestId?: string } | null;
+  // Its last report. It stays when the next turn begins and when the session ends, so read it with its turn. Older states do
+  // not have it.
+  report?: Report;
   ended: Extract<Lifecycle, { type: "ended" }> | null;
   archived: boolean;
 };

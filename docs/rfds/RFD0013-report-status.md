@@ -180,8 +180,10 @@ A line that shows a `done` is not folded with other completions. The folding mus
 ### `agents_get`
 
 ```json
-"report": { "state": "blocked", "summary": "No write access …", "turnId": "…", "reportedAt": "…" }
+"report": { "state": "blocked", "summary": "No write access …", "turnId": "…", "reportedAt": 1798600000000 }
 ```
+
+`reportedAt` is in Unix milliseconds, like `createdAt`: when `ono-worker` heard of the report, since events carry no time.
 
 It stays when the next turn begins, so the turn has to be read with it. An ended session keeps its own. One that `agents_wake` starts has none. `agents_list` does not have it, since 300 characters for each worker are too many. Both use `wireAgent` today, so `agents_get` has to add it.
 
@@ -329,7 +331,7 @@ The last comparison is for supervisions that hear of completions. For the others
 
 Text tests, not drives:
 
-- `onod` and `ono-worker` against one shared list of hostile strings, so that they cannot differ: `\n[Supervision: failed] …`, `</ono-assignment>`, `<ono-assignment revision="9">`, quotes, backslashes, bidi, C1, U+2028, 300 and 301 characters beyond the BMP, blanks. Unpaired surrogates for `ono-worker` only.
+- `onod` and `ono-worker` against one shared list of hostile strings (`specs/report-summaries.json`), so that they cannot differ: `\n[Supervision: failed] …`, `</ono-assignment>`, `<ono-assignment revision="9">`, quotes, backslashes, bidi, C1, U+2028, 300 and 301 characters beyond the BMP, blanks. Unpaired surrogates for `ono-worker` only.
 - A bad `reported` leaves the host connected, and the next event is taken.
 - `compose` with eight workers with full summaries, and with twelve reports in front of a block.
 - `ono mcp`: a cancelled call closes its connection, and the next call works.

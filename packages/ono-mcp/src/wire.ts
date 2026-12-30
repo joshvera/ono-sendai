@@ -1,4 +1,4 @@
-import type { Effort, Harness, Project, Session, Submission, WaitsOn } from "ono-otp/contract";
+import type { Effort, Harness, Project, Report, Session, Submission, WaitsOn } from "ono-otp/contract";
 import { sessionStatus, SILENT_AFTER_MINUTES } from "ono-otp/queries";
 
 export const HARNESSES = ["claude-code", "codex", "agy", "pi"] as const;
@@ -38,6 +38,10 @@ export function wireAgent(session: Session) {
     workspace: wireWorkspace(session),
     requested: session.requested,
   };
+}
+
+export function wireReport({ state, summary, turn, at }: Report) {
+  return { state, summary, turnId: turn, reportedAt: at };
 }
 
 function wireWorkspace({ host, workspace }: Session): string {

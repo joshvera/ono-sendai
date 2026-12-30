@@ -2,7 +2,7 @@
 // Everything but the elicitation messages, `adopt` with its answer, and `refused` is ono-otp's own Input and Effect.
 import type {
   ActiveHold, AttemptKey, AttemptState, BusyState, Clear, Commands, ContractError, DeliveryResult, Effect, Event, FailureCause,
-  FoundAgent, Harness, HoldKey, HostFeature, HostReport, HostResult, Input, Lifecycle, RestartAnswer, StopResult, Unresolved, Written,
+  FoundAgent, Harness, HoldKey, HostFeature, HostReport, HostResult, Input, Lifecycle, ReportState, RestartAnswer, StopResult, Unresolved, Written,
 } from "ono-otp/contract";
 import { count, flag, integer, isRecord, json, list, Malformed, nullable, object, oneOf, optional, record, text } from "#worker/parse";
 import type { Parse } from "#worker/parse";
@@ -144,10 +144,40 @@ const failureCause: Parse<FailureCause> = value => {
   }
 };
 
+const REPORT_STATES: readonly ReportState[] = ["done", "blocked", "failed"];
+/** In Unicode scalar values. */
+const SUMMARY_LENGTH = 300;
+/** Control characters, unpaired surrogates, and characters that change the direction of a text. */
+const UNSAFE = /[\p{Cc}\p{Cs}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
+const BLANK = /^\p{White_Space}*$/u;
+
+/**
+ * What a report may say (RFD 0013, section 3), or null. It ends up in the prompt of an agent. onod has checked the same, but a
+ * host can be older, or not be onod. Both have to agree on specs/report-summaries.json.
+ */
+function summaryOf(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const line = value.replace(/[\t\n\r\u2028\u2029]+/g, " ");
+  return UNSAFE.test(line) || BLANK.test(line) || [...line].length > SUMMARY_LENGTH ? null : line;
+}
+
+/**
+ * Malformed would close the connection of the whole host, and it would send the same event again. So one that must not be kept
+ * becomes an event without meaning, as onod does for an older worker: the end of a block that nobody knows.
+ */
+const reported: Parse<Lifecycle> = (value, at) => {
+  const from = record(value, at);
+  const turn = text(from.turn, `${at}.turn`);
+  const state = REPORT_STATES.find(known => known === from.state);
+  const summary = summaryOf(from.summary);
+  if (state === undefined || summary === null) return { type: "unblocked", record: "ono-worker/reported" };
+  return { type: "reported", turn, state, summary };
+};
+
 const lifecycle: Parse<Lifecycle> = (value, at) => {
   const from = record(value, at);
   const type = oneOf("ready", "working", "resting", "continued", "blocked", "unblocked", "turn_ended", "failure_explained", "subagents_ended",
-    "gap", "ended")(from.type, `${at}.type`);
+    "reported", "gap", "ended")(from.type, `${at}.type`);
   switch (type) {
     case "ready":
     case "gap":
@@ -162,6 +192,7 @@ const lifecycle: Parse<Lifecycle> = (value, at) => {
       subagents: (left: unknown, where: string) => left === "unknown" ? left : count(left, where),
       asked: flag,
     })(value, at), ...(from.cause !== undefined && { cause: failureCause(from.cause, `${at}.cause`) }) };
+    case "reported": return reported(value, at);
     case "failure_explained": return { type, ...object({ turn: text, cause: failureCause })(value, at) };
     case "subagents_ended": return { type, ...object({ turn: text, outcome: oneOf("finished", "unknown") })(value, at) };
     case "ended": return { type, ...object({

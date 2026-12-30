@@ -1,5 +1,6 @@
 // The host connection itself, and commands that wait for a host's answer.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Malformed } from "../src/parse.ts";
 import { parseHostMessage } from "../src/protocol.ts";
@@ -356,6 +357,52 @@ test("an agent that goes on by itself says in which turn", () => {
   const read = event => parseHostMessage(JSON.stringify({ type: "event", event: { id: "e", session: "s", sequence: 1, event } })).event.event;
   assert.deepEqual(read({ type: "continued", turn: "t" }), { type: "continued", turn: "t" });
   assert.throws(() => read({ type: "continued" }), Malformed);
+});
+
+test("a report is read with its text on one line, and one that must not be kept has no meaning and closes no connection", () => {
+  const read = event => parseHostMessage(JSON.stringify({ type: "event", event: { id: "e", session: "s", sequence: 1, event } })).event.event;
+  const report = { type: "reported", turn: "t", state: "blocked", summary: "No access." };
+  const nothing = { type: "unblocked", record: "ono-worker/reported" };
+  for (const state of ["done", "blocked", "failed"]) assert.deepEqual(read({ ...report, state, extra: 1 }), { ...report, state });
+  const examples = JSON.parse(readFileSync(new URL("../../../specs/report-summaries.json", import.meta.url), "utf8"));
+  assert.ok(examples.length > 40);
+  for (const { why, given, kept, times = 1 } of examples) {
+    const expected = kept === null ? nothing : { ...report, summary: kept.repeat(times) };
+    assert.deepEqual(read({ ...report, summary: given.repeat(times) }), expected, why);
+  }
+  // JSON can carry these and Rust cannot, so the shared list does not have them.
+  for (const summary of ["a\ud83d", "\udd25a", "\udd25\ud83d"]) assert.deepEqual(read({ ...report, summary }), nothing, "an unpaired surrogate");
+  for (const summary of [undefined, null, 7, {}, ["No access."]]) assert.deepEqual(read({ ...report, summary }), nothing);
+  for (const state of [undefined, null, 7, "Done", "paused", "constructor"]) assert.deepEqual(read({ ...report, state }), nothing);
+  assert.throws(() => read({ ...report, turn: undefined }), Malformed);
+});
+
+test("a report is in agents_get also after a restart, and a bad one is acknowledged and changes nothing", async t => {
+  const { worker: cloud, onod, boss, crew: [worker] } = await team(t);
+  const reports = async () => (await cloud.tool("agents_get", { agentId: worker.agentId })).agent.report;
+  assert.equal(await reports(), undefined);
+  const turn = worker.work();
+  const before = Date.now();
+  worker.log({ type: "reported", turn, state: "blocked", summary: "No access." });
+  worker.log({ type: "reported", turn, state: "failed", summary: "\u001b[2K" });
+  worker.log({ type: "reported", turn, state: "paused", summary: "ok" });
+  await acknowledged(onod);
+  assert.deepEqual(onod.closes, []);
+  const { reportedAt, ...report } = await reports();
+  assert.deepEqual(report, { state: "blocked", summary: "No access.", turnId: turn });
+  assert.ok(reportedAt >= before && reportedAt <= Date.now());
+
+  await cloud.restart();
+  await cloud.connect(onod);
+  assert.deepEqual(await reports(), { ...report, reportedAt });
+  // The sequence has no gap, so what comes next is taken.
+  const next = worker.work();
+  worker.log({ type: "reported", turn: next, state: "done", summary: "Merged." });
+  await eventually(async () => (await reports()).turnId === next, "the next report");
+  assert.ok(!onod.heard.some(({ type }) => type === "refused"));
+  assert.deepEqual(boss.pasted, []);
+  // Until reports are told (lane 5 of RFD 0013), no onod may send any.
+  for (const { features } of onod.heard.filter(({ type }) => type === "hello")) assert.ok(!features.includes("reports"));
 });
 
 test("messages are read strictly, and fields from a newer onod are ignored", () => {

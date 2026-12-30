@@ -82,6 +82,7 @@ fails if it no longer occurs exactly once.
 | `cancel` | `specs/cancel.spock`, `specs/stop.spock` | How onod finds the link, and the key itself |
 | `holds` | `specs/holds.spock` | When onod reports. Adds a second host and the attempts beside a hold. |
 | `resting` | `specs/resting.spock` | When onod says that an agent rests or goes on, a person's text in the composer, an offline host |
+| `reports` | `specs/report-status.spock`: that `agents_get` has the last report | Whose report it is, which signal tells it, and the rules for its text (`specs/report-summaries.json`). It runs the parser of `ono-worker` and the tools of `ono-mcp` too. |
 | `blocks` | none | Several records in one tab. `mailbox` replaces blocks by worker, like the design. Every wake is given up on. |
 | `specs/wake-batching.spock` | itself, through `drive/wakes.mjs` | Texts and their length, prompts for the reader, and time |
 | `specs/role-timer.spock` | itself, through `drive/role-timer.mjs` | The runtime's alarm and what `ono-worker` stores about it, handovers during an attempt, a silence that is given up on |

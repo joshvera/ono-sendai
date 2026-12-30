@@ -1,4 +1,4 @@
-// One broken rule each: [source file, expression that occurs once, replacement].
+// One broken rule each: [source file, expression that occurs once, replacement]. A file of another package has its path in packages/.
 // Names follow the controls in specs/ where the design model has the same rule.
 import { registerHooks } from "node:module";
 
@@ -274,6 +274,21 @@ Object.assign(mutations, {
   a_new_tab_is_not_said: ["queued", 'if (sessionStatus(session) === "starting") return { reason: "starting" };', ""],
 });
 
+Object.assign(mutations, {
+  // drive/reports.spock
+  a_report_goes_to_the_open_turn: ["events", "report: { turn: event.turn,", "report: { turn: session.activeTurn ?? event.turn,"],
+  the_next_turn_clears_the_report: ["events", "draft.session(worker, { ready: false, activeTurn: id, activeSince: sequence });", "draft.session(worker, { ready: false, activeTurn: id, activeSince: sequence, report: undefined });"],
+  the_first_report_stays: ["events", "report: { turn: event.turn, state: event.state, summary: event.summary, at: draft.now }", "report: session.report ?? { turn: event.turn, state: event.state, summary: event.summary, at: draft.now }"],
+  a_bad_report_is_malformed: ["ono-worker/src/protocol", 'return { type: "unblocked", record: "ono-worker/reported" };', "throw new Malformed(`${at} must be a report`);"],
+  a_list_shows_reports: ["ono-mcp/src/agents", "page.items.map(wireAgent)", "page.items.map(session => ({ ...wireAgent(session), ...(session.report && { report: wireReport(session.report) }) }))"],
+  a_bad_report_is_kept: ["ono-worker/src/protocol", "UNSAFE.test(line) || ", ""],
+  an_ended_session_forgets_its_report: ["events", 'case "ended":\n      replaceBlocks(draft, worker, undefined);', 'case "ended":\n      draft.session(worker, { report: undefined });\n      replaceBlocks(draft, worker, undefined);'],
+  a_woken_agent_has_the_old_report: ["agents", "placement, resumedFrom: agentId, requested }, project,", "placement, resumedFrom: agentId, requested, report: old.report }, project,"],
+  a_report_is_a_sign_of_life: ["events", "report: { turn: event.turn, state: event.state, summary: event.summary, at: draft.now } });", "report: { turn: event.turn, state: event.state, summary: event.summary, at: draft.now } });\n    silence.begin(draft, worker);"],
+  a_report_counts_as_a_turn: ["events", '|| type === "continued";', '|| type === "continued" || type === "reported";'],
+  a_report_wakes_the_supervisor: ["events", "at: draft.now } });", 'at: draft.now } });\n    signal(draft, session, { kind: "completed", detail: event.summary, eventId: id, record: null, plainTurn: null, run: null, counts: false });'],
+});
+
 export function breakRule(name) {
   const mutation = mutations[name];
   if (!mutation) throw new Error(`unknown mutation ${name}`);
@@ -291,7 +306,7 @@ export function patch(name, [file, before, after]) {
   registerHooks({
     load(url, context, nextLoad) {
       const loaded = nextLoad(url, context);
-      if (!url.endsWith(`/ono-otp/src/${file}.ts`)) return loaded;
+      if (!url.endsWith(file.includes("/") ? `/packages/${file}.ts` : `/ono-otp/src/${file}.ts`)) return loaded;
       const source = String(loaded.source);
       if (source.split(before).length !== 2) throw new Error(`stale mutation ${name}`);
       return { ...loaded, source: source.replace(before, () => after) };

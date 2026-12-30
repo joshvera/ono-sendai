@@ -36,6 +36,12 @@ function apply(draft: Draft, session: Session, { id, sequence, event }: Event): 
     causes.explain(draft, session, id, event);
     return;
   }
+  // Only a note. It is no sign of life, ends nothing and tells nobody. onod knows whose turn it was, and the turn that is open
+  // here can be another one.
+  if (event.type === "reported") {
+    draft.session(worker, { report: { turn: event.turn, state: event.state, summary: event.summary, at: draft.now } });
+    return;
+  }
   if (event.type === "working" || event.type === "turn_ended" || event.type === "ended") causes.forget(draft, worker);
   // What a later event replaces goes before the event's own signal is stored.
   switch (event.type) {
