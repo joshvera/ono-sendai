@@ -2,7 +2,7 @@
 
 Somebody takes over a role, with no transcript of the holder before. The record of the work says that a prompt was sent. What do `projects_get` and `agents_submission` say of the role and of that prompt, and what does it prove?
 
-- Date: 2026-12-30, at `efe87e1`
+- Date: 2026-12-30, at `efe87e1`. Asked again at `41c1b7c`, ono gave the same answers
 - For `crates/ono-handoff`
 - How: [`probe.mjs`](../../crates/ono-handoff/fixtures/probe.mjs) drives the shipped state machine (`ono-otp`), the worker's queries (`AccountOtp`) and the tools (`ono-mcp`). onod, the clock and the store are made up, so this says nothing of what onod itself reports. One call to a deployed ono confirmed `unknownAgent`. Every other answer here is from the probe
 
@@ -11,7 +11,7 @@ Somebody takes over a role, with no transcript of the holder before. The record 
 1. **`cancelled` does not prove that nobody read the prompt.** The orchestrator A gets a prompt and cannot confirm it. The role moves to B, and ono queues the prompt again for B, where it is cancelled. If A took it after all, ono still says `cancelled`. The reply has no trace of the first attempt. The same goes for a prompt to one worker: a person resends or releases it, and it is cancelled, or the worker's session just ends. Then ono says `cancelled` although nobody cancelled anything.
 2. **`queued` does not prove it either**, for the same reason. It only proves that ono can still deliver it.
 3. **A prompt to the orchestrator follows the role**, unless its delivery is `turn`. When B has taken it, the reply still has A as `agentId`. Asked of B, ono says `unknownSubmission`. A prompt to any other session stays with it, also to the holder of a role that the project defines.
-4. **ono goes on naming an ended session as the holder of a role that the project defines.** Only the orchestrator role becomes vacant when its session ends.
+4. **ono goes on naming an ended session as the holder of a role that the project defines**, until that session is erased. Only the orchestrator role becomes vacant when its session ends.
 5. **`agents_submission` never says `not_found`.** It says `unknownSubmission` or `unknownAgent`, and the second one also of an agent that took the prompt and was erased since. `not_found` is what `projects_get` says.
 6. **No tool shows the key of an `agents_create`.** After a lost answer, only another create with the same key tells, and that one opens an agent if the first had failed. ono also sends one without an answer again whenever the machine connects.
 7. **`failed` with `unknown` does not prove that anybody read the prompt.** A person says of an unconfirmed prompt that the agent has it ("read"), and is wrong. ono says `not_linked`. Then the session ends, and ono says `failed` with `unknown`, and in its message "the prompt was taken". That is the same reply, to the last byte, as for a prompt that the agent was at work on: see `crates/ono-handoff/fixtures/ended-unknown/`.
@@ -42,7 +42,7 @@ Somebody takes over a role, with no transcript of the holder before. The record 
 
 ## What busy is worth
 
-ono says `busy` only of a prompt with delivery `turn`. When such a prompt is queued again, it waits like any other, and is never called `busy` after that. The question is whether the machine can say "I typed nothing" of an attempt that it did type. At `efe87e1` it cannot, going by the code. No test was run against a real onod for this:
+ono says `busy` only of a prompt with delivery `turn`. When such a prompt is queued again, it waits like any other, and is never called `busy` after that. The question is whether the machine can say "I typed nothing" of an attempt that it did type. At `efe87e1` it cannot, going by the code, and at `41c1b7c` the code is the same there. No test was run against a real onod for this:
 
 - onod stores that it types an attempt, and syncs that to the disk, before it types. Asked again about the same attempt, it answers from there (`Session::retry` in `crates/onod/src/delivery/input.rs`, `Log::update` in `crates/onod/src/log/mod.rs`). It takes that entry back only as long as nothing was typed.
 - After a reconnect ono sends the attempt again, and the state machine would believe a late refusal of the first copy. The probe shows it: ono says `busy`, the agent takes the second copy, and ono still says `busy`. It cannot come to that, since the worker ignores what a replaced connection says (`webSocketMessage` in `packages/ono-worker/src/account.ts`), and onod does nothing for a connection that is closed (`answer` in `crates/onod/src/worker/connection.rs`).
@@ -57,6 +57,7 @@ But no tool says which onod answered, and one that lost its files would not know
 | Nobody has it | `"vacant"` | No such key. The same if the project has no such role: see `workerRoles` |
 | Its session ended | `"vacant"` | Still that session. `agents_get` gives its status |
 | Its session is archived | `"vacant"` | An `id` without a host |
+| Its session is erased | `"vacant"` | No such key |
 
 `revision` counts for the whole account. The role went from A to B and back to A at revisions 5, 6 and 7. Then two changes that had nothing to do with it made 9. So the same holder at another revision may or may not have held the role all the time, and an ended holder of a defined role does not change the revision at all.
 
@@ -114,7 +115,22 @@ An answer counts only if it was asked for after the record was read. All times a
 
 - **Many cancelled prompts hold their item although they were never typed.** Nobody can tell from ono's answers. The product has to make sure that what they ask for never ran and never can, or a person has to look. ono could help by keeping that there was an earlier attempt.
 - **A prompt that was unconfirmed when its session ended, or whose agent was erased, holds its item for good**, also if the product has proof that the work was begun. No reply can say any more that it will not come again. A person has to look.
+- **A worker that finished cleanly and is erased later holds its item for good**, if nobody assessed the item before that. "Not found" is the only answer from then on.
+- **So does a prompt that was noted and never sent**, since its writer died in between. ono says `unknownSubmission` for good, and not even "it never can be started" helps: it could still be sent.
+- **So does one that is `failed` with `busy` and has no voucher.** This does not change any more, and says nothing of what the machine typed.
+- **So does one that stays `not_linked`** in a session that lives on. It can end some day, and until then nothing changes.
 - **An `agents_create` that never opened an agent holds its item for good.** No tool says that ono will not send it again.
+- **"For good" is about `assess`.** `pending::rebuild` drops an item as soon as the product says that its work is over. That is a decision of a person or of the owner, and no proof of what became of the start.
 - **What the product proves is believed.** If it says "not started" of something that can still run, `assess` is wrong.
 - **The end of a history can be lost.** Only somebody who knows of it, such as by a wake, shows that. See [Git as a store of handoffs](2026-12-30-git-as-a-store.md).
+- **A start that somebody forgot to note cannot be noted later.** Do not give it a false `against`. Put what is known of it into `evidence`, and tell the owner. `assess` knows nothing of it then, and does not hold on it.
 - **How onod behaves was read in its code, and not probed.** That goes above all for `busy`.
+
+## Working rules for live use
+
+- **Archive an agent that an open item names. Do not erase it.** ono still answers for an archived one.
+- An `agents_create` that never opened an agent may be repeated **with the same key and the same arguments**. ono then opens at most one. That is a decision, and `assess` never says that it is right.
+
+## Needed before live use, and not built
+
+A way to clear a proven start whose session ended while the prompt was unconfirmed, and a way to add a start late. What each has to fulfil is in [the models of a handoff](2026-12-30-handoff-models.md#needed-before-live-use-and-not-built).

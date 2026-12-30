@@ -73,3 +73,34 @@ echo "with GIT_OBJECT_DIRECTORY, the store has the object: $(g cat-file -e $o 2>
 printf '#!/bin/sh\nexit 1\n' > hooks/reference-transaction
 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0="$W/hooks" g update-ref refs/ono-handoff/v1/p/hooked $A $Z 2>/dev/null; echo "with a hook from the environment: exit $?"
 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0="$W/hooks" g -c core.hooksPath=/dev/null update-ref refs/ono-handoff/v1/p/hooked $A $Z; echo "and with -c core.hooksPath=/dev/null: exit $?"
+echo "--- which question notices which swapped object"
+g update-ref -d refs/ono-handoff/v1/p/swapped
+P=$(mk first); Q=$(mk second -p $P); O=$(mk unrelated); g update-ref refs/ono-handoff/v1/p/chain $Q $Z
+for of in "$P" "$P^{tree}" "$P:record.json"; do
+  id=$(g rev-parse "$of"); other=$(g rev-parse "${of/$P/$O}"); file=$(f $id); chmod u+w $file; cp $file kept; cp $(f $other) $file
+  said=$(g rev-list --objects --verify-objects $Q 2>&1 >/dev/null); code=$?
+  named=$(printf '%s\n' $Q $Q^{tree} $Q:record.json $P $id | sort -u | g rev-list --no-walk --objects --verify-objects --stdin 2>&1 >/dev/null); named_code=$?
+  echo "$(g cat-file -t $other) of the first commit: from the tip exit $code, $(echo "$said" | grep -c .) lines; each by its name exit $named_code, $(echo "$named" | grep -o 'hash mismatch\|bad object' | sort -u | tr '\n' ';')"
+  cp kept $file
+done
+echo "--- cat-file --batch and an object that is damaged"
+id=$(g rev-parse $P:record.json); file=$(f $id); cp $file kept
+ask() { local out; out=$(echo $id | g cat-file --batch 2>said); echo "$1: exit $?, $(echo "$out" | head -1 | sed "s/$id/<id>/"); on stderr: $(head -1 said | sed "s/$id/<id>/g; s|$W/||g" | cut -c1-90)"; }
+rm -f $file; ask "no file"
+: > $file; ask "an empty file"
+echo junk > $file; ask "junk"
+cp kept $file
+echo "--- what makes a history look shorter"
+echo "whole: $(g rev-list --count $Q)"
+echo $Q > s.git/shallow; echo "with shallow: rev-list $(g rev-list --count $Q), parents by cat-file $(g cat-file commit $Q | grep -c ^parent)"; rm s.git/shallow
+mkdir -p s.git/info; echo $Q > s.git/info/grafts; echo "with grafts: rev-list $(g rev-list --count $Q 2>/dev/null), parents by cat-file $(g cat-file commit $Q | grep -c ^parent)"; rm s.git/info/grafts
+echo "--- refs that for-each-ref leaves out without a word"
+g update-ref refs/ono-handoff/v1/hidden/x $A $Z; g symbolic-ref refs/ono-handoff/v1/p/nowhere refs/ono-handoff/v1/p/none; ln -s gone s.git/refs/ono-handoff/v1/p/link
+chmod 000 s.git/refs/ono-handoff/v1/hidden
+listed=$(g for-each-ref --format='%(refname)' refs/ono-handoff/v1/ 2>said); echo "exit $?; of hidden/x, p/nowhere and p/link it lists $(echo "$listed" | grep -c 'hidden/x\|p/nowhere\|p/link'), and it says: $(grep -c . said) lines"
+echo "refs verify: $(g refs verify 2>&1 | grep -c 'hidden') lines about the directory"
+chmod 755 s.git/refs/ono-handoff/v1/hidden
+echo "--- show-ref --exists"
+: > s.git/refs/ono-handoff/v1/p/empty; : > s.git/refs/ono-handoff/v1/p/only.lock
+for n in chain nowhere empty link none only; do g show-ref --exists refs/ono-handoff/v1/p/$n 2>said; echo "$n: exit $?, $(head -1 said)"; done
+g pack-refs --all 2>/dev/null; echo "no line of such a file" >> s.git/packed-refs; g show-ref --exists refs/ono-handoff/v1/p/none 2>said; echo "with a damaged packed-refs: exit $?"

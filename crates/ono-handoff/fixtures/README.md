@@ -25,7 +25,7 @@ The replies are results of `tools/call`, recorded from the real tools:
 pnpm install && node crates/ono-handoff/fixtures/probe.mjs --write
 ```
 
-`--write` also stores `cancelled/` and `ended-unknown/`. `git-probe.sh` shows what Git does with the refs of a store. It needs only Git, and works in a directory of its own.
+`--write` also stores `cancelled/` and `ended-unknown/`. `ono.mjs` is the ono that the probe asks, and the drives of `specs/handoff-recovery.spock` replay each history on it. `git-probe.sh` shows what Git does with the refs of a store. It needs only Git, and works in a directory of its own.
 
 From the store, the wake and the replies alone, with every reply asked for after the record was read, contents that match, and a product that says nothing of `s`:
 
