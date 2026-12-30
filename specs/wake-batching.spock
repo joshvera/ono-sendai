@@ -100,7 +100,7 @@ struct Line {
     since: Event,
 }
 
-// The completions of this message were stored less than 30 seconds ago, by the first of them. `from` is 0 without a clock.
+// The completions of this message were stored less than 60 seconds ago, by the first of them. `from` is 0 without a clock.
 struct Gathering {
     worker: Worker,
     run: Event,

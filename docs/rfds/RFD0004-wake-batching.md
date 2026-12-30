@@ -12,7 +12,7 @@ If six workers finish while their orchestrator is busy, ono-sendai types six mes
 1. **A wake is put together when it is sent.** It tells everything that waits for that session, one line per worker, blocks first and then failures.
 2. **It has a limit**: 8 workers and about 1,500 characters. What does not fit is counted in the last line and *stays in the mailbox* for the next wake.
 3. **A failure that repeats one the reader was just told of wakes nobody** for 15 minutes. It is kept, and comes along with any other wake.
-4. **A plain completion wakes nobody for 30 seconds**, and comes along with any other wake. Everything else wakes an idle orchestrator at once.
+4. **A plain completion wakes nobody for 60 seconds**, and comes along with any other wake. Everything else wakes an idle orchestrator at once.
 
 The rule behind all three: **a signal is settled only when a wake that shows it is confirmed by the session it is for.** Being counted, typed, or shown to a former orchestrator settles nothing.
 
@@ -34,10 +34,10 @@ A block that ends while a wake is open leaves the mailbox as today. The typed te
 
 ### Plain completions gather
 
-A block, a failure or a stuck prompt needs somebody now. That a turn is over seldom does, and several workers often finish close together. So a plain completion waits a short while for others.
+A block, a failure or a stuck prompt needs somebody now. That a turn is over seldom does, and several workers often finish close together. So a plain completion waits up to a minute for others.
 
 - **Plain is `plainTurn !== null`**, and nothing else: the turn is over, and there is no more to say. A completion that asked a question, has subagents that run or are unknown, or rests beside background jobs goes at once, and so do `subagents_ended`, `blocked`, `failed`, `stuck`, `silent` and the notice about waiting prompts. It is decided for each signal and not for each message, since a message can have both sorts.
-- **The window is 30 seconds from the `createdAt` of the message**, and the completion is due at exactly that time. Nothing new is stored.
+- **The window is 60 seconds from the `createdAt` of the message**, and the completion is due at exactly that time. Nothing new is stored.
 - **It never slides.** Merging keeps the `createdAt` of the first completion, so a later one of the same worker is due with it. One of another worker has a window of its own, and usually goes earlier, with the first that is due.
 - **Any wake takes the young ones along**, as far as there is room, just like those that are due. After an urgent wake there is no second one for what was there already.
 - **In a full wake a young completion comes last**, with the held failures: blocks, failures, …, completions that are due, then these.
@@ -53,21 +53,23 @@ A block, a failure or a stuck prompt needs somebody now. That a turn is over sel
 - State and alarm are stored in one commit, so a restart in a window loses neither.
 - An alarm also asks again about every attempt without an answer. That is harmless, and happens more often now.
 
-**How late it can be:** 30 seconds for an idle orchestrator. A busy one gets it as soon as it is ready, if the 30 seconds are over by then, or else when they are. The limit of section 2 comes on top, as before.
+**How late it can be:** 60 seconds for an idle orchestrator. A busy one gets it as soon as it is ready, if the 60 seconds are over by then, or else when they are. The limit of section 2 comes on top, as before.
 
-**Why 30 seconds.** It was measured, and the gain is modest at any length. The local records of 23 to 29 December have 3,832 prompted turns with the time they ended, and seven Claude orchestrators were sent 1,689 wakes. These arrivals were replayed with windows of different lengths, with each orchestrator busy for the median length of its own turns after a wake:
+**Why 60 seconds.** A completion that comes a minute later costs little next to one more turn of the orchestrator. That is a choice, made on 2026-12-29 over 30 seconds. What each length saves was measured. The local records of 23 to 29 December have 3,832 prompted turns with the time they ended, and seven Claude orchestrators were sent 1,689 wakes. These arrivals were replayed with windows of different lengths, with each orchestrator busy for the median length of its own turns after a wake:
 
 | Window | Wakes saved | More saved per second of waiting, since the row above |
 |--:|--:|--:|
 | 10 s | 2.6% | 0.26 |
 | 20 s | 6.8% | 0.42 |
-| **30 s** | **10.2%** | **0.34** |
+| 30 s | 10.2% | 0.34 |
 | 45 s | 14.1% | 0.26 |
-| 60 s | 17.6% | 0.23 |
+| **60 s** | **17.6%** | **0.23** |
 | 90 s | 22.1% | 0.15 |
 | 120 s | 26.9% | 0.16 |
 
-There is no length at which it suddenly pays off. From 10 to 30 seconds each second of waiting saves the most, and after that less. Half of the completions that woke an idle orchestrator were followed by another signal only after more than two minutes, so no short window can gather most of them.
+At 60 seconds that is 1,476 wakes instead of 1,791, and 133 fewer than at 30. The price is that a completion which nothing else brings along waits the whole minute, and in the replay the median one did.
+
+The numbers do not pick a length by themselves, since there is none at which it suddenly pays off. From 10 to 30 seconds each second of waiting saves the most. Up to 60 it still saves 0.23 to 0.26 points, and beyond that about 0.15. Half of the completions that woke an idle orchestrator were followed by another signal only after more than two minutes, so no short window can gather most of them.
 
 What this rests on: one user, one week, and only orchestrators that run Claude. Without a window the replay has 1,791 wakes, 6% more than there were. When a turn ended is read from the agents' transcripts, for `agy` with a fixed correction of 6 seconds, and is known for 715 of the completions in those wakes. For the others the time of the wake stands in. The number is one constant. No model depends on it.
 
@@ -301,7 +303,7 @@ Tests beyond the model, in `packages/ono-otp/test/wakes.test.mjs` and `upgrade.t
 
 For gathering, still to be written:
 
-- Due at exactly 30 seconds, and not a millisecond before.
+- Due at exactly 60 seconds, and not a millisecond before.
 - A busy reader for ten minutes: no alarm for the completion, and it is told on `ready`.
 - One message with a plain completion and one that asked something, in both orders, and `silent`, `stuck` and waiting prompts next to a young completion.
 - A prompt and a timer pass a young completion, and not one that is due.
@@ -317,7 +319,8 @@ For gathering, still to be written:
 - **Drop completions as soon as `agents_delete` is called.** Simpler, and wrong if the tab cannot be closed.
 - **Wait before waking an idle orchestrator, whatever has happened.** Fewer wakes still, and a block is late too. Until 2026-12-29 this RFD turned down any wait. Now plain completions do, and nothing else.
 - **A window that begins anew with each completion.** It gathers more, and a worker that completes one short turn after another puts off the news of all others without end.
-- **Gather only while another worker of this reader is in a turn.** Nothing is late if there is nobody to wait for, as with a single worker. It needs a second reason to look again, when the last of the others stops without a signal. Worth a look if the 30 seconds are felt.
+- **A window of 30 seconds.** Half as late, and it saves 10.2% of the wakes instead of 17.6%.
+- **Gather only while another worker of this reader is in a turn.** Nothing is late if there is nobody to wait for, as with a single worker. It needs a second reason to look again, when the last of the others stops without a signal. Worth a look if the 60 seconds are felt.
 - **Gather the completions that asked something too.** The worker stands still until it has an answer.
 - **Drop repeated failures**, with only a count in `agents_get`. An orchestrator that never polls would not see it.
 - **Slow down all failures of a worker, also of prompted turns.** The orchestrator would then wait up to 15 minutes for an answer to its own prompt.
