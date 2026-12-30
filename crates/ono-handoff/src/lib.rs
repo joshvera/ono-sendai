@@ -19,6 +19,9 @@
 //! - `publish` numbers the revision and names the digest of the one before it. The caller chooses neither.
 //! - `assess` counts only a reply that was asked for after `latest` was read, and that is about this project, this session and
 //!   this request. It takes the role from the record, and never from its caller.
+//! - Each fact keeps the time at which it was observed. [`facts::Observed::as_of`] answers for another moment, or says that
+//!   this is unknown.
+//! - How far the work has come is not judged here. That is the product's own matter, by what it retains now.
 
 pub mod facts;
 pub mod files;

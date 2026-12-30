@@ -62,6 +62,23 @@ Somebody takes over a role, with no transcript of the holder before. The record 
 | `ProductFacts::content(ref)`, `start(start)` | Both also get the item | IDs of starts are only unique within an item |
 | `publish` takes the next record | It takes the contents, and numbers the revision itself | The caller cannot name a wrong one |
 | | Each record has the digest of the one before | So that a changed file in the middle shows |
+| Replies have a time | They have two: when it was asked, and when the answer came. Each fact has the second one, also those of the product | See "Earlier moments" |
+| A product fact is one of the four | It can also be unknown because a receipt matches in part | See "What the product has to tell apart" |
+
+## Earlier moments
+
+ono tells only the present state of a prompt, and keeps no earlier ones. A prompt that reads `completed` now may have been queued when an amendment was published a minute ago. So `Observed::as_of(moment)` gives
+
+- nothing for a moment before the answer came, whatever the fact is
+- the fact for the moment of the answer
+- for a later moment, only what cannot change any more: "not started", and "taken" with its turn over.
+
+The time is that of the answer and not of the question, since the state can have changed in between. `updatedAt` does not help: it is by another clock, and does not say what the state was before.
+
+## What the product has to tell apart
+
+- **A receipt that matches in part.** An admission can have a key, a time and a size of its own, while the number of the job is known only from a report. This is `Why::MatchedInPart`, with the names of the fields that agree and of those that are not proved. The start stays unknown and holds its item: it is not "taken", and it is not missing either. If ono says that a prompt was cancelled or refused, and the product has such a match for it, that is unknown too.
+- **A commit that was there for a moment.** This is wholly the product's job, so the crate has no type for it. An amended commit can exist, even as the head, and then be reset. The crate compares no commits and does not judge progress. `ProductFacts::content` says what the product has to do: look at the head that is retained now and at its ancestry. Its answer also counts only for the moment when it looked.
 
 ## Limits
 

@@ -8,7 +8,8 @@
 // "Taken" is by an agent. "Ran" is what the product cares about: the agent took it, and the product had not shut it out.
 //
 // Not here, so it needs tests: that a reply is about this project, this session and this request, the digests of the
-// contents, and starts of other kinds, for which ono has no evidence at all. The files are specs/handoff-files.spock.
+// contents, and starts of other kinds, for which ono has no evidence at all. There a match in part leaves the start unknown as
+// well. The files are specs/handoff-files.spock.
 
 const AMENDMENTS: Int;
 const MOVES: Int;
@@ -25,6 +26,9 @@ const KEEPS_STARTS: Bool;
 const KEEPS_THEIR_REVISION: Bool;
 const HOLDS_ONLY_THE_ITEM: Bool;
 const PRODUCT_WAITS_FOR_ONO: Bool;
+const A_MATCH_IN_PART_IS_NO_PROOF: Bool;
+const A_MATCH_IN_PART_IS_NOT_NOTHING: Bool;
+const KNOWS_WHEN_IT_WAS_ANSWERED: Bool;
 
 type Session =
     | A
@@ -67,6 +71,10 @@ struct Found {
     fact: Fact,
     held: Bool,
     another_item_held: Bool,
+    // The product had a receipt that agrees with S in some fields, and could not prove the others.
+    matched_in_part: Bool,
+    // What the same answers say of S at the moment when the reader began.
+    at_the_beginning: Fact,
 }
 
 struct Handoff {
@@ -92,6 +100,8 @@ struct Handoff {
     ran: Bool,
     // The product has seen to it that S can never run.
     shut_out: Bool,
+    // It has found a receipt that may be that of S, or of something else.
+    matched_in_part: Bool,
     // ─── The reader ───
     reads: Bool,
     is_fresh: Bool,
@@ -100,6 +110,7 @@ struct Handoff {
     // The latest revision when it began, and who has held the role and lived since.
     from: Revision,
     held_since: Set<Session>,
+    was_taken_by_then: Bool,
     found: Option<Found>,
 }
 
@@ -123,12 +134,14 @@ impl Handoff {
                 taken_by: {},
                 ran: false,
                 shut_out: false,
+                matched_in_part: false,
                 reads: false,
                 is_fresh: false,
                 reply: Unread,
                 who: None,
                 from: 1,
                 held_since: {},
+                was_taken_by_then: false,
                 found: None,
             }
         }
@@ -326,6 +339,15 @@ impl Handoff {
         Self {
             ..self,
             shut_out: true,
+            matched_in_part: false,
+        }
+    }
+
+    action product_finds_a_match_in_part(self) -> Handoff {
+        require !self.shut_out && !self.matched_in_part && self.found == None;
+        Self {
+            ..self,
+            matched_in_part: true,
         }
     }
 
@@ -339,6 +361,7 @@ impl Handoff {
             reads: true,
             is_fresh: false,
             from: self.revision,
+            was_taken_by_then: self.taken_by != {},
             held_since:
                 match self.holder {
                     Some(s) => ({s} & self.live),
@@ -395,6 +418,10 @@ impl Handoff {
         let is_final = reply == NotFound || reply == Says(Cancelled);
         if by_ono == Unknown && self.shut_out && (is_final || !PRODUCT_WAITS_FOR_ONO) {
             NotStarted
+        } else if by_ono == NotStarted && self.matched_in_part && A_MATCH_IN_PART_IS_NOT_NOTHING {
+            Unknown
+        } else if by_ono == Unknown && self.matched_in_part && !A_MATCH_IN_PART_IS_NO_PROOF {
+            Taken
         } else {
             by_ono
         }
@@ -425,6 +452,9 @@ impl Handoff {
                     fact,
                     held,
                     another_item_held: held && !HOLDS_ONLY_THE_ITEM,
+                    matched_in_part: self.matched_in_part,
+                    // Every answer that counts came later than that.
+                    at_the_beginning: if KNOWS_WHEN_IT_WAS_ANSWERED { Unknown } else { fact },
                 }),
         }
     }
@@ -451,6 +481,7 @@ impl Handoff {
             self.person_releases(),
             self.requested_session_is_erased(),
             self.product_shuts_it_out(),
+            self.product_finds_a_match_in_part(),
             self.reader_begins(),
             self.ask(),
             self.assess(),
@@ -510,6 +541,15 @@ impl Handoff {
         )
     }
 
+    // That it proves no start either is `taken_was_taken`.
+    fn a_match_in_part_is_not_nothing(self) -> Bool {
+        self.found_all(fn(f: Found) { f.matched_in_part ==> f.fact != NotStarted })
+    }
+
+    fn an_earlier_moment_is_not_judged_by_a_later_answer(self) -> Bool {
+        self.found_all(fn(f: Found) { f.at_the_beginning == Taken ==> self.was_taken_by_then })
+    }
+
     fn another_item_goes_on(self) -> Bool {
         self.found_all(fn(f: Found) { !f.another_item_held })
     }
@@ -562,6 +602,9 @@ model recovery {
     const KEEPS_THEIR_REVISION = true;
     const HOLDS_ONLY_THE_ITEM = true;
     const PRODUCT_WAITS_FOR_ONO = true;
+    const A_MATCH_IN_PART_IS_NO_PROOF = true;
+    const A_MATCH_IN_PART_IS_NOT_NOTHING = true;
+    const KNOWS_WHEN_IT_WAS_ANSWERED = true;
     init = Handoff::init;
     next = Handoff::next;
     invariants = [
@@ -572,6 +615,8 @@ model recovery {
         Handoff::the_holder_held_it_meanwhile,
         Handoff::what_is_unknown_holds_the_item,
         Handoff::an_open_delivery_is_unknown,
+        Handoff::a_match_in_part_is_not_nothing,
+        Handoff::an_earlier_moment_is_not_judged_by_a_later_answer,
         Handoff::another_item_goes_on,
     ];
     deadlock = false;
@@ -601,6 +646,24 @@ model believes_the_product_too_early {
     ..recovery;
     const PRODUCT_WAITS_FOR_ONO = false;
     expect = invariant(Handoff::an_open_delivery_is_unknown);
+}
+
+model takes_a_match_in_part_for_a_start {
+    ..recovery;
+    const A_MATCH_IN_PART_IS_NO_PROOF = false;
+    expect = invariant(Handoff::taken_was_taken);
+}
+
+model takes_a_match_in_part_for_nothing {
+    ..recovery;
+    const A_MATCH_IN_PART_IS_NOT_NOTHING = false;
+    expect = invariant(Handoff::a_match_in_part_is_not_nothing);
+}
+
+model takes_a_later_answer_for_an_earlier_moment {
+    ..recovery;
+    const KNOWS_WHEN_IT_WAS_ANSWERED = false;
+    expect = invariant(Handoff::an_earlier_moment_is_not_judged_by_a_later_answer);
 }
 
 model takes_answers_from_before {

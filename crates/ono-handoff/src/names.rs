@@ -110,6 +110,12 @@ name!(
     |text| is_id(text, 8)
 );
 name!(
+    /// What a field of a product's receipt is called. It is a name, and never the value.
+    FieldName,
+    "a field name",
+    |text| is_slug(text, 64, |b| b.is_ascii_lowercase())
+);
+name!(
     /// Given to a start by the product, and never to another one of the same item.
     StartId,
     "a start ID",

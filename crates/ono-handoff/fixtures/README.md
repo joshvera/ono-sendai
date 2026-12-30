@@ -22,7 +22,7 @@ The replies are results of `tools/call`, recorded from the real tools:
 pnpm install && node crates/ono-handoff/fixtures/probe.mjs --write
 ```
 
-From these files alone, with every reply asked for after the record was read, and a product that says nothing of `s`:
+From these files alone, with every reply asked for after the record was read, contents that match, and a product that says nothing of `s`:
 
 | | |
 |---|---|
@@ -30,5 +30,6 @@ From these files alone, with every reply asked for after the record was read, an
 | Holder | `h:session-b` |
 | `s` | unknown (unconfirmed), against revision 1 |
 | Holds | `s`, for `example-item` only |
+| `s` at any moment before its answer came, such as when revision 2 was published | unknown |
 
 It fails if `s` counts as running, as not started, or as safe to repeat.
