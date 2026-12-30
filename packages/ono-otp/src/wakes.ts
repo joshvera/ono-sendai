@@ -46,20 +46,47 @@ function nameIn({ source, text }: Queued, worker: string): string {
   return first.replace(/^\[Supervision: \w+\] /, "");
 }
 
+/** What a person decides about for this session. */
+const undecidedOf = (state: State, session: string): ReadonlySet<string> =>
+  new Set(state.unresolved.filter(isWake).filter(({ key }) => key.session === session).flatMap(({ mail }) => mail.source.events));
+
+/** What a new wake for this session may show of these signals. */
+function tellable(state: State, session: string, mails: readonly Queued[]): readonly Unit[] {
+  const undecided = undecidedOf(state, session);
+  return mails.flatMap(unitsOf).filter(unit => !isMoot(state, unit) && !unit.events.some(id => undecided.has(id)));
+}
+
+/** How long a plain completion waits for others before it wakes an idle reader. */
+export const GATHER = 60_000;
+
+/** When a plain completion is worth a wake, by its message, which keeps its time as others join. Null for all else. */
+const dueAt = ({ mail, plainTurn }: Unit) => plainTurn === null ? null : mail.createdAt + GATHER;
+
+const isYoung = (unit: Unit, now: number) => (dueAt(unit) ?? now) > now;
+
+/**
+ * This reader is free, and nothing that waits for it is worth a wake. Nothing else happens when a completion is due, so
+ * that needs an alarm. One that no wake may show asks for none: it would be due for ever.
+ */
+export function awaitDue(draft: Draft, session: string, mails: readonly Queued[]): void {
+  const ends = tellable(draft.next, session, mails).filter(unit => isYoung(unit, draft.now)).map(dueAt);
+  const times = [draft.wakeAt, ...ends].filter(at => at !== null);
+  if (times.length) draft.wakeAt = Math.min(...times);
+}
+
 /** A new wake with these signals and the prompts that were due at this time, or null if none of them is worth one. */
 export function assemble(draft: Draft, session: string, mails: readonly Queued[], at: number): Sent | null {
   const { next } = draft;
-  const undecided = new Set(next.unresolved.filter(isWake).filter(({ key }) => key.session === session)
-    .flatMap(({ mail }) => mail.source.events));
   // The same event can wait for the role and for its holder by name. It is told once.
   const seen = new Set<string>();
   const signals: Item[] = [];
-  for (const unit of mails.flatMap(unitsOf)) {
-    if (isMoot(next, unit) || unit.events.some(id => undecided.has(id)) || unit.events.every(id => seen.has(id))) continue;
+  for (const unit of tellable(next, session, mails)) {
+    if (unit.events.every(id => seen.has(id))) continue;
     for (const id of unit.events) seen.add(id);
-    signals.push({ ...unit, isHeld: isHeld(next, session, unit.mail), name: nameIn(unit.mail, unit.worker) });
+    const waits = isHeld(next, session, unit.mail) || isYoung(unit, draft.now);
+    signals.push({ ...unit, isHeld: waits, name: nameIn(unit.mail, unit.worker) });
   }
-  const items = withPrompts(draft, session, signals, undecided, at);
+  const items = withPrompts(draft, session, signals, undecidedOf(next, session), at);
   const tried = triedOn(next, session);
   const isAgain = ({ events }: Item) => events.some(id => tried.has(id));
   const wake = compose(items.filter(isAgain), items.filter(item => !isAgain(item)));

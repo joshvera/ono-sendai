@@ -7,7 +7,8 @@ const WORKERS = 8;
 const ROOM = 1_500;
 const REASON = 200;
 
-// The most urgent first. A failure that is held is worth no wake, so its worker comes after all others.
+// The most urgent first. What is held is worth no wake: a failure that repeats one, or a completion that has just come. Its worker comes after
+// all others.
 const RANK: Record<Item["kind"], number> = { blocked: 0, failed: 1, stuck: 2, waiting: 3, silent: 4, completed: 5 };
 const HELD = 6;
 

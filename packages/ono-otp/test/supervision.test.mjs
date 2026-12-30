@@ -98,6 +98,7 @@ test("a promoted worker learns its role before its first signal", () => {
   account.end(orchestrator);
   const third = account.open(projectId);
   account.tell(third, completed("t"));
+  account.gather();
   account.ready(worker);
   account.run("projects_orchestrate", { projectId, session: worker });
   assert.deepEqual(account.effects.slice(0, 2).map(({ type }) => type), ["assign", "deliver"]);
@@ -109,6 +110,7 @@ test("a replaced orchestrator becomes a supervised worker, and an unresolved mes
   const { projectId, orchestrator, worker } = account;
   const third = account.open(projectId);
   account.tell(third, completed("t"));
+  account.gather();
   account.ready(orchestrator);
   const { key } = account.delivery();
   account.must({ type: "unresolved", key });
@@ -124,6 +126,7 @@ test("a replaced orchestrator becomes a supervised worker, and an unresolved mes
 test("an unresolved message outlives the session that had it", () => {
   const account = Account.team();
   account.tell(account.worker, completed("t"));
+  account.gather();
   account.ready(account.orchestrator);
   account.must({ type: "unresolved", key: account.delivery().key });
   account.end(account.orchestrator, "crashed");
@@ -136,6 +139,7 @@ test("an unresolved message outlives the session that had it", () => {
 test("an unresolved message about a worker is dropped when that worker gets the role", () => {
   const account = Account.team();
   account.tell(account.worker, completed("t"));
+  account.gather();
   account.ready(account.orchestrator);
   account.must({ type: "unresolved", key: account.delivery().key });
   account.promote(account.projectId, account.worker);

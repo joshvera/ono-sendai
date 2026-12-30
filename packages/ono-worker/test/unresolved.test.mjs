@@ -33,7 +33,7 @@ test("onod dies between the paste and Enter, then the role moves: the old tab st
   const all = await team(t, 2);
   const { worker: cloud, boss, crew: [worker, next], promote, prompt } = all;
   worker.work();
-  worker.finish();
+  worker.asks();
   const open = await undecided(all);
   assert.equal(open.key.session, boss.session);
   assert.match(open.text, /^\[Supervision: completed\] .* \(again\)$/m);
@@ -76,7 +76,7 @@ test("many workers that finish while the orchestrator is busy cost it one turn",
   boss.work();
   for (const worker of crew) {
     worker.work();
-    worker.finish();
+    worker.asks();
   }
   await eventually(async () => (await cloud.view()).projects[0].waiting === 3, "three signals to wait");
   boss.finish();
@@ -93,7 +93,7 @@ test("a person has read a wake that nobody could confirm: its signals are over, 
   const all = await team(t);
   const { worker: cloud, boss, crew: [worker], prompt } = all;
   worker.work();
-  worker.finish();
+  worker.asks();
   const { key } = await undecided(all);
   boss.takes = true;
   assert.deepEqual(await cloud.post("/api/settle", { ...key, action: "read" }), [200]);
@@ -111,7 +111,7 @@ test("a waiting block goes only when its own record clears", async t => {
   boss.work();
   worker.work();
   worker.block("sub/1");
-  worker.finish();
+  worker.asks();
   await waiting(2);
   worker.unblock("sub/1");
   await waiting(1);
@@ -160,7 +160,7 @@ test("a session ends with an unresolved delivery: the next orchestrator gets the
   const all = await team(t, 2);
   const { worker: cloud, boss, crew: [worker, next], promote, vacancy } = all;
   worker.work();
-  worker.finish();
+  worker.asks();
   await undecided(all);
   boss.end("normal", false);
   await eventually(vacancy);
@@ -181,7 +181,7 @@ test("a handover while the host is offline: the message reaches the new orchestr
   next.ready();
   await acknowledged(linux);
   worker.work();
-  worker.finish();
+  worker.asks();
   await undecided(all);
   await cloud.disconnect(onod);
   await promote(next);
@@ -197,7 +197,7 @@ test("release, clear, and the role comes back: a new attempt, and nothing late a
   const all = await team(t, 2);
   const { worker: cloud, onod, boss, crew: [worker, next], promote, works } = all;
   worker.work();
-  worker.finish();
+  worker.asks();
   const { key: old } = await undecided(all);
   await works(next);
   await promote(next); // Releases it. next is busy, so it waits.
@@ -229,9 +229,9 @@ test("release, clear, and the role comes back: a new attempt, and nothing late a
   next.finish();
   await acknowledged(onod);
   await promote(next);
-  const turn = boss.finish();
+  const turn = boss.asks();
   await acknowledged(onod);
   await got(next, "completed");
-  assert.ok(next.texts[0].endsWith(`\nturn ${turn} completed`), next.texts[0]);
+  assert.ok(next.texts[0].endsWith(`\nturn ${turn} completed (asked a question)`), next.texts[0]);
   assert.deepEqual([boss.pasted.length, next.pasted.length], [3, 1]);
 });

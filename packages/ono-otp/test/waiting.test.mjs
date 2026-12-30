@@ -130,6 +130,7 @@ test("a worker that waits for a person says so", () => {
 test("a worker that asks something outside of a turn is named as such", () => {
   const account = working();
   account.tell(account.worker, completed(account.turn));
+  account.pass(1);
   take(account);
   account.tell(account.worker, { type: "blocked", on: "permission", record: null });
   take(account);
@@ -237,6 +238,7 @@ test("a young prompt is not told by itself after the silence that would have nam
     account.prompt(account.worker, "brand-new");
     account.pass(0.2);
     end(account);
+    account.pass(1);
     account.ready(account.orchestrator);
     assert.deepEqual(notices(account), [], how);
     take(account);
@@ -284,6 +286,7 @@ test("a silence that is told just after a reconnect says nothing of prompts, whi
 test("a prompt whose own turn has begun, while its answer is still out, does not wait", () => {
   const account = working();
   account.tell(account.worker, completed(account.turn));
+  account.pass(1);
   take(account);
   account.ready(account.worker);
   account.prompt(account.worker, "long-job");
@@ -493,6 +496,7 @@ test("a prompt that was told is not told again after a person has had it sent on
   account.pass(20);
   take(account);
   account.tell(account.worker, completed(account.turn));
+  account.pass(1);
   take(account);
   account.ready(account.worker);
   const { key } = account.delivery();

@@ -8,6 +8,8 @@ use std::{
 };
 
 pub const PATIENCE: Duration = Duration::from_secs(40);
+/// ono-worker lets a plain completion wait for others for a minute before it wakes anyone (RFD 0004).
+pub const SIGNAL_PATIENCE: Duration = Duration::from_secs(60).saturating_add(PATIENCE);
 
 pub struct Team {
     // The daemon ends first, then the worker.
@@ -111,6 +113,45 @@ impl Team {
     }
     pub fn until_given(&self, text: &str) {
         until(text, PATIENCE, || (self.given(text) > 0).then_some(()));
+    }
+    /// The turns that signals have called completed, each as often as it was told. One signal can name several.
+    pub fn told_turns(&self) -> Vec<String> {
+        let log = fs::read_to_string(self.rig.file("agent.jsonl")).unwrap_or_default();
+        let entries = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap());
+        let prompts = entries.filter_map(|entry| entry["prompt"].as_str().map(str::to_owned));
+        prompts
+            .filter(|prompt| prompt.contains("[Supervision: completed]"))
+            .flat_map(|prompt| {
+                let named = prompt.lines().filter_map(|line| {
+                    let turns = line.strip_prefix("turn ").or(line.strip_prefix("turns "))?;
+                    Some(turns.split_once(" completed")?.0)
+                });
+                let turns = named.flat_map(|turns| turns.split(", "));
+                turns.map(str::to_owned).collect::<Vec<_>>()
+            })
+            .collect()
+    }
+    pub fn until_told(&self, turns: usize) {
+        until(
+            &format!("{turns} turns to be told"),
+            SIGNAL_PATIENCE,
+            || (self.told_turns().len() >= turns).then_some(()),
+        );
+    }
+    /// No signal is on its way to the role. A completion that gathers would be, for up to a minute.
+    pub fn until_nothing_waits(&self) {
+        until(
+            "nothing to wait for the role",
+            Duration::from_secs(10),
+            || {
+                let view = self.cloud.view();
+                let projects = view["projects"].as_array().unwrap();
+                let project = projects.iter().find(|p| p["id"] == *self.project).unwrap();
+                (project["waiting"] == 0).then_some(())
+            },
+        );
     }
     /// The worker has acknowledged everything, so onod's log has nothing left.
     pub fn until_acknowledged(&self) {

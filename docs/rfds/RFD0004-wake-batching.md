@@ -1,6 +1,6 @@
 # RFD 0004: one wake for many workers
 
-- Status: Accepted, implemented in `packages/ono-otp`, **except for [plain completions gather](#plain-completions-gather), which is specified and not built**
+- Status: Accepted, implemented in `packages/ono-otp`
 - Date: 2026-12-23, changed on 2026-12-29
 - Model: [`specs/wake-batching.spock`](../../specs/wake-batching.spock)
 - Changes [RFD 0001](RFD0001-ono-sendai-architecture.md) ("The mailbox") and [RFD 0002](RFD0002-supervision-and-model-selection.md) (sections 2 and 5). Section 7 lists the sentences.
@@ -210,7 +210,7 @@ So a worker that fails by itself costs an orchestrator one wake at first and the
 
 `specs/wake-batching.spock` is separate: `ono-otp.spock` has 40 million states already, and `supervision-v2.spock` has one worker. It takes from them that signals arrive once and in order, and which turns signal.
 
-All 64 expectations match, in 46 seconds on 16 cores that had other work too (158 seconds of CPU time), with 3.5 GB at the peak. Before completions gathered it was 43, 56 seconds of CPU time and 2.8 GB. Seventeen models are searched in full:
+All 64 expectations match, in 46 seconds on 16 cores that had other work too (157 seconds of CPU time), with 3.5 GB at the peak. Before completions gathered it was 43, 56 seconds of CPU time and 2.8 GB. Seventeen models are searched in full:
 
 | Model | States | Scope |
 |---|--:|---|
@@ -225,11 +225,11 @@ All 64 expectations match, in 46 seconds on 16 cores that had other work too (15
 | `repeated_failures_of_two` | 153,768 | two workers, three turns each |
 | `named_supervisors` | 114,742 | one worker supervised by the role and one by a session, handovers, wakes given up on |
 | `deleted_workers` | 6,227 | one worker with two signals, deletes that can fail, wakes given up on |
-| `completions_gather` | 895,279 | with a clock: two workers, two signals each, also completions that ask something, and a reader that is idle or busy |
-| `completions_gather_without_room` | 597,265 | the same with room for one worker |
+| `completions_gather` | 895,543 | with a clock: two workers, two signals each, also completions that ask something, and a reader that is idle or busy |
+| `completions_gather_without_room` | 597,289 | the same with room for one worker |
 | `completions_gather_despite_faults` | 616,456 | with a clock: one worker with two signals, wakes given up on, a person who decides, deletes that can fail |
-| `completions_gather_beside_repeats` | 57,096 | with a clock: one worker, four turns, repeated failures |
-| `completions_gather_for_two_readers` | 76,515 | with a clock: one worker supervised by the role and one by a session, handovers |
+| `completions_gather_beside_repeats` | 57,702 | with a clock: one worker, four turns, repeated failures |
+| `completions_gather_for_two_readers` | 78,450 | with a clock: one worker supervised by the role and one by a session, handovers |
 | `everything_is_told` | 26,025 | liveness: with a holder that stays and answers, everything is told in the end |
 
 Completions gather in all of them. In the twelve without a clock a window can end at any time, before or after everything else. The five with a clock have windows of two ticks, and compare what happens with the time at which each message really came. That history is not what the rules read.
@@ -293,14 +293,14 @@ Six witnesses show that the interesting cases happen: a wake with all three kind
 - Folding, which the model has as single lines; receipts together with wakes; characters; and, except for completions, time, so a window just ends.
 - All faults with three workers, and repeats with handovers and given-up wakes at once (each pair is). Vacancies are only in the two models that say so. Blocks together with repeats are only in the one for liveness, and that one has no wakes that are given up on, since those can wait for a person.
 
-The shipped `transition` is driven through the first eleven of these models, by the `test` blocks at the end of the spec. Twenty-six more break one
-rule each in the code and must be noticed. **Until gathering is built, all 37 fail**: the driver does not know the new parts of the state. The five models with a clock get drives then, and each of the fourteen new rules a broken version of the code.
+The shipped `transition` is driven through all of these models but the last, by the `test` blocks at the end of the spec. Forty more break one rule each in the code and must be noticed, fourteen of them for gathering. The drives know when each session was idle and which alarm was asked for, so they also notice one that is missing, late or for nothing.
 
-Gathering breaks more drives than those, because a plain completion stood for any news that wakes at once:
+A plain completion stood for any news that wakes at once in other drives and tests, and those had to change:
 
-- **`wake-batching.spock`:** each input moves the clock of the drives by a second, so a long one passes the end of a window that the model still has open. In the models without a clock it has to stand still, and a window ends only when the model says so.
+- **`wake-batching.spock`:** each input moved the clock of the drives by a second, so a long one passed the end of a window that the model still had open. Now it stands still, and a window ends only when the model says so.
 - **`packages/ono-otp/drive/mailbox.spock`** has no windows, and expects a completion to be sent at once. Its turns stay plain. The fixture lets the window end after each, so that the mailbox is still checked with the most common signal.
-- **`waiting-prompts.spock`** has other news that wakes. Its clock is the model's, so that has to be a completion that asked something.
+- **`waiting-prompts.spock`** has other news that wakes. Its clock is the model's, so that is a completion that asked something.
+- **The tests of `packages/ono-worker`** run in real time. Those about delivery end the turn with a question. The end-to-end tests with Rex (`crates/ono/tests`) keep plain completions and wait for the minute.
 
 ## 7. What changed with it
 
@@ -321,19 +321,20 @@ Tests beyond the model, in `packages/ono-otp/test/wakes.test.mjs` and `upgrade.t
 - The limit with the longest IDs, and with 20 merged completions before a failure.
 - State stored before the change: an open attempt at a single signal is a wake with one line, and an unresolved one still waits for its person.
 
-For gathering, still to be written:
-
+For gathering, in `packages/ono-otp/test/gathering.test.mjs`:
 - Due at exactly 60 seconds, and not a millisecond before.
 - A busy reader for ten minutes: no alarm for the completion, and it is told on `ready`.
 - One message with a plain completion and one that asked something, in both orders, and `silent`, `stuck` and waiting prompts next to a young completion.
 - A prompt and a timer pass a young completion, and not one that is due.
 - An alarm for a prompt that is being typed next to one for a window.
-- A handover and a restart from the stored state in a window, and a young completion that was stored before the change.
+- A handover in a window, and a young completion that was stored before the change.
 - A wake that is given up on in a window: what it showed is told again at the end of that window, not at once and not 60 seconds later. The same after `release`, before and after the end.
 - Past the end of the window, a completion of a worker that is being deleted and one that a person decides about: no alarm for either. A delete that fails and a `release` have them told.
 - An alarm for something else in the middle of a window, and two free readers whose windows end at different times, in both orders.
 - A prompt that comes in the window for a reader that gets ready after it: the completion goes first. What counts is the time at which the wake is put together, not that of the prompt, which `assemble` gets too.
 - A young completion next to a held failure.
+
+With the real alarm of `workerd`, in `packages/ono-worker/test/alarm.test.mjs`: a window that ends in hibernation, and a process that dies in one.
 
 ## 8. Alternatives
 

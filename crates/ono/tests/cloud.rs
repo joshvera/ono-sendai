@@ -24,7 +24,7 @@ use std::{
 };
 use support::{
     Rig,
-    team::{PATIENCE, Team, session},
+    team::{PATIENCE, SIGNAL_PATIENCE, Team, session},
     until,
 };
 
@@ -43,7 +43,7 @@ fn agents_are_opened_prompted_supervised_stopped_and_deleted_over_mcp() {
 
     team.prompt(&worker, "first", "build it");
     team.until_state(&worker, "first", "completed");
-    team.until_given("[Supervision: completed] builder");
+    team.until_told(1);
     team.until_acknowledged();
     assert_eq!(team.given("build it"), 1);
     // Only the orchestrator has to be told again, with the signal, of its new role.
@@ -114,7 +114,7 @@ fn a_prompt_whose_answer_is_lost_is_typed_once_and_its_events_come_again() {
     team.cloud.cut();
     team.cloud.mend();
     team.until_state(&worker, "lost", "completed");
-    team.until_given("[Supervision: completed] builder");
+    team.until_told(1);
     team.until_acknowledged();
 
     // With the host away a prompt waits, and a connection that breaks in mid-turn loses nothing.
@@ -141,14 +141,16 @@ fn a_prompt_whose_answer_is_lost_is_typed_once_and_its_events_come_again() {
     team.cloud.until_online(true);
     team.prompt(&worker, "last", "and again");
     team.until_state(&worker, "last", "completed");
-    until("all three signals", PATIENCE, || {
-        (team.given("[Supervision: completed] builder") >= 3).then_some(())
-    });
+    team.until_told(3);
     team.until_acknowledged();
     for text in ["build it", "HOLD on", "and again"] {
         assert_eq!(team.given(text), 1, "{text}");
     }
-    assert_eq!(team.given(SIGNAL), 3);
+    // The last two gather, so one signal can name both. None is told twice.
+    let mut told = team.told_turns();
+    told.sort();
+    told.dedup();
+    assert_eq!((told.len(), team.told_turns().len()), (3, 3), "{told:?}");
 }
 
 /// Of the window, as another client of Rex sees it.
@@ -329,7 +331,8 @@ fn instructions_for_a_role_reach_only_that_role_and_end_with_it() {
     });
     let bare = prompt(&worker, "first");
     assert!(!bare.contains("<ono-assignment"), "{bare}");
-    team.until_given(MERGE);
+    team.until_told(1);
+    assert!(team.given(MERGE) > 0);
 
     team.until_acknowledged();
     let before = log().lines().count();
@@ -339,13 +342,17 @@ fn instructions_for_a_role_reach_only_that_role_and_end_with_it() {
     assert!(demoted.contains("Role: worker"), "{demoted}");
     assert!(demoted.contains(PUSH), "{demoted}");
     // The new orchestrator hears that this turn is over, and gets its assignment with that.
-    let promoted = until("the first wake of the new orchestrator", PATIENCE, || {
-        let log = log();
-        let mut later = log.lines().skip(before);
-        later
-            .find(|l| l.contains("Role: orchestrator"))
-            .map(str::to_owned)
-    });
+    let promoted = until(
+        "the first wake of the new orchestrator",
+        SIGNAL_PATIENCE,
+        || {
+            let log = log();
+            let mut later = log.lines().skip(before);
+            later
+                .find(|l| l.contains("Role: orchestrator"))
+                .map(str::to_owned)
+        },
+    );
     assert!(promoted.contains(MERGE), "{promoted}");
     assert!(!promoted.contains(PUSH), "{promoted}");
     assert!(!demoted.contains(MERGE), "{demoted}");
@@ -596,7 +603,9 @@ fn a_supervised_agy_reports_its_turns_and_takes_a_prompt_after_a_cancel() {
     team.until_state(&worker, "first", "completed");
     until_status("idle");
     // Both agents ask the same model. The one that is busy with the signal is the orchestrator.
-    rig.wait_for_model(SIGNAL);
+    until(SIGNAL, SIGNAL_PATIENCE, || {
+        (rig.asked(SIGNAL) > 0).then_some(())
+    });
     team.until_status(&boss, "working");
     let looked = Instant::now();
     while looked.elapsed() < Duration::from_secs(2) {

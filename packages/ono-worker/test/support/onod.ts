@@ -102,12 +102,17 @@ export class Tab {
     return this.turn;
   }
 
-  finish(outcome: Outcome = "completed"): string {
+  /** The turn ends with a question. Its completion is told at once, while a plain one waits for others (RFD 0004). */
+  asks(): string {
+    return this.finish("completed", true);
+  }
+
+  finish(outcome: Outcome = "completed", asked = false): string {
     const turn = this.turn;
     if (turn === null) throw new Error("no turn is open");
     this.turn = null;
     this.records.delete(null);
-    this.log({ type: "turn_ended", turn, outcome, subagents: 0, asked: false });
+    this.log({ type: "turn_ended", turn, outcome, subagents: 0, asked });
     this.ready();
     return turn;
   }

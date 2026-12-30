@@ -30,7 +30,7 @@ test("an agent that a person started is listed, adopted as it is, and then like 
   assert.deepEqual(tab.texts, [], "nothing is typed");
   assert.deepEqual(await offered(cloud), []);
   // The turn that was open at the line, and none before.
-  tab.finish();
+  tab.asks();
   await got(boss, "completed");
   await prompt(tab, "go on");
   await got(tab, "go on");
@@ -41,7 +41,7 @@ test("an adoption with a name renames the tab, and with the role it gets the rol
   const { worker: cloud, onod, project, boss, crew: [worker], works } = await team(t);
   boss.end();
   await works(worker);
-  worker.finish();
+  worker.asks();
   await acknowledged(onod);
   const tab = onod.start("s1", "🔥 Fix login");
   tab.ready();
@@ -79,17 +79,17 @@ for (const isDrawn of [false, true]) {
     await eventually(() => onod.heard.some(({ command }) => command?.name === "agents_adopt"));
     assert.equal((await agentOf(cloud, tab)).status, "starting");
     onod.disconnect();
-    if (!isDrawn) tab.finish();
+    if (!isDrawn) tab.asks();
     await cloud.restart();
     onod.answers = true;
     await cloud.connect(onod);
     await eventually(async () => (await agentOf(cloud, tab)).status === (isDrawn ? "working" : "idle"), "the answer");
-    if (isDrawn) tab.finish();
+    if (isDrawn) tab.asks();
     else {
       await quiet();
       assert.deepEqual(signals(boss), [], "a turn from before the line wakes nobody");
       tab.work();
-      tab.finish();
+      tab.asks();
     }
     await got(boss, "completed");
   });

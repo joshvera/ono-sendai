@@ -314,7 +314,10 @@ export function dispatch(draft: Draft): void {
   for (const session of new Set(readers)) {
     if (session === null || !draft.next.sessions.get(session)?.ready || !draft.online(session)) continue;
     const mail = nextFor(draft, session);
-    if (!mail) continue;
+    if (!mail) {
+      wakes.awaitDue(draft, session, draft.next.mailbox.filter(({ target }) => recipient(draft.next, target) === session));
+      continue;
+    }
     deliver(draft, mail, session);
     sent.add(mail.message);
   }

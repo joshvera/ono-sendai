@@ -43,6 +43,7 @@ test("a wake about one worker has a line for each signal, and one about several 
   const [one, two, three] = a.crew;
   a.tell(one, completed(`${one}:3`));
   a.tell(one, completed(`${one}:4`));
+  a.gather();
   const alone = wake(a);
   assert.deepEqual(lines(alone.text), [`[Supervision: completed] ${label(a, one)}`, "turn 3 completed", "turn 4 completed"]);
   confirm(a, alone);
@@ -64,6 +65,7 @@ test("a wake about one worker has a line for each signal, and one about several 
 test("twenty workers that finish cost three wakes, and what is only counted is told in the next", () => {
   const a = crew(20);
   for (const worker of a.crew) a.tell(worker, completed(`${worker}:1`));
+  a.gather();
   const texts = [];
   for (let left = 20; left > 0; left = a.state.mailbox.length) {
     const next = wake(a);
@@ -119,6 +121,7 @@ test("a prompt between signals goes between their wakes", () => {
   a.tell(a.crew[0], completed("one"));
   a.prompt(a.orchestrator, "in between");
   a.tell(a.crew[1], completed("two"));
+  a.gather();
   const texts = [];
   for (let n = 0; n < 3; n++) {
     const next = wake(a);
@@ -145,6 +148,7 @@ test("a prompt does not wait behind a failure that is held", () => {
 test("a prompt does not wait behind signals that a person has to decide about", () => {
   const a = crew(2);
   a.tell(a.crew[0], completed("one"));
+  a.gather();
   undecided(a);
   a.prompt(a.orchestrator, "work");
   assert.equal(wake(a).text, "work");
@@ -167,6 +171,7 @@ test("a prompt for the role that was tried on the old holder is a new attempt fo
 test("asked again, an open wake has the same text, whatever has come since", () => {
   const a = crew(2);
   a.tell(a.crew[0], completed("one"));
+  a.gather();
   const first = wake(a);
   a.tell(a.crew[0], completed("two"));
   a.tell(a.crew[1], completed("three"));
@@ -174,6 +179,7 @@ test("asked again, an open wake has the same text, whatever has come since", () 
   a.busy(first.key, "working");
   assert.deepEqual(wake(a), first);
   confirm(a, first);
+  a.gather();
   const second = wake(a);
   assert.match(second.text, /turn two completed/);
   assert.match(second.text, /turn three completed/);
@@ -183,6 +189,7 @@ test("asked again, an open wake has the same text, whatever has come since", () 
 test("a wake is given up on after a day without an answer", () => {
   const a = crew(1);
   a.tell(a.worker, completed("one"));
+  a.gather();
   const first = wake(a);
   later(a, DAY / 1000);
   assert.deepEqual(settled(a), ["release"]);
@@ -193,6 +200,7 @@ test("a wake is given up on after a day without an answer", () => {
 test("onod is told to release the first try and not the second, and read frees the tab", () => {
   const a = crew(1);
   a.tell(a.worker, completed("one"));
+  a.gather();
   giveUp(a, wake(a));
   assert.deepEqual(settled(a), ["release"]);
   assert.deepEqual(a.state.unresolved, []);
@@ -210,6 +218,7 @@ test("onod is told to release the first try and not the second, and read frees t
 test("a person sends an undecided wake again: the same message and text, and what was seen", () => {
   const a = crew(1, ["recovery"]);
   a.tell(a.worker, completed("one"));
+  a.gather();
   const second = undecided(a);
   a.must({ type: "settle", settle: { ...second.key, action: "resend", seen: 7 } });
   const third = wake(a);
@@ -225,6 +234,7 @@ test("a person sends an undecided wake again: the same message and text, and wha
 test("the late prompt of the first try ends the decision about the second", () => {
   const a = crew(1);
   a.tell(a.worker, completed("one"));
+  a.gather();
   const first = wake(a);
   giveUp(a, first);
   giveUp(a, wake(a));
@@ -248,6 +258,7 @@ test("new signals are never told with those of a second try, and the more urgent
   const a = crew(2);
   const [one, two] = a.crew;
   a.tell(one, completed("old"));
+  a.gather();
   giveUp(a, wake(a));
   a.tell(two, { type: "blocked", on: "permission", record: null });
   const urgent = wake(a);
@@ -266,6 +277,7 @@ test("after a handover, an answer settles what is for the session by name and no
   a.command({ name: "agents_supervise", args: { worker: loner, supervisor: a.orchestrator } });
   const forRole = a.tell(a.worker, completed("role"));
   a.tell(loner, completed("name"));
+  a.gather();
   const both = wake(a);
   assert.match(both.text, /2 agents/);
   a.promote(a.projectId, next);
@@ -285,6 +297,7 @@ test("a handover takes the role's signals from a person's decision and leaves th
   a.command({ name: "agents_supervise", args: { worker: loner, supervisor: a.orchestrator } });
   a.tell(a.worker, completed("role"));
   const byName = a.tell(loner, completed("name"));
+  a.gather();
   undecided(a);
   a.promote(a.projectId, next);
   assert.deepEqual(a.state.unresolved.map(({ mail }) => mail.source.events), [[byName]]);
@@ -299,6 +312,7 @@ test("an event that one session gets through the role and by name is told once, 
   a.tell(a.worker, completed("one"));
   a.promote(a.projectId, next);
   assert.equal(a.state.mailbox.length, 2);
+  a.gather();
   const { key, text } = wake(a, next);
   assert.equal(text.match(/turn one/g).length, 1);
   confirm(a, { key });
@@ -337,6 +351,7 @@ test("a held failure comes along with other news", () => {
   confirm(a, wake(a));
   a.tell(one, failed("2"));
   a.tell(two, completed("3"));
+  a.gather();
   const { text } = wake(a);
   assert.deepEqual(lines(text).slice(1), [
     `- completed ${label(a, two)}: turn 3 completed`, `- failed ${label(a, one)}: turn 2 failed with an error`,
@@ -457,6 +472,7 @@ for (const mode of ["archive", "erase"]) {
   test(`${mode} that fails leaves the completions to be told`, () => {
     const a = crew(1);
     a.tell(a.worker, completed("done"));
+    a.gather();
     a.ready(a.crew[0]);
     a.command({ name: "agents_delete", args: { agentId: a.worker, mode } });
     const [{ request }] = a.sent("host_command");
@@ -469,6 +485,7 @@ for (const mode of ["archive", "erase"]) {
   test(`${mode} leaves an open wake alone, and does not tell its completions again`, () => {
     const a = crew(1);
     a.tell(a.worker, completed("done"));
+    a.gather();
     const open = wake(a);
     remove(a, { type: "ok" });
     a.end(a.worker);

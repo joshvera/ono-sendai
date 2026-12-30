@@ -219,6 +219,7 @@ test("a late cause uses up no superviseOnce", () => {
   a.explains(4, auth);
   assert.deepEqual(told(a, named), ["turn 4 failed because the provider rejected the login"]);
   a.tell(a.worker, completed(a.turn(5)));
+  a.gather();
   assert.deepEqual(told(a, named), ["turn 5 completed"]);
 });
 

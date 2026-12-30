@@ -283,6 +283,7 @@ test("mail for the role that an adoption fills waits until the agent is ready", 
   account.tell(worker, completed(turn));
   adopt({ projectId, orchestrator: true });
   answer();
+  account.gather();
   assert.deepEqual(account.sent("deliver"), []);
   account.ready("s");
   assert.equal(account.delivery().key.session, "s");

@@ -165,7 +165,7 @@ test("supervision does not notice that the connection comes, breaks, or hangs", 
   const { agentId } = worker;
   const signal = async count => {
     worker.work();
-    worker.finish();
+    worker.asks();
     await eventually(() => boss.texts.length === count, `${count} signals`);
     boss.finish();
   };

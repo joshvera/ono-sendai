@@ -101,12 +101,8 @@ fn is_lead(team: &Team, agent: &str) -> bool {
 fn signals(team: &Team, kind: &str) -> usize {
     team.given(&format!("[Supervision: {kind}]"))
 }
-fn until_signals(team: &Team, kind: &str, count: usize) {
-    until(kind, PATIENCE, || {
-        (signals(team, kind) >= count).then_some(())
-    });
-}
-/// Long enough for a signal that must not come: the others took far less.
+/// Long enough for a signal that must not come: the others took far less. Not for a completion, which can gather for a
+/// minute. `until_nothing_waits` is for those.
 fn settle(team: &Team) {
     team.until_acknowledged();
     thread::sleep(Duration::from_secs(1));
@@ -170,7 +166,7 @@ fn an_agent_started_by_hand_becomes_the_orchestrator_in_its_own_tab() {
     // It works like any other orchestrator, and learns its role with the first signal.
     let worker = team.open("builder");
     team.prompt(&worker, "first", "build it");
-    team.until_given("[Supervision: completed] builder");
+    team.until_told(1);
     until("the role in its prompt", PATIENCE, || {
         (team.given("Role: orchestrator") == 1).then_some(())
     });
@@ -252,13 +248,15 @@ fn adopted_while(doing: Doing, has_role: bool) {
     let has_turn = matches!(doing, Doing::Turn | Doing::Approval);
     let is_blocked = usize::from(doing == Doing::Approval);
     assert_eq!(signals(&team, "blocked"), supervised * is_blocked);
+    team.until_nothing_waits();
     assert_eq!(signals(&team, "completed"), 0);
     if has_turn {
         team.finish();
         team.until_status(&hand.agent(), "idle");
-        until_signals(&team, "completed", supervised);
+        team.until_told(supervised);
         settle(&team);
-        assert_eq!(signals(&team, "completed"), supervised);
+        team.until_nothing_waits();
+        assert_eq!(team.told_turns().len(), supervised);
     }
     // A prompt reaches it, once it can take one.
     team.prompt(&hand.agent(), "next", "SENT BY ONO");
@@ -381,9 +379,10 @@ fn an_answer_that_is_lost_costs_no_turn_after_the_line_and_brings_none_from_befo
     team.rig.start_daemon();
     team.cloud.mend();
     team.until_status(&hand.agent(), "idle");
-    until_signals(&team, "completed", 2);
+    team.until_told(2);
     settle(&team);
-    assert_eq!(signals(&team, "completed"), 2);
+    team.until_nothing_waits();
+    assert_eq!(team.told_turns().len(), 2);
     team.prompt(&hand.agent(), "next", "SENT BY ONO");
     team.until_state(&hand.agent(), "next", "completed");
 }
@@ -557,6 +556,7 @@ fn adopted_as_orchestrator_in_a_turn(harness: Harness) {
     rig.release_model();
     team.until_status(&hand.agent(), "idle");
     settle(&team);
+    team.until_nothing_waits();
     assert_eq!(rig.asked("[Supervision:"), 0);
     assert_eq!(rig.asked("Role: orchestrator"), 0);
 

@@ -58,7 +58,7 @@ test("hibernation keeps the connection, the state and what is in flight", async 
   const { worker: cloud, onod, boss, crew: [worker] } = await team(t);
   boss.takes = false;
   worker.work();
-  worker.finish();
+  worker.asks();
   await got(boss, "completed");
   await acknowledged(onod);
   const before = await cloud.view();
@@ -77,7 +77,7 @@ test("the alarm asks again about a paste that nobody confirmed, also after hiber
   const { worker: cloud, onod, boss, crew: [worker] } = await team(t);
   boss.takes = false;
   worker.work();
-  worker.finish();
+  worker.asks();
   await got(boss, "completed");
   await acknowledged(onod);
   // The hook confirms, but the link and the turn never reach the worker.

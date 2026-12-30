@@ -195,3 +195,41 @@ test("an alarm that the runtime has given up on is set again by the next input",
   await cloud.tool("projects_update", { projectId: project.id, pinned: true });
   await eventually(() => boss.pasted.length === 1, "the timer's message");
 });
+
+// ─── Plain completions gather (RFD 0004) ─────────────────────────────────────
+
+/** Its minute takes two seconds, so that a test can look at what happens within it. */
+const slower = (t, workers) => team(t, workers, { speed: 30 });
+
+test("plain completions wake an idle orchestrator together, by the alarm alone, also after hibernation", async t => {
+  const { worker: cloud, onod, boss, crew } = await slower(t, 2);
+  for (const worker of crew) {
+    worker.work();
+    worker.finish();
+  }
+  await acknowledged(onod);
+  assert.equal((await cloud.stored("mailbox")).length, 2);
+  assert.deepEqual(boss.texts, []);
+  await cloud.hibernate();
+  await got(boss, "completed");
+  assert.match(boss.texts[0], /^\[Supervision: completed\] 2 agents\n/);
+  await eventually(() => boss.turn !== null, "the turn that took it");
+  boss.finish();
+  await acknowledged(onod);
+  await quiet();
+  assert.equal(boss.pasted.length, 1);
+});
+
+test("a completion that still gathers when the process dies is told once after it", async t => {
+  const { worker: cloud, onod, boss, crew: [worker] } = await slower(t);
+  worker.work();
+  worker.finish();
+  await acknowledged(onod);
+  assert.deepEqual(boss.texts, []);
+  await cloud.restart();
+  assert.equal((await cloud.stored("mailbox")).length, 1);
+  await cloud.connect(onod);
+  await got(boss, "completed");
+  await quiet();
+  assert.equal(boss.pasted.length, 1);
+});

@@ -242,5 +242,6 @@ test("the turn that a prompt ends at rest completes for the orchestrator", () =>
   account.must({ type: "turn_linked", key, turn });
   account.answer(key, { type: "delivered" });
   assert.equal(account.state.sessions.get(account.worker).activeTurn, turn);
+  account.pass(1);
   assert.match(account.given.at(-1), new RegExp(`turn ${account.turn} completed`));
 });

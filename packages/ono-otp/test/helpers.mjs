@@ -1,3 +1,4 @@
+import { GATHER } from "#otp/wakes";
 import { completed, World } from "#drive/world";
 
 export { completed };
@@ -41,6 +42,9 @@ export class Account extends World {
     this.clock = end;
     this.tick = tick;
   }
+
+  /** What has completed so far has waited for others for as long as it may (RFD 0004). Without an alarm, so the next input finds it. */
+  gather() { this.clock += GATHER; }
 
   events = 0;
   tell(session, event) {

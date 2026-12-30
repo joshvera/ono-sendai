@@ -272,7 +272,8 @@ export function waitingPrompts({ horizon, limit, hasTrouble, hasRoles, hasDoubt,
       if (!hasNews || isOtherUnread()) return false;
       const id = `e${++events}`;
       news.add(id);
-      hears(ids.Other, completed(otherTurn), id);
+      // Not a plain completion, which would wait for others first (RFD 0004).
+      hears(ids.Other, { ...completed(otherTurn), asked: true }, id);
       otherTurn = `e${events + 1}`;
       hears(ids.Other, { type: "working" });
     },

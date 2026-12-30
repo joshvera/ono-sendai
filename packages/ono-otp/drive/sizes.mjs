@@ -1,10 +1,12 @@
 // One entry for each model of specs/wake-batching.spock that is driven, with its constants. room is how many workers fit in a wake.
 const all = {
   workers: 2, events: 1, room: 2, named: 0,
-  blocks: true, vacancies: false, handovers: true, givingUp: true, splits: false, repeats: false, deletes: false,
+  blocks: true, vacancies: false, handovers: true, givingUp: true, splits: false, repeats: false, deletes: false, questions: false, clock: null,
 };
 const threeWorkers = { ...all, workers: 3 };
 const repeated = { ...all, workers: 1, events: 4, blocks: false, vacancies: true, givingUp: false, repeats: true };
+/** With a clock. A window has two ticks. */
+const gathering = { ...all, events: 2, handovers: false, givingUp: false, questions: true, clock: { horizon: 5, window: 2 } };
 
 export const sizes = {
   wake_batching: all,
@@ -18,6 +20,13 @@ export const sizes = {
   repeated_failures_of_two: { ...repeated, workers: 2, events: 3, handovers: false },
   named_supervisors: { ...all, blocks: false, named: 1 },
   deleted_workers: { ...all, workers: 1, events: 2, handovers: false, deletes: true },
+  completions_gather: gathering,
+  completions_gather_without_room: { ...gathering, room: 1 },
+  completions_gather_despite_faults: { ...gathering, workers: 1, givingUp: true, deletes: true },
+  completions_gather_beside_repeats: {
+    ...gathering, workers: 1, events: 4, blocks: false, questions: false, repeats: true, clock: { horizon: 3, window: 2 },
+  },
+  completions_gather_for_two_readers: { ...gathering, events: 1, blocks: false, named: 1, handovers: true },
 };
 
 const silence = {

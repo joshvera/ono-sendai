@@ -386,7 +386,7 @@ impl State {
         if is_left && ends != {} { ({ends.min()}) } else { ({}) }
     }
 
-    // `dispatch`, after any input. A busy reader needs no alarm: when it is ready again, that is an input. The control asks by the state alone,
+    // `dispatch`, after any input, also one that has nothing to do with a reader. A busy reader needs no alarm: when it is ready again, that is an input. The control asks by the state alone,
     // also for what is due already. Of several idle readers the earliest counts.
     fn looks(self) -> State {
         if !HAS_CLOCK {
@@ -639,21 +639,23 @@ impl State {
     // An attempt at a prompt is sent.
     action prompt_goes(self, w: Worker) -> State {
         require HAS_REPEATS && self.can_signal(w) && !(w in self.prompted);
-        Self {
+        let now = State {
             ..self,
             prompted: self.prompted | {w},
             doubt: self.doubt | {w},
-        }
+        };
+        now.looks()
     }
 
     // `Busy`, and nothing was typed.
     action prompt_is_refused(self, w: Worker) -> State {
-        require w in self.prompted;
-        Self {
+        require w in self.prompted && !self.is_about_to_send();
+        let now = State {
             ..self,
             prompted: self.prompted - {w},
             doubt: if BUSY_ENDS_THE_DOUBT { self.doubt - {w} } else { self.doubt },
-        }
+        };
+        now.looks()
     }
 
     action blocks(self, w: Worker) -> State {
@@ -677,7 +679,7 @@ impl State {
 
     action person_answers(self, w: Worker) -> State {
         require w in self.blocked && !self.is_about_to_send();
-        self.block_is_over(w)
+        self.block_is_over(w).looks()
     }
 
     // A wake is forgotten when none of its lines waits.
@@ -817,7 +819,8 @@ impl State {
         }
     }
 
-    // The session is ready. Each worker brings all it has to tell, in order.
+    // The session is ready. Each worker brings all it has to tell, in order. If it was busy until now, that is an input too, which has `dispatch`
+    // look at the idle readers.
     action wake_opens(self, r: Reader, is_cut: Bool) -> State {
         require self.open[r] == None && self.waiting != {} && (HAS_SPLITS || !is_cut);
         require if r in self.idle { self.looked } else { !self.is_about_to_send() };
@@ -837,7 +840,7 @@ impl State {
             ..self,
             open: self.open.update(r, Some(Wake { lines, taken: false })),
             idle: self.idle - {r},
-            looked: self.looked && self.idle != {r},
+            looked: self.idle - {r} != {},
         }
     }
 
@@ -1023,7 +1026,7 @@ impl State {
             twice: self.twice - State::tried(u.reader, u.lines),
             open: self.open.update(u.reader, Some(Wake { lines: u.lines, taken: false })),
             idle: self.idle - {u.reader},
-            looked: false,
+            looked: self.idle - {u.reader} != {},
         }
     }
 
@@ -2045,6 +2048,41 @@ test deleted_workers_drive {
     args = ["deleted_workers"];
 }
 
+test completions_gather_drive {
+    ..wake_batching_drive;
+    seeds = 512;
+    model = completions_gather;
+    args = ["completions_gather"];
+}
+
+test completions_gather_without_room_drive {
+    ..wake_batching_drive;
+    seeds = 512;
+    model = completions_gather_without_room;
+    args = ["completions_gather_without_room"];
+}
+
+test completions_gather_despite_faults_drive {
+    ..wake_batching_drive;
+    seeds = 512;
+    model = completions_gather_despite_faults;
+    args = ["completions_gather_despite_faults"];
+}
+
+test completions_gather_beside_repeats_drive {
+    ..wake_batching_drive;
+    seeds = 512;
+    model = completions_gather_beside_repeats;
+    args = ["completions_gather_beside_repeats"];
+}
+
+test completions_gather_for_two_readers_drive {
+    ..wake_batching_drive;
+    seeds = 512;
+    model = completions_gather_for_two_readers;
+    args = ["completions_gather_for_two_readers"];
+}
+
 // Each of these breaks one rule in the shipped code as it loads (packages/ono-otp/drive/mutations.mjs).
 
 test workers_are_told_one_by_one {
@@ -2142,7 +2180,7 @@ test deleting_hides_a_failure {
     ..deleted_workers_drive;
     seeds = 512;
     args = ["deleted_workers", "deleting_hides_a_failure"];
-    expect = refused_enabled;
+    expect = diverges;
 }
 
 test a_failed_delete_loses_a_completion {
@@ -2212,7 +2250,7 @@ test a_window_opens_before_it_is_told {
 
 test a_successor_is_not_told {
     ..repeated_failures_drive;
-    seeds = 512;
+    seeds = 4096;
     args = ["repeated_failures", "a_successor_is_not_told"];
     expect = refused_enabled;
 }
@@ -2229,4 +2267,116 @@ test held_failures_wait_for_other_news {
     seeds = 512;
     args = ["repeated_failures", "held_failures_wait_for_other_news"];
     expect = diverges;
+}
+
+test every_completion_wakes {
+    ..completions_gather_drive;
+    seeds = 1024;
+    disabled_every = 2;
+    args = ["completions_gather", "every_completion_wakes"];
+    expect = diverges;
+}
+
+test a_question_gathers {
+    ..completions_gather_drive;
+    seeds = 1024;
+    disabled_every = 2;
+    args = ["completions_gather", "a_question_gathers"];
+    expect = refused_enabled;
+}
+
+test trouble_gathers {
+    ..completions_gather_drive;
+    seeds = 1024;
+    disabled_every = 2;
+    args = ["completions_gather", "trouble_gathers"];
+    expect = diverges;
+}
+
+test each_completion_begins_the_window_anew {
+    ..completions_gather_drive;
+    seeds = 1024;
+    disabled_every = 2;
+    args = ["completions_gather", "each_completion_begins_the_window_anew"];
+    expect = diverges;
+}
+
+test an_idle_reader_has_no_alarm {
+    ..completions_gather_drive;
+    seeds = 1024;
+    disabled_every = 2;
+    args = ["completions_gather", "an_idle_reader_has_no_alarm"];
+    expect = diverges;
+}
+
+test a_busy_reader_is_rung_for_ever {
+    ..completions_gather_drive;
+    seeds = 1024;
+    disabled_every = 2;
+    args = ["completions_gather", "a_busy_reader_is_rung_for_ever"];
+    expect = diverges;
+}
+
+test what_no_wake_tells_rings_for_ever {
+    ..completions_gather_despite_faults_drive;
+    seeds = 1024;
+    disabled_every = 2;
+    args = ["completions_gather_despite_faults", "what_no_wake_tells_rings_for_ever"];
+    expect = diverges;
+}
+
+test a_held_failure_hides_a_young_completion {
+    ..completions_gather_beside_repeats_drive;
+    seeds = 1024;
+    disabled_every = 2;
+    args = ["completions_gather_beside_repeats", "a_held_failure_hides_a_young_completion"];
+    expect = diverges;
+}
+
+test the_last_reader_sets_the_alarm {
+    ..completions_gather_for_two_readers_drive;
+    seeds = 2048;
+    disabled_every = 2;
+    args = ["completions_gather_for_two_readers", "the_last_reader_sets_the_alarm"];
+    expect = diverges;
+}
+
+test an_early_alarm_is_the_last {
+    ..completions_gather_drive;
+    seeds = 2048;
+    disabled_every = 2;
+    args = ["completions_gather", "an_early_alarm_is_the_last"];
+    expect = diverges;
+}
+
+test a_young_completion_crowds_out_a_question {
+    ..completions_gather_without_room_drive;
+    seeds = 1024;
+    disabled_every = 2;
+    args = ["completions_gather_without_room", "a_young_completion_crowds_out_a_question"];
+    expect = diverges;
+}
+
+test young_completions_stay_behind {
+    ..completions_gather_drive;
+    seeds = 1024;
+    disabled_every = 2;
+    args = ["completions_gather", "young_completions_stay_behind"];
+    expect = diverges;
+}
+
+test due_completions_stay_behind {
+    ..completions_gather_drive;
+    seeds = 1024;
+    disabled_every = 2;
+    args = ["completions_gather", "due_completions_stay_behind"];
+    expect = diverges;
+}
+
+test completions_wait_for_other_news {
+    ..wake_batching_drive;
+    seeds = 1024;
+    disabled_every = 2;
+    args = ["wake_batching", "completions_wait_for_other_news"];
+    expect = refused_enabled;
 }

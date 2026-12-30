@@ -19,6 +19,7 @@ function team() {
     account.tell(session, completed(`ev${account.events}`));
   }
   // Takes what the worker's turn told the role.
+  account.gather();
   account.ready(orchestrator);
   for (const { key } of account.state.inFlight) account.answer(key, { type: "delivered" });
   account.tell(orchestrator, { type: "working" });
@@ -105,6 +106,7 @@ test("behind a wake that was given up on, a prompt to the role names the tab", (
   const account = team();
   account.tell(account.worker, { type: "working" });
   account.tell(account.worker, completed(`ev${account.events}`));
+  account.gather();
   const key = typedInto(account, account.orchestrator);
   account.must({ type: "unresolved", key });
   assert.deepEqual(ask(account, account.orchestrator, "one"), { reason: "unconfirmed" });
@@ -157,6 +159,7 @@ test("a prompt behind a wake names nothing either", () => {
   const account = team();
   account.tell(account.worker, { type: "working" });
   account.tell(account.worker, completed(`ev${account.events}`));
+  account.gather();
   assert.deepEqual(ask(account, account.orchestrator, "one"), { reason: "nothing_known" });
   account.ready(account.orchestrator);
   assert.match(account.delivery().text, /^\[Supervision: completed\]/);

@@ -2,6 +2,7 @@ import type { ActiveHold, AttemptKey, Lifecycle, Placement, SettleAction, StopRe
 import { recipient } from "#otp/draft";
 import { cancelled, sessionStatus } from "#otp/queries";
 import { restartable, restored } from "#otp/restart";
+import { GATHER } from "#otp/wakes";
 import { completed, HOST, World } from "#drive/world";
 
 /**
@@ -122,6 +123,11 @@ function mailbox(): Fixture {
         case "finish_turn":
           if (now !== "Working") return false;
           hears(s, completed(`turn-${s}`), name(s, "Completed"));
+          // The spec has no windows, so that of a plain completion ends at once (RFD 0004). An alarm for something else changes nothing here.
+          if (answer === "Accepted") {
+            world.clock += GATHER;
+            world.must({ type: "alarm" });
+          }
           return true;
         case "become_ready":
           if (now !== "Resting") return false;

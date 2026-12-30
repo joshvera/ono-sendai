@@ -7,7 +7,7 @@ import { acknowledged, eventually, got, quiet, team } from "./support/worker.mjs
 test("a worker completes, blocks and crashes: the orchestrator gets each signal once", async t => {
   const { boss, crew: [worker], onod } = await team(t);
   worker.work();
-  worker.finish();
+  worker.asks();
   await got(boss, "completed");
   boss.finish();
 
@@ -28,7 +28,7 @@ test("events that onod sends again after a reconnect are acknowledged and signal
   const { worker: cloud, onod, boss, crew: [worker] } = await team(t);
   await cloud.disconnect(onod);
   worker.work();
-  worker.finish();
+  worker.asks();
   // The first connection breaks before onod sees any acknowledgement, so onod sends all of it twice.
   const hear = onod.hear;
   onod.hear = () => {};
@@ -48,7 +48,7 @@ test("the orchestrator's tab closes while a worker runs: vacant, and the next or
   worker.work();
   boss.end("normal");
   assert.equal(await eventually(vacancy), "normal");
-  worker.finish();
+  worker.asks();
   await eventually(async () => (await cloud.view()).projects[0].waiting === 1, "the signal to wait for the role");
   await promote(next);
   await got(next, "completed");
@@ -59,7 +59,7 @@ test("the connection drops between a delivery and its reply: pasted once", async
   const { worker: cloud, onod, boss, crew: [worker] } = await team(t);
   onod.breakBeforeAnswering = ({ type }) => type === "deliver";
   worker.work();
-  worker.finish();
+  worker.asks();
   await got(boss, "completed");
   await cloud.connect(onod);
   await eventually(async () => (await cloud.stored("inFlight")).length === 0, "the attempt to be settled");
@@ -73,7 +73,7 @@ test("another session is promoted before the retry: the new orchestrator gets th
   const { worker: cloud, onod, boss, crew: [worker, next], promote } = await team(t, 2);
   onod.breakBeforeAnswering = ({ type }) => type === "deliver";
   worker.work();
-  worker.finish();
+  worker.asks();
   await got(boss, "completed");
   await promote(next);
   await cloud.connect(onod);
@@ -85,11 +85,11 @@ test("a promoted worker is not prompted about itself, and its first signal comes
   const { crew: [worker, other], promote } = await team(t, 2);
   await promote(worker);
   worker.work();
-  worker.finish();
+  worker.asks();
   await quiet();
   assert.deepEqual(worker.texts, []);
   other.work();
-  other.finish();
+  other.asks();
   await got(worker, "completed");
   assert.equal(worker.pasted[0].role, "orchestrator");
 });

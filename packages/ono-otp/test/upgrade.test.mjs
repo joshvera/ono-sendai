@@ -41,6 +41,7 @@ for (const action of ["read", "resend", "release"]) {
       assert.deepEqual([a.state.mailbox, a.state.unresolved, a.state.past], [[], [], []]);
       return;
     }
+    a.gather();
     a.ready(a.orchestrator);
     const next = a.delivery();
     assert.equal(next.text, old.text);

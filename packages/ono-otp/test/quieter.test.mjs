@@ -174,6 +174,7 @@ test("busy freezes the text through handover, including reads", () => {
   const a = Account.team();
   const next = a.open(a.projectId);
   a.tell(a.worker, completed("one"));
+  a.gather();
   a.ready(a.orchestrator);
   const { key, text } = a.delivery();
   a.busy(key, "working");
@@ -188,6 +189,7 @@ test("released groups retain all events and disappear on own promotion", () => {
   const a = Account.team();
   a.tell(a.worker, completed("one"));
   a.tell(a.worker, completed("two"));
+  a.gather();
   a.ready(a.orchestrator);
   const first = a.delivery();
   a.must({ type: "unresolved", key: first.key });

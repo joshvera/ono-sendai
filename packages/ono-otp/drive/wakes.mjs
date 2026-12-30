@@ -1,4 +1,5 @@
 import { unitsOf } from "#otp/units";
+import { GATHER } from "#otp/wakes";
 import { completed, World } from "./world.ts";
 
 const keyOf = value => JSON.stringify(value);
@@ -7,12 +8,18 @@ const set = values => [...new Map(values.map(value => [keyOf(value), value])).va
 const sameLines = (a, b) => a.length === b.length
   && new Set([...a, ...b].map(({ worker, n, kind, run, since }) => keyOf([worker, n, kind, run, since]))).size === a.length;
 
+const START = 86_400_000;
+
 /**
  * onod and the agents belong to the driver: which wakes they have, which of those they took, and what they were told.
  * So does what the spec only has to state its properties. All else is read from ono-otp's state.
  */
-export function wakes({ workers: count, events, named, blocks, vacancies, handovers, givingUp, splits, repeats, deletes }) {
+export function wakes({ workers: count, events, named, blocks, vacancies, handovers, givingUp, splits, repeats, deletes, questions, clock }) {
   const w = new World();
+  // Time stands still. A window ends when the spec says so, and with a clock that is by its ticks.
+  w.tick = 0;
+  w.clock = START;
+  const TICK = clock ? GATHER / clock.window : 0;
   w.online();
   const project = w.project("p");
   const readers = { R1: w.open(project), R2: w.open(project) };
@@ -37,6 +44,41 @@ export function wakes({ workers: count, events, named, blocks, vacancies, handov
   /** What the text of a wake said under each event that it names. */
   const told = new Map();
   let known = [], heard = [], twice = [], owed = [];
+  /** With a clock: which readers have a tab that is ready, and what they were sent since. The spec opens that wake in the next step. */
+  const idle = new Set();
+  const sentAlready = new Map();
+  let now = 0, rings = 0, looked = false, alarmAt = Infinity;
+  /** When each message with completions began, and by line, when it or its message did. */
+  const stored = new Map();
+  const cameAt = new Map();
+  const send = w.send.bind(w);
+  /** As ono-worker does: the earliest alarm that was asked for, until it comes. */
+  w.send = input => {
+    if (!send(input)) return false;
+    const asked = w.effects.flatMap(effect => effect.type === "alarm" ? [effect.at] : []);
+    alarmAt = Math.min(...asked, input.type === "alarm" ? Infinity : alarmAt);
+    for (const effect of w.effects) {
+      const reader = effect.type === "deliver" ? readerOf(effect.delivery.session) : undefined;
+      if (idle.has(reader)) sentAlready.set(reader, effect.delivery);
+    }
+    return true;
+  };
+  /** One that the spec does not ask for, so the one that was set stays. */
+  const looksAgain = () => {
+    const alarmBefore = alarmAt;
+    w.must({ type: "alarm" });
+    alarmAt = Math.min(alarmAt, alarmBefore);
+    refusesPrompts();
+  };
+  /** An alarm repeats what has no final answer. onod refuses a refused prompt again. */
+  const refusesPrompts = () => {
+    for (const { type, delivery } of w.effects) {
+      if (type !== "deliver" || !workerOf(delivery.session) || prompts.has(workerOf(delivery.session))) continue;
+      const { message, session, attempt } = delivery;
+      w.must({ type: "reply", key: { message, session, attempt }, result: { type: "busy", state: "working" } });
+    }
+  };
+  const isYoung = ({ source, createdAt }) => source.type === "signal" && source.kind === "completed" && createdAt + GATHER > w.clock;
 
   const number = id => Number(id.split("/")[1]);
   const isNamed = line => own.includes(line.worker);
@@ -77,6 +119,16 @@ export function wakes({ workers: count, events, named, blocks, vacancies, handov
   const isArchived = name => w.state.sessions.get(ids[name])?.archived !== false;
   const canSignal = name => !blocked(name) && !isOver(name) && counts[name] < events;
 
+  /**
+   * Inputs that the spec has no step for, a moment before the one it has. Each input has dispatch look, and a completion that is due just now
+   * would be sent before the step begins.
+   */
+  const before = inputs => {
+    w.clock--;
+    const result = inputs();
+    w.clock++;
+    return result;
+  };
   const hears = (name, event, id = `other${others++}`) => {
     w.hears(ids[name], id, event);
     return id;
@@ -91,28 +143,51 @@ export function wakes({ workers: count, events, named, blocks, vacancies, handov
     const mail = w.state.mailbox.find(({ source }) => source.type === "signal"
       && (source.eventId === id || source.lines?.some(({ eventId }) => eventId === id)));
     if (kind === "Fail" && repeats) line.run = number(mail?.source.run?.id ?? id);
+    cameAt.set(line, now);
+    if (kind === "Plain" || kind === "Asked") {
+      // A message has the ID of its first signal, and that may be gone.
+      const message = mail?.message ?? id;
+      line.run = number(message);
+      if (!stored.has(message)) stored.set(message, now);
+      cameAt.set(line, stored.get(message));
+    }
     owed.push(line);
   };
   /** A turn, which has taken the prompt if one went in. Nobody links it. */
-  const turn = (name, kind, outcome) => {
+  const turn = (name, kind, outcome, asked = false) => {
     const prompt = prompts.get(name);
-    if (prompt) w.must({ type: "reply", key: prompt, result: { type: "delivered" } });
-    const id = hears(name, { type: "working" });
-    signals(name, kind, { ...completed(id), outcome });
+    const id = before(() => {
+      if (prompt) w.must({ type: "reply", key: prompt, result: { type: "delivered" } });
+      return hears(name, { type: "working" });
+    });
+    signals(name, kind, { ...completed(id), outcome, asked });
     prompts.delete(name);
     if (repeats) since[name] = kind === "Fail" ? lines.get(`${name}/${counts[name]}/Fail`).since : 0;
   };
 
+  /** Its tab is ready. If what it is sent is not as wanted, that never happened: not to it, and not to another reader that was sent something. */
+  const becomesReady = (reader, isWanted) => {
+    const { state } = w, alarmBefore = alarmAt, sentBefore = [...sentAlready];
+    w.hears(readers[reader], `other${others++}`, { type: "ready" });
+    const sent = w.effects.find(({ type, delivery }) => type === "deliver" && delivery.session === readers[reader])?.delivery ?? null;
+    if (isWanted(sent)) return { sent };
+    w.state = state;
+    alarmAt = alarmBefore;
+    sentAlready.clear();
+    for (const [other, delivery] of sentBefore) sentAlready.set(other, delivery);
+    return null;
+  };
   /** What this session is sent now that its tab is ready, or null if that is nothing. Then its tab was not. */
   const ready = reader => {
-    const before = w.state;
-    w.hears(readers[reader], `other${others++}`, { type: "ready" });
-    const [sent] = w.effects.flatMap(effect => effect.type === "deliver" && effect.delivery.session === readers[reader] ? [effect.delivery] : []);
-    if (!sent) {
-      w.state = before;
-      return null;
+    const early = sentAlready.get(reader);
+    if (early) {
+      sentAlready.delete(reader);
+      return opens(reader, early);
     }
-    const { message, session, attempt } = sent;
+    const found = becomesReady(reader, sent => sent !== null);
+    return found && opens(reader, found.sent);
+  };
+  const opens = (reader, { message, session, attempt }) => {
     const key = { message, session, attempt };
     const pending = w.state.inFlight.find(other => other.key.attempt === attempt);
     for (const unit of units()) {
@@ -135,19 +210,49 @@ export function wakes({ workers: count, events, named, blocks, vacancies, handov
       if (!canSignal(name)) return false;
       turn(name, "Plain", "completed");
     },
+    completes_and_asks(name) {
+      if (!questions || !canSignal(name)) return false;
+      turn(name, "Asked", "completed", true);
+    },
+    gathering_ends({ worker, run }) {
+      if (clock) return false;
+      const found = w.state.mailbox.find(mail => isYoung(mail) && mail.source.worker === ids[worker] && number(mail.message) === run);
+      if (!found) return false;
+      const old = { ...found, createdAt: w.clock - GATHER };
+      w.state = { ...w.state, mailbox: w.state.mailbox.map(mail => mail === found ? old : mail) };
+      looksAgain();
+    },
+    time_passes() {
+      if (!clock || now >= clock.horizon || alarmAt <= w.clock) return false;
+      now++;
+      w.clock += TICK;
+      rings = 0;
+    },
+    alarm_comes() {
+      if (!clock || rings > 1 || alarmAt > w.clock) return false;
+      w.must({ type: "alarm" });
+      rings++;
+      refusesPrompts();
+    },
+    reader_rests(reader) {
+      if (!clock || idle.has(reader) || open[reader] || (holder() !== reader && !(reader === "R1" && own.length))) return false;
+      if (!becomesReady(reader, sent => sent === null)) return false;
+      idle.add(reader);
+    },
     fails(name) {
       if (!canSignal(name)) return false;
       // Where the spec has no runs, no failure is like the one before.
-      const before = [...lines.values()].filter(({ worker, kind }) => worker === name && kind === "Fail").length;
-      turn(name, "Fail", repeats || before % 2 ? "errored" : "interrupted");
+      const earlier = [...lines.values()].filter(({ worker, kind }) => worker === name && kind === "Fail").length;
+      turn(name, "Fail", repeats || earlier % 2 ? "errored" : "interrupted");
     },
     prompt_goes(name) {
       if (!repeats || !canSignal(name) || prompts.has(name)) return false;
       hears(name, { type: "ready" });
-      if (!w.effects.some(({ type }) => type === "deliver")) {
+      const isSent = ({ type, delivery }) => type === "deliver" && delivery.session === ids[name];
+      if (!w.effects.some(isSent)) {
         w.command({ name: "agents_prompt", args: { agentId: ids[name], requestId: String(++requests), text: "go" } });
       }
-      const [{ delivery: { message, session, attempt } }] = w.effects.filter(({ type }) => type === "deliver");
+      const [{ delivery: { message, session, attempt } }] = w.effects.filter(isSent);
       prompts.set(name, { message, session, attempt });
     },
     prompt_is_refused(name) {
@@ -181,21 +286,18 @@ export function wakes({ workers: count, events, named, blocks, vacancies, handov
         window.reader === readers[reader] && window.worker === ids[worker] && number(window.run) === run);
       if (!found) return false;
       w.state = { ...w.state, windows: new Map(w.state.windows).set(found[0], { ...found[1], until: 0 }) };
-      w.must({ type: "alarm" });
-      // An alarm repeats what has no final answer. onod refuses a refused prompt again.
-      for (const { type, delivery } of w.effects) {
-        if (type !== "deliver" || !workerOf(delivery.session) || prompts.has(workerOf(delivery.session))) continue;
-        const { message, session, attempt } = delivery;
-        w.must({ type: "reply", key: { message, session, attempt }, result: { type: "busy", state: "working" } });
-      }
+      looksAgain();
     },
     wake_opens(reader, isCut) {
-      return !open[reader] && (splits || !isCut) && ready(reader) !== null;
+      // An idle one was sent it in the step before, if there was anything.
+      if (open[reader] || (isCut && !splits) || (idle.has(reader) && !sentAlready.has(reader))) return false;
+      if (ready(reader) === null) return false;
+      idle.delete(reader);
     },
     agent_takes(reader) {
       if (!open[reader] || open[reader].taken) return false;
       // The first answer is lost, so it is asked again. That must be the same wake with the same text.
-      if (stillWaiting(open[reader].lines).some(line => isFor(line, reader))) ready(reader);
+      if (stillWaiting(open[reader].lines).some(line => isFor(line, reader))) before(() => ready(reader));
       learns(reader, open[reader].lines);
       open[reader] = { ...open[reader], taken: true };
     },
@@ -242,6 +344,7 @@ export function wakes({ workers: count, events, named, blocks, vacancies, handov
       if (sent?.key.message !== entry.key.message || sent.key.attempt === entry.key.attempt) throw new Error("not the same wake as a new attempt");
       if (w.effects.find(({ type }) => type === "deliver").delivery.text !== text) throw new Error("not the same text");
       open[entry.reader] = { ...sent, lines: entry.lines };
+      idle.delete(entry.reader);
       forgetTwice(entry);
     },
     person_releases(wake) {
@@ -262,19 +365,22 @@ export function wakes({ workers: count, events, named, blocks, vacancies, handov
 
   return {
     step(action, args) {
-      const before = waiting();
+      // Nothing comes between what an idle reader was sent and its wake.
+      if (sentAlready.size && !(action === "wake_opens" && sentAlready.has(args[0]))) return false;
+      const waited = waiting();
       // Only a broken ono-otp gives a second text to an attempt.
       const reader = action === "asks_again" ? false : steps[action](...args);
       if (reader === false) return false;
-      const now = new Set(waiting());
-      const gone = before.filter(line => !now.has(line));
+      if (action !== "agent_takes") looked = action !== "time_passes" && idle.size > 0;
+      const left = new Set(waiting());
+      const gone = waited.filter(line => !left.has(line));
       if (repeats && typeof reader === "string") {
         heard = set([...heard, ...gone.filter(({ kind }) => kind === "Fail")
           .map(({ worker, since: first }) => ({ reader, worker, since: first }))]);
       }
       owed = owed.filter(line => !gone.includes(line));
-      known = known.filter(({ line }) => now.has(line));
-      twice = twice.filter(({ line }) => now.has(line));
+      known = known.filter(({ line }) => left.has(line));
+      twice = twice.filter(({ line }) => left.has(line));
       return true;
     },
     snapshot: () => ({
@@ -297,6 +403,12 @@ export function wakes({ workers: count, events, named, blocks, vacancies, handov
       unresolved: set(undecided().map(({ reader, lines: found }) => ({ reader, lines: found }))),
       windows: repeats ? [...w.state.windows.values()].map(({ reader, worker, run }) => ({
         reader: readerOf(reader), worker: workerOf(worker), run: number(run), since: lines.get(run).since })) : [],
+      gathering: w.state.mailbox.filter(isYoung).map(({ source, message, createdAt }) =>
+        ({ worker: workerOf(source.worker), run: number(message), from: clock ? (createdAt - START) / TICK : 0 })),
+      now, idle: [...idle], looked, rings,
+      // All others are later than the clock can go.
+      alarm: clock && alarmAt <= START + TICK * (clock.horizon + clock.window) ? { Some: (alarmAt - START) / TICK } : "None",
+      came: clock ? waiting().map(line => ({ line, at: cameAt.get(line) })) : [],
       owed, known, heard, untold: false,
     }),
   };
