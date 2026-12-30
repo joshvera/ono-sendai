@@ -474,14 +474,17 @@ model served { init = Served::init; next = Served::next; deadlock = false; }
 
 // ─── owed ────────────────────────────────────────────────────────────────────
 
-// `agy` says only in its hooks that it rests, and Rex goes on to say that it works.
+// `agy` says only in its hooks that it rests, and Rex goes on to say that it works. Claude Code does the same while a subagent works
+// for it in the background.
 struct Resting {
     harness: Option<Harness>,
     is_at_rest: Bool,
+    // Rex says so too.
+    is_shown: Bool,
     is_told: Bool,
     owes: Bool,
-    // Five minutes each, until a rest is told.
-    left: 0..=2,
+    // Five minutes each, until its rest is due. Then it is told, or as soon as it is news. None if the agent works, or has nothing to tell.
+    left: Option<0..=2>,
     // Reports of this turn in the log.
     count: Int,
     // How often its rest was told.
@@ -491,7 +494,7 @@ struct Resting {
 
 impl Resting {
     action init() -> Resting {
-        Resting { harness: None, is_at_rest: false, is_told: false, owes: false, left: 0, count: 0, rests: 0, answer: Silence }
+        Resting { harness: None, is_at_rest: false, is_shown: false, is_told: false, owes: false, left: None, count: 0, rests: 0, answer: Silence }
     }
 
     // In its first turn.
@@ -500,33 +503,45 @@ impl Resting {
         Self { ..self, harness: Some(harness) }
     }
 
+    // Its first rest was told, it has gone on and reported trouble, and now it has rested again for five minutes. Only the hook says so.
+    action opens_in_trouble(self, harness: Harness) -> Resting {
+        require self.harness == None && (harness == Claude || harness == Agy);
+        Self { ..self, harness: Some(harness), is_at_rest: true, is_told: true, owes: true, left: Some(1), count: 1, rests: 1 }
+    }
+
     fn tells(self) -> Bool {
         !self.is_told || self.owes
     }
 
     action next_turn(self) -> Resting {
         require self.harness != None;
-        Self { ..self, is_at_rest: false, is_told: false, owes: false, left: 0, count: 0, rests: 0, answer: Silence }
+        Self { ..self, is_at_rest: false, is_told: false, owes: false, left: None, count: 0, rests: 0, answer: Silence }
     }
 
     // For ten minutes, or until something else happens.
-    action comes_to_rest(self, is_long: Bool) -> Resting {
-        require self.harness != None && !self.is_at_rest;
-        let now = Self { ..self, is_at_rest: true, left: if self.tells() { 2 } else { 0 }, answer: Silence };
+    action comes_to_rest(self, is_shown: Bool, is_long: Bool) -> Resting {
+        require self.harness != None && !self.is_at_rest && (!is_shown || self.harness == Some(Claude));
+        let now = Self { ..self, is_at_rest: true, is_shown: is_shown, left: if self.tells() { Some(2) } else { None }, answer: Silence };
         if is_long { now.waited().waited() } else { now }
     }
 
-    // And reports, or does not.
+    // A hook says so. And it reports, or does not.
     action goes_on(self, reports: Bool, said: State) -> Resting {
         require self.is_at_rest && (reports || said == Finished);
-        let now = Self { ..self, is_at_rest: false, left: 0, answer: Silence };
+        let now = self.works();
         if reports { now.reported(said, false) } else { now }
     }
 
-    // One, or nineteen in a row. `turns` has those that come at rest.
+    fn works(self) -> Resting {
+        Self { ..self, is_at_rest: false, left: None, answer: Silence }
+    }
+
+    // One, or nineteen in a row. At a rest that Rex does not show, `agy` has gone on and its hook is missing, since its subagents cannot
+    // report. In Claude Code it can be the subagent, and then the agent goes on resting. `turns` has those that come at a rest that is shown.
     action reports(self, said: State, often: Bool) -> Resting {
-        require self.harness != None && !self.is_at_rest && (!often || said == Finished);
-        self.reported(said, often)
+        require self.harness != None && !(self.is_at_rest && self.is_shown) && (!often || said == Finished);
+        let now = if self.harness == Some(Agy) { self.works() } else { self };
+        now.reported(said, often)
     }
 
     fn reported(self, said: State, often: Bool) -> Resting {
@@ -537,10 +552,14 @@ impl Resting {
     }
 
     fn waited(self) -> Resting {
-        match self.left {
-            0 => Self { ..self, answer: Silence },
-            2 => Self { ..self, left: 1, answer: Silence },
-            _ => Self { ..self, left: 0, is_told: true, owes: false, rests: self.rests + 1, answer: Silence },
+        let left = match self.left {
+            None => None,
+            Some(n) => if n == 2 { Some(1) } else { Some(0) },
+        };
+        if left == Some(0) && self.tells() {
+            Self { ..self, left: None, is_told: true, owes: false, rests: self.rests + 1, answer: Silence }
+        } else {
+            Self { ..self, left: left, answer: Silence }
         }
     }
 
@@ -552,7 +571,7 @@ impl Resting {
     // Only Rex can say again that the agent rests.
     action onod_starts_again(self) -> Resting {
         require self.harness != None;
-        let left = if self.is_at_rest && self.harness == Some(Claude) && self.tells() { 2 } else { 0 };
+        let left = if self.is_at_rest && self.is_shown && self.tells() { Some(2) } else { None };
         Self { ..self, left: left, answer: Silence }
     }
 
@@ -560,14 +579,29 @@ impl Resting {
         any {
             any harness: Harness { self.opens(harness) },
             self.next_turn(), self.five_minutes_pass(), self.onod_starts_again(),
-            any is_long: Bool { self.comes_to_rest(is_long) },
+            any is_shown: Bool, is_long: Bool { self.comes_to_rest(is_shown, is_long) },
             any reports: Bool, said: State { self.goes_on(reports, said) },
             any said: State, often: Bool { self.reports(said, often) },
+        }
+    }
+
+    action rests_again(self) -> Resting {
+        any {
+            any harness: Harness { self.opens_in_trouble(harness) },
+            self.five_minutes_pass(), self.comes_to_rest(false, false),
+            self.goes_on(false, Finished), self.goes_on(true, Finished), self.goes_on(true, Stuck),
+            self.reports(Finished, false), self.reports(Stuck, false),
         }
     }
 }
 
 model owed { init = Resting::init; next = Resting::next; deadlock = false; }
+
+// The walk of `owed` hardly ever gets to a second rest and to what comes after it. This one starts there.
+model owed_again {
+    ..owed;
+    next = Resting::rests_again;
+}
 
 // onod shows no doubt of its own, and no alarm. Only what follows from them is compared.
 test binding_drive {
@@ -623,6 +657,13 @@ test owed_drive {
     seeds = 64;
     steps = 32;
     expect = ok;
+}
+
+test owed_again_drive {
+    ..owed_drive;
+    model = owed_again;
+    seeds = 128;
+    steps = 16;
 }
 
 test any_process_in_the_tab_reports {
@@ -923,6 +964,24 @@ test a_rest_is_owed_for_good {
     seeds = 64;
     steps = 32;
     expect = diverges;
+}
+
+test work_ends_only_a_rest_that_is_news {
+    ..owed_again_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["owed", "work_ends_only_a_rest_that_is_news"];
+    expect = diverges;
+}
+
+test agy_goes_on_resting_when_it_reports {
+    ..work_ends_only_a_rest_that_is_news;
+    args = ["owed", "agy_goes_on_resting_when_it_reports"];
+}
+
+test a_subagents_report_ends_the_rest {
+    ..work_ends_only_a_rest_that_is_news;
+    args = ["owed", "a_subagents_report_ends_the_rest"];
 }
 
 test trouble_makes_no_rest_news {

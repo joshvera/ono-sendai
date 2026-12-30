@@ -11,6 +11,7 @@ use onod::engine::{Engine, Settings};
 use onod::log::Log;
 use onod::names::Names;
 use onod::process::ProcessIdentity;
+use onod::report::{MOST, Refused as Unreported, Summary};
 use onod::restarted::{Closing, close_at_rest};
 use onod::worker::link::Approvals;
 use std::io;
@@ -609,6 +610,53 @@ fn resting_needs_ten_minutes_of_silence_in_one_process_and_keeps_the_turn_open()
     assert_eq!(rests(&h, &turn), 1);
     assert_eq!(h.s().turn(), Some(turn.as_str()));
     assert!(!h.s().gate_open());
+}
+
+fn says(h: &mut Host, state: ReportState) -> Result<(), Unreported> {
+    let summary = Summary::new("No write access to the bucket.").unwrap();
+    h.log
+        .report("s", state, &summary, &mut h.tab, &h.time, || true)
+        .unwrap()
+}
+
+/// Rex goes on to say `working` in both rests, as it does beside a subagent.
+#[test]
+fn a_rest_that_was_no_news_any_more_is_not_told_once_the_agent_works() {
+    let (mut h, turn) = working();
+    let stop = Moment::Stopped { background: true };
+    hook(&mut h, stop.clone());
+    h.tick(600_000);
+    hook(&mut h, Moment::AgentPrompt);
+    says(&mut h, ReportState::Blocked).unwrap();
+    hook(&mut h, stop);
+    // The subagent's.
+    says(&mut h, ReportState::Done).unwrap();
+    hook(&mut h, Moment::AgentPrompt);
+    says(&mut h, ReportState::Blocked).unwrap();
+    h.tick(600_000);
+    assert_eq!(rests(&h, &turn), 1);
+}
+
+/// Those of its subagents are refused, so `agy` itself works again, whatever became of its
+/// hook, and also if the turn has had all its reports. In Claude Code the subagent can have
+/// called, and its agent goes on resting.
+#[test]
+fn a_report_ends_the_rest_of_agy_alone() {
+    for (harness, told) in [(Harness::Agy, 0), (Harness::Claude, 1)] {
+        for (before, answer) in [(0, Ok(())), (MOST, Err(Unreported::TooMany))] {
+            let mut h = Host::new(harness);
+            h.report(Status::Idle);
+            h.report(Status::Working);
+            let turn = h.s().turn().unwrap().to_owned();
+            for _ in 0..before {
+                says(&mut h, ReportState::Done).unwrap();
+            }
+            hook(&mut h, Moment::Stopped { background: true });
+            assert_eq!(says(&mut h, ReportState::Blocked), answer);
+            h.tick(600_000);
+            assert_eq!(rests(&h, &turn), told, "{harness:?} after {before}");
+        }
+    }
 }
 
 /// The one abandon that the log has to tell of, with its Enters.

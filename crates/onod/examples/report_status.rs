@@ -1110,6 +1110,8 @@ struct RestingView {
 struct Resting {
     host: Option<Host>,
     seen: RestingView,
+    /// Rex says too that the agent rests.
+    is_shown: bool,
 }
 impl Resting {
     fn new() -> Self {
@@ -1120,7 +1122,11 @@ impl Resting {
             rests: 0,
             answer: Answer::Silence,
         };
-        Self { host: None, seen }
+        Self {
+            host: None,
+            seen,
+            is_shown: false,
+        }
     }
     fn look(&mut self) {
         let Some(host) = &self.host else {
@@ -1148,6 +1154,18 @@ fn tells(host: &mut Host, moment: Moment) -> Done<()> {
         .hook("s", moment, None, &mut host.tab, &host.time)?;
     Ok(())
 }
+/// After a rest. Rex has something to say only if it has said that the agent rests.
+fn goes_on(host: &mut Host, harness: Harness, was_shown: bool) -> Done<()> {
+    let moment = match harness {
+        Harness::Agy => Moment::Other,
+        _ => AgentPrompt,
+    };
+    tells(host, moment)?;
+    if was_shown {
+        host.report(Status::Working);
+    }
+    Ok(())
+}
 
 impl Driver for Resting {
     fn reset(&mut self) -> Done<()> {
@@ -1161,15 +1179,28 @@ impl Driver for Resting {
         let is_at_rest = self.seen.is_at_rest;
         let is_agy = self.seen.harness == Some(Harness::Agy);
         let Some(host) = &mut self.host else {
-            if action != "opens" || matches!(arg(args, 0)?, Harness::Codex | Harness::Pi) {
+            let is_in_trouble = action == "opens_in_trouble";
+            if action != "opens" && !is_in_trouble
+                || matches!(arg(args, 0)?, Harness::Codex | Harness::Pi)
+            {
                 return Ok(false);
             }
             let harness: Harness = arg(args, 0)?;
             let mut host = Host::launched(harness.real(), PROMPT);
             host.report(Status::Idle);
             host.report(Status::Working);
+            if is_in_trouble {
+                tells(&mut host, Stopped { background: true })?;
+                host.tick(600_000);
+                goes_on(&mut host, harness, false)?;
+                says(&mut host, State::Stuck)?;
+                tells(&mut host, Stopped { background: true })?;
+                host.tick(300_000);
+            }
             self.host = Some(host);
             self.seen.harness = Some(harness);
+            self.seen.is_at_rest = is_in_trouble;
+            self.look();
             return Ok(true);
         };
         let mut answer = Answer::Silence;
@@ -1181,14 +1212,19 @@ impl Driver for Resting {
                 self.seen.is_at_rest = false;
             }
             "comes_to_rest" if !is_at_rest => {
+                let (is_shown, is_long) = (arg(args, 0)?, arg(args, 1)?);
+                if is_shown && is_agy {
+                    return Ok(false);
+                }
                 tells(host, Stopped { background: true })?;
-                if !is_agy {
+                if is_shown {
                     host.report(Status::Resting);
                 }
-                if arg(args, 0)? {
+                if is_long {
                     host.tick(300_000);
                     host.tick(300_000);
                 }
+                self.is_shown = is_shown;
                 self.seen.is_at_rest = true;
             }
             "goes_on" if is_at_rest => {
@@ -1196,22 +1232,19 @@ impl Driver for Resting {
                 if !reports && said != State::Finished {
                     return Ok(false);
                 }
-                if is_agy {
-                    tells(host, Moment::Other)?;
-                } else {
-                    tells(host, AgentPrompt)?;
-                    host.report(Status::Working);
-                }
+                goes_on(host, self.seen.harness.ok_or("nobody")?, self.is_shown)?;
                 self.seen.is_at_rest = false;
                 if reports {
                     answer = says(host, said)?;
                 }
             }
-            "reports" if !is_at_rest => {
+            "reports" if !(is_at_rest && self.is_shown) => {
                 let (said, often) = (arg(args, 0)?, arg(args, 1)?);
                 if often && said != State::Finished {
                     return Ok(false);
                 }
+                // Claude Code's subagent has called it, and the agent goes on resting.
+                self.seen.is_at_rest &= !is_agy;
                 for _ in 0..if often { 19 } else { 1 } {
                     answer = says(host, said)?;
                 }

@@ -169,6 +169,13 @@ The turn ended normally and the worker says that it could not do the work. RFD 0
 
 **So a rest is told again if the last report since the one before is trouble.** The turn on file gets a flag, `owes_rest`: trouble sets it, `done` and a told rest clear it. Three places ask `rest_told` today (`hook`, `await_rest` and the alarm that tells it), and all have to ask for both.
 
+**A hook asks only when a rest begins.** That a rest is over counts in any case. A `done` can make one no news while its ten minutes run, and later trouble makes it news again. If the agent works by then, a time that is still running would tell of a rest that there is not.
+
+**A report can come while the agent rests**, where Rex goes on to say `working`:
+
+- In `agy` it ends the rest. Its subagents cannot report, so the main agent has gone on, and the hook that says so is late or lost.
+- In Claude Code it does not. A subagent in the background can have called, and the agent still rests beside it. To end the rest here would hold back the subagent's trouble until the next rest or the end of the turn.
+
 [RFD 0002](RFD0002-supervision-and-model-selection.md) says that `resting` comes once in a turn. Lane 3 changes that sentence with the code. `supervision-v2.spock` lets an agent rest once in a turn, which stays right for turns without trouble. The second rest is in `telling`.
 
 ### `done`
@@ -197,7 +204,7 @@ It stays when the next turn begins, so the turn has to be read with it. An ended
 
 ### Limits
 
-- **Trouble at a rest is told after ten minutes**, like the rest itself.
+- **Trouble at a rest is told after ten minutes**, like the rest itself. If a subagent of Claude Code reports it during a rest that was told already or was no news, it is told with the next rest or at the end of the turn.
 - **With muted completions nobody hears that trouble is over.** The rest told it, the worker then says `done`, and the end of the turn is muted. `agents_get` has it.
 - **A turn that fails after trouble was reported** is told as failed without the worker's words, and only to those who want failures.
 - **If a gap hides the end of a turn**, `ono-worker` closes it without a signal when the next one begins, as today. The report is in `agents_get`.
@@ -350,7 +357,7 @@ Each has to make a drive diverge:
 
 | Lane | Mutant |
 |---|---|
-| 3 | use `agent_of`; skip the start time; allow one more process in between; ignore the mark of `agy`; refuse the main agent of `agy` too; take Codex; use `catch_up` and not a new read; report without a connection to Rex; take the last turn if none is open; take a report at rest; do not ask `may_work_for_another`; ask `doubt.is_some()`; take one from a tab whose conversation is elsewhere; do not look whether the caller has hung up; look before the read; let `done` leave `owes_rest` set; never clear it |
+| 3 | use `agent_of`; skip the start time; allow one more process in between; ignore the mark of `agy`; refuse the main agent of `agy` too; take Codex; use `catch_up` and not a new read; report without a connection to Rex; take the last turn if none is open; take a report at rest; do not ask `may_work_for_another`; ask `doubt.is_some()`; take one from a tab whose conversation is elsewhere; do not look whether the caller has hung up; look before the read; let `done` leave `owes_rest` set; never clear it; let a hook end only a rest that is news; let `agy` go on resting when it reports; let the report of a subagent end the rest of Claude Code |
 | 4 | take the turn from the session and not from the event; clear the report at `working`; keep the first; throw on a bad summary; show it in `agents_list` |
 | 5 | put the report into `detail`; read it when the wake is written and not when the signal is stored; leave `plainTurn` set for trouble; clear it for `done`; let trouble through only `quiet` or only `on`; attach a report to `subagents_ended`, a failure or a crash; choose signals by their length with reports; leave out the last line; write it when nothing is missing; turn the order of reports around; rank trouble with blocks or with young completions |
 | 6 | name the tool in the assignment of a session without it; name it for an orchestrator; leave out the permission |

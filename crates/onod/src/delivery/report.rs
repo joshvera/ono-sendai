@@ -22,6 +22,15 @@ impl Log {
             Ok(report) => report.status,
             Err(why) => return Ok(Err(Refused::Unread(why))),
         };
+        // Its subagents cannot report, so `agy` itself works, whatever became of its hook. In
+        // Claude Code it can be a subagent beside which the agent rests.
+        if self.session(id)?.harness == Harness::Agy {
+            self.remember(id, |s| {
+                if let Some(turn) = &mut s.turn {
+                    turn.rest_due = None;
+                }
+            })?;
+        }
         let s = self.session(id)?;
         // Another call of the same turn can wait for an approval.
         let is_at_work = matches!(status, Status::Working | Status::Blocked { .. });

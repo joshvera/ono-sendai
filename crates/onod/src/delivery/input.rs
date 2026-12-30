@@ -413,13 +413,14 @@ impl Log {
         let session = self.session(id)?;
         if !session.ended
             && let Some(turn) = &session.turn
-            && turn.tells_rest()
         {
             let due = match moment {
-                Moment::Stopped { background: true } => {
+                // A rest that is no news is not told. Its end counts all the same, since a later
+                // report can make it news again, and the agent works by then.
+                Moment::Stopped { background: true } if turn.tells_rest() => {
                     Some(clock.awake_ms().saturating_add(REST_MS))
                 }
-                Moment::Stopped { background: false }
+                Moment::Stopped { .. }
                 | Moment::Prompt
                 | Moment::AgentPrompt
                 | Moment::Clear
