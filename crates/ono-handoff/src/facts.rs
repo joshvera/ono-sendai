@@ -7,21 +7,29 @@ use serde_json::Value;
 use crate::names::{FieldName, SessionAddress, StartId, Timestamp};
 use crate::record::{ContentRef, Item, Record, Start};
 
-/// Something that was seen, and when.
+/// Something that was seen, and the span in which it was so.
 ///
-/// It says nothing of any earlier moment: a prompt that was taken when somebody looked may have been waiting a second before.
+/// The state was read at one moment between the two times, and nobody knows at which. So the fact held at some moment of the
+/// span, and this says nothing of any other: a prompt that was taken when somebody looked may have been waiting a second before,
+/// and a content that matched may have changed before the answer was there.
+///
+/// An unknown fact without an answer that counts has the time at which the record was read, twice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Observed<T> {
     pub fact: T,
-    /// When the answer was there. The state was read before that, and nobody knows how long before.
-    pub at: Timestamp,
+    /// When the question was asked.
+    pub asked_at: Timestamp,
+    /// When the answer was there. Never before `asked_at`, and by the same clock.
+    pub answered_at: Timestamp,
 }
 
 impl<T: Lasts> Observed<T> {
-    /// What this proves about a moment. None is unknown: it was seen only later, or it was seen earlier and can have changed.
+    /// What this proves about one given moment. None is unknown.
+    ///
+    /// Only what [lasts](Lasts) is known of any given moment, and only of one after the answer. Two things in one millisecond can
+    /// have come in either order, so that of the answer itself is not after it.
     pub fn as_of(&self, moment: Timestamp) -> Option<&T> {
-        let holds = self.at == moment || (self.at < moment && self.fact.lasts());
-        holds.then_some(&self.fact)
+        (self.answered_at < moment && self.fact.lasts()).then_some(&self.fact)
     }
 }
 
@@ -33,10 +41,11 @@ pub trait Lasts {
 /// One answer of an ono tool, as it came. It is only looked at, and never stored: it can have a project's instructions in it.
 #[derive(Clone, Debug)]
 pub struct Reply {
-    /// When the call was made. An answer to a call from before the record was read does not count.
+    /// When the call was made. The answer counts only if this is later than when the record was read. The same millisecond is not
+    /// later.
     pub asked_at: Timestamp,
-    /// When its answer came. This is when its facts were observed. The `updatedAt` of a prompt is no substitute: it is by
-    /// another clock, and ono keeps no earlier states.
+    /// When its answer came. The `updatedAt` of a prompt is no substitute: it is by another clock, and ono keeps no earlier
+    /// states.
     pub answered_at: Timestamp,
     /// The `structuredContent` of the result, also if that is an error. The text of `agents_submission` can have a line after
     /// its JSON, so do not parse that.
@@ -49,22 +58,34 @@ pub struct OnoFacts {
     /// `projects_get` with the ID of the record's project.
     pub project: Option<Reply>,
     /// `agents_get` of the session that `project` names as the holder. For any role but the orchestrator it is needed: ono goes
-    /// on naming a session that has ended.
+    /// on naming a session that has ended. It counts only if it was asked for when the answer of `project` was there, or later.
+    /// An earlier one can be of a session that has ended since.
     pub holder: Option<Reply>,
-    /// `agents_submission` for each start that was a prompt, with the session and the request that the start names. Asked of
-    /// the new holder instead, ono does not know the request.
-    pub starts: BTreeMap<StartId, Reply>,
+    /// One for each start that was a prompt.
+    pub starts: BTreeMap<StartId, AboutPrompt>,
+}
+
+/// What is known of one prompt from ono.
+#[derive(Clone, Debug)]
+pub struct AboutPrompt {
+    /// `agents_submission`, with the session and the request that the start names. Asked of the new holder instead, ono does not
+    /// know the request.
+    pub reply: Reply,
+    /// What is known of the machine that this very prompt was sent to. Another start of the item can have gone to another one.
     pub busy: Busy,
 }
 
-/// What only the product knows. It is asked while `assess` runs, so it has to look then, and not answer from memory. What it
-/// saw before the record was read does not count.
+/// What only the product knows. It is asked while `assess` runs, so it has to look then, and not answer from memory. Its times
+/// are by the clock of the process that asks, and are those of its own look. What it asked for before the record was read, or in
+/// the same millisecond, does not count: then the content, the action or the work is unknown.
 pub trait ProductFacts {
     /// Whether the content that is retained now has the digest.
     ///
     /// Only the product knows what "retained" means. For a commit, look whether the retained head is that commit or descends
     /// from it. That a commit exists, or was the head once, is not enough: an amended one can be there for a moment, and then
     /// be reset. This crate knows nothing of commits, so it cannot notice.
+    ///
+    /// If the look fails, that is [`ContentFact::Unknown`], and not `Missing`.
     fn content(&self, item: &Item, content: &ContentRef) -> Observed<ContentFact>;
 
     /// Every piece of evidence that the product has on what this start asked for, also if they contradict each other. Empty if it
@@ -79,7 +100,8 @@ pub trait ProductFacts {
     /// Say nothing of what ono answers. That a prompt was cancelled or refused says nothing of a job.
     fn start(&self, item: &Item, start: &Start) -> Vec<Observed<ActionFact>>;
 
-    /// Whether the item needs anybody any more, by the product's own decision. That every turn has ended does not say so.
+    /// Whether the item needs anybody any more, by the product's own decision. That every turn has ended does not say so. An
+    /// answer from before the list was begun counts as [`WorkFact::Unknown`], since the product may have opened the item again.
     fn work(&self, record: &Record) -> Observed<WorkFact>;
 }
 
@@ -94,8 +116,12 @@ pub enum WorkFact {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContentFact {
     Matches,
+    /// Another content is retained there now.
     Differs,
+    /// The product looked, and nothing is retained there.
     Missing,
+    /// Nobody looked, or only before the record was read, or the look failed.
+    Unknown,
 }
 
 impl Lasts for ContentFact {
@@ -111,7 +137,8 @@ pub enum PromptFact {
     Queued,
     /// It was never typed, and never will be. Only for a prompt with delivery `turn`, and only with [`Busy::NeverTyped`].
     Refused,
-    /// An agent took it. ono does not say which: after a handover it can be the new holder.
+    /// An agent took it. ono does not say which: after a handover it can be the new holder. ono will not send it again, but if it
+    /// had sent it to two sessions, the other one can still get its copy, and no answer shows that.
     Taken {
         /// Its turn is over. That is not the work: the turn may have failed, and what it began can still run.
         ended: bool,
@@ -176,9 +203,13 @@ pub enum Why {
     /// ono will not deliver it any more. An agent may have had it before: the role moved, or a person resent or released it, and
     /// ono keeps no trace of that. It says so too if the session just ended, and nobody cancelled anything.
     Cancelled,
-    /// Refused, by an onod that nobody vouches for: see [`Busy`].
+    /// `failed` with `unknown`: the session ended, and ono will not deliver it any more. An agent may have had it, and ono says the
+    /// same if a person only said so and was wrong. As with [`PromptFact::Taken`], a second copy can still be on its way.
+    EndedUnknown,
+    /// Refused, by an onod that nobody vouches for: see [`Busy`]. An agent can have it, or still get it.
     Busy,
-    /// ono knows no such agent or request. It says so too if the agent took it and was erased since.
+    /// ono knows no such agent or request. It says so too if the agent took it and was erased since, if the prompt still waits for
+    /// the next holder of the role, and if it was not sent yet.
     NotFound,
     /// Nobody asked, or only before the record was read.
     Unread,
@@ -222,8 +253,12 @@ impl MatchInPart {
     }
 }
 
-/// Who holds the role as of the reply. By the next call it can be somebody else, so a command to ono needs its own check, such
-/// as `expectedSession`, or `revision` with [`Assessment::account_revision`].
+/// Who held the role at some moment of the span. By now it can be somebody else, so a command to ono needs its own check, such as
+/// `expectedSession`, or `revision` with [`Assessment::account_revision`].
+///
+/// For a role that the project defines, this takes two answers, and the span is that of the first, about the project. A session
+/// that has ended never lives again. So one that lived when the second was asked for had the role and lived in the span of the
+/// first. The second proves nothing of who has the role by then.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Holder {
     Session(SessionAddress),
@@ -255,8 +290,7 @@ pub enum WhyNoHolder {
 
 /// What a new holder can know of one item. Nothing in it permits anything, and that there is no hold does not either.
 ///
-/// Each fact has the time of the answer that it rests on, or of the later one if it rests on two. If nobody looked, it is
-/// unknown as of when the record was read.
+/// Each fact has the span of the answer that it rests on. See [`Holder`] for the one that rests on two.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Assessment {
     /// The latest revision, whichever the wake named.
@@ -277,10 +311,19 @@ pub struct Assessment {
 pub enum Hold {
     /// The content is not the one that the record means.
     Content(ContentRef, ContentFact),
-    /// Something about this start is not cleared up. It is held unless an agent is known to have taken it, the product has proof
-    /// that it was taken up, the prompt was refused and no receipt matches it in part, or the product has made sure that it
-    /// never can start and ono will not deliver it any more. If the product's evidence speaks both for and against "not
-    /// started", it is held in any case.
+    /// Something about this start is not cleared up. It is held if the product's evidence contradicts itself, and otherwise
+    /// unless this is so:
+    ///
+    /// - A prompt: ono will not deliver it any more, **and** it is known what became of it.
+    ///   - The first is so only if ono says now that it was taken, `cancelled`, `failed` with `unknown`, or refused by a machine
+    ///     that is vouched for. Every other reply leaves it open, and so does none: `queued`, `unconfirmed`, `not_linked`, `busy`
+    ///     without a voucher, "not found", and what cannot be understood.
+    ///   - The second is so if an agent is known to have taken it, if it was refused and no receipt matches it in part, or if the
+    ///     product has proof that it was started or never can be.
+    ///   - So a proof that it was started is not enough: ono may be about to deliver it once more.
+    /// - An `agents_create`: the product has proof that it was started. That it never can be is not enough: ono sends one without
+    ///   an answer again whenever the machine connects, and no tool shows that.
+    /// - A start by the product: it has proof that this was started, or never can be.
     Start(StartId),
     /// Nobody is known to hold the role.
     Holder,

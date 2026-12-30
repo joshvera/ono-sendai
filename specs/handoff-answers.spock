@@ -1,0 +1,792 @@
+// Which answers count for a record, and what each proves of which moment (`facts::Observed` and `assess` in crates/ono-handoff).
+// What follows from an answer that counts is specs/handoff-recovery.spock.
+//
+// An answer has two times: when it was asked for, and when it was there. The state was read at some moment between the two, and
+// nobody knows at which. So the answer says that something was the case at one moment of that span, and of no exact one. Only
+// what never changes again is also known for later moments.
+//
+// - `Holder`: who has a role that the project defines. That takes two answers, since ono goes on naming a session that has ended.
+//   The first names the session, and the second says whether it lives. A session that has ended never lives again. So one that
+//   lived at the second also lived at the first, if the second was asked for after the first was there. Then the span is that of
+//   the first. The role can have moved since.
+// - `Look`: one answer about a content, which can change at any time, or about an action that has begun, which stays so.
+//
+// All times are by the clock of the process that asks, in whole milliseconds, and two things in the same one can have come in
+// either order. So an answer counts only if it was asked for in a later millisecond than the one in which the reader began, and
+// what stays so is known from the millisecond after the answer. Only the two questions about the holder can share one: whoever
+// lived at any moment of it had the role then as well, or got it later in it.
+//
+// Begins with: A has the role and lives, the content matches, and the action has not begun. Nobody has asked anything.
+//
+// Steps: time goes on. The role moves, sessions end, the content changes, the action begins. Each question is asked once, read
+// once and answered once, or left out, or fails. The reader begins at any time, so it can find answers from before. Then it
+// concludes.
+//
+// What a caller sees is `found`. `was` and `since` are what was the case, and no step looks at them.
+//
+// Taken for granted: that clock never goes back, and what the product says of its own look has times by the same clock.
+
+const END: Int;
+const CHANGES: Int;
+// Each is a rule of `assess` or `as_of`. A control turns one off.
+const ASKS_ANEW: Bool;
+const THE_SAME_MOMENT_IS_NOT_LATER: Bool;
+const ASKS_WHO_HAS_THE_ROLE: Bool;
+const LOOKS_AT_THE_HOLDER: Bool;
+const LOOKS_AT_IT_AFTERWARDS: Bool;
+const TAKES_THE_SPAN_OF_THE_FIRST: Bool;
+const A_FAILED_LOOK_IS_UNKNOWN: Bool;
+const KNOWS_WHAT_CAN_CHANGE: Bool;
+const SAYS_NOTHING_OF_EARLIER_MOMENTS: Bool;
+const SAYS_NOTHING_OF_THE_MOMENT_ITSELF: Bool;
+
+type Time = 0..=END;
+
+struct Span {
+    asked: Time,
+    answered: Time,
+}
+
+// Whether what was asked for then can only have been seen after the reader began.
+fn counts(asked: Time, began: Time) -> Bool {
+    asked > began || asked == began && !THE_SAME_MOMENT_IS_NOT_LATER || !ASKS_ANEW
+}
+
+// ─── Who has the role ────────────────────────────────────────────────────────
+
+type Session =
+    | A
+    | B
+
+struct AboutTheProject {
+    asked: Time,
+    // Whom it names, once the state was read.
+    read: Option<Option<Session>>,
+    answered: Option<Time>,
+}
+
+struct AboutASession {
+    of: Session,
+    asked: Time,
+    lives: Option<Bool>,
+    answered: Option<Time>,
+}
+
+struct Named {
+    // None is unknown, or nobody.
+    who: Option<Session>,
+    span: Span,
+}
+
+struct Holder {
+    clock: Time,
+    holder: Option<Session>,
+    live: Set<Session>,
+    changes: 0..=CHANGES,
+    began: Option<Time>,
+    project: Option<AboutTheProject>,
+    session: Option<AboutASession>,
+    found: Option<Named>,
+    // Who had the role and lived, at any moment of each millisecond, and since the reader began.
+    was: Map<Time, Set<Option<Session>>>,
+    since: Set<Option<Session>>,
+}
+
+impl Holder {
+    action init() -> Holder {
+        Holder {
+            clock: 0,
+            holder: Some(A),
+            live: {A, B},
+            changes: 0,
+            began: None,
+            project: None,
+            session: None,
+            found: None,
+            was: {t -> if t == 0 { {Some(A)} } else { {} } for t: Time},
+            since: {},
+        }
+    }
+
+    fn who_has_it(self) -> Option<Session> {
+        match self.holder {
+            Some(s) => if s in self.live { Some(s) } else { None },
+            None => None,
+        }
+    }
+
+    // Whatever has changed is now the case.
+    fn noted(self) -> Holder {
+        let now = self.who_has_it();
+        Holder {
+            ..self,
+            was: self.was.update(self.clock, self.was[self.clock] | {now}),
+            since: if self.began == None { self.since } else { self.since | {now} },
+        }
+    }
+
+    action time_goes_on(self) -> Holder {
+        require self.clock < END && self.found == None;
+        Holder {
+            ..self,
+            clock: self.clock + 1,
+        }.noted()
+    }
+
+    action role_moves(self, to: Option<Session>) -> Holder {
+        require self.changes < CHANGES && self.holder != to && self.found == None;
+        require match to {
+            Some(s) => s in self.live,
+            None => true,
+        };
+        Holder {
+            ..self,
+            changes: self.changes + 1,
+            holder: to,
+        }.noted()
+    }
+
+    action session_ends(self, s: Session) -> Holder {
+        require self.changes < CHANGES && s in self.live && self.found == None;
+        Holder {
+            ..self,
+            changes: self.changes + 1,
+            live: self.live - {s},
+        }.noted()
+    }
+
+    action reader_begins(self) -> Holder {
+        require self.began == None;
+        Holder {
+            ..self,
+            began: Some(self.clock),
+        }.noted()
+    }
+
+    // `projects_get`. Before the reader begins, it is somebody else who asks.
+    action ask_about_the_project(self) -> Holder {
+        require self.project == None && self.found == None;
+        Self {
+            ..self,
+            project: Some(AboutTheProject { asked: self.clock, read: None, answered: None }),
+        }
+    }
+
+    action the_project_is_read(self) -> Holder {
+        require let Some(call) = self.project;
+        require call.read == None;
+        Self {
+            ..self,
+            project:
+                Some(AboutTheProject {
+                    ..call,
+                    read: Some(self.holder),
+                }),
+        }
+    }
+
+    action the_project_is_answered(self) -> Holder {
+        require let Some(call) = self.project;
+        require call.read != None && call.answered == None && self.found == None;
+        Self {
+            ..self,
+            project:
+                Some(AboutTheProject {
+                    ..call,
+                    answered: Some(self.clock),
+                }),
+        }
+    }
+
+    // `agents_get`, of any session and at any time, also before anybody knows who has the role.
+    action ask_about_a_session(self, s: Session) -> Holder {
+        require self.session == None && self.found == None;
+        Self {
+            ..self,
+            session: Some(AboutASession { of: s, asked: self.clock, lives: None, answered: None }),
+        }
+    }
+
+    action the_session_is_read(self) -> Holder {
+        require let Some(call) = self.session;
+        require call.lives == None;
+        Self {
+            ..self,
+            session:
+                Some(AboutASession {
+                    ..call,
+                    lives: Some(call.of in self.live),
+                }),
+        }
+    }
+
+    action the_session_is_answered(self) -> Holder {
+        require let Some(call) = self.session;
+        require call.lives != None && call.answered == None && self.found == None;
+        Self {
+            ..self,
+            session:
+                Some(AboutASession {
+                    ..call,
+                    answered: Some(self.clock),
+                }),
+        }
+    }
+
+    // Whether the session lived when the project was read, and when the answer that says so was there.
+    fn lived(self, s: Session, project: Span) -> Option<Time> {
+        match self.session {
+            None => None,
+            Some(call) => match call.answered {
+                None => None,
+                Some(answered) => if call.of == s
+                && call.lives == Some(true)
+                && (call.asked >= project.answered || !LOOKS_AT_IT_AFTERWARDS) {
+                    Some(answered)
+                } else {
+                    None
+                },
+            },
+        }
+    }
+
+    action conclude(self) -> Holder {
+        require let Some(began) = self.began;
+        require self.found == None;
+        let nobody = Named { who: None, span: Span { asked: began, answered: self.clock } };
+        let found = match self.project {
+            None => nobody,
+            Some(call) => match call.answered {
+                None => nobody,
+                Some(answered) => {
+                    let span = Span { asked: call.asked, answered };
+                    let named = if ASKS_WHO_HAS_THE_ROLE {
+                        match call.read {
+                            Some(who) => who,
+                            None => None,
+                        }
+                    } else {
+                        Some(A)
+                    };
+                    match named {
+                        None => nobody,
+                        Some(s) => if !counts(call.asked, began) {
+                            nobody
+                        } else if !LOOKS_AT_THE_HOLDER {
+                            Named { who: Some(s), span }
+                        } else {
+                            match self.lived(s, span) {
+                                None => nobody,
+                                Some(later) => Named {
+                                    who: Some(s),
+                                    span:
+                                        if TAKES_THE_SPAN_OF_THE_FIRST {
+                                            span
+                                        } else {
+                                            Span { asked: later, answered: later }
+                                        },
+                                },
+                            }
+                        },
+                    }
+                },
+            },
+        };
+        Self {
+            ..self,
+            found: Some(found),
+        }
+    }
+
+    action next(self) -> Holder {
+        any {
+            self.time_goes_on(),
+            any s: Session {
+                self.role_moves(Some(s)),
+                self.session_ends(s),
+                self.ask_about_a_session(s),
+            },
+            self.role_moves(None),
+            self.reader_begins(),
+            self.ask_about_the_project(),
+            self.the_project_is_read(),
+            self.the_project_is_answered(),
+            self.the_session_is_read(),
+            self.the_session_is_answered(),
+            self.conclude(),
+        }
+    }
+
+    fn found_all(self, holds: fn(Session, Span) -> Bool) -> Bool {
+        match self.found {
+            Some(f) => match f.who {
+                Some(s) => holds(s, f.span),
+                None => true,
+            },
+            None => true,
+        }
+    }
+
+    // At some moment of the span, it had the role and lived.
+    fn the_holder_had_the_role_in_that_span(self) -> Bool {
+        self.found_all(
+            fn(s: Session, span: Span) {
+                exists t in span.asked..=span.answered {
+                    Some(s) in self.was[t]
+                }
+            }
+        )
+    }
+
+    fn the_holder_had_the_role_since_the_reader_began(self) -> Bool {
+        self.found_all(fn(s: Session, span: Span) { Some(s) in self.since })
+    }
+
+    // Witnesses.
+    fn no_holder_is_found(self) -> Bool {
+        self.found_all(fn(s: Session, span: Span) { false })
+    }
+
+    // It is right about the span, and by now somebody else has the role.
+    fn every_holder_still_has_the_role(self) -> Bool {
+        self.found_all(fn(s: Session, span: Span) { self.who_has_it() == Some(s) })
+    }
+}
+
+// ─── One look ────────────────────────────────────────────────────────────────
+
+type Content =
+    | Matches
+    | Differs
+    | Missing
+
+type Fact =
+    | Is(Content)
+    // Of an action. It stays so.
+    | HasBegun
+
+type Question =
+    | OfTheContent
+    | OfTheAction
+
+type Seen =
+    | NotYet
+    // The look failed, or it saw nothing that says anything.
+    | Nothing
+    | Saw(Fact)
+
+struct Case {
+    content: Content,
+    has_begun: Bool,
+}
+
+struct Call {
+    asked: Time,
+    seen: Seen,
+    answered: Option<Time>,
+}
+
+struct Observed {
+    // None is unknown.
+    fact: Option<Fact>,
+    span: Span,
+}
+
+struct Look {
+    question: Question,
+    clock: Time,
+    now: Case,
+    changes: 0..=CHANGES,
+    began: Option<Time>,
+    call: Option<Call>,
+    found: Option<Observed>,
+    was: Map<Time, Set<Case>>,
+    since: Set<Case>,
+}
+
+impl Look {
+    action init() -> Look {
+        let now = Case { content: Matches, has_begun: false };
+        any question: Question {
+            Look {
+                question,
+                clock: 0,
+                now,
+                changes: 0,
+                began: None,
+                call: None,
+                found: None,
+                was: {t -> if t == 0 { {now} } else { {} } for t: Time},
+                since: {},
+            }
+        }
+    }
+
+    fn noted(self) -> Look {
+        Look {
+            ..self,
+            was: self.was.update(self.clock, self.was[self.clock] | {self.now}),
+            since: if self.began == None { self.since } else { self.since | {self.now} },
+        }
+    }
+
+    // Also after the answer, so that `as_of` is asked about later moments as well.
+    action time_goes_on(self) -> Look {
+        require self.clock < END;
+        Look {
+            ..self,
+            clock: self.clock + 1,
+        }.noted()
+    }
+
+    action the_content_changes(self, to: Content) -> Look {
+        require self.question == OfTheContent && self.changes < CHANGES && self.now.content != to;
+        Look {
+            ..self,
+            changes: self.changes + 1,
+            now:
+                Case {
+                    ..self.now,
+                    content: to,
+                },
+        }.noted()
+    }
+
+    action the_action_begins(self) -> Look {
+        require self.question == OfTheAction && !self.now.has_begun;
+        Look {
+            ..self,
+            now:
+                Case {
+                    ..self.now,
+                    has_begun: true,
+                },
+        }.noted()
+    }
+
+    action reader_begins(self) -> Look {
+        require self.began == None;
+        Look {
+            ..self,
+            began: Some(self.clock),
+        }.noted()
+    }
+
+    action ask(self) -> Look {
+        require self.call == None && self.found == None;
+        Self {
+            ..self,
+            call: Some(Call { asked: self.clock, seen: NotYet, answered: None }),
+        }
+    }
+
+    action it_is_read(self, fails: Bool) -> Look {
+        require let Some(call) = self.call;
+        require call.seen == NotYet;
+        let seen = match self.question {
+            OfTheContent => Saw(Is(self.now.content)),
+            OfTheAction => if self.now.has_begun { Saw(HasBegun) } else { Nothing },
+        };
+        Self {
+            ..self,
+            call:
+                Some(Call {
+                    ..call,
+                    seen: if fails { Nothing } else { seen },
+                }),
+        }
+    }
+
+    action it_is_answered(self) -> Look {
+        require let Some(call) = self.call;
+        require call.seen != NotYet && call.answered == None && self.found == None;
+        Self {
+            ..self,
+            call:
+                Some(Call {
+                    ..call,
+                    answered: Some(self.clock),
+                }),
+        }
+    }
+
+    action conclude(self) -> Look {
+        require let Some(began) = self.began;
+        require self.found == None;
+        let unknown = Observed { fact: None, span: Span { asked: began, answered: began } };
+        let found = match self.call {
+            None => unknown,
+            Some(call) => match call.answered {
+                None => unknown,
+                Some(answered) => if counts(call.asked, began) {
+                    Observed {
+                        fact:
+                            match call.seen {
+                                Saw(fact) => Some(fact),
+                                Nothing => if self.question == OfTheContent
+                                && !A_FAILED_LOOK_IS_UNKNOWN {
+                                    Some(Is(Missing))
+                                } else {
+                                    None
+                                },
+                                NotYet => None,
+                            },
+                        span: Span { asked: call.asked, answered },
+                    }
+                } else {
+                    unknown
+                },
+            },
+        };
+        Self {
+            ..self,
+            found: Some(found),
+        }
+    }
+
+    action next(self) -> Look {
+        any {
+            self.time_goes_on(),
+            any to: Content {
+                self.the_content_changes(to)
+            },
+            self.the_action_begins(),
+            self.reader_begins(),
+            self.ask(),
+            any fails: Bool {
+                self.it_is_read(fails)
+            },
+            self.it_is_answered(),
+            self.conclude(),
+        }
+    }
+
+    fn is_so(fact: Fact, case: Case) -> Bool {
+        match fact {
+            Is(content) => case.content == content,
+            HasBegun => case.has_begun,
+        }
+    }
+
+    // `Observed::as_of`.
+    fn as_of(found: Observed, moment: Time) -> Option<Fact> {
+        let answered = found.span.answered;
+        let lasts = found.fact == Some(HasBegun);
+        let holds = lasts
+        && answered < moment
+        || lasts && answered == moment && !SAYS_NOTHING_OF_THE_MOMENT_ITSELF
+        || !lasts && answered == moment && !KNOWS_WHAT_CAN_CHANGE
+        || moment < answered && !SAYS_NOTHING_OF_EARLIER_MOMENTS;
+        if holds { found.fact } else { None }
+    }
+
+    fn found_all(self, holds: fn(Fact, Span) -> Bool) -> Bool {
+        match self.found {
+            Some(f) => match f.fact {
+                Some(fact) => holds(fact, f.span),
+                None => true,
+            },
+            None => true,
+        }
+    }
+
+    fn it_was_so_in_that_span(self) -> Bool {
+        self.found_all(
+            fn(fact: Fact, span: Span) {
+                exists t in span.asked..=span.answered {
+                    exists case in self.was[t] {
+                        Look::is_so(fact, case)
+                    }
+                }
+            }
+        )
+    }
+
+    fn it_was_so_since_the_reader_began(self) -> Bool {
+        self.found_all(
+            fn(fact: Fact, span: Span) {
+                exists case in self.since {
+                    Look::is_so(fact, case)
+                }
+            }
+        )
+    }
+
+    // During all of that millisecond, for every moment up to now.
+    fn what_is_said_of_a_moment_was_so(self) -> Bool {
+        match self.found {
+            Some(f) => all moment in 0..=self.clock {
+                match Look::as_of(f, moment) {
+                    Some(fact) => all case in self.was[moment] {
+                        Look::is_so(fact, case)
+                    },
+                    None => true,
+                }
+            },
+            None => true,
+        }
+    }
+
+    // Witnesses.
+    fn no_content_is_found(self) -> Bool {
+        self.found_all(fn(fact: Fact, span: Span) { fact == HasBegun })
+    }
+
+    // It is right about the span, and by now the content is another one.
+    fn every_content_is_still_so(self) -> Bool {
+        self.found_all(fn(fact: Fact, span: Span) { Look::is_so(fact, self.now) })
+    }
+
+    fn nothing_is_known_of_a_later_moment(self) -> Bool {
+        match self.found {
+            Some(f) => all moment in 0..=self.clock {
+                Look::as_of(f, moment) == None
+            },
+            None => true,
+        }
+    }
+}
+
+model who_has_the_role {
+    const END = 4;
+    const CHANGES = 2;
+    const ASKS_ANEW = true;
+    const THE_SAME_MOMENT_IS_NOT_LATER = true;
+    const ASKS_WHO_HAS_THE_ROLE = true;
+    const LOOKS_AT_THE_HOLDER = true;
+    const LOOKS_AT_IT_AFTERWARDS = true;
+    const TAKES_THE_SPAN_OF_THE_FIRST = true;
+    const A_FAILED_LOOK_IS_UNKNOWN = true;
+    const KNOWS_WHAT_CAN_CHANGE = true;
+    const SAYS_NOTHING_OF_EARLIER_MOMENTS = true;
+    const SAYS_NOTHING_OF_THE_MOMENT_ITSELF = true;
+    init = Holder::init;
+    next = Holder::next;
+    invariants = [
+        Holder::the_holder_had_the_role_in_that_span,
+        Holder::the_holder_had_the_role_since_the_reader_began,
+    ];
+    deadlock = false;
+}
+
+model one_look {
+    ..who_has_the_role;
+    init = Look::init;
+    next = Look::next;
+    invariants = [
+        Look::it_was_so_in_that_span,
+        Look::it_was_so_since_the_reader_began,
+        Look::what_is_said_of_a_moment_was_so,
+    ];
+}
+
+// Controls. In each one a rule is off, and what it protects has to fail.
+model takes_an_old_answer_for_the_holder {
+    ..who_has_the_role;
+    const ASKS_ANEW = false;
+    invariants = [Holder::the_holder_had_the_role_since_the_reader_began];
+    expect = invariant(Holder::the_holder_had_the_role_since_the_reader_began);
+}
+
+model takes_an_answer_of_the_same_millisecond {
+    ..who_has_the_role;
+    const THE_SAME_MOMENT_IS_NOT_LATER = false;
+    invariants = [Holder::the_holder_had_the_role_since_the_reader_began];
+    expect = invariant(Holder::the_holder_had_the_role_since_the_reader_began);
+}
+
+model takes_the_requested_session_for_the_holder {
+    ..who_has_the_role;
+    const ASKS_WHO_HAS_THE_ROLE = false;
+    invariants = [Holder::the_holder_had_the_role_in_that_span];
+    expect = invariant(Holder::the_holder_had_the_role_in_that_span);
+}
+
+model takes_an_ended_session_for_the_holder {
+    ..who_has_the_role;
+    const LOOKS_AT_THE_HOLDER = false;
+    invariants = [Holder::the_holder_had_the_role_in_that_span];
+    expect = invariant(Holder::the_holder_had_the_role_in_that_span);
+}
+
+model looks_at_the_holder_too_early {
+    ..who_has_the_role;
+    const LOOKS_AT_IT_AFTERWARDS = false;
+    invariants = [Holder::the_holder_had_the_role_in_that_span];
+    expect = invariant(Holder::the_holder_had_the_role_in_that_span);
+}
+
+// The rule of the interface until a review.
+model takes_the_time_of_the_later_answer {
+    ..who_has_the_role;
+    const TAKES_THE_SPAN_OF_THE_FIRST = false;
+    invariants = [Holder::the_holder_had_the_role_in_that_span];
+    expect = invariant(Holder::the_holder_had_the_role_in_that_span);
+}
+
+model takes_an_old_look_for_a_new_one {
+    ..one_look;
+    const ASKS_ANEW = false;
+    invariants = [Look::it_was_so_since_the_reader_began];
+    expect = invariant(Look::it_was_so_since_the_reader_began);
+}
+
+model takes_a_failed_look_for_a_missing_content {
+    ..one_look;
+    const A_FAILED_LOOK_IS_UNKNOWN = false;
+    invariants = [Look::it_was_so_in_that_span];
+    expect = invariant(Look::it_was_so_in_that_span);
+}
+
+// The rule of the interface until a review.
+model takes_what_can_change_for_the_moment_of_the_answer {
+    ..one_look;
+    const KNOWS_WHAT_CAN_CHANGE = false;
+    invariants = [Look::what_is_said_of_a_moment_was_so];
+    expect = invariant(Look::what_is_said_of_a_moment_was_so);
+}
+
+model takes_a_later_answer_for_an_earlier_moment {
+    ..one_look;
+    const SAYS_NOTHING_OF_EARLIER_MOMENTS = false;
+    invariants = [Look::what_is_said_of_a_moment_was_so];
+    expect = invariant(Look::what_is_said_of_a_moment_was_so);
+}
+
+model takes_an_answer_for_all_of_its_millisecond {
+    ..one_look;
+    const SAYS_NOTHING_OF_THE_MOMENT_ITSELF = false;
+    invariants = [Look::what_is_said_of_a_moment_was_so];
+    expect = invariant(Look::what_is_said_of_a_moment_was_so);
+}
+
+// Witnesses.
+model a_holder_can_be_found {
+    ..who_has_the_role;
+    invariants = [Holder::no_holder_is_found];
+    expect = invariant(Holder::no_holder_is_found);
+}
+
+model a_holder_can_lose_the_role_since {
+    ..who_has_the_role;
+    invariants = [Holder::every_holder_still_has_the_role];
+    expect = invariant(Holder::every_holder_still_has_the_role);
+}
+
+model a_content_can_be_found {
+    ..one_look;
+    invariants = [Look::no_content_is_found];
+    expect = invariant(Look::no_content_is_found);
+}
+
+model a_content_can_change_since {
+    ..one_look;
+    invariants = [Look::every_content_is_still_so];
+    expect = invariant(Look::every_content_is_still_so);
+}
+
+model a_later_moment_can_be_known {
+    ..one_look;
+    invariants = [Look::nothing_is_known_of_a_later_moment];
+    expect = invariant(Look::nothing_is_known_of_a_later_moment);
+}

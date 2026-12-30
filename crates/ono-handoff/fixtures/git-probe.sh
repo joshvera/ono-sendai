@@ -2,7 +2,7 @@
 # What does Git promise a store of handoffs? The answers are in docs/research/2026-12-30-git-as-a-store.md.
 # It only touches a new directory in the temporary one, and removes that at its end.
 set -u
-W=$(mktemp -d); trap 'rm -r "$W"' EXIT; cd "$W" || exit 1
+W=$(mktemp -d); trap 'chmod -R u+w "$W" && rm -r "$W"' EXIT; cd "$W" || exit 1
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1
 export GIT_AUTHOR_NAME=ono-handoff GIT_AUTHOR_EMAIL= GIT_COMMITTER_NAME=ono-handoff GIT_COMMITTER_EMAIL= GIT_AUTHOR_DATE="@0 +0000" GIT_COMMITTER_DATE="@0 +0000"
 git init -q --bare s.git; g() { git --git-dir=s.git "$@"; }
@@ -53,4 +53,23 @@ g rev-list --objects --verify-objects $C >/dev/null; echo "verify healthy: $?"
 rm -f $(f $eb); g rev-list --objects --verify-objects $E >/dev/null; echo "verify with a missing blob: $?"
 echo "--- symref update"; g update-ref --no-deref refs/ono-handoff/v1/p/sym $D $C; echo "no-deref on a symref: $?; target $(g rev-parse $R | cut -c1-8) sym $(g rev-parse refs/ono-handoff/v1/p/sym| cut -c1-8) D ${D:0:8}"
 echo "--- race of 8"; for k in 1 2 3 4 5 6 7 8; do ( c=$(mk race$k); g update-ref --no-deref refs/ono-handoff/v1/p/race $c $Z 2>/dev/null && echo "won $k" ) & done; wait
-g -c core.fsync=all -c core.fsyncMethod=fsync update-ref refs/ono-handoff/v1/p/synced $A $Z; echo "fsync=all: $?"
+echo "--- how often it syncs: one object, then one ref"
+n=0
+syncs() { # what to call it, then the settings
+  local name=$1; shift; n=$((n + 1))
+  local o; o=$(printf 'synced %s' $n | GIT_TRACE2_EVENT="$W/trace" g "$@" hash-object -w --stdin); GIT_TRACE2_EVENT="$W/trace" g "$@" update-ref refs/ono-handoff/v1/p/synced-$n $A $Z
+  echo "$name: $(grep -o '"category":"fsync","name":"[a-z-]*","count":[0-9]*' trace | sed 's/.*"name":"//; s/","count":/ /' | tr '\n' ';')"; rm trace
+}
+syncs "by default"
+syncs "core.fsync=all" -c core.fsync=all
+syncs "and core.fsyncMethod=fsync" -c core.fsync=all -c core.fsyncMethod=fsync
+g config core.fsync none; g config core.fsyncMethod writeout-only
+syncs "the repository says none"
+syncs "the repository says none, and -c says all" -c core.fsync=all -c core.fsyncMethod=fsync
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsync GIT_CONFIG_VALUE_0=none syncs "the environment says none, and -c says all" -c core.fsync=all -c core.fsyncMethod=fsync
+echo "--- the environment leads elsewhere"
+mkdir elsewhere; o=$(printf 'elsewhere' | GIT_OBJECT_DIRECTORY="$W/elsewhere" g hash-object -w --stdin)
+echo "with GIT_OBJECT_DIRECTORY, the store has the object: $(g cat-file -e $o 2>/dev/null && echo yes || echo no)"
+printf '#!/bin/sh\nexit 1\n' > hooks/reference-transaction
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0="$W/hooks" g update-ref refs/ono-handoff/v1/p/hooked $A $Z 2>/dev/null; echo "with a hook from the environment: exit $?"
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0="$W/hooks" g -c core.hooksPath=/dev/null update-ref refs/ono-handoff/v1/p/hooked $A $Z; echo "and with -c core.hooksPath=/dev/null: exit $?"

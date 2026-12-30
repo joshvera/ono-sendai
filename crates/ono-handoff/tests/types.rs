@@ -3,7 +3,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use ono_handoff::names::{Digest, ProjectId, Revision, Role, RoleName, Scope, SessionAddress};
+use ono_handoff::names::{
+    ActionKind, Digest, ProjectId, ReceiptId, Revision, Role, RoleName, Scope, SessionAddress,
+};
 use ono_handoff::record::{How, Invalid, Record};
 use ono_handoff::store::Wake;
 use serde_json::{Value, json};
@@ -124,22 +126,36 @@ fn the_replies_are_those_of_the_falsifier() {
     );
 }
 
+/// What ono says of a prompt, without what differs anyway: its ID is random, and it was changed when it was over.
+fn submission(name: &str) -> Value {
+    let mut reply: Value = serde_json::from_str(&fixture(&format!("../{name}.json"))).unwrap();
+    let submission = &mut reply["structuredContent"]["submission"];
+    for field in ["id", "createdAt", "updatedAt"] {
+        assert!(submission[field].take() != Value::Null, "{field}");
+    }
+    reply["structuredContent"].clone()
+}
+
 /// The first prompt was never typed, and the worker had the second. If this fails after the probe was run again, ono tells them
 /// apart by now, and the rule that "cancelled" proves nothing can be looked at again.
 #[test]
 fn ono_says_the_same_of_a_cancelled_prompt_whether_or_not_it_was_taken() {
-    let [never_typed, had_been_taken] = ["never-typed", "had-been-taken"].map(|name| {
-        let mut reply: Value =
-            serde_json::from_str(&fixture(&format!("../cancelled/{name}.json"))).unwrap();
-        let submission = &mut reply["structuredContent"]["submission"];
-        assert_eq!(submission["state"], "cancelled");
-        // Its ID is random, and it was changed when it was cancelled. Neither says why.
-        for field in ["id", "createdAt", "updatedAt"] {
-            assert!(submission[field].take() != Value::Null, "{field}");
-        }
-        reply["structuredContent"].clone()
-    });
-    assert_eq!(never_typed, had_been_taken);
+    let never_typed = submission("cancelled/never-typed");
+    assert_eq!(never_typed["submission"]["state"], "cancelled");
+    assert_eq!(never_typed, submission("cancelled/had-been-taken"));
+}
+
+/// The worker never took the first prompt, and a person was wrong to say so. It was at work on the second. The same goes for this
+/// rule: "failed" with "unknown" proves nothing.
+#[test]
+fn ono_says_the_same_of_an_unknown_end_whether_or_not_the_prompt_was_taken() {
+    let never_taken = submission("ended-unknown/never-taken");
+    let said = &never_taken["submission"];
+    assert_eq!(
+        (&said["state"], &said["error"]["code"]),
+        (&json!("failed"), &json!("unknown"))
+    );
+    assert_eq!(never_taken, submission("ended-unknown/had-been-taken"));
 }
 
 #[test]
@@ -204,11 +220,15 @@ fn a_record_that_contradicts_itself_is_refused() {
 
 #[test]
 fn a_name_that_leads_elsewhere_is_refused() {
-    for text in ["", ".", "..", "../x", "a/b", ".hidden", "a b", "a\0"] {
+    for text in ["", "../x", "a/b", "a b", "a\0"] {
         assert!(ProjectId::try_from(text).is_err(), "{text:?}");
         assert!(Scope::try_from(text).is_err(), "{text:?}");
     }
-    assert!(ProjectId::try_from("44fd-0.project.0").is_ok());
+    // ono takes these, and the name of a ref has no dot of them.
+    for text in [".", "..", ".hidden", "44fd-0.project.0"] {
+        assert!(ProjectId::try_from(text).is_ok(), "{text:?}");
+        assert!(Scope::try_from(text).is_err(), "{text:?}");
+    }
     assert!(
         Scope::try_from("Item").is_err(),
         "a disk may not tell it from another"
@@ -224,4 +244,24 @@ fn a_name_that_leads_elsewhere_is_refused() {
         Role::try_from("orchestrator".to_owned()),
         Ok(Role::Orchestrator)
     );
+}
+
+#[test]
+fn a_start_by_the_product_names_its_kind_and_its_receipt() {
+    let start = |kind: &str, receipt: &str| {
+        changed(|record| {
+            record["starts"][0]["how"] = json!({ "product": { "kind": kind, "receipt": receipt } });
+        })
+    };
+    let record = start("job", "receipts/1").unwrap();
+    assert_eq!(
+        record.contents().starts[0].how,
+        How::Product {
+            kind: ActionKind::try_from("job").unwrap(),
+            receipt: ReceiptId::try_from("receipts/1").unwrap(),
+        }
+    );
+    for (kind, receipt) in [("", "r"), ("a job", "r"), ("job", ""), ("job", "a\nb")] {
+        assert!(start(kind, receipt).is_err(), "{kind:?}, {receipt:?}");
+    }
 }

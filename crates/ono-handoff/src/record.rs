@@ -5,8 +5,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::names::{
-    CreateKey, Digest, Locator, ProjectId, RequestId, Revision, Role, Scope, SessionAddress,
-    StartId,
+    ActionKind, CreateKey, Digest, Locator, ProjectId, ReceiptId, RequestId, Revision, Role, Scope,
+    SessionAddress, StartId,
 };
 
 const VERSION: u32 = 1;
@@ -38,7 +38,8 @@ pub struct Contents {
     pub decision: ContentRef,
     pub acceptance: ContentRef,
     pub evidence: Vec<ContentRef>,
-    /// Every start of this item so far, also those against earlier revisions, and also those that are over.
+    /// Every start of this item so far, also those that are over. First all of the revision before, in their order and unchanged,
+    /// and then the new ones.
     pub starts: Vec<Start>,
 }
 
@@ -50,7 +51,7 @@ pub struct Contents {
 #[serde(deny_unknown_fields)]
 pub struct Start {
     pub id: StartId,
-    /// The revision that it was made against. A later revision does not change that.
+    /// The revision that it was made against, which is the first one that has it. A later revision does not change that.
     pub against: Revision,
     pub how: How,
 }
@@ -69,7 +70,10 @@ pub enum How {
     /// By `agents_create`. No tool of ono shows the key, so only the product can say what became of it.
     Create { key: CreateKey },
     /// By the product itself. ono knows nothing of it.
-    Product { kind: String, receipt: String },
+    Product {
+        kind: ActionKind,
+        receipt: ReceiptId,
+    },
 }
 
 /// One revision. It is valid on its own. Whether it continues the one before it is for whoever has both.

@@ -27,7 +27,7 @@ pub struct PendingItem {
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Open(Tip),
-    /// The product cannot say whether it is over.
+    /// The product cannot say whether it is over, or said it only before this list was begun.
     Unknown(Tip),
     /// Also one that only a wake speaks of.
     Held(Trouble),

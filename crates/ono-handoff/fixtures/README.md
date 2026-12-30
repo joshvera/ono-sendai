@@ -25,7 +25,7 @@ The replies are results of `tools/call`, recorded from the real tools:
 pnpm install && node crates/ono-handoff/fixtures/probe.mjs --write
 ```
 
-`git-probe.sh` shows what Git does with the refs of a store. It needs only Git, and works in a directory of its own.
+`--write` also stores `cancelled/` and `ended-unknown/`. `git-probe.sh` shows what Git does with the refs of a store. It needs only Git, and works in a directory of its own.
 
 From the store, the wake and the replies alone, with every reply asked for after the record was read, contents that match, and a product that says nothing of `s`:
 
@@ -36,10 +36,14 @@ From the store, the wake and the replies alone, with every reply asked for after
 | `s`, the prompt | unknown (unconfirmed), against revision 1 |
 | `s`, its action | unknown (no evidence) |
 | Holds | `s`, for `example-item` only |
-| `s` at any moment before its answer came, such as when revision 2 was published | unknown |
+| `s` at any given moment, such as when revision 2 was published | unknown |
 
 It fails if `s` counts as running, as not started, or as safe to repeat.
 
 ## `cancelled/`
 
 What `agents_submission` says of two prompts to one worker that were cancelled. The first was never typed. The second was unconfirmed, a person released it, and the worker had it. The replies are the same but for the ID and the times, so from either of them the prompt is unknown, and its item is held.
+
+## `ended-unknown/`
+
+The same for `failed` with `unknown`, which ono says when a session has ended. The first prompt was typed, nobody could say whether the worker had it, and a person was wrong to say so. The worker was at work on the second. ono's own message for both is "the prompt was taken", and only one was.

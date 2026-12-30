@@ -74,6 +74,9 @@ class Probe extends Account {
   settled(key) { this.must({ type: "settled", key, gateOpen: true }); }
   take(key) { this.must({ type: "taken", key }); }
   link(key, turn) { this.must({ type: "turn_linked", key, turn }); }
+  /** Whether ono still has the prompt anywhere from where it could go to a tab. */
+  canStillGo() { return this.state.mailbox.length + this.state.inFlight.length > 0; }
+  erase(session) { this.run("agents_delete", { agentId: session, mode: "erase" }); }
 }
 
 const S = "request-s";
@@ -128,6 +131,46 @@ const cases = {
     const linked = says(await p.submission(S));
     p.take(key);
     return [before, linked, says(await p.submission(S))];
+  },
+  async "unconfirmed; a person says that the agent has it, and it does not; then the session ends"() {
+    const p = Probe.with("lead");
+    p.prompt(p.a, S);
+    p.settle(p.giveUp(), "read");
+    const read = says(await p.submission(S));
+    const canStillGo = p.canStillGo();
+    p.end(p.a);
+    return { read, canStillGo, ended: says(await p.submission(S)) };
+  },
+  async "the same to the orchestrator A, and the role moves to B before A ends"() {
+    const p = Probe.with("orchestrator");
+    p.prompt(p.a, S);
+    p.settle(p.giveUp(), "read");
+    p.moveTo(p.b);
+    p.ready(p.b);
+    const moved = { ...says(await p.submission(S)), canStillGo: p.canStillGo() };
+    p.end(p.a);
+    return { moved, ended: says(await p.submission(S)) };
+  },
+  async "unconfirmed; a person says that the agent has it; then its late hook"() {
+    const p = Probe.with("lead");
+    p.prompt(p.a, S);
+    const key = p.giveUp();
+    p.settle(key, "read");
+    p.link(key, "t1");
+    return says(await p.submission(S));
+  },
+  async "unconfirmed; the session ends; then a person decides"() {
+    const seen = {};
+    for (const role of ["lead", "orchestrator"]) {
+      const p = Probe.with(role);
+      p.prompt(p.a, S);
+      const key = p.giveUp();
+      p.end(p.a);
+      const ended = says(await p.submission(S));
+      const isHeard = p.send({ type: "settle", settle: { ...key, action: "read" } });
+      seen[role] = { ended, isHeard, after: says(await p.submission(S)) };
+    }
+    return seen;
   },
   async "refused busy, at delivery turn"() {
     const p = Probe.with("lead");
@@ -261,6 +304,64 @@ const cases = {
     p.moveTo(p.b);
     return says(await p.submission(S));
   },
+  async "what is over for ono: does it go to a tab again after the role moved, and A was woken anew?"() {
+    const seen = {};
+    const ends = {
+      cancelled: p => { p.tell(p.a, { type: "working" }); p.prompt(p.a, S); p.run("agents_cancel", { agentId: p.a, submissionId: S }); },
+      cancelledByTheEnd: p => { p.tell(p.a, { type: "working" }); p.prompt(p.a, S); p.end(p.a); },
+      busy: p => { p.prompt(p.a, S, "turn"); p.busy(p.attempt(), "working"); },
+      notLinked: p => { p.prompt(p.a, S); p.take(p.attempt()); },
+      linked: p => { p.prompt(p.a, S); const key = p.attempt(); p.take(key); p.link(key, "t1"); },
+      // For contrast: this one is not over.
+      queued: p => { p.tell(p.a, { type: "working" }); p.prompt(p.a, S); },
+    };
+    for (const [name, end] of Object.entries(ends)) {
+      // Only the orchestrator's mail moves with the role. What is for one session is looked at with that one.
+      const p = Probe.with(name === "cancelledByTheEnd" ? "lead" : "orchestrator");
+      end(p);
+      p.given = [];
+      p.moveTo(p.b);
+      p.ready(p.b);
+      if (!p.state.sessions.get(p.a).ended) p.end(p.a);
+      p.run("agents_wake", { agentId: p.a });
+      const woken = [...p.state.sessions.values()].find(({ resumedFrom }) => resumedFrom === p.a);
+      if (woken) p.ready(woken.id);
+      seen[name] = { ...says(await p.submission(S)), isWoken: woken !== undefined, isGivenAgain: p.given.some(text => text.includes(S)) };
+    }
+    return seen;
+  },
+  async "to the orchestrator A, queued; the role moves to B, A is erased, and then B is ready"() {
+    const p = Probe.with("orchestrator");
+    p.tell(p.a, { type: "working" });
+    p.tell(p.b, { type: "working" });
+    p.prompt(p.a, S);
+    p.moveTo(p.b);
+    p.end(p.a);
+    p.erase(p.a);
+    const erased = says(await p.submission(S));
+    p.given = [];
+    p.ready(p.b);
+    return { erased, isGivenToBAfterThat: p.given.some(text => text.includes(S)), stillSays: says(await p.submission(S)) };
+  },
+  async "asked about before it was sent; then sent"() {
+    const p = Probe.with("lead");
+    const before = says(await p.submission(S));
+    p.prompt(p.a, S);
+    return [before, says(await p.submission(S))];
+  },
+  async "to the orchestrator A, who took it and nobody heard; the role moves to B, who gets it as well"() {
+    const p = Probe.with("orchestrator");
+    p.prompt(p.a, S);
+    const first = p.giveUp();
+    p.moveTo(p.b);
+    const moved = { ...says(await p.submission(S)), isWithBToo: p.attempt(p.b).attempt !== first.attempt };
+    const second = p.attempt(p.b);
+    p.take(second);
+    p.link(second, "t9");
+    p.link(first, "t1");
+    p.take(first);
+    return { moved, afterBothTookIt: says(await p.submission(S)) };
+  },
   async "unknown request; unknown session; an address on another host"() {
     const p = Probe.with("lead");
     return [says(await p.submission("request-never")), says(await p.submission(S, "nobody")),
@@ -315,6 +416,9 @@ const cases = {
     const before = count();
     p.run("agents_create", args);
     const [{ request, session }] = p.state.pendingHostCommands.values();
+    p.offline();
+    p.online();
+    const isSentAgain = p.effects.some(effect => effect.type === "host_command" && effect.request === request);
     const agent = await p.call("agents_get", { agentId: at(session) });
     const shown = JSON.stringify([agent, await p.call("agents_list", {}), await p.getProject()]);
     p.run("agents_create", args);
@@ -322,7 +426,7 @@ const cases = {
     p.must({ type: "host_result", request, session, result: { type: "failed", reason: "no" } });
     const failed = count() - before;
     p.run("agents_create", args);
-    return { keyIsShown: shown.includes("create-key-1"), again, afterFailedOpen: failed, sameKeyAfterFailedOpen: { new: count() - before, created: p.response.created } };
+    return { isSentAgain, keyIsShown: shown.includes("create-key-1"), again, afterFailedOpen: failed, sameKeyAfterFailedOpen: { new: count() - before, created: p.response.created } };
   },
 };
 
@@ -357,6 +461,22 @@ async function cancelled() {
   return { "never-typed": await run(false), "had-been-taken": await run(true) };
 }
 
+/** Two prompts to one worker whose session ended, and ono calls both failed, with "unknown". The first was only typed, and a person was wrong to say that the worker had it. The worker was at work on the second. */
+async function endedUnknown() {
+  const run = async wasTaken => {
+    const p = Probe.with("lead");
+    p.prompt(p.a, S);
+    if (wasTaken) {
+      const key = p.attempt();
+      p.take(key);
+      p.link(key, "t1");
+    } else p.settle(p.giveUp(), "read");
+    p.end(p.a);
+    return JSON.parse(JSON.stringify(await p.submission(S)).replaceAll(p.a, "session-a"));
+  };
+  return { "never-taken": await run(false), "had-been-taken": await run(true) };
+}
+
 const answers = {};
 for (const [name, run] of Object.entries(cases)) answers[name] = await run();
 console.log(JSON.stringify(answers, null, 1));
@@ -365,7 +485,9 @@ if (process.argv.includes("--write")) {
   for (const [name, reply] of Object.entries(raw)) {
     writeFileSync(new URL(`falsifier/replies/${name}.json`, import.meta.url), `${JSON.stringify(reply, null, 2)}\n`);
   }
-  for (const [name, reply] of Object.entries(await cancelled())) {
-    writeFileSync(new URL(`cancelled/${name}.json`, import.meta.url), `${JSON.stringify(reply, null, 2)}\n`);
+  for (const [dir, replies] of Object.entries({ cancelled: await cancelled(), "ended-unknown": await endedUnknown() })) {
+    for (const [name, reply] of Object.entries(replies)) {
+      writeFileSync(new URL(`${dir}/${name}.json`, import.meta.url), `${JSON.stringify(reply, null, 2)}\n`);
+    }
   }
 } else console.log(JSON.stringify(raw, null, 1));

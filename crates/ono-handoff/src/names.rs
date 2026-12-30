@@ -86,7 +86,7 @@ name!(
     /// three characters. A file name has at most 255, so one that is longer than 200 there is refused.
     ProjectId,
     "a project ID",
-    |text| is_id(text, 1) && !text.starts_with('.') && stored_length(text) <= 200
+    |text| is_id(text, 1) && stored_length(text) <= 200
 );
 name!(
     /// One item of work in a project. It is also part of a name in the store, and lowercase since a disk may not tell case apart.
@@ -120,6 +120,18 @@ name!(
     FieldName,
     "a field name",
     |text| is_slug(text, 64, |b| b.is_ascii_lowercase())
+);
+name!(
+    /// What the product calls a kind of action that it starts itself.
+    ActionKind,
+    "a kind of action",
+    |text| is_slug(text, 64, |b| b.is_ascii_lowercase())
+);
+name!(
+    /// Where the product notes what became of an action that it started itself. Only the product knows how to read it.
+    ReceiptId,
+    "a receipt",
+    |text| (1..=1024).contains(&text.len()) && !text.contains(char::is_control)
 );
 name!(
     /// Given to a start by the product, and never to another one of the same item.

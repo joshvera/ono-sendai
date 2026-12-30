@@ -8,25 +8,30 @@
 // Begins with: no refs and no commits, and every writer at rest.
 //
 // Steps: a writer notes a request (the tip that it has read, an operation ID, the contents). To publish, it looks at the
-// history, writes a commit, starts a git that moves the ref from that tip or does nothing, and looks again. It can die between
-// any two steps, and git goes on without it. The same request can be published again at any time. Others read, list what is
-// pending, delete the cache or remove a lock. A git can be killed, the power can fail, and somebody can damage an item.
+// history, writes a commit, starts a git that moves the ref from that tip or does nothing, waits for that git, and looks again.
+// It can die between any two steps, and its git goes on without it. The same request can be published again at any time, with a
+// git of its own. Others read, list what is pending, delete the cache or remove a lock. A git can be killed, the power can fail,
+// and somebody can damage an item.
 //
 // What a caller sees is `told`: the answer of this step, and nothing after a step without one. Also to be seen are `refs`,
 // `objects`, `locked` and `cache`. Fields with `#` are only for the rules below.
 //
+// A wake names a revision by the digest of its record, and each record has the digest of the one before. So a wake stands for
+// all records up to that revision, and for nothing of the operations: these are beside the record.
+//
 // Bounds: up to two writers, two items, three revisions, three operation IDs, two gits at work, one lock, one power failure and
-// one damage, and not all of these at once: each model names its own. An item has at most two commits at a time
-// that no ref leads to, or one in `two_items`. Nothing is claimed beyond that.
+// one damage, and not all of these at once: each model names its own. An item has at most two commits at a time that no ref
+// leads to, or one in `two_items`. A reader has at most two wakes. Nothing is claimed beyond that.
 //
 // Taken for granted, so real Git has to show it:
 // - Git moves a ref in one step, and what a commit needs is on the disk before that.
-// - A power failure takes back at most the last move of one ref, and no commit that a ref leads to.
+// - A power failure can take back any number of the last moves of each ref, but leaves no ref at a revision that it never had.
+//   It can also lose a commit that a ref leads to. That is the same as damage, and is not modelled apart.
 // - Whatever is wrong with an item is noticed (`broken`). Which damage there is, is a matter for tests.
 // - A person removes a lock only when no git is at work on that item.
 //
-// A loss that the caller knows nothing of is not noticed: see `a_loss_that_nobody_speaks_of`. Not here: the names of refs, the
-// bytes of a record, and starts that are added later. Revision 1 always has the only start.
+// A loss that the caller knows nothing of is not noticed: see `a_loss_that_nobody_speaks_of`. Not here: the names of refs and
+// the bytes of a record.
 
 const REVISIONS: Int;
 const POWER_FAILURES: Int;
@@ -35,8 +40,10 @@ const LOCKS: Int;
 // Commits of one item that no ref leads to, or not yet, and gits at work, at any one time.
 const STRAYS: Int;
 const GITS: Int;
+const GITS_FOR_ONE_REQUEST: Int;
 // What a writer can ask for.
-const BODIES: Set<Body>;
+const TEXTS: Set<Text>;
+const EDITS: Set<Edit>;
 const BOTH_ITEMS: Bool;
 // Somebody reads, lists what is pending, and the product says whether the work on an item is over.
 const HAS_READERS: Bool;
@@ -49,7 +56,11 @@ const COUNTS_ONLY_WHAT_A_REF_LEADS_TO: Bool;
 const COMPARES_THE_BODY: Bool;
 const REFUSES_A_LOST_START: Bool;
 const REFUSES_A_CHANGED_START: Bool;
+const REFUSES_A_MOVED_START: Bool;
+const REFUSES_A_LATE_START: Bool;
 const HEEDS_THE_WAKE: Bool;
+const HEEDS_EVERY_WAKE: Bool;
+const READS_THE_TIP: Bool;
 const HOLDS_WHAT_IS_BROKEN: Bool;
 const ITEMS_ARE_APART: Bool;
 const NAMES_ARE_APART: Bool;
@@ -57,6 +68,8 @@ const LISTS_WHAT_IS_BROKEN: Bool;
 const VIEW_IS_FROM_THE_REFS: Bool;
 const UNKNOWN_WORK_IS_PENDING: Bool;
 const ONLY_A_SOUND_ITEM_IS_OVER: Bool;
+const HEEDS_ONLY_A_NEW_WORD: Bool;
+const LEAVES_OUT_WHAT_IS_OVER: Bool;
 
 type Item =
     | One
@@ -66,11 +79,37 @@ type Writer;
 
 type Operation;
 
-type Body =
+type Text =
     | This
     | That
-    | WithoutTheStart
-    | WithTheStartChanged
+
+type How =
+    | AsItWasMade
+    | Otherwise
+
+struct Start {
+    id: 1..=REVISIONS,
+    // The revision that it was made against.
+    against: 0..=REVISIONS,
+    how: How,
+}
+
+// What a writer does with the starts of the revision before. Only the first two are right.
+type Edit =
+    | Keeps
+    | Adds
+    // The new one is said to be against the revision before.
+    | AddsLate
+    | AddsInFront
+    | Swaps
+    | Changes
+    | Loses
+
+// The record of a revision, without the digest of the one before.
+struct Body {
+    text: Text,
+    starts: Seq<Start>,
+}
 
 struct Entry {
     item: Item,
@@ -86,11 +125,18 @@ struct Request {
     entry: Entry,
 }
 
+// One process that is to move a ref. Two for the same request are two.
+struct Git {
+    request: Request,
+    n: 1..=4,
+}
+
 type Step =
 // It has no request, or has noted one. That note outlives it.
     | Rests
     | Writes
-    | Waits
+    // For its own git, and for no other one.
+    | Waits(1..=4)
 
 type Work =
     | Open
@@ -124,6 +170,8 @@ type Told =
     | Reused(Int)
     | LostStart
     | ChangedStart
+    | MovedStart
+    | LateStart
     | Trouble(Why)
     | NotPublished
     | Unsure
@@ -138,19 +186,24 @@ struct Shelf {
     requests: Map<Writer, Option<Request>>,
     steps: Map<Writer, Step>,
     // Each is about to move a ref, also if its writer is dead.
-    gits: Set<Request>,
+    gits: Set<Git>,
     work: Map<Item, Work>,
+    // What the product said before it last changed its mind.
+    word_before: Map<Item, Work>,
     // The items that somebody has noted as pending.
     cache: Set<Item>,
-    // The latest history that somebody was told of. A wake names one of its revisions.
-    known: Map<Item, History>,
+    // The longest histories that somebody was told of. A wake names one of their revisions. After a loss there can be two that
+    // do not continue each other.
+    known: Map<Item, Set<History>>,
     told: Told,
     power_failures: 0..=POWER_FAILURES,
     damages: 0..=DAMAGES,
     #undone: Set<Item>,
-    // Of those whose git is still at work.
+    // Those that were refused, or said to be not published, while a git for them was still at work.
     #denied: Set<Request>,
+    #not_published: Set<Request>,
     #a_denied_one_came: Bool,
+    #one_came_after_all: Bool,
     #a_receipt_was_wrong: Bool,
     #a_denial_was_wrong: Bool,
     #went_on_unread: Bool,
@@ -167,14 +220,17 @@ impl Shelf {
             steps: {w -> Rests for w: Writer},
             gits: {},
             work: {i -> Open for i: Item},
+            word_before: {i -> Open for i: Item},
             cache: {},
-            known: {i -> [] for i: Item},
+            known: {i -> {} for i: Item},
             told: Silence,
             power_failures: 0,
             damages: 0,
             #undone: {},
             #denied: {},
+            #not_published: {},
             #a_denied_one_came: false,
+            #one_came_after_all: false,
             #a_receipt_was_wrong: false,
             #a_denial_was_wrong: false,
             #went_on_unread: false,
@@ -182,11 +238,17 @@ impl Shelf {
     }
 
     fn first(q: History, n: Int) -> History {
-        if n <= 0 || q.len() == 0 { [] } else { [q.head()] ++ Shelf::first(q.tail(), n - 1) }
+        q.slice(0, if n < q.len() { n } else { q.len() })
     }
 
     fn continues(q: History, start: History) -> Bool {
         q.len() >= start.len() && Shelf::first(q, start.len()) == start
+    }
+
+    // By the records alone, as a wake does.
+    fn has_the_records(q: History, wake: History) -> Bool {
+        let record = fn(e: Entry) { (e.item, e.body) };
+        q.len() >= wake.len() && Shelf::first(q, wake.len()).map(record) == wake.map(record)
     }
 
     fn quiet(self) -> Shelf {
@@ -210,18 +272,38 @@ impl Shelf {
         i in self.broken || !ITEMS_ARE_APART && self.broken != {}
     }
 
-    // The history has to have what the caller knows of.
-    fn missing(chain: History, known: History) -> Option<Why> {
-        if Shelf::continues(chain, known) {
+    // Each wake that there can be, and `[]` for none.
+    fn wakes(self, i: Item) -> Set<History> {
+        {[]} | {Shelf::first(h, n) for h in self.known[i], n: 1..=REVISIONS}
+    }
+
+    // The history has to have what each wake names.
+    fn missing(chain: History, wakes: Set<History>) -> Option<Why> {
+        let named = wakes - {[]};
+        let heeded = if !HEEDS_THE_WAKE {
+            {}
+        } else if HEEDS_EVERY_WAKE || named == {} {
+            named
+        } else {
+            {
+                choose w in named {
+                    true
+                },
+            }
+        };
+        let others = {w for w in heeded if !Shelf::has_the_records(chain, w)};
+        if others == {} {
             None
-        } else if chain.len() < known.len() {
+        } else if exists w in others {
+            chain.len() < w.len()
+        } {
             Some(Lost)
         } else {
             Some(Diverged)
         }
     }
 
-    fn read(self, i: Item, wake: History) -> Answer {
+    fn read(self, i: Item, wakes: Set<History>) -> Answer {
         let chain = self.chain(i);
         let is_broken = self.is_broken(i);
         if is_broken && !HOLDS_WHAT_IS_BROKEN && chain.len() > 1 {
@@ -229,38 +311,75 @@ impl Shelf {
         } else if is_broken {
             Held(Broken)
         } else {
-            match (if HEEDS_THE_WAKE { Shelf::missing(chain, wake) } else { None }) {
+            match Shelf::missing(chain, wakes) {
                 Some(why) => Held(why),
-                None => if chain == [] { Nothing } else { At(chain) },
-            }
-        }
-    }
-
-    fn shown(self, i: Item, wake: History) -> Shown {
-        let is_listed = if VIEW_IS_FROM_THE_REFS {
-            self.chain(i) != [] && (LISTS_WHAT_IS_BROKEN || !(i in self.broken)) || wake != []
-        } else {
-            i in self.cache
-        };
-        if !is_listed || self.work[i] == Over && !ONLY_A_SOUND_ITEM_IS_OVER {
-            Absent
-        } else {
-            match self.read(i, wake) {
-                Nothing => Absent,
-                Held(why) => IsHeld(why),
-                At(chain) => match self.work[i] {
-                    Open => Pending(chain.len()),
-                    Unsaid => if UNKNOWN_WORK_IS_PENDING { Unknown(chain.len()) } else { Absent },
-                    Over => Absent,
+                None => if chain == [] {
+                    Nothing
+                } else if !READS_THE_TIP && wakes - {[]} != {} {
+                    At(
+                        Shelf::first(
+                            chain,
+                            (
+                                choose w in wakes - {[]} {
+                                    true
+                                }
+                            ).len()
+                        )
+                    )
+                } else {
+                    At(chain)
                 },
             }
         }
     }
 
-    // With no wake, or with one that names any revision that somebody was told of.
-    action somebody_reads(self, i: Item, wake: 0..=REVISIONS) -> Shelf {
-        require HAS_READERS && (i == One || BOTH_ITEMS) && wake <= self.known[i].len();
-        let answer = self.read(i, Shelf::first(self.known[i], wake));
+    // `is_old` if the product was asked before this list was begun.
+    fn shown(self, i: Item, wakes: Set<History>, is_old: Bool) -> Shown {
+        let is_listed = if VIEW_IS_FROM_THE_REFS {
+            self.chain(i) != []
+            && (LISTS_WHAT_IS_BROKEN || !(i in self.broken))
+            || wakes - {[]} != {}
+        } else {
+            i in self.cache
+        };
+        let word = if !is_old {
+            self.work[i]
+        } else if HEEDS_ONLY_A_NEW_WORD {
+            Unsaid
+        } else {
+            self.word_before[i]
+        };
+        if !is_listed || word == Over && !ONLY_A_SOUND_ITEM_IS_OVER {
+            Absent
+        } else {
+            match self.read(i, wakes) {
+                Nothing => Absent,
+                Held(why) => IsHeld(why),
+                At(chain) => match word {
+                    Open => Pending(chain.len()),
+                    Unsaid => if UNKNOWN_WORK_IS_PENDING { Unknown(chain.len()) } else { Absent },
+                    Over => if LEAVES_OUT_WHAT_IS_OVER { Absent } else { Pending(chain.len()) },
+                },
+            }
+        }
+    }
+
+    // It is told of this history, and so of all that the history continues.
+    fn told_of(known: Set<History>, h: History) -> Set<History> {
+        if h == []
+        || exists k in known {
+            Shelf::continues(k, h)
+        } {
+            known
+        } else {
+            {k for k in known if !Shelf::continues(h, k)} | {h}
+        }
+    }
+
+    // With two wakes at most, late or not, and maybe from before a loss.
+    action somebody_reads(self, i: Item, a: History, b: History) -> Shelf {
+        require HAS_READERS && (i == One || BOTH_ITEMS);
+        let answer = self.read(i, {a, b});
         let latest = match answer {
             At(chain) => chain,
             Nothing => [],
@@ -269,19 +388,16 @@ impl Shelf {
         Self {
             ..self,
             told: Read(answer),
-            known:
-                if latest.len() > self.known[i].len() {
-                    self.known.update(i, latest)
-                } else {
-                    self.known
-                },
+            known: self.known.update(i, Shelf::told_of(self.known[i], latest)),
         }
     }
 
     // A new process, with nothing but the store, the product's word, and maybe the latest wakes.
-    action somebody_lists(self, has_wakes: Bool) -> Shelf {
+    action somebody_lists(self, has_wakes: Bool, is_old: Bool) -> Shelf {
         require HAS_READERS;
-        let view = {i -> self.shown(i, if has_wakes { self.known[i] } else { [] }) for i: Item};
+        let view = {
+            i -> self.shown(i, if has_wakes { self.known[i] } else { {} }, is_old) for i: Item
+        };
         Self {
             ..self,
             told: View(view),
@@ -302,22 +418,113 @@ impl Shelf {
         Self {
             ..self.quiet(),
             work: self.work.update(i, work),
+            word_before: self.word_before.update(i, self.work[i]),
         }
     }
 
     // ─── Publishing ──────────────────────────────────────────────────────────
 
+    fn starts_of(h: History) -> Seq<Start> {
+        if h == [] { [] } else { h[h.len() - 1].body.starts }
+    }
+
+    // None if there is nothing to do that with.
+    fn edited(before: Seq<Start>, revision: Int, edit: Edit) -> Option<Seq<Start>> {
+        let new = Start { id: before.len() + 1, against: revision, how: AsItWasMade };
+        match edit {
+            Keeps => Some(before),
+            Adds => Some(before.push(new)),
+            AddsLate => if revision > 1 {
+                Some(
+                    before.push(Start {
+                        ..new,
+                        against: revision - 1,
+                    })
+                )
+            } else {
+                None
+            },
+            AddsInFront => if before.len() > 0 { Some([new] ++ before) } else { None },
+            Swaps => if before.len() > 1 {
+                Some([before[1], before[0]] ++ before.slice(2, before.len()))
+            } else {
+                None
+            },
+            Changes => if before.len() > 0 {
+                Some(
+                    before.update(
+                        0,
+                        Start {
+                            ..before[0],
+                            how: Otherwise,
+                        }
+                    )
+                )
+            } else {
+                None
+            },
+            Loses => if before.len() > 0 { Some(before.tail()) } else { None },
+        }
+    }
+
     // Any operation, so also one that was used before, by mistake or not.
-    action writer_asks(self, w: Writer, i: Item, operation: Operation, body: Body) -> Shelf {
+    action writer_asks(
+        self,
+        w: Writer,
+        i: Item,
+        operation: Operation,
+        text: Text,
+        edit: Edit
+    ) -> Shelf {
         require self.requests[w] == None && (i == One || BOTH_ITEMS) && !self.is_broken(i);
         let expected = self.chain(i);
         require expected.len() < REVISIONS;
-        // The first revision has the start. What is done to it later is up to the writer.
-        require body in BODIES && (body in {This, That} || expected != []);
-        let entry = Entry { item: i, operation, body };
+        require let Some(starts) = Shelf::edited(
+            Shelf::starts_of(expected),
+            expected.len() + 1,
+            edit
+        );
+        let entry = Entry { item: i, operation, body: Body { text, starts } };
         Self {
             ..self.quiet(),
             requests: self.requests.update(w, Some(Request { item: i, expected, entry })),
+        }
+    }
+
+    // What is wrong with the starts of a revision, by those of the one before. The earlier ones come first and as they were, and
+    // each new one is against this very revision.
+    fn complaint(before: Seq<Start>, now: Seq<Start>, revision: Int) -> Option<Told> {
+        let ids = {now[n].id for n in 0..now.len()};
+        let is_kept = fn(start: Start) {
+            exists n in 0..now.len() {
+                now[n] == start
+            }
+        };
+        if REFUSES_A_LOST_START
+        && exists n in 0..before.len() {
+            !(before[n].id in ids)
+        } {
+            Some(LostStart)
+        } else if REFUSES_A_CHANGED_START
+        && exists n in 0..before.len() {
+            before[n].id in ids && !is_kept(before[n])
+        } {
+            Some(ChangedStart)
+        } else if REFUSES_A_MOVED_START
+        && exists n in 0..before.len() {
+            is_kept(before[n]) && now[n] != before[n]
+        } {
+            Some(MovedStart)
+        } else if REFUSES_A_LATE_START
+        && exists n in 0..now.len() {
+            now[n].against != revision
+            && all m in 0..before.len() {
+                before[m].id != now[n].id
+            }
+        } {
+            Some(LateStart)
+        } else {
+            None
         }
     }
 
@@ -342,12 +549,8 @@ impl Shelf {
             Some(Reused(same.min()))
         } else if chain != r.expected && LOSES_IF_STALE {
             Some(Stale(chain.len()))
-        } else if r.entry.body == WithoutTheStart && REFUSES_A_LOST_START {
-            Some(LostStart)
-        } else if r.entry.body == WithTheStartChanged && REFUSES_A_CHANGED_START {
-            Some(ChangedStart)
         } else {
-            None
+            Shelf::complaint(Shelf::starts_of(r.expected), r.entry.body.starts, published.len())
         }
     }
 
@@ -355,8 +558,12 @@ impl Shelf {
     // first time and every later one are the same, since nobody knows here whether there was one before.
     action writer_looks(self, w: Writer) -> Shelf {
         require let Some(r) = self.requests[w];
-        let is_again = self.steps[w] == Waits;
-        require self.steps[w] == Rests || is_again && !(r in self.gits);
+        let is_again = self.steps[w] != Rests;
+        require match self.steps[w] {
+            Rests => true,
+            Writes => false,
+            Waits(n) => !(Git { request: r, n } in self.gits),
+        };
         let goes_on = self.verdict(r) == None && !is_again;
         let told = match self.verdict(r) {
             Some(Trouble(why)) => if is_again { Unsure } else { Trouble(why) },
@@ -373,6 +580,8 @@ impl Shelf {
             Reused(_) => true,
             LostStart => true,
             ChangedStart => true,
+            MovedStart => true,
+            LateStart => true,
             _ => false,
         };
         let i = r.item;
@@ -389,8 +598,8 @@ impl Shelf {
                     self.requests
                 },
             known:
-                if has_a_receipt && published.len() > self.known[i].len() {
-                    self.known.update(i, published)
+                if has_a_receipt {
+                    self.known.update(i, Shelf::told_of(self.known[i], published))
                 } else {
                     self.known
                 },
@@ -401,9 +610,22 @@ impl Shelf {
                 } else {
                     self.objects
                 },
-            #denied: if is_denied && r in self.gits { self.#denied | {r} } else { self.#denied },
+            #denied:
+                if is_denied && self.is_at_work_for(r) { self.#denied | {r} } else { self.#denied },
+            #not_published:
+                if told == NotPublished && self.is_at_work_for(r) {
+                    self.#not_published | {r}
+                } else {
+                    self.#not_published
+                },
             #a_receipt_was_wrong: self.#a_receipt_was_wrong || has_a_receipt && !is_there,
             #a_denial_was_wrong: self.#a_denial_was_wrong || is_denied && is_there,
+        }
+    }
+
+    fn is_at_work_for(self, r: Request) -> Bool {
+        exists g in self.gits {
+            g.request == r
         }
     }
 
@@ -417,50 +639,70 @@ impl Shelf {
             && !Shelf::continues(self.refs[r.item], h)
         };
         // Bounds, and no rules.
-        require strays.len() <= STRAYS && (self.gits | {r}).len() <= GITS;
+        let at_work_for_it = {g for g in self.gits if g.request == r};
+        require strays.len() <= STRAYS
+        && self.gits.len() < GITS
+        && at_work_for_it.len() < GITS_FOR_ONE_REQUEST;
+        let used = {g.n for g in at_work_for_it} | {
+            n for n: 1..=4 if exists v: Writer {
+                self.requests[v] == Some(r) && self.steps[v] == Waits(n)
+            }
+        };
+        let n = ((1..=4) - used).min();
         Self {
             ..self.quiet(),
             objects:
                 if WRITES_THE_COMMIT_FIRST { self.objects | {published} } else { self.objects },
-            gits: self.gits | {r},
-            steps: self.steps.update(w, Waits),
+            gits: self.gits | {Git { request: r, n }},
+            steps: self.steps.update(w, Waits(n)),
+        }
+    }
+
+    // No other git is at work for the same request.
+    fn is_its_last(self, g: Git) -> Bool {
+        all other in self.gits {
+            other == g || other.request != g.request
         }
     }
 
     // In one step, or not at all. If it fails, that says nothing on why.
-    action git_moves_the_ref(self, r: Request) -> Shelf {
-        require r in self.gits;
+    action git_moves_the_ref(self, g: Git) -> Shelf {
+        require g in self.gits;
+        let r = g.request;
         let at = Shelf::ref_of(r.item);
         let chain = self.refs[at];
-        let done = Shelf {
+        let may_move = chain == r.expected || !MOVES_ONLY_FROM_THE_EXPECTED_TIP || !LOSES_IF_STALE;
+        let moves = !(at in self.locked) && may_move;
+        let base = if LOSES_IF_STALE { r.expected } else { chain };
+        require moves ==> base.len() < REVISIONS;
+        let ended = if self.is_its_last(g) { {r} } else { {} };
+        Self {
             ..self.quiet(),
-            gits: self.gits - {r},
-            #denied: self.#denied - {r},
-        };
-        let is_expected = chain == r.expected;
-        let may_move = is_expected || !MOVES_ONLY_FROM_THE_EXPECTED_TIP || !LOSES_IF_STALE;
-        if at in self.locked || !may_move {
-            done
-        } else {
-            let base = if LOSES_IF_STALE { r.expected } else { chain };
-            require base.len() < REVISIONS;
-            Shelf {
-                ..done,
-                refs: self.refs.update(at, base.push(r.entry)),
-                #a_denied_one_came: self.#a_denied_one_came || r in self.#denied,
-                #went_on_unread: self.#went_on_unread || base != r.expected,
-            }
+            gits: self.gits - {g},
+            refs: if moves { self.refs.update(at, base.push(r.entry)) } else { self.refs },
+            #denied: self.#denied - ended,
+            #not_published: self.#not_published - ended,
+            #a_denied_one_came: self.#a_denied_one_came || moves && r in self.#denied,
+            #one_came_after_all: self.#one_came_after_all || moves && r in self.#not_published,
+            #went_on_unread: self.#went_on_unread || moves && base != r.expected,
         }
     }
 
     // Before it moved the ref. After that, there is nothing left to kill.
-    action git_is_killed(self, r: Request, leaves_a_lock: Bool) -> Shelf {
-        require r in self.gits && (leaves_a_lock ==> self.locked.len() < LOCKS);
+    action git_is_killed(self, g: Git, leaves_a_lock: Bool) -> Shelf {
+        require g in self.gits && (leaves_a_lock ==> self.locked.len() < LOCKS);
+        let ended = if self.is_its_last(g) { {g.request} } else { {} };
         Self {
             ..self.quiet(),
-            gits: self.gits - {r},
-            #denied: self.#denied - {r},
-            locked: if leaves_a_lock { self.locked | {Shelf::ref_of(r.item)} } else { self.locked },
+            gits: self.gits - {g},
+            locked:
+                if leaves_a_lock {
+                    self.locked | {Shelf::ref_of(g.request.item)}
+                } else {
+                    self.locked
+                },
+            #denied: self.#denied - ended,
+            #not_published: self.#not_published - ended,
         }
     }
 
@@ -484,8 +726,8 @@ impl Shelf {
     action a_person_removes_the_lock(self, i: Item) -> Shelf {
         require i in self.locked
         && (
-            all r in self.gits {
-                Shelf::ref_of(r.item) != i
+            all g in self.gits {
+                Shelf::ref_of(g.request.item) != i
             }
         );
         Self {
@@ -496,17 +738,36 @@ impl Shelf {
 
     // ─── Trouble ─────────────────────────────────────────────────────────────
 
-    // The last move of a ref can be undone, also if somebody has a receipt for it. Everything that runs is gone.
-    action power_fails(self, i: Item) -> Shelf {
-        require self.power_failures < POWER_FAILURES && self.refs[i] != [];
+    // It takes back the last moves of a ref, as many as it likes, also if somebody has a receipt for them. Everything that runs is
+    // gone, and a git can leave its lock.
+    action power_fails(self, one: 0..=REVISIONS, two: 0..=REVISIONS, leaves_a_lock: Bool) -> Shelf {
+        require self.power_failures < POWER_FAILURES;
+        require one <= self.refs[One].len() && two <= self.refs[Two].len();
+        require leaves_a_lock ==> self.gits != {} && self.locked.len() < LOCKS;
+        let left = {i -> Shelf::first(self.refs[i], if i == One { one } else { two }) for i: Item};
         Self {
             ..self.quiet(),
             power_failures: self.power_failures + 1,
-            refs: self.refs.update(i, Shelf::first(self.refs[i], self.refs[i].len() - 1)),
+            refs: left,
             gits: {},
             steps: {w -> Rests for w: Writer},
-            #undone: self.#undone | {i},
+            locked:
+                if leaves_a_lock {
+                    self.locked | {
+                        Shelf::ref_of(
+                            (
+                                choose g in self.gits {
+                                    true
+                                }
+                            ).request.item
+                        ),
+                    }
+                } else {
+                    self.locked
+                },
+            #undone: self.#undone | {i for i: Item if left[i] != self.refs[i]},
             #denied: {},
+            #not_published: {},
         }
     }
 
@@ -524,33 +785,40 @@ impl Shelf {
             any w: Writer {
                 any i: Item,
                 operation: Operation,
-                body: Body {
-                    self.writer_asks(w, i, operation, body)
+                text in TEXTS,
+                edit in EDITS {
+                    self.writer_asks(w, i, operation, text, edit)
                 },
                 self.writer_looks(w),
                 self.writer_writes_the_commit(w),
                 self.writer_dies(w),
                 self.the_request_is_forgotten(w),
             },
-            any r in self.gits {
-                self.git_moves_the_ref(r),
+            any g in self.gits {
+                self.git_moves_the_ref(g),
                 any leaves_a_lock: Bool {
-                    self.git_is_killed(r, leaves_a_lock)
+                    self.git_is_killed(g, leaves_a_lock)
                 },
             },
             any i: Item {
-                any wake: 0..=REVISIONS {
-                    self.somebody_reads(i, wake)
+                any a in self.wakes(i),
+                b in self.wakes(i) {
+                    self.somebody_reads(i, a, b)
                 },
                 any work: Work {
                     self.the_product_says(i, work)
                 },
                 self.a_person_removes_the_lock(i),
-                self.power_fails(i),
                 self.somebody_damages(i),
             },
-            any has_wakes: Bool {
-                self.somebody_lists(has_wakes)
+            any one: 0..=REVISIONS,
+            two: 0..=REVISIONS,
+            leaves_a_lock: Bool {
+                self.power_fails(one, two, leaves_a_lock)
+            },
+            any has_wakes: Bool,
+            is_old: Bool {
+                self.somebody_lists(has_wakes, is_old)
             },
             self.the_cache_is_deleted(),
         }
@@ -561,7 +829,12 @@ impl Shelf {
     // One winner for each revision, and nobody ever takes its place.
     fn what_is_known_stays(self) -> Bool {
         all i: Item {
-            i in self.#undone || Shelf::continues(self.chain(i), self.known[i])
+            i in self.#undone
+            || (
+                all h in self.known[i] {
+                    Shelf::continues(self.chain(i), h)
+                }
+            )
         }
     }
 
@@ -606,30 +879,67 @@ impl Shelf {
         !self.#went_on_unread
     }
 
-    fn the_start_is_kept_as_it_was(self) -> Bool {
+    // In every revision, all starts of the one before come first, in their order and unchanged.
+    fn each_start_is_kept_as_it_was(self) -> Bool {
         all i: Item,
-        n: 1..=REVISIONS {
-            n <= self.refs[i].len() ==> self.refs[i][n - 1].body in {This, That}
+        n: 1..REVISIONS {
+            n < self.refs[i].len()
+            ==> {
+                let before = self.refs[i][n - 1].body.starts;
+                let now = self.refs[i][n].body.starts;
+                before.len() <= now.len() && now.slice(0, before.len()) == before
+            }
         }
     }
 
-    // For every wake that there can be.
-    fn no_superseded_revision_is_read(self) -> Bool {
+    fn each_start_is_against_the_revision_that_brings_it(self) -> Bool {
         all i: Item,
-        n: 0..=REVISIONS {
-            let wake = Shelf::first(self.known[i], n);
-            match self.read(i, wake) {
-                At(chain) => Shelf::continues(chain, wake)
-                && (i in self.#undone || Shelf::continues(chain, self.known[i])),
-                Nothing => wake == [],
-                Held(_) => true,
+        n: 1..=REVISIONS {
+            n <= self.refs[i].len()
+            ==> {
+                let before = Shelf::starts_of(Shelf::first(self.refs[i], n - 1));
+                let now = self.refs[i][n - 1].body.starts;
+                all m in 0..now.len() {
+                    now[m].against == n
+                    || exists k in 0..before.len() {
+                        before[k].id == now[m].id
+                    }
+                }
+            }
+        }
+    }
+
+    // Whatever wakes the reader has.
+    fn no_superseded_revision_is_read(self) -> Bool {
+        all i: Item {
+            all a in self.wakes(i),
+            b in self.wakes(i) {
+                match self.read(i, {a, b}) {
+                    At(chain) => chain == self.chain(i),
+                    Nothing => self.chain(i) == [],
+                    Held(_) => true,
+                }
+            }
+        }
+    }
+
+    fn a_loss_is_noticed_by_every_wake(self) -> Bool {
+        all i: Item {
+            all a in self.wakes(i),
+            b in self.wakes(i) {
+                let has_all = Shelf::has_the_records(self.chain(i), a)
+                && Shelf::has_the_records(self.chain(i), b);
+                match self.read(i, {a, b}) {
+                    Held(_) => true,
+                    _ => has_all,
+                }
             }
         }
     }
 
     fn what_is_broken_holds(self) -> Bool {
         all i in self.broken {
-            self.read(i, []) == Held(Broken)
+            self.read(i, {}) == Held(Broken)
         }
     }
 
@@ -637,8 +947,8 @@ impl Shelf {
         all i: Item {
             i in self.broken | self.#undone
             || (
-                all n: 0..=REVISIONS {
-                    match self.read(i, Shelf::first(self.known[i], n)) {
+                all wake in self.wakes(i) {
+                    match self.read(i, {wake}) {
                         Held(_) => false,
                         _ => true,
                     }
@@ -647,23 +957,26 @@ impl Shelf {
         }
     }
 
-    // Whatever is in the cache, whoever died, and also if the product calls a broken one over.
+    // Whatever is in the cache, whoever died, and also if the product calls a broken one over, or did so once.
     fn no_pending_item_is_missing(self) -> Bool {
-        all i: Item,
-        n: 0..=REVISIONS {
-            let wake = Shelf::first(self.known[i], n);
-            let is_over = match self.read(i, wake) {
-                At(_) => self.work[i] == Over,
-                _ => false,
-            };
-            (self.refs[i] != [] || wake != []) && !is_over ==> self.shown(i, wake) != Absent
+        all i: Item {
+            all wake in self.wakes(i),
+            is_old: Bool {
+                let is_over = match self.read(i, {wake}) {
+                    At(_) => self.work[i] == Over,
+                    _ => false,
+                };
+                (self.refs[i] != [] || wake != [])
+                && !is_over
+                ==> self.shown(i, {wake}, is_old) != Absent
+            }
         }
     }
 
     fn what_is_over_is_not_pending(self) -> Bool {
         all i: Item {
-            match self.read(i, []) {
-                At(_) => self.work[i] == Over ==> self.shown(i, []) == Absent,
+            match self.read(i, {}) {
+                At(_) => self.work[i] == Over ==> self.shown(i, {}, false) == Absent,
                 _ => true,
             }
         }
@@ -678,13 +991,6 @@ impl Shelf {
                 Shelf::continues(self.refs[One], h)
             },
             _ => true,
-        }
-    }
-
-    fn no_writer_is_stale(self) -> Bool {
-        match self.told {
-            Stale(_) => false,
-            _ => true
         }
     }
 
@@ -703,16 +1009,16 @@ impl Shelf {
         }
     }
 
-    // "Not published" is only for now: a git of an earlier try is still at work.
-    fn not_published_is_final(self) -> Bool {
-        self.told == NotPublished ==> self.gits == {}
+    // "Not published" is only for now. The git of an earlier try of this very request was still at work, and moved the ref.
+    fn what_was_not_published_never_comes(self) -> Bool {
+        !self.#one_came_after_all
     }
 
     fn no_two_items_move_at_once(self) -> Bool {
         !(
             exists a in self.gits,
             b in self.gits {
-                a.item == One && b.item == Two
+                a.request.item == One && b.request.item == Two
             }
         )
     }
@@ -741,7 +1047,23 @@ impl Shelf {
 
     fn every_loss_is_noticed(self) -> Bool {
         match self.told {
-            Read(At(chain)) => Shelf::continues(chain, self.known[One]),
+            Read(At(chain)) => all h in self.known[One] {
+                Shelf::continues(chain, h)
+            },
+            _ => true,
+        }
+    }
+
+    // One that somebody was told of is gone, and by now the same record is there by another operation. No wake tells them apart.
+    fn no_record_comes_back(self) -> Bool {
+        all h in self.known[One] {
+            Shelf::has_the_records(self.refs[One], h) ==> Shelf::continues(self.refs[One], h)
+        }
+    }
+
+    fn no_start_is_added_later(self) -> Bool {
+        match self.told {
+            Receipt(n) => n < 3 || self.refs[One][2].body.starts.len() < 3,
             _ => true,
         }
     }
@@ -756,7 +1078,9 @@ model store {
     const LOCKS = 0;
     const STRAYS = 2;
     const GITS = 2;
-    const BODIES = {This};
+    const GITS_FOR_ONE_REQUEST = 2;
+    const TEXTS = {This};
+    const EDITS = {Keeps};
     const BOTH_ITEMS = false;
     const HAS_READERS = false;
     const MOVES_ONLY_FROM_THE_EXPECTED_TIP = true;
@@ -767,7 +1091,11 @@ model store {
     const COMPARES_THE_BODY = true;
     const REFUSES_A_LOST_START = true;
     const REFUSES_A_CHANGED_START = true;
+    const REFUSES_A_MOVED_START = true;
+    const REFUSES_A_LATE_START = true;
     const HEEDS_THE_WAKE = true;
+    const HEEDS_EVERY_WAKE = true;
+    const READS_THE_TIP = true;
     const HOLDS_WHAT_IS_BROKEN = true;
     const ITEMS_ARE_APART = true;
     const NAMES_ARE_APART = true;
@@ -775,6 +1103,8 @@ model store {
     const VIEW_IS_FROM_THE_REFS = true;
     const UNKNOWN_WORK_IS_PENDING = true;
     const ONLY_A_SOUND_ITEM_IS_OVER = true;
+    const HEEDS_ONLY_A_NEW_WORD = true;
+    const LEAVES_OUT_WHAT_IS_OVER = true;
     init = Shelf::init;
     next = Shelf::next;
     invariants = [
@@ -786,8 +1116,10 @@ model store {
         Shelf::what_was_denied_never_comes,
         Shelf::an_operation_is_there_once,
         Shelf::nobody_amends_what_they_have_not_read,
-        Shelf::the_start_is_kept_as_it_was,
+        Shelf::each_start_is_kept_as_it_was,
+        Shelf::each_start_is_against_the_revision_that_brings_it,
         Shelf::no_superseded_revision_is_read,
+        Shelf::a_loss_is_noticed_by_every_wake,
         Shelf::what_is_broken_holds,
         Shelf::only_its_own_trouble_holds_an_item,
         Shelf::no_pending_item_is_missing,
@@ -800,12 +1132,19 @@ model store {
     deadlock = false;
 }
 
-// Every kind of contents, also under an operation ID that was used.
+// Two writers with different contents, also under an operation ID that was used.
 model contents {
     ..store;
     const REVISIONS = 2;
     type Operation = {o1, o2};
-    const BODIES = {This, That, WithoutTheStart, WithTheStartChanged};
+    const TEXTS = {This, That};
+}
+
+// Everything that a writer can do with the starts, over three revisions.
+model later_starts {
+    ..store;
+    type Writer = {w1};
+    const EDITS = {Keeps, Adds, AddsLate, AddsInFront, Swaps, Changes, Loses};
 }
 
 // The power fails, an item is damaged and a lock stays.
@@ -818,18 +1157,30 @@ model trouble {
     const LOCKS = 1;
 }
 
+// Two items at once, and one of them is locked.
 model two_items {
     ..trouble;
     const POWER_FAILURES = 0;
+    const DAMAGES = 0;
     const STRAYS = 1;
+    const GITS_FOR_ONE_REQUEST = 1;
     const BOTH_ITEMS = true;
+}
+
+// Or one of them is damaged.
+model two_items_and_damage {
+    ..two_items;
+    const DAMAGES = 1;
+    const LOCKS = 0;
 }
 
 // What readers and the pending view make of trouble.
 model pending {
     ..trouble;
     type Writer = {w1};
+    const TEXTS = {This, That};
     const LOCKS = 0;
+    const GITS = 1;
     const HAS_READERS = true;
 }
 
@@ -837,6 +1188,7 @@ model pending_of_two {
     ..pending;
     const REVISIONS = 1;
     type Operation = {o1};
+    const TEXTS = {This};
     const BOTH_ITEMS = true;
 }
 
@@ -846,6 +1198,13 @@ model git_replaces_what_is_there {
     const MOVES_ONLY_FROM_THE_EXPECTED_TIP = false;
     invariants = [Shelf::what_is_known_stays];
     expect = invariant(Shelf::what_is_known_stays);
+}
+
+model a_stale_request_is_published_all_the_same {
+    ..store;
+    const MOVES_ONLY_FROM_THE_EXPECTED_TIP = false;
+    invariants = [Shelf::what_was_denied_never_comes];
+    expect = invariant(Shelf::what_was_denied_never_comes);
 }
 
 model a_stale_writer_goes_on_from_the_new_tip {
@@ -891,22 +1250,50 @@ model any_contents_get_the_receipt {
 }
 
 model a_start_can_be_left_out {
-    ..contents;
+    ..later_starts;
     const REFUSES_A_LOST_START = false;
-    invariants = [Shelf::the_start_is_kept_as_it_was];
-    expect = invariant(Shelf::the_start_is_kept_as_it_was);
+    invariants = [Shelf::each_start_is_kept_as_it_was];
+    expect = invariant(Shelf::each_start_is_kept_as_it_was);
 }
 
 model a_start_can_be_rewritten {
-    ..contents;
+    ..later_starts;
     const REFUSES_A_CHANGED_START = false;
-    invariants = [Shelf::the_start_is_kept_as_it_was];
-    expect = invariant(Shelf::the_start_is_kept_as_it_was);
+    invariants = [Shelf::each_start_is_kept_as_it_was];
+    expect = invariant(Shelf::each_start_is_kept_as_it_was);
+}
+
+model a_start_can_be_moved {
+    ..later_starts;
+    const REFUSES_A_MOVED_START = false;
+    invariants = [Shelf::each_start_is_kept_as_it_was];
+    expect = invariant(Shelf::each_start_is_kept_as_it_was);
+}
+
+model a_start_can_come_late {
+    ..later_starts;
+    const REFUSES_A_LATE_START = false;
+    invariants = [Shelf::each_start_is_against_the_revision_that_brings_it];
+    expect = invariant(Shelf::each_start_is_against_the_revision_that_brings_it);
 }
 
 model does_not_heed_the_wake {
     ..pending;
     const HEEDS_THE_WAKE = false;
+    invariants = [Shelf::a_loss_is_noticed_by_every_wake];
+    expect = invariant(Shelf::a_loss_is_noticed_by_every_wake);
+}
+
+model heeds_only_one_wake {
+    ..pending;
+    const HEEDS_EVERY_WAKE = false;
+    invariants = [Shelf::a_loss_is_noticed_by_every_wake];
+    expect = invariant(Shelf::a_loss_is_noticed_by_every_wake);
+}
+
+model reads_what_the_wake_names {
+    ..pending;
+    const READS_THE_TIP = false;
     invariants = [Shelf::no_superseded_revision_is_read];
     expect = invariant(Shelf::no_superseded_revision_is_read);
 }
@@ -962,6 +1349,21 @@ model a_broken_item_can_be_over {
     expect = invariant(Shelf::no_pending_item_is_missing);
 }
 
+// The product called it over, and has opened it again since.
+model an_old_word_counts {
+    ..pending;
+    const HEEDS_ONLY_A_NEW_WORD = false;
+    invariants = [Shelf::no_pending_item_is_missing];
+    expect = invariant(Shelf::no_pending_item_is_missing);
+}
+
+model lists_what_is_over {
+    ..pending;
+    const LEAVES_OUT_WHAT_IS_OVER = false;
+    invariants = [Shelf::what_is_over_is_not_pending];
+    expect = invariant(Shelf::what_is_over_is_not_pending);
+}
+
 // Witnesses.
 model a_commit_can_stay_without_a_ref {
     ..store;
@@ -983,8 +1385,8 @@ model an_operation_can_be_asked_for_twice {
 
 model what_was_not_published_can_still_come {
     ..store;
-    invariants = [Shelf::not_published_is_final];
-    expect = invariant(Shelf::not_published_is_final);
+    invariants = [Shelf::what_was_not_published_never_comes];
+    expect = invariant(Shelf::what_was_not_published_never_comes);
 }
 
 model two_items_can_move_at_once {
@@ -994,7 +1396,7 @@ model two_items_can_move_at_once {
 }
 
 model an_item_goes_on_beside_a_broken_one {
-    ..two_items;
+    ..two_items_and_damage;
     invariants = [Shelf::no_item_goes_on_beside_a_broken_one];
     expect = invariant(Shelf::no_item_goes_on_beside_a_broken_one);
 }
@@ -1022,4 +1424,17 @@ model a_loss_that_nobody_speaks_of {
     ..pending;
     invariants = [Shelf::every_loss_is_noticed];
     expect = invariant(Shelf::every_loss_is_noticed);
+}
+
+// And another one. Nothing is lost by it: the record is the same to the last byte.
+model a_lost_record_can_come_back {
+    ..pending;
+    invariants = [Shelf::no_record_comes_back];
+    expect = invariant(Shelf::no_record_comes_back);
+}
+
+model starts_can_be_added_later {
+    ..later_starts;
+    invariants = [Shelf::no_start_is_added_later];
+    expect = invariant(Shelf::no_start_is_added_later);
 }

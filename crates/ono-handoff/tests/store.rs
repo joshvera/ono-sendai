@@ -190,6 +190,9 @@ fn each_item_has_a_ref_that_git_and_the_disk_tell_from_others() {
         "a_b",
         "a-b",
         "x.lock",
+        ".",
+        "..",
+        ".a",
         "44fd-0.project.0",
         "2e",
     ];
@@ -215,7 +218,7 @@ fn each_item_has_a_ref_that_git_and_the_disk_tell_from_others() {
 fn a_ref_that_no_item_has_is_not_taken_for_one() {
     for rest in [
         "p", "p/", "/s", "p/s/t", "P/s", "p/S", "p%2E0/s", "p%70/s", "p%/s", "p%2/s", "p%+f/s",
-        "p%ff/s", "%2ep/s",
+        "p%ff/s", ".p/s",
     ] {
         assert_eq!(item_of(&format!("{NAMESPACE}{rest}")), None, "{rest}");
     }

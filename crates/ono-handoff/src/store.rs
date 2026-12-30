@@ -15,13 +15,15 @@ pub trait Store {
     /// the first receipt, even if there are later revisions by now. The store never moves a request to a newer tip.
     ///
     /// It looks in this order: whether the history can be trusted and has the expected tip, whether it has the operation, whether
-    /// the tip is still the expected one, and whether each start is there as it was.
+    /// the tip is still the expected one, and whether the starts continue those of the revision before: first all of those, in
+    /// their order and as they were, and then the new ones, each against the revision that this request makes.
     fn publish(&self, request: &Request) -> Result<Receipt, PublishError>;
 
-    /// The latest revision, after the whole history behind it was checked, and that it continues what the wake names.
+    /// The latest revision, after the whole history behind it was checked, and that it has what each wake names. Wakes of other
+    /// items do not count. An old one does: after a loss, it may be the only one that shows it.
     ///
-    /// `now` is when the caller began: what was asked before that does not count for the answer.
-    fn read(&self, item: &Item, wake: Option<&Wake>, now: Timestamp) -> Result<Latest, Trouble>;
+    /// It is the latest one also if every wake names an earlier one. `now` is when the caller began: see [`Latest::read_at`].
+    fn read(&self, item: &Item, wakes: &[Wake], now: Timestamp) -> Result<Latest, Trouble>;
 
     /// Every item that has anything in the store, also one that cannot be read. An error if the list may lack one.
     fn items(&self) -> Result<Vec<Listed>, Trouble>;
@@ -76,7 +78,8 @@ pub struct Wake {
     pub item: Item,
     /// The latest when it was sent.
     pub revision: Revision,
-    /// The digest of that revision. A history that does not have it there has lost something.
+    /// The digest of that record, which has the digest of the one before. A history that does not have it there has lost
+    /// something. It says nothing of the operation, so the same record under another one is as good.
     pub record: Digest,
 }
 
@@ -85,7 +88,7 @@ pub struct Wake {
 pub struct Latest {
     pub record: Record,
     pub tip: Tip,
-    /// What was asked before this does not count for it.
+    /// What was asked before this, or in the same millisecond, does not count for it.
     pub read_at: Timestamp,
 }
 
@@ -123,7 +126,8 @@ pub enum Damage {
     Invalid(Invalid),
     /// The record is about another item or another revision than its place says.
     Misplaced,
-    /// It does not continue the revision before: that has another digest, or a start is gone or was changed.
+    /// It does not continue the revision before: that has another digest, or the starts are not those of before, in their order and
+    /// as they were, followed by new ones against this very revision.
     Discontinuous,
 }
 
@@ -138,11 +142,15 @@ pub enum PublishError {
     LostStart(StartId),
     /// It is there, and not as it was.
     ChangedStart(StartId),
+    /// It is as it was, and not in its place: a new one comes before it, or an earlier one after it.
+    MovedStart(StartId),
+    /// It is new, and against another revision than the one that this request makes.
+    LateStart(StartId),
     Invalid(Invalid),
     /// The history cannot be continued. Also if the expected tip is not in it any more: then something was lost.
     Trouble(Trouble),
-    /// The tip is still the expected one. This is only for now: if an earlier try was cut off, that one can still succeed. Keep
-    /// the request, and try the same one again. If that does not help, a person has to look: a writer that was killed can leave a
+    /// The tip is still the expected one. This is only for now: if an earlier try of this very request was cut off, that one can
+    /// still succeed. Keep the request, and try the same one again. If that does not help, a person has to look: a writer that was killed can leave a
     /// lock, and only a person can know that it is dead.
     NotPublished(String),
     /// It may have been published, and that could not be looked up. Try the same request again.
@@ -199,6 +207,8 @@ impl fmt::Display for PublishError {
             }
             Self::LostStart(id) => write!(f, "start {id} is missing"),
             Self::ChangedStart(id) => write!(f, "start {id} was changed"),
+            Self::MovedStart(id) => write!(f, "start {id} is not in its place"),
+            Self::LateStart(id) => write!(f, "start {id} is new, and against another revision"),
             Self::Invalid(reason) => reason.fmt(f),
             Self::Trouble(trouble) => trouble.fmt(f),
             Self::NotPublished(reason) => write!(f, "it was not published: {reason}"),
