@@ -1,8 +1,8 @@
-// Where the revisions of a handoff are, who may add one, and which items are pending (`Store` and `pending::rebuild` in
+// Where the revisions of a handoff are, who may add one, and which tasks are pending (`Store` and `pending::rebuild` in
 // crates/ono-handoff, by default in Git). What a new holder makes of the latest one is specs/handoff-recovery.spock. What Git
 // does was probed: docs/research/2026-12-30-git-as-a-store.md.
 //
-// A commit names all that came before it, so here it is that history: `Seq<Entry>`. The ref of an item leads to one, and an
+// A commit names all that came before it, so here it is that history: `Seq<Entry>`. The ref of a task leads to one, and an
 // empty one is no ref.
 //
 // Begins with: no refs and no commits, and every writer at rest.
@@ -11,7 +11,7 @@
 // history, writes a commit, starts a git that moves the ref from that tip or does nothing, waits for that git, and looks again.
 // It can die between any two steps, and its git goes on without it. The same request can be published again at any time, with a
 // git of its own. Others read, list what is pending, delete the cache or remove a lock. A git can be killed, the power can fail,
-// and somebody can damage an item.
+// and somebody can damage a task.
 //
 // What a caller sees is `told`: the answer of this step, and nothing after a step without one. Also to be seen are `refs`,
 // `objects`, `locked` and `cache`. Fields with `#` are only for the rules below.
@@ -19,16 +19,16 @@
 // A wake names a revision by the digest of its record, and each record has the digest of the one before. So a wake stands for
 // all records up to that revision, and for nothing of the operations: these are beside the record.
 //
-// Bounds: up to two writers, two items, three revisions, three operation IDs, two gits at work, one lock, one power failure and
-// one damage, and not all of these at once: each model names its own. An item has at most two commits at a time that no ref
-// leads to, or one in `two_items`. A reader has at most two wakes. Nothing is claimed beyond that.
+// Bounds: up to two writers, two tasks, three revisions, three operation IDs, two gits at work, one lock, one power failure and
+// one damage, and not all of these at once: each model names its own. A task has at most two commits at a time that no ref
+// leads to, or one in `two_tasks`. A reader has at most two wakes. Nothing is claimed beyond that.
 //
 // Taken for granted, so real Git has to show it:
 // - Git moves a ref in one step, and what a commit needs is on the disk before that.
 // - A power failure can take back any number of the last moves of each ref, but leaves no ref at a revision that it never had.
 //   It can also lose a commit that a ref leads to. That is the same as damage, and is not modelled apart.
-// - Whatever is wrong with an item is noticed (`broken`). Which damage there is, is a matter for tests.
-// - A person removes a lock only when no git is at work on that item.
+// - Whatever is wrong with a task is noticed (`broken`). Which damage there is, is a matter for tests.
+// - A person removes a lock only when no git is at work on that task.
 //
 // A loss that the caller knows nothing of is not noticed: see `a_loss_that_nobody_speaks_of`. Not here: the names of refs and
 // the bytes of a record.
@@ -37,15 +37,15 @@ const REVISIONS: Int;
 const POWER_FAILURES: Int;
 const DAMAGES: Int;
 const LOCKS: Int;
-// Commits of one item that no ref leads to, or not yet, and gits at work, at any one time.
+// Commits of one task that no ref leads to, or not yet, and gits at work, at any one time.
 const STRAYS: Int;
 const GITS: Int;
 const GITS_FOR_ONE_REQUEST: Int;
 // What a writer can ask for.
 const TEXTS: Set<Text>;
 const EDITS: Set<Edit>;
-const BOTH_ITEMS: Bool;
-// Somebody reads, lists what is pending, and the product says whether the work on an item is over.
+const BOTH_TASKS: Bool;
+// Somebody reads, lists what is pending, and the product says whether the work on a task is over.
 const HAS_READERS: Bool;
 // Each is a rule of the code. A control turns one off.
 const MOVES_ONLY_FROM_THE_EXPECTED_TIP: Bool;
@@ -62,16 +62,16 @@ const HEEDS_THE_WAKE: Bool;
 const HEEDS_EVERY_WAKE: Bool;
 const READS_THE_TIP: Bool;
 const HOLDS_WHAT_IS_BROKEN: Bool;
-const ITEMS_ARE_APART: Bool;
+const TASKS_ARE_APART: Bool;
 const NAMES_ARE_APART: Bool;
 const LISTS_WHAT_IS_BROKEN: Bool;
 const VIEW_IS_FROM_THE_REFS: Bool;
 const UNKNOWN_WORK_IS_PENDING: Bool;
-const ONLY_A_SOUND_ITEM_IS_OVER: Bool;
+const ONLY_A_SOUND_TASK_IS_OVER: Bool;
 const HEEDS_ONLY_A_NEW_WORD: Bool;
 const LEAVES_OUT_WHAT_IS_OVER: Bool;
 
-type Item =
+type Task =
     | One
     | Two
 
@@ -112,7 +112,7 @@ struct Body {
 }
 
 struct Entry {
-    item: Item,
+    task: Task,
     operation: Operation,
     body: Body,
 }
@@ -120,7 +120,7 @@ struct Entry {
 type History = Seq<Entry>;
 
 struct Request {
-    item: Item,
+    task: Task,
     expected: History,
     entry: Entry,
 }
@@ -162,7 +162,7 @@ type Shown =
 type Told =
     | Silence
     | Read(Answer)
-    | View(Map<Item, Shown>)
+    | View(Map<Task, Shown>)
     // The revision that has the operation.
     | Receipt(Int)
     // The revision that is the tip now.
@@ -177,28 +177,28 @@ type Told =
     | Unsure
 
 struct Shelf {
-    refs: Map<Item, History>,
+    refs: Map<Task, History>,
     // Every commit that was written, whether or not a ref leads to it.
     objects: Set<History>,
-    broken: Set<Item>,
+    broken: Set<Task>,
     // By a git that was killed.
-    locked: Set<Item>,
+    locked: Set<Task>,
     requests: Map<Writer, Option<Request>>,
     steps: Map<Writer, Step>,
     // Each is about to move a ref, also if its writer is dead.
     gits: Set<Git>,
-    work: Map<Item, Work>,
+    work: Map<Task, Work>,
     // What the product said before it last changed its mind.
-    word_before: Map<Item, Work>,
-    // The items that somebody has noted as pending.
-    cache: Set<Item>,
+    word_before: Map<Task, Work>,
+    // The tasks that somebody has noted as pending.
+    cache: Set<Task>,
     // The longest histories that somebody was told of. A wake names one of their revisions. After a loss there can be two that
     // do not continue each other.
-    known: Map<Item, Set<History>>,
+    known: Map<Task, Set<History>>,
     told: Told,
     power_failures: 0..=POWER_FAILURES,
     damages: 0..=DAMAGES,
-    #undone: Set<Item>,
+    #undone: Set<Task>,
     // Those that were refused, or said to be not published, while a git for them was still at work.
     #denied: Set<Request>,
     #not_published: Set<Request>,
@@ -212,17 +212,17 @@ struct Shelf {
 impl Shelf {
     action init() -> Shelf {
         Shelf {
-            refs: {i -> [] for i: Item},
+            refs: {i -> [] for i: Task},
             objects: {},
             broken: {},
             locked: {},
             requests: {w -> None for w: Writer},
             steps: {w -> Rests for w: Writer},
             gits: {},
-            work: {i -> Open for i: Item},
-            word_before: {i -> Open for i: Item},
+            work: {i -> Open for i: Task},
+            word_before: {i -> Open for i: Task},
             cache: {},
-            known: {i -> {} for i: Item},
+            known: {i -> {} for i: Task},
             told: Silence,
             power_failures: 0,
             damages: 0,
@@ -247,7 +247,7 @@ impl Shelf {
 
     // By the records alone, as a wake does.
     fn has_the_records(q: History, wake: History) -> Bool {
-        let record = fn(e: Entry) { (e.item, e.body) };
+        let record = fn(e: Entry) { (e.task, e.body) };
         q.len() >= wake.len() && Shelf::first(q, wake.len()).map(record) == wake.map(record)
     }
 
@@ -258,22 +258,22 @@ impl Shelf {
         }
     }
 
-    fn ref_of(i: Item) -> Item {
+    fn ref_of(i: Task) -> Task {
         if NAMES_ARE_APART { i } else { One }
     }
 
-    fn chain(self, i: Item) -> History {
+    fn chain(self, i: Task) -> History {
         self.refs[Shelf::ref_of(i)]
     }
 
     // ─── Reading ─────────────────────────────────────────────────────────────
 
-    fn is_broken(self, i: Item) -> Bool {
-        i in self.broken || !ITEMS_ARE_APART && self.broken != {}
+    fn is_broken(self, i: Task) -> Bool {
+        i in self.broken || !TASKS_ARE_APART && self.broken != {}
     }
 
     // Each wake that there can be, and `[]` for none.
-    fn wakes(self, i: Item) -> Set<History> {
+    fn wakes(self, i: Task) -> Set<History> {
         {[]} | {Shelf::first(h, n) for h in self.known[i], n: 1..=REVISIONS}
     }
 
@@ -303,7 +303,7 @@ impl Shelf {
         }
     }
 
-    fn read(self, i: Item, wakes: Set<History>) -> Answer {
+    fn read(self, i: Task, wakes: Set<History>) -> Answer {
         let chain = self.chain(i);
         let is_broken = self.is_broken(i);
         if is_broken && !HOLDS_WHAT_IS_BROKEN && chain.len() > 1 {
@@ -334,7 +334,7 @@ impl Shelf {
     }
 
     // `is_old` if the product was asked before this list was begun.
-    fn shown(self, i: Item, wakes: Set<History>, is_old: Bool) -> Shown {
+    fn shown(self, i: Task, wakes: Set<History>, is_old: Bool) -> Shown {
         let is_listed = if VIEW_IS_FROM_THE_REFS {
             self.chain(i) != []
             && (LISTS_WHAT_IS_BROKEN || !(i in self.broken))
@@ -349,7 +349,7 @@ impl Shelf {
         } else {
             self.word_before[i]
         };
-        if !is_listed || word == Over && !ONLY_A_SOUND_ITEM_IS_OVER {
+        if !is_listed || word == Over && !ONLY_A_SOUND_TASK_IS_OVER {
             Absent
         } else {
             match self.read(i, wakes) {
@@ -377,8 +377,8 @@ impl Shelf {
     }
 
     // With two wakes at most, late or not, and maybe from before a loss.
-    action somebody_reads(self, i: Item, a: History, b: History) -> Shelf {
-        require HAS_READERS && (i == One || BOTH_ITEMS);
+    action somebody_reads(self, i: Task, a: History, b: History) -> Shelf {
+        require HAS_READERS && (i == One || BOTH_TASKS);
         let answer = self.read(i, {a, b});
         let latest = match answer {
             At(chain) => chain,
@@ -396,12 +396,12 @@ impl Shelf {
     action somebody_lists(self, has_wakes: Bool, is_old: Bool) -> Shelf {
         require HAS_READERS;
         let view = {
-            i -> self.shown(i, if has_wakes { self.known[i] } else { {} }, is_old) for i: Item
+            i -> self.shown(i, if has_wakes { self.known[i] } else { {} }, is_old) for i: Task
         };
         Self {
             ..self,
             told: View(view),
-            cache: {i for i: Item if view[i] != Absent},
+            cache: {i for i: Task if view[i] != Absent},
         }
     }
 
@@ -413,8 +413,8 @@ impl Shelf {
         }
     }
 
-    action the_product_says(self, i: Item, work: Work) -> Shelf {
-        require HAS_READERS && (i == One || BOTH_ITEMS) && self.work[i] != work;
+    action the_product_says(self, i: Task, work: Work) -> Shelf {
+        require HAS_READERS && (i == One || BOTH_TASKS) && self.work[i] != work;
         Self {
             ..self.quiet(),
             work: self.work.update(i, work),
@@ -471,12 +471,12 @@ impl Shelf {
     action writer_asks(
         self,
         w: Writer,
-        i: Item,
+        i: Task,
         operation: Operation,
         text: Text,
         edit: Edit
     ) -> Shelf {
-        require self.requests[w] == None && (i == One || BOTH_ITEMS) && !self.is_broken(i);
+        require self.requests[w] == None && (i == One || BOTH_TASKS) && !self.is_broken(i);
         let expected = self.chain(i);
         require expected.len() < REVISIONS;
         require let Some(starts) = Shelf::edited(
@@ -484,10 +484,10 @@ impl Shelf {
             expected.len() + 1,
             edit
         );
-        let entry = Entry { item: i, operation, body: Body { text, starts } };
+        let entry = Entry { task: i, operation, body: Body { text, starts } };
         Self {
             ..self.quiet(),
-            requests: self.requests.update(w, Some(Request { item: i, expected, entry })),
+            requests: self.requests.update(w, Some(Request { task: i, expected, entry })),
         }
     }
 
@@ -530,14 +530,14 @@ impl Shelf {
 
     // None if nothing is in the way.
     fn verdict(self, r: Request) -> Option<Told> {
-        let chain = self.chain(r.item);
+        let chain = self.chain(r.task);
         let published = r.expected.push(r.entry);
         let same = {
             n for n: 1..=REVISIONS if n <= chain.len()
             && chain[n - 1].operation == r.entry.operation
         };
         let is_there = Shelf::continues(chain, published) || !COMPARES_THE_BODY && same != {};
-        if self.is_broken(r.item) {
+        if self.is_broken(r.task) {
             Some(Trouble(Broken))
         } else if !Shelf::continues(chain, r.expected) {
             Some(Trouble(if chain.len() < r.expected.len() { Lost } else { Diverged }))
@@ -584,7 +584,7 @@ impl Shelf {
             LateStart => true,
             _ => false,
         };
-        let i = r.item;
+        let i = r.task;
         let published = r.expected.push(r.entry);
         let is_there = Shelf::continues(self.chain(i), published);
         Self {
@@ -635,8 +635,8 @@ impl Shelf {
         require let Some(r) = self.requests[w];
         let published = r.expected.push(r.entry);
         let strays = {
-            h for h in self.objects | {published} if h.head().item == r.item
-            && !Shelf::continues(self.refs[r.item], h)
+            h for h in self.objects | {published} if h.head().task == r.task
+            && !Shelf::continues(self.refs[r.task], h)
         };
         // Bounds, and no rules.
         let at_work_for_it = {g for g in self.gits if g.request == r};
@@ -669,7 +669,7 @@ impl Shelf {
     action git_moves_the_ref(self, g: Git) -> Shelf {
         require g in self.gits;
         let r = g.request;
-        let at = Shelf::ref_of(r.item);
+        let at = Shelf::ref_of(r.task);
         let chain = self.refs[at];
         let may_move = chain == r.expected || !MOVES_ONLY_FROM_THE_EXPECTED_TIP || !LOSES_IF_STALE;
         let moves = !(at in self.locked) && may_move;
@@ -697,7 +697,7 @@ impl Shelf {
             gits: self.gits - {g},
             locked:
                 if leaves_a_lock {
-                    self.locked | {Shelf::ref_of(g.request.item)}
+                    self.locked | {Shelf::ref_of(g.request.task)}
                 } else {
                     self.locked
                 },
@@ -723,11 +723,11 @@ impl Shelf {
         }
     }
 
-    action a_person_removes_the_lock(self, i: Item) -> Shelf {
+    action a_person_removes_the_lock(self, i: Task) -> Shelf {
         require i in self.locked
         && (
             all g in self.gits {
-                Shelf::ref_of(g.request.item) != i
+                Shelf::ref_of(g.request.task) != i
             }
         );
         Self {
@@ -744,7 +744,7 @@ impl Shelf {
         require self.power_failures < POWER_FAILURES;
         require one <= self.refs[One].len() && two <= self.refs[Two].len();
         require leaves_a_lock ==> self.gits != {} && self.locked.len() < LOCKS;
-        let left = {i -> Shelf::first(self.refs[i], if i == One { one } else { two }) for i: Item};
+        let left = {i -> Shelf::first(self.refs[i], if i == One { one } else { two }) for i: Task};
         Self {
             ..self.quiet(),
             power_failures: self.power_failures + 1,
@@ -759,19 +759,19 @@ impl Shelf {
                                 choose g in self.gits {
                                     true
                                 }
-                            ).request.item
+                            ).request.task
                         ),
                     }
                 } else {
                     self.locked
                 },
-            #undone: self.#undone | {i for i: Item if left[i] != self.refs[i]},
+            #undone: self.#undone | {i for i: Task if left[i] != self.refs[i]},
             #denied: {},
             #not_published: {},
         }
     }
 
-    action somebody_damages(self, i: Item) -> Shelf {
+    action somebody_damages(self, i: Task) -> Shelf {
         require self.damages < DAMAGES && self.refs[i] != [];
         Self {
             ..self.quiet(),
@@ -791,7 +791,7 @@ impl Shelf {
         }
     }
 
-    // What the code is driven through. Here an item is broken, and there it is an object behind its first revision. So the power
+    // What the code is driven through. Here a task is broken, and there it is an object behind its first revision. So the power
     // does not take all of a broken one: the next writer would find that object again.
     action driven(self) -> Shelf {
         any {
@@ -830,7 +830,7 @@ impl Shelf {
                     self.git_is_killed(g, leaves_a_lock)
                 },
             },
-            any i: Item {
+            any i: Task {
                 self.a_person_removes_the_lock(i)
             },
         }
@@ -847,7 +847,7 @@ impl Shelf {
     // Under an ID that no revision has.
     action writer_asks_for_something_new(self) -> Shelf {
         any w: Writer,
-        i: Item,
+        i: Task,
         operation: Operation,
         text in TEXTS,
         edit in EDITS {
@@ -886,7 +886,7 @@ impl Shelf {
         any { self.somebody_publishes_and_reads(), self.the_power_fails_after_a_receipt(), }
     }
 
-    // The same with an object that is damaged. It is apart from the loss: a broken item is held whatever else is so, and that would
+    // The same with an object that is damaged. It is apart from the loss: a broken task is held whatever else is so, and that would
     // hide the rest.
     action driven_damage(self) -> Shelf {
         any { self.somebody_publishes_and_reads(), self.somebody_damages_after_a_receipt(), }
@@ -935,7 +935,7 @@ impl Shelf {
     action all_but_the_power(self) -> Shelf {
         any {
             any w: Writer {
-                any i: Item,
+                any i: Task,
                 operation: Operation,
                 text in TEXTS,
                 edit in EDITS {
@@ -952,7 +952,7 @@ impl Shelf {
                     self.git_is_killed(g, leaves_a_lock)
                 },
             },
-            any i: Item {
+            any i: Task {
                 any a in self.wakes(i),
                 b in self.wakes(i) {
                     self.somebody_reads(i, a, b)
@@ -975,7 +975,7 @@ impl Shelf {
 
     // One winner for each revision, and nobody ever takes its place.
     fn what_is_known_stays(self) -> Bool {
-        all i: Item {
+        all i: Task {
             i in self.#undone
             || (
                 all h in self.known[i] {
@@ -986,16 +986,16 @@ impl Shelf {
     }
 
     fn a_ref_leads_to_whole_commits(self) -> Bool {
-        all i: Item,
+        all i: Task,
         n: 1..=REVISIONS {
             n <= self.refs[i].len() ==> Shelf::first(self.refs[i], n) in self.objects
         }
     }
 
-    fn a_ref_has_only_its_item(self) -> Bool {
-        all i: Item,
+    fn a_ref_has_only_its_task(self) -> Bool {
+        all i: Task,
         n: 1..=REVISIONS {
-            n <= self.refs[i].len() ==> self.refs[i][n - 1].item == i
+            n <= self.refs[i].len() ==> self.refs[i][n - 1].task == i
         }
     }
 
@@ -1013,7 +1013,7 @@ impl Shelf {
     }
 
     fn an_operation_is_there_once(self) -> Bool {
-        all i: Item,
+        all i: Task,
         n: 1..=REVISIONS,
         m: 1..=REVISIONS {
             n < m
@@ -1028,7 +1028,7 @@ impl Shelf {
 
     // In every revision, all starts of the one before come first, in their order and unchanged.
     fn each_start_is_kept_as_it_was(self) -> Bool {
-        all i: Item,
+        all i: Task,
         n: 1..REVISIONS {
             n < self.refs[i].len()
             ==> {
@@ -1040,7 +1040,7 @@ impl Shelf {
     }
 
     fn each_start_is_against_the_revision_that_brings_it(self) -> Bool {
-        all i: Item,
+        all i: Task,
         n: 1..=REVISIONS {
             n <= self.refs[i].len()
             ==> {
@@ -1058,7 +1058,7 @@ impl Shelf {
 
     // Whatever wakes the reader has.
     fn no_superseded_revision_is_read(self) -> Bool {
-        all i: Item {
+        all i: Task {
             all a in self.wakes(i),
             b in self.wakes(i) {
                 match self.read(i, {a, b}) {
@@ -1071,7 +1071,7 @@ impl Shelf {
     }
 
     fn a_loss_is_noticed_by_every_wake(self) -> Bool {
-        all i: Item {
+        all i: Task {
             all a in self.wakes(i),
             b in self.wakes(i) {
                 let has_all = Shelf::has_the_records(self.chain(i), a)
@@ -1090,8 +1090,8 @@ impl Shelf {
         }
     }
 
-    fn only_its_own_trouble_holds_an_item(self) -> Bool {
-        all i: Item {
+    fn only_its_own_trouble_holds_a_task(self) -> Bool {
+        all i: Task {
             i in self.broken | self.#undone
             || (
                 all wake in self.wakes(i) {
@@ -1105,8 +1105,8 @@ impl Shelf {
     }
 
     // Whatever is in the cache, whoever died, and also if the product calls a broken one over, or did so once.
-    fn no_pending_item_is_missing(self) -> Bool {
-        all i: Item {
+    fn no_pending_task_is_missing(self) -> Bool {
+        all i: Task {
             all wake in self.wakes(i),
             is_old: Bool {
                 let is_over = match self.read(i, {wake}) {
@@ -1121,7 +1121,7 @@ impl Shelf {
     }
 
     fn what_is_over_is_not_pending(self) -> Bool {
-        all i: Item {
+        all i: Task {
             match self.read(i, {}) {
                 At(_) => self.work[i] == Over ==> self.shown(i, {}, false) == Absent,
                 _ => true,
@@ -1161,23 +1161,23 @@ impl Shelf {
         !self.#one_came_after_all
     }
 
-    fn no_two_items_move_at_once(self) -> Bool {
+    fn no_two_tasks_move_at_once(self) -> Bool {
         !(
             exists a in self.gits,
             b in self.gits {
-                a.request.item == One && b.request.item == Two
+                a.request.task == One && b.request.task == Two
             }
         )
     }
 
-    fn no_item_goes_on_beside_a_broken_one(self) -> Bool {
+    fn no_task_goes_on_beside_a_broken_one(self) -> Bool {
         !(
             One in self.broken && self.refs[One].len() < 2 && self.refs[Two].len() == 2
             && self.told == Receipt(2)
         )
     }
 
-    fn no_item_goes_on_beside_a_locked_one(self) -> Bool {
+    fn no_task_goes_on_beside_a_locked_one(self) -> Bool {
         !(
             One in self.locked && self.refs[One].len() < 2 && self.refs[Two].len() == 2
             && self.told == Receipt(2)
@@ -1228,7 +1228,7 @@ model store {
     const GITS_FOR_ONE_REQUEST = 2;
     const TEXTS = {This};
     const EDITS = {Keeps};
-    const BOTH_ITEMS = false;
+    const BOTH_TASKS = false;
     const HAS_READERS = false;
     const MOVES_ONLY_FROM_THE_EXPECTED_TIP = true;
     const LOSES_IF_STALE = true;
@@ -1244,12 +1244,12 @@ model store {
     const HEEDS_EVERY_WAKE = true;
     const READS_THE_TIP = true;
     const HOLDS_WHAT_IS_BROKEN = true;
-    const ITEMS_ARE_APART = true;
+    const TASKS_ARE_APART = true;
     const NAMES_ARE_APART = true;
     const LISTS_WHAT_IS_BROKEN = true;
     const VIEW_IS_FROM_THE_REFS = true;
     const UNKNOWN_WORK_IS_PENDING = true;
-    const ONLY_A_SOUND_ITEM_IS_OVER = true;
+    const ONLY_A_SOUND_TASK_IS_OVER = true;
     const HEEDS_ONLY_A_NEW_WORD = true;
     const LEAVES_OUT_WHAT_IS_OVER = true;
     init = Shelf::init;
@@ -1257,7 +1257,7 @@ model store {
     invariants = [
         Shelf::what_is_known_stays,
         Shelf::a_ref_leads_to_whole_commits,
-        Shelf::a_ref_has_only_its_item,
+        Shelf::a_ref_has_only_its_task,
         Shelf::a_receipt_is_for_what_is_there,
         Shelf::what_was_published_is_not_denied,
         Shelf::what_was_denied_never_comes,
@@ -1268,8 +1268,8 @@ model store {
         Shelf::no_superseded_revision_is_read,
         Shelf::a_loss_is_noticed_by_every_wake,
         Shelf::what_is_broken_holds,
-        Shelf::only_its_own_trouble_holds_an_item,
-        Shelf::no_pending_item_is_missing,
+        Shelf::only_its_own_trouble_holds_a_task,
+        Shelf::no_pending_task_is_missing,
         Shelf::what_is_over_is_not_pending,
     ];
     symmetry = [
@@ -1294,7 +1294,7 @@ model later_starts {
     const EDITS = {Keeps, Adds, AddsLate, AddsInFront, Swaps, Changes, Loses};
 }
 
-// The power fails, an item is damaged and a lock stays.
+// The power fails, a task is damaged and a lock stays.
 model trouble {
     ..store;
     const REVISIONS = 2;
@@ -1304,19 +1304,19 @@ model trouble {
     const LOCKS = 1;
 }
 
-// Two items at once, and one of them is locked.
-model two_items {
+// Two tasks at once, and one of them is locked.
+model two_tasks {
     ..trouble;
     const POWER_FAILURES = 0;
     const DAMAGES = 0;
     const STRAYS = 1;
     const GITS_FOR_ONE_REQUEST = 1;
-    const BOTH_ITEMS = true;
+    const BOTH_TASKS = true;
 }
 
 // Or one of them is damaged.
-model two_items_and_damage {
-    ..two_items;
+model two_tasks_and_damage {
+    ..two_tasks;
     const DAMAGES = 1;
     const LOCKS = 0;
 }
@@ -1336,7 +1336,7 @@ model pending_of_two {
     const REVISIONS = 1;
     type Operation = {o1};
     const TEXTS = {This};
-    const BOTH_ITEMS = true;
+    const BOTH_TASKS = true;
 }
 
 // These only for the drives.
@@ -1487,56 +1487,56 @@ model falls_back_to_what_is_whole {
     expect = invariant(Shelf::what_is_broken_holds);
 }
 
-model one_broken_item_holds_all {
+model one_broken_task_holds_all {
     ..pending_of_two;
-    const ITEMS_ARE_APART = false;
-    invariants = [Shelf::only_its_own_trouble_holds_an_item];
-    expect = invariant(Shelf::only_its_own_trouble_holds_an_item);
+    const TASKS_ARE_APART = false;
+    invariants = [Shelf::only_its_own_trouble_holds_a_task];
+    expect = invariant(Shelf::only_its_own_trouble_holds_a_task);
 }
 
 // As on a disk that does not tell case apart.
-model two_items_share_a_ref {
-    ..two_items;
+model two_tasks_share_a_ref {
+    ..two_tasks;
     const NAMES_ARE_APART = false;
-    invariants = [Shelf::a_ref_has_only_its_item];
-    expect = invariant(Shelf::a_ref_has_only_its_item);
+    invariants = [Shelf::a_ref_has_only_its_task];
+    expect = invariant(Shelf::a_ref_has_only_its_task);
 }
 
 // As `git for-each-ref` does with a ref that it cannot read. It only warns.
-model leaves_a_broken_item_out {
+model leaves_a_broken_task_out {
     ..pending;
     const LISTS_WHAT_IS_BROKEN = false;
-    invariants = [Shelf::no_pending_item_is_missing];
-    expect = invariant(Shelf::no_pending_item_is_missing);
+    invariants = [Shelf::no_pending_task_is_missing];
+    expect = invariant(Shelf::no_pending_task_is_missing);
 }
 
 model the_view_is_what_was_noted {
     ..pending;
     const VIEW_IS_FROM_THE_REFS = false;
-    invariants = [Shelf::no_pending_item_is_missing];
-    expect = invariant(Shelf::no_pending_item_is_missing);
+    invariants = [Shelf::no_pending_task_is_missing];
+    expect = invariant(Shelf::no_pending_task_is_missing);
 }
 
 model takes_silence_for_over {
     ..pending;
     const UNKNOWN_WORK_IS_PENDING = false;
-    invariants = [Shelf::no_pending_item_is_missing];
-    expect = invariant(Shelf::no_pending_item_is_missing);
+    invariants = [Shelf::no_pending_task_is_missing];
+    expect = invariant(Shelf::no_pending_task_is_missing);
 }
 
-model a_broken_item_can_be_over {
+model a_broken_task_can_be_over {
     ..pending;
-    const ONLY_A_SOUND_ITEM_IS_OVER = false;
-    invariants = [Shelf::no_pending_item_is_missing];
-    expect = invariant(Shelf::no_pending_item_is_missing);
+    const ONLY_A_SOUND_TASK_IS_OVER = false;
+    invariants = [Shelf::no_pending_task_is_missing];
+    expect = invariant(Shelf::no_pending_task_is_missing);
 }
 
 // The product called it over, and has opened it again since.
 model an_old_word_counts {
     ..pending;
     const HEEDS_ONLY_A_NEW_WORD = false;
-    invariants = [Shelf::no_pending_item_is_missing];
-    expect = invariant(Shelf::no_pending_item_is_missing);
+    invariants = [Shelf::no_pending_task_is_missing];
+    expect = invariant(Shelf::no_pending_task_is_missing);
 }
 
 model lists_what_is_over {
@@ -1571,22 +1571,22 @@ model what_was_not_published_can_still_come {
     expect = invariant(Shelf::what_was_not_published_never_comes);
 }
 
-model two_items_can_move_at_once {
-    ..two_items;
-    invariants = [Shelf::no_two_items_move_at_once];
-    expect = invariant(Shelf::no_two_items_move_at_once);
+model two_tasks_can_move_at_once {
+    ..two_tasks;
+    invariants = [Shelf::no_two_tasks_move_at_once];
+    expect = invariant(Shelf::no_two_tasks_move_at_once);
 }
 
-model an_item_goes_on_beside_a_broken_one {
-    ..two_items_and_damage;
-    invariants = [Shelf::no_item_goes_on_beside_a_broken_one];
-    expect = invariant(Shelf::no_item_goes_on_beside_a_broken_one);
+model a_task_goes_on_beside_a_broken_one {
+    ..two_tasks_and_damage;
+    invariants = [Shelf::no_task_goes_on_beside_a_broken_one];
+    expect = invariant(Shelf::no_task_goes_on_beside_a_broken_one);
 }
 
-model an_item_goes_on_beside_a_locked_one {
-    ..two_items;
-    invariants = [Shelf::no_item_goes_on_beside_a_locked_one];
-    expect = invariant(Shelf::no_item_goes_on_beside_a_locked_one);
+model a_task_goes_on_beside_a_locked_one {
+    ..two_tasks;
+    invariants = [Shelf::no_task_goes_on_beside_a_locked_one];
+    expect = invariant(Shelf::no_task_goes_on_beside_a_locked_one);
 }
 
 model a_loss_can_be_noticed {
@@ -1666,9 +1666,9 @@ test trouble_drive {
     model = driven_trouble;
 }
 
-test two_items_drive {
+test two_tasks_drive {
     ..writers_drive;
-    model = two_items;
+    model = two_tasks;
 }
 
 test readers_drive {
@@ -1786,11 +1786,11 @@ test a_start_can_come_late_drive {
     expect = diverges;
 }
 
-test one_name_for_two_items_drive {
-    ..two_items_drive;
+test one_name_for_two_tasks_drive {
+    ..two_tasks_drive;
     runtime = node;
     entry = "crates/ono-handoff/drive/mutant.mjs";
-    args = ["one_name_for_two_items", "handoff_store"];
+    args = ["one_name_for_two_tasks", "handoff_store"];
     shrink = false;
     expect = diverges;
 }

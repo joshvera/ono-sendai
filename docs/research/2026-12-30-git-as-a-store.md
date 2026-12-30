@@ -1,6 +1,6 @@
 # Can Git keep handoffs?
 
-Each item of work has a chain of records. Several processes may add to it, any of them can be killed, and a new holder has to find the latest record or be told that it cannot be trusted. Which part of that does Git do, and what is left for `crates/ono-handoff`?
+Each task has a chain of records. Several processes may add to it, any of them can be killed, and a new holder has to find the latest record or be told that it cannot be trusted. Which part of that does Git do, and what is left for `crates/ono-handoff`?
 
 - Date: 2026-12-30, with git 2.54.0 on macOS, default formats (refs in files, SHA-1)
 - It takes Git 2.47 or later. `git refs verify` is not in the manual of 2.46, and nothing older was tried
@@ -11,7 +11,7 @@ Each item of work has a chain of records. Several processes may add to it, any o
 
 1. **A ref can be created or moved only from the value that is expected.** `git update-ref --no-deref <ref> <new> <old>` did it once. A second create failed, and so did a move from an older tip, also to the value that the ref already had. Of eight processes that created the same ref at once, one won.
 2. **A failure does not say why.** The exit code is 128 for a stale writer, a lock and a broken ref alike, and only the text differs. A git that was killed says nothing. So after every failure the history is read again, and the operation is looked for in it.
-3. **A git that is killed can leave a lock.** Killed just before the ref moved, it left `<ref>.lock` and the old value. Every later write to that item fails until the lock is removed. Other items are not affected. Killed just after, the ref had moved and there was no lock.
+3. **A git that is killed can leave a lock.** Killed just before the ref moved, it left `<ref>.lock` and the old value. Every later write to that task fails until the lock is removed. Other tasks are not affected. Killed just after, the ref had moved and there was no lock.
 4. **`git for-each-ref` leaves out a ref that it cannot read**, with a warning and exit code 0. `git rev-parse --verify` calls it absent. `git refs verify` reports it. A create over it fails, so it is not overwritten. **Some it leaves out without a word**: all refs in a directory that cannot be read, a symbolic ref that leads nowhere, and a link to a file that is gone. `git refs verify` names the directory. But it also complains of locks, and repeats what is in a damaged ref, so its output cannot be read safely.
 5. **`git cat-file` does not notice that an object was swapped.** It printed the other content. `git rev-list --objects --verify-objects <tip>` notices a swapped file only on stderr, and still exits with 0. **A swapped tree, or a swapped earlier commit, it does not notice at all.** When it is given every object by its name (`--no-walk --stdin`), it exits with 128 for each kind and names the object. With a missing object it always exits with 128.
 6. **The same request gives the same commit**, if the author, the date and the message are fixed.
@@ -30,12 +30,12 @@ Each item of work has a chain of records. Several processes may add to it, any o
 |---|---|
 | Look for the operation before it writes, and always again after that, however its git ended | 1, 2 |
 | Report a lock, and never remove it. Only a person can know that its owner is dead | 3 |
-| Count what Git warns of as an item that is held. Take "absent" only from `show-ref --exists`, and only if there is no file either | 4, 12 |
+| Count what Git warns of as a task that is held. Take "absent" only from `show-ref --exists`, and only if there is no file either | 4, 12 |
 | Go through the files of the refs itself, beside `for-each-ref`, and fail if a directory cannot be read or Git says anything unknown | 4 |
 | Follow the parents by `cat-file`, then have every object checked by its name, and count what is on stderr as a failure | 5, 13, 14 |
 | Fix the author, the date and the message. This also keeps the user's name out | 6 |
 | Write each byte of a project ID but `a-z`, `0-9`, `_` and `-` as `%` and two digits | 7 |
-| Hold an item whose ref is symbolic | 8 |
+| Hold a task whose ref is symbolic | 8 |
 | Give every git `-c core.fsync=all -c core.fsyncMethod=fsync -c core.hooksPath=/dev/null` | 9, 10, 11 |
 | Start git with no `GIT_*` variable of the caller, and then set only its own: no configuration of the user or the system, no replaced objects, and the names and dates of 6. This goes for all of them, since a list of the bad ones would miss some (`GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT` and more) | 11 |
 | Wait for its own git, and only for that one. Another try of the same request can have a git at work as well | 3, and `what_was_not_published_can_still_come` |
@@ -44,10 +44,10 @@ Each item of work has a chain of records. Several processes may add to it, any o
 
 ## Limits
 
-- **A loss that nobody knows of cannot be seen.** If a ref goes back to an older commit, or is gone, the rest is a sound history. Only a wake, a receipt or an expected tip that names a later revision shows it. Then the item is held.
-- **A power failure can cause such a loss**, also after a receipt. With the settings above Git syncs the files. It does not sync the directories, and both a ref and an object get their name by a rename. So a power failure can take back moves of a ref, and can also lose an object that a ref leads to. The second is noticed, and holds the item as broken. The first is noticed only by whoever knows of a later revision. No power failure was tried.
+- **A loss that nobody knows of cannot be seen.** If a ref goes back to an older commit, or is gone, the rest is a sound history. Only a wake, a receipt or an expected tip that names a later revision shows it. Then the task is held.
+- **A power failure can cause such a loss**, also after a receipt. With the settings above Git syncs the files. It does not sync the directories, and both a ref and an object get their name by a rename. So a power failure can take back moves of a ref, and can also lose an object that a ref leads to. The second is noticed, and holds the task as broken. The first is noticed only by whoever knows of a later revision. No power failure was tried.
 - **A commit that no ref leads to is not published**, even if it is whole. Nothing looks for one. After a loss, a person may find it with `git fsck --lost-found`.
 - **Who can write to the directory can change everything**, with valid hashes. The store finds damage, and not an attacker.
-- **A locked item cannot go on without a person.** It can still be read.
-- **Every read checks the whole history of its item**, with four processes of Git. A long history takes longer.
+- **A locked task cannot go on without a person.** It can still be read.
+- **Every read checks the whole history of its task**, with four processes of Git. A long history takes longer.
 - Not probed: Linux, a full disk, and a network file system. For a SHA-256 repository there is one test, and nothing more.

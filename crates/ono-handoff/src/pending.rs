@@ -1,4 +1,4 @@
-//! Which items are not finished. This is always made anew from the store and the product's facts.
+//! Which tasks are not finished. This is always made anew from the store and the product's facts.
 //!
 //! A product may keep a [`Pending`] to show it, and can delete that at any time. It can be written and not read back, since
 //! nothing may be decided by an old one.
@@ -9,25 +9,25 @@ use serde::Serialize;
 
 use crate::facts::{ProductFacts, WorkFact};
 use crate::names::{Revision, Timestamp};
-use crate::record::Item;
+use crate::record::Task;
 use crate::store::{Listed, Store, Tip, Trouble, Wake};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Pending {
-    /// In the order of the items.
-    pub items: Vec<PendingItem>,
-    /// What the store has where items are, and nobody can tell which. Any of them may be a pending item.
+    /// In the order of the tasks.
+    pub tasks: Vec<PendingTask>,
+    /// What the store has where tasks are, and nobody can tell which. Any of them may be a pending task.
     pub unnamed: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct PendingItem {
-    pub item: Item,
+pub struct PendingTask {
+    pub task: Task,
     pub state: State,
 }
 
-/// An item that the product calls over is not in the list, but only if its history is sound. That is also the only way out for
-/// an item that [`assess`](crate::facts::assess) holds for good. It is a decision of a person or of the owner, and no proof about
+/// A task that the product calls over is not in the list, but only if its history is sound. That is also the only way out for
+/// a task that [`assess`](crate::facts::assess) holds for good. It is a decision of a person or of the owner, and no proof about
 /// a start.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,10 +39,10 @@ pub enum State {
     Held(Trouble),
 }
 
-/// Reads every item that the store has, and every one that a wake speaks of. `now` is when the caller began: what the product
+/// Reads every task that the store has, and every one that a wake speaks of. `now` is when the caller began: what the product
 /// asked for before that, or in the same millisecond, does not count.
 ///
-/// It fails if an item could be missing from the list. Trouble with one item only holds that one.
+/// It fails if a task could be missing from the list. Trouble with one task only holds that one.
 pub fn rebuild(
     store: &impl Store,
     wakes: &[Wake],
@@ -50,24 +50,24 @@ pub fn rebuild(
     now: Timestamp,
 ) -> Result<Pending, Trouble> {
     // Whether the store has it.
-    let mut known: BTreeMap<Item, bool> = wakes
+    let mut known: BTreeMap<Task, bool> = wakes
         .iter()
-        .map(|wake| (wake.item.clone(), false))
+        .map(|wake| (wake.task.clone(), false))
         .collect();
     let mut unnamed = BTreeSet::new();
-    for listed in store.items()? {
+    for listed in store.tasks()? {
         match listed {
-            Listed::Item(item) => {
-                known.insert(item, true);
+            Listed::Task(task) => {
+                known.insert(task, true);
             }
             Listed::Unnamed(name) => {
                 unnamed.insert(name);
             }
         }
     }
-    let mut items = Vec::new();
-    for (item, is_listed) in known {
-        let state = match store.read(&item, wakes, now) {
+    let mut tasks = Vec::new();
+    for (task, is_listed) in known {
+        let state = match store.read(&task, wakes, now) {
             Ok(latest) => {
                 let work = product.work(&latest.record);
                 match work.fact {
@@ -84,10 +84,10 @@ pub fn rebuild(
             Err(Trouble::Nothing) => continue,
             Err(trouble) => State::Held(trouble),
         };
-        items.push(PendingItem { item, state });
+        tasks.push(PendingTask { task, state });
     }
     Ok(Pending {
-        items,
+        tasks,
         unnamed: unnamed.into_iter().collect(),
     })
 }

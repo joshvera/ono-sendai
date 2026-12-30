@@ -21,7 +21,7 @@ const rules = {
   takes_an_unknown_end_for_taken: ["replies", "PromptFact::Unknown(Why::EndedUnknown),", "PromptFact::Taken { ended: true },"],
   trusts_every_host: ["replies", "busy == Busy::NeverTyped && said.delivery", "said.delivery"],
   names_a_holder_that_has_ended: ["replies", "\"unavailable\" | \"archived\" => Holder::Unknown(WhyNoHolder::Gone),", "\"unavailable\" | \"archived\" => Holder::Session(session),"],
-  // What holds the item.
+  // What holds the task.
   lets_a_cancelled_one_go: ["facts", cancelled, cancelled.replace("is_proved", "true")],
   a_proof_is_enough: ["facts", "PromptFact::Queued | PromptFact::Unknown(_) => false,", "PromptFact::Queued | PromptFact::Unknown(_) => is_proved,"],
   lets_a_refusal_with_a_receipt_go: ["facts", "PromptFact::Refused => !evidence.iter().any(speaks_for_it),", "PromptFact::Refused => true,"],
@@ -51,7 +51,7 @@ const rules = {
   a_start_can_be_rewritten: ["history", "find(|start| !now.contains(start))", "find(|_| false)"],
   a_start_can_be_moved: ["history", "find(|(n, start)| now.get(*n) != Some(start))", "find(|_| false)"],
   a_start_can_come_late: ["history", "find(|start| start.against != revision && !has_id(before, start))", "find(|_| false)"],
-  one_name_for_two_items: ["git", "name.push_str(&format!(\"%{byte:02x}\"));", "name.push(char::from(byte.to_ascii_lowercase()));"],
+  one_name_for_two_tasks: ["git", "name.push_str(&format!(\"%{byte:02x}\"));", "name.push(char::from(byte.to_ascii_lowercase()));"],
   // Reading.
   does_not_heed_the_wake: ["history", "&& Some(known) > readable", "&& false"],
   does_not_notice_another_history: ["history", ".is_none_or(|entry| entry.tip.record != wake.record)", ".is_none()"],
@@ -60,7 +60,7 @@ const rules = {
   the_view_leaves_out_what_is_broken: ["pending", "Err(trouble) => State::Held(trouble),", "Err(_) => continue,"],
   unknown_work_is_not_pending: ["pending", "_ => State::Unknown(latest.tip),", "_ => continue,"],
   an_old_word_counts: ["pending", "WorkFact::Over if work.is_since(now) => continue,", "WorkFact::Over => continue,"],
-  the_view_knows_no_wakes: ["pending", ".map(|wake| (wake.item.clone(), false))", ".map(|wake| (wake.item.clone(), false)).take(0)"],
+  the_view_knows_no_wakes: ["pending", ".map(|wake| (wake.task.clone(), false))", ".map(|wake| (wake.task.clone(), false)).take(0)"],
 };
 
 const read = path => readFileSync(resolve(top, path), "utf8");

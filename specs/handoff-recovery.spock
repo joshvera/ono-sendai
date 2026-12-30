@@ -5,7 +5,7 @@
 // specs/handoff-answers.spock. Where the records are, and that they keep each start, is specs/handoff-store.spock.
 //
 // Two questions about a prompt have two answers. `prompt`: did an agent get it? Only ono can say. `work`: was what it asks
-// for begun? Only the product can say. Neither answer changes the other. Whether the item is `held` needs both, and one thing
+// for begun? Only the product can say. Neither answer changes the other. Whether the task is `held` needs both, and one thing
 // more: that ono will not deliver the prompt any more. A proof that the work was begun does not say that, and neither does a
 // reply that says nothing.
 //
@@ -822,8 +822,8 @@ impl Handoff {
         )
     }
 
-    // Not even a proof lets the item go on while ono can still deliver S, or if nobody can tell.
-    fn an_open_delivery_holds_the_item(self) -> Bool {
+    // Not even a proof lets the task go on while ono can still deliver S, or if nobody can tell.
+    fn an_open_delivery_holds_the_task(self) -> Bool {
         self.found_all(
             fn(f: Found) {
                 self.reply in {Unread, NotFound, Says(Queued), Says(Unconfirmed), Says(NotLinked)}
@@ -833,7 +833,7 @@ impl Handoff {
         )
     }
 
-    fn what_is_unknown_holds_the_item(self) -> Bool {
+    fn what_is_unknown_holds_the_task(self) -> Bool {
         self.found_all(
             fn(f: Found) {
                 f.prompt in {Unclear, CanStillCome} && f.work == Unknown ==> f.held
@@ -841,7 +841,7 @@ impl Handoff {
         )
     }
 
-    // Whoever S was for. Only the product's own evidence lets the item go on, and even then the prompt stays unclear.
+    // Whoever S was for. Only the product's own evidence lets the task go on, and even then the prompt stays unclear.
     fn cancelled_settles_nothing(self) -> Bool {
         self.found_all(
             fn(f: Found) {
@@ -851,7 +851,7 @@ impl Handoff {
         )
     }
 
-    fn a_contradiction_holds_the_item(self) -> Bool {
+    fn a_contradiction_holds_the_task(self) -> Bool {
         self.found_all(
             fn(f: Found) {
                 is_contradictory(f.evidence) ==> f.held && f.work == Unknown
@@ -860,7 +860,7 @@ impl Handoff {
     }
 
     // It may be the receipt of S, whatever ono or the product say.
-    fn a_match_in_part_holds_the_item(self) -> Bool {
+    fn a_match_in_part_holds_the_task(self) -> Bool {
         self.found_all(
             fn(f: Found) {
                 f.evidence.in_part && !f.evidence.proof && f.prompt != Taken ==> f.held
@@ -881,7 +881,7 @@ impl Handoff {
         )
     }
 
-    fn an_item_without_a_holder_is_held(self) -> Bool {
+    fn a_task_without_a_holder_is_held(self) -> Bool {
         self.found_all(fn(f: Found) { !(self.who in {Some(Is(A)), Some(Is(B))}) ==> f.held })
     }
 
@@ -1140,11 +1140,11 @@ impl Direct {
         !self.#an_agent_opened_after_that
     }
 
-    fn what_is_unknown_holds_the_item(self) -> Bool {
+    fn what_is_unknown_holds_the_task(self) -> Bool {
         self.found_all(fn(f: Found) { f.work == Unknown ==> f.held })
     }
 
-    fn a_contradiction_holds_the_item(self) -> Bool {
+    fn a_contradiction_holds_the_task(self) -> Bool {
         self.found_all(fn(f: Found) { is_contradictory(f.evidence) ==> f.held })
     }
 
@@ -1157,7 +1157,7 @@ impl Direct {
         self.found_all(fn(f: Found) { !(self.kind == Create && f.work == Started && !f.held) })
     }
 
-    // The price: the product has made sure that it never can run, and the item is held all the same.
+    // The price: the product has made sure that it never can run, and the task is held all the same.
     fn no_create_stays_held(self) -> Bool {
         self.found_all(fn(f: Found) { !(self.kind == Create && f.work == NotStarted && f.held) })
     }
@@ -1196,12 +1196,12 @@ model recovery {
         Handoff::taken_was_taken,
         Handoff::what_is_clear_is_not_sent_again,
         Handoff::what_is_clear_is_not_typed_any_more,
-        Handoff::an_open_delivery_holds_the_item,
-        Handoff::what_is_unknown_holds_the_item,
+        Handoff::an_open_delivery_holds_the_task,
+        Handoff::what_is_unknown_holds_the_task,
         Handoff::cancelled_settles_nothing,
-        Handoff::a_contradiction_holds_the_item,
-        Handoff::a_match_in_part_holds_the_item,
-        Handoff::an_item_without_a_holder_is_held,
+        Handoff::a_contradiction_holds_the_task,
+        Handoff::a_match_in_part_holds_the_task,
+        Handoff::a_task_without_a_holder_is_held,
     ];
     deadlock = false;
 }
@@ -1218,12 +1218,12 @@ model recovery_with_a_wrong_word {
         Handoff::not_started_never_runs,
         Handoff::the_work_is_done_once,
         Handoff::taken_was_taken,
-        Handoff::an_open_delivery_holds_the_item,
-        Handoff::what_is_unknown_holds_the_item,
+        Handoff::an_open_delivery_holds_the_task,
+        Handoff::what_is_unknown_holds_the_task,
         Handoff::cancelled_settles_nothing,
-        Handoff::a_contradiction_holds_the_item,
-        Handoff::a_match_in_part_holds_the_item,
-        Handoff::an_item_without_a_holder_is_held,
+        Handoff::a_contradiction_holds_the_task,
+        Handoff::a_match_in_part_holds_the_task,
+        Handoff::a_task_without_a_holder_is_held,
     ];
 }
 
@@ -1236,8 +1236,8 @@ model recovery_without_a_prompt {
         Direct::not_started_never_runs,
         Direct::what_was_started_ran,
         Direct::what_is_clear_opens_no_agent,
-        Direct::what_is_unknown_holds_the_item,
-        Direct::a_contradiction_holds_the_item,
+        Direct::what_is_unknown_holds_the_task,
+        Direct::a_contradiction_holds_the_task,
     ];
 }
 
@@ -1420,8 +1420,8 @@ model lets_a_refusal_with_a_proof_go {
 model lets_go_what_is_unknown {
     ..recovery;
     const HOLDS_WHAT_IS_UNKNOWN = false;
-    invariants = [Handoff::what_is_unknown_holds_the_item];
-    expect = invariant(Handoff::what_is_unknown_holds_the_item);
+    invariants = [Handoff::what_is_unknown_holds_the_task];
+    expect = invariant(Handoff::what_is_unknown_holds_the_task);
 }
 
 model lets_go_what_was_cancelled {
@@ -1434,22 +1434,22 @@ model lets_go_what_was_cancelled {
 model lets_a_contradiction_go {
     ..recovery;
     const HOLDS_A_CONTRADICTION = false;
-    invariants = [Handoff::a_contradiction_holds_the_item];
-    expect = invariant(Handoff::a_contradiction_holds_the_item);
+    invariants = [Handoff::a_contradiction_holds_the_task];
+    expect = invariant(Handoff::a_contradiction_holds_the_task);
 }
 
 model lets_a_refusal_with_a_receipt_go {
     ..recovery;
     const HOLDS_A_REFUSAL_WITH_A_RECEIPT = false;
-    invariants = [Handoff::a_match_in_part_holds_the_item];
-    expect = invariant(Handoff::a_match_in_part_holds_the_item);
+    invariants = [Handoff::a_match_in_part_holds_the_task];
+    expect = invariant(Handoff::a_match_in_part_holds_the_task);
 }
 
 model goes_on_without_a_holder {
     ..recovery;
     const HOLDS_WITHOUT_A_HOLDER = false;
-    invariants = [Handoff::an_item_without_a_holder_is_held];
-    expect = invariant(Handoff::an_item_without_a_holder_is_held);
+    invariants = [Handoff::a_task_without_a_holder_is_held];
+    expect = invariant(Handoff::a_task_without_a_holder_is_held);
 }
 
 model a_create_goes_on_without_a_proof {

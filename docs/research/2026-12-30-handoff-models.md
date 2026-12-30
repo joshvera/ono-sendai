@@ -5,7 +5,7 @@ What `crates/ono-handoff` has to do, as models, and how its code is held to them
 - Date: 2026-12-30
 - [`specs/handoff-recovery.spock`](../../specs/handoff-recovery.spock): what a new holder may conclude from the answers. `facts::assess`
 - [`specs/handoff-answers.spock`](../../specs/handoff-answers.spock): which answers count, and what each proves of which moment. `facts::Observed` and `facts::assess`
-- [`specs/handoff-store.spock`](../../specs/handoff-store.spock): who may add a revision, and which items are pending. `store::Store` and `pending::rebuild`
+- [`specs/handoff-store.spock`](../../specs/handoff-store.spock): who may add a revision, and which tasks are pending. `store::Store` and `pending::rebuild`
 - The head of each file has the first state, the steps, what a caller sees, the bounds and what is taken for granted
 - What was probed first: [ono](2026-12-30-what-ono-answers-a-new-holder.md) and [Git](2026-12-30-git-as-a-store.md)
 
@@ -20,11 +20,11 @@ What `crates/ono-handoff` has to do, as models, and how its code is held to them
 | Lost replies, and a retry beside a git that is still at work | `store` | `does_not_look_for_the_operation` | `a_receipt_can_come_later`, `what_was_not_published_can_still_come` |
 | An operation ID that is used again | `contents` | `any_contents_get_the_receipt` | `an_operation_can_be_asked_for_twice` |
 | Starts that are added later | `later_starts` | `a_start_can_be_left_out`, `a_start_can_be_rewritten`, `a_start_can_be_moved`, `a_start_can_come_late` | `starts_can_be_added_later` |
-| Damage and loss | `trouble`, `pending` | `does_not_heed_the_wake`, `heeds_only_one_wake`, `falls_back_to_what_is_whole`, `leaves_a_broken_item_out`, `a_broken_item_can_be_over` | `a_loss_can_be_noticed`, `another_history_can_be_noticed` |
+| Damage and loss | `trouble`, `pending` | `does_not_heed_the_wake`, `heeds_only_one_wake`, `falls_back_to_what_is_whole`, `leaves_a_broken_task_out`, `a_broken_task_can_be_over` | `a_loss_can_be_noticed`, `another_history_can_be_noticed` |
 | A late wake | `pending` | `reads_what_the_wake_names` | |
 | The cache is lost | `pending` | `the_view_is_what_was_noted` | |
-| Whether an item is over | `pending` | `takes_silence_for_over`, `an_old_word_counts`, `lists_what_is_over` | |
-| Two independent items | `two_items`, `two_items_and_damage`, `pending_of_two` | `two_items_share_a_ref`, `one_broken_item_holds_all` | `two_items_can_move_at_once`, `an_item_goes_on_beside_a_broken_one`, `an_item_goes_on_beside_a_locked_one` |
+| Whether a task is over | `pending` | `takes_silence_for_over`, `an_old_word_counts`, `lists_what_is_over` | |
+| Two independent tasks | `two_tasks`, `two_tasks_and_damage`, `pending_of_two` | `two_tasks_share_a_ref`, `one_broken_task_holds_all` | `two_tasks_can_move_at_once`, `a_task_goes_on_beside_a_broken_one`, `a_task_goes_on_beside_a_locked_one` |
 | Cancelled | `recovery` | `takes_cancelled_for_not_started`, `takes_it_so_for_one_session`, `a_cancelled_prompt_is_done_twice`, `lets_go_what_was_cancelled` | `a_cancelled_prompt_was_never_typed`, `a_cancelled_prompt_ran_after_the_role_moved`, `a_cancelled_prompt_ran_after_a_person_decided`, `a_cancelled_prompt_ran_and_nobody_cancelled_it`, `a_cancelled_prompt_can_be_resolved`, `a_cancelled_prompt_can_be_proved` |
 | `failed` with `unknown`, after a person said "read" | `recovery` | `takes_an_unknown_end_for_taken` | `an_unknown_end_was_never_taken`, `an_unknown_end_was_taken` |
 | Refused as busy | `recovery` | `trusts_every_host`, `a_word_for_another_host_counts`, `lets_go_what_any_host_refused`, `lets_a_refusal_with_a_receipt_go` | `a_prompt_can_be_refused` |
@@ -45,12 +45,12 @@ The controls that break a rule with nearly the same words (`lets_go_what_is_unkn
 
 - `PublishError::NotPublished` is only for now. If an earlier try of the same request was cut off, its git can still move the ref, also after a second try had a git of its own that failed (`what_was_not_published_can_still_come`). `Stale`, `OperationReused` and the four about starts are final.
 - Each start has two outcomes, and neither changes the other: `PromptFact` by ono, `ActionFact` by the product. "Cancelled" is unknown for every prompt, and so is "failed" with "unknown".
-- Whether a start holds its item is a third question. A prompt holds it until ono says something that excludes another delivery, whatever the product has proved. "Not found" excludes nothing.
+- Whether a start holds its task is a third question. A prompt holds it until ono says something that excludes another delivery, whatever the product has proved. "Not found" excludes nothing.
 - The witnesses `a_cancelled_prompt_was_never_typed` and `a_cancelled_prompt_ran_…` have the same `found`, to the last field. So do `an_unknown_end_was_never_taken` and `an_unknown_end_was_taken`.
 - `busy` is unknown unless somebody vouches for the machine that this very prompt went to (`facts::Busy`).
 - A fact has a span and no moment. For the holder it is that of the answer about the project, and not of the later one.
 - A wake has the digest of its record. With only the revision, another history of the same length would pass (`another_history_can_be_noticed`). A reader heeds every wake that it has: after a loss, an old one can be the only one that shows it.
-- The product has to say whether the work on an item is over (`ProductFacts::work`). If it does not know, or said it before the list was begun, the item stays pending. If the item is broken, it stays as well.
+- The product has to say whether the work on a task is over (`ProductFacts::work`). If it does not know, or said it before the list was begun, the task stays pending. If the task is broken, it stays as well.
 
 ## Rules that were decided
 
@@ -77,9 +77,9 @@ For each, the models had the strictest one that is safe, and all seven stand.
 | A prompt that stays `not_linked` in a session that lives on | Until that session ends |
 | An `agents_create` that never opened an agent | No tool shows that ono will not send it again |
 
-**The way out is a decision, and no proof.** `pending::rebuild` drops an item once the product says that its work is over. A person or the owner decides that, and it says nothing of what became of the start.
+**The way out is a decision, and no proof.** `pending::rebuild` drops a task once the product says that its work is over. A person or the owner decides that, and it says nothing of what became of the start.
 
-For live use: archive an agent that an open item names, and do not erase it.
+For live use: archive an agent that an open task names, and do not erase it.
 
 ### Needed before live use, and not built
 
@@ -108,7 +108,7 @@ Two additions. Both change what this crate promises about holds and starts, so *
 
 ## What the models leave out
 
-- Everything beyond their bounds. They are finite, and prove nothing of longer histories, more writers or more items.
+- Everything beyond their bounds. They are finite, and prove nothing of longer histories, more writers or more tasks.
 - Git itself: that a ref moves in one step, that a commit is on the disk before that, and that every kind of damage is noticed. Here they are assumptions. Drives and tests with real repositories have to support them, and cannot prove them.
 - The names of refs, the bytes of records, digests, and whether a reply is about this project, session and request.
 - A host that somebody vouches for and that forgets what it typed after all, and a product whose proof is wrong, if nothing speaks against them. Each alone goes unnoticed. `recovery_with_a_wrong_word` has both, and shows that they are noticed together.
@@ -131,16 +131,16 @@ Each spec has drives at its end. Spock picks the steps, a driver does them, and 
 
 - For a cancelled prompt, the driver also gives `assess` both recorded histories (`fixtures/cancelled/`), and all three assessments have to be the same.
 - **A walk through everything seldom gets anywhere.** In 3,000 of them, eight assessed a cancelled prompt, and nobody had had one of those. So there are narrower walks (`driven_…`), which go on until there is something to be told. In 1,000 of those for a cancelled prompt, 676 assessed one: 395 that nobody had, and 281 that an agent had.
-- Damage hides everything else, since a broken item is held whatever is said of it. So a loss and damage have walks of their own.
+- Damage hides everything else, since a broken task is held whatever is said of it. So a loss and damage have walks of their own.
 - **There are 40 mutants**: copies of the crate with one fault each, whose drive has to differ from the spec ([`mutant.mjs`](../../crates/ono-handoff/drive/mutant.mjs)). For each, the place where it differs was read, and it is what the fault is about. Not every control has one. Some are about ono, Git or the caller, and not about this crate.
-- Some of these rules have another one behind them. Without the one for a wake that names a later revision, the item is still held, as another history. Without the one for a start that is missing, the request is still refused, as one that changes a start.
+- Some of these rules have another one behind them. Without the one for a wake that names a later revision, the task is still held, as another history. Without the one for a start that is missing, the request is still refused, as one that changes a start.
 - The bounds of a model are no rules of the code, so no drive asks the code to refuse a step.
 - Not in any drive: a real onod, a real failure of power, a deployed ono.
 
 ## Changed since the review
 
-- **An erased session has no role any more.** ono drops it from the project. The model went on naming it, and the drive against the real ono showed that. The item is held either way.
-- `recovery_with_a_wrong_word`: "refused" beside a proof that it was started is a contradiction, and holds the item.
+- **An erased session has no role any more.** ono drops it from the project. The model went on naming it, and the drive against the real ono showed that. The task is held either way.
+- `recovery_with_a_wrong_word`: "refused" beside a proof that it was started is a contradiction, and holds the task.
 - `several_looks`: how `assess` weighs several looks. A look that does not count proves nothing, but **it still speaks against the opposite**. Otherwise a new "not started" would win over an older look that saw the work run.
 - A span whose answer is from before its question does not count, in any of the three.
 - Without an answer about the project that counts, the holder has the time at which the record was read, twice, and otherwise always the span of that answer.
@@ -185,8 +185,8 @@ The drives go with `node tools/spock/check.mjs --drives-only` and the same files
 | `contents` | 2,097,823 | 48 |
 | `later_starts` | 1,093,218 | 44 |
 | `trouble` | 1,353,860 | 58 |
-| `two_items` | 5,230,945 | 53 |
-| `two_items_and_damage` | 6,049,243 | 54 |
+| `two_tasks` | 5,230,945 | 53 |
+| `two_tasks_and_damage` | 6,049,243 | 54 |
 | `pending` | 1,087,240 | 30 |
 | `pending_of_two` | 1,323,288 | 33 |
 | `driven_trouble` | 1,353,020 | 58 |

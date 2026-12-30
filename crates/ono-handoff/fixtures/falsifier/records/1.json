@@ -1,7 +1,7 @@
 {
   "version": 1,
   "project": "project-example",
-  "scope": "example-item",
+  "scope": "example-task",
   "revision": 1,
   "previous": null,
   "owner": "lead",

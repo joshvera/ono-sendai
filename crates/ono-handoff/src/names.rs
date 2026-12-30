@@ -90,7 +90,7 @@ name!(
     |text| is_id(text, 1) && stored_length(text) <= 200
 );
 name!(
-    /// One item of work in a project. It is also part of a name in the store, and lowercase since a disk may not tell case apart.
+    /// One task in a project. It is also part of a name in the store, and lowercase since a disk may not tell case apart.
     Scope,
     "a scope",
     |text| is_slug(text, 64, |b| b.is_ascii_lowercase() || b.is_ascii_digit())
@@ -135,13 +135,13 @@ name!(
     |text| (1..=1024).contains(&text.len()) && !text.contains(char::is_control)
 );
 name!(
-    /// Given to a start by the product, and never to another one of the same item.
+    /// Given to a start by the product, and never to another one of the same task.
     StartId,
     "a start ID",
     |text| is_id(text, 1)
 );
 name!(
-    /// Given to a request by its writer, and never to another one of the same item.
+    /// Given to a request by its writer, and never to another one of the same task.
     OperationId,
     "an operation ID",
     |text| is_id(text, 8)
@@ -186,7 +186,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Whoever holds it answers for the item. It is never a session, since a role goes from one to the next.
+/// Whoever holds it answers for the task. It is never a session, since a role goes from one to the next.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum Role {

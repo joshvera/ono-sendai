@@ -20,8 +20,8 @@ g update-ref --no-deref $R $C $A; echo "same value, stale: $?"
 g update-ref --no-deref $R $C $C; echo "no-op at tip: $?"
 echo "--- names"
 for n in 'a:b' 'a..b' 'a.lock' '.a' 'a%3ab' 'A'; do g check-ref-format "refs/x/$n" && echo "ok $n" || echo "refused $n"; done
-g update-ref refs/case/Item $A $Z; g update-ref refs/case/item $B $Z; echo "case twin create: $?"
-g update-ref -d refs/case/Item 2>/dev/null
+g update-ref refs/case/Task $A $Z; g update-ref refs/case/task $B $Z; echo "case twin create: $?"
+g update-ref -d refs/case/Task 2>/dev/null
 echo "--- killed while prepared, then a retry"
 mkdir hooks; printf '#!/bin/sh\n[ "$1" = "$KILL_AT" ] && kill -9 $PPID\ncat >/dev/null\nexit 0\n' > hooks/reference-transaction; chmod +x hooks/reference-transaction
 for at in prepared committed; do
@@ -29,7 +29,7 @@ for at in prepared committed; do
  KILL_AT=$at g -c core.hooksPath="$W/hooks" update-ref --no-deref $r $A $Z; echo "$at: exit $?; value $(g rev-parse -q --verify $r || echo none); locks: $(cd s.git; find . -name '*.lock' | tr '\n' ' ')"
  g update-ref --no-deref $r $A $Z; echo "  retry: $?"
 done
-g update-ref --no-deref refs/ono-handoff/v1/p/beside $A $Z; echo "another item beside a stale lock: $?"
+g update-ref --no-deref refs/ono-handoff/v1/p/beside $A $Z; echo "another task beside a stale lock: $?"
 echo "--- broken refs, listed"
 echo garbage > s.git/refs/ono-handoff/v1/p/garbage; : > s.git/refs/ono-handoff/v1/p/empty
 echo 1234567890123456789012345678901234567890 > s.git/refs/ono-handoff/v1/p/dangling

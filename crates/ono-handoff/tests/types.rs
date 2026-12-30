@@ -86,7 +86,7 @@ fn each_content_has_the_digest_that_the_records_name() {
 fn the_wake_names_the_revision_that_was_superseded() {
     let wake: Wake = serde_json::from_str(&fixture("wake.json")).unwrap();
     assert_eq!(wake.revision, Revision::FIRST);
-    assert_eq!(&wake.item, record("records/2.json").item());
+    assert_eq!(&wake.task, record("records/2.json").task());
 }
 
 /// If this fails after the probe was run again, ono answers differently, and the rules have to be looked at.
@@ -110,7 +110,7 @@ fn the_replies_are_those_of_the_falsifier() {
     );
 
     let project = &reply("project")["project"];
-    assert_eq!(project["id"], two.item().project.as_str());
+    assert_eq!(project["id"], two.task().project.as_str());
     let holder = &project["roleBindings"]["lead"]["id"];
     assert_eq!(holder, "h:session-b");
     assert_ne!(
@@ -230,7 +230,7 @@ fn a_name_that_leads_elsewhere_is_refused() {
         assert!(Scope::try_from(text).is_err(), "{text:?}");
     }
     assert!(
-        Scope::try_from("Item").is_err(),
+        Scope::try_from("Task").is_err(),
         "a disk may not tell it from another"
     );
     for text in ["session", ":session", "host:"] {

@@ -1,4 +1,4 @@
-//! What the product publishes about one item of work.
+//! What the product publishes about one task.
 
 use std::fmt;
 
@@ -11,16 +11,16 @@ use crate::names::{
 
 const VERSION: u32 = 1;
 
-/// Which work this is. Each item has revisions of its own, and trouble with one says nothing about another.
+/// Which work this is. Each task has revisions of its own, and trouble with one says nothing about another.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Item {
+pub struct Task {
     pub project: ProjectId,
     pub scope: Scope,
 }
 
-/// One content that the product retains as it is. It has to be about this item alone: a digest of a whole queue would differ
-/// with every change to any other item.
+/// One content that the product retains as it is. It has to be about this task alone: a digest of a whole queue would differ
+/// with every change to any other task.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContentRef {
@@ -38,7 +38,7 @@ pub struct Contents {
     pub decision: ContentRef,
     pub acceptance: ContentRef,
     pub evidence: Vec<ContentRef>,
-    /// Every start of this item so far, also those that are over. First all of the revision before, in their order and unchanged,
+    /// Every start of this task so far, also those that are over. First all of the revision before, in their order and unchanged,
     /// and then the new ones.
     pub starts: Vec<Start>,
 }
@@ -49,7 +49,7 @@ pub struct Contents {
 /// been one. It is held then, and for good if it was a prompt that was never sent: ono cannot say that it never will be.
 ///
 /// If one was forgotten, do not add it with an `against` that is not true. Put what is known of it into the evidence, and tell the
-/// owner. Nothing here holds the item because of it then.
+/// owner. Nothing here holds the task because of it then.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Start {
@@ -83,7 +83,7 @@ pub enum How {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(try_from = "Stored", into = "Stored")]
 pub struct Record {
-    item: Item,
+    task: Task,
     revision: Revision,
     previous: Option<Digest>,
     contents: Contents,
@@ -92,7 +92,7 @@ pub struct Record {
 impl Record {
     /// `previous` is the digest of the record before, as it is stored.
     pub fn new(
-        item: Item,
+        task: Task,
         revision: Revision,
         previous: Option<Digest>,
         contents: Contents,
@@ -113,7 +113,7 @@ impl Record {
             }
         }
         Ok(Self {
-            item,
+            task,
             revision,
             previous,
             contents,
@@ -140,8 +140,8 @@ impl Record {
         Self::try_from(stored).map_err(Unreadable::Invalid)
     }
 
-    pub fn item(&self) -> &Item {
-        &self.item
+    pub fn task(&self) -> &Task {
+        &self.task
     }
 
     pub fn revision(&self) -> Revision {
@@ -238,7 +238,7 @@ impl TryFrom<Stored> for Record {
             return Err(Invalid::Version(version));
         }
         Self::new(
-            Item { project, scope },
+            Task { project, scope },
             revision,
             previous,
             Contents {
@@ -255,7 +255,7 @@ impl TryFrom<Stored> for Record {
 impl From<Record> for Stored {
     fn from(record: Record) -> Self {
         let Record {
-            item,
+            task,
             revision,
             previous,
             contents,
@@ -269,8 +269,8 @@ impl From<Record> for Stored {
         } = contents;
         Self {
             version: VERSION,
-            project: item.project,
-            scope: item.scope,
+            project: task.project,
+            scope: task.scope,
             revision,
             previous,
             owner,

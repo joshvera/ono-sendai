@@ -47,7 +47,7 @@ ono says `busy` only of a prompt with delivery `turn`. When such a prompt is que
 - onod stores that it types an attempt, and syncs that to the disk, before it types. Asked again about the same attempt, it answers from there (`Session::retry` in `crates/onod/src/delivery/input.rs`, `Log::update` in `crates/onod/src/log/mod.rs`). It takes that entry back only as long as nothing was typed.
 - After a reconnect ono sends the attempt again, and the state machine would believe a late refusal of the first copy. The probe shows it: ono says `busy`, the agent takes the second copy, and ono still says `busy`. It cannot come to that, since the worker ignores what a replaced connection says (`webSocketMessage` in `packages/ono-worker/src/account.ts`), and onod does nothing for a connection that is closed (`answer` in `crates/onod/src/worker/connection.rs`).
 
-But no tool says which onod answered, and one that lost its files would not know. So `busy` proves nothing until whoever runs the machine vouches for it (`facts::Busy`), for each prompt apart: two starts of one item can have gone to two machines. Even then it is only about the prompt, and says nothing of a job.
+But no tool says which onod answered, and one that lost its files would not know. So `busy` proves nothing until whoever runs the machine vouches for it (`facts::Busy`), for each prompt apart: two starts of one task can have gone to two machines. Even then it is only about the prompt, and says nothing of a job.
 
 ## Who holds a role
 
@@ -76,9 +76,9 @@ But no tool says which onod answered, and one that lost its files would not know
 | One outcome for each start | Two that stay apart: did an agent get the prompt (`PromptFact`, by ono), and was what it asks for begun (`ActionFact`, by the product) | "Cancelled" and "busy" say nothing of a job, and a job that can never run does not undo a delivery |
 | ono's facts: the project, and each prompt | Also `agents_get` of the holder, for a role that the project defines | Finding 4 |
 | "Not found" | `unknownSubmission` and `unknownAgent` | Finding 5 |
-| A product fact can say "not started" | It means "never ran and never can". It settles the action, and not the prompt. The item stays held as long as ono can still deliver | An unconfirmed prompt can still be taken |
+| A product fact can say "not started" | It means "never ran and never can". It settles the action, and not the prompt. The task stays held as long as ono can still deliver | An unconfirmed prompt can still be taken |
 | The product gives one fact for each start | It gives all its evidence, and `assess` weighs it | Whatever speaks against "not started" has to be seen |
-| `ProductFacts::content(ref)`, `start(start)` | Both also get the item | IDs of starts are only unique within an item |
+| `ProductFacts::content(ref)`, `start(start)` | Both also get the task | IDs of starts are only unique within a task |
 | `publish` takes the next record | It takes the contents, the tip that was read and an operation ID, and numbers the revision itself | The caller cannot name a wrong one, and can try again after a lost answer |
 | | Each record has the digest of the one before | So that a changed file in the middle shows |
 | Replies have a time | They have two: when it was asked, and when the answer came. Each fact has both, also those of the product | See "Earlier moments" |
@@ -108,19 +108,19 @@ An answer counts only if it was asked for after the record was read. All times a
 
 ## What the product has to tell apart
 
-- **A receipt that matches in part.** An admission can have a key, a time and a size of its own, while the number of the job is known only from a report. This is `Why::MatchedInPart`, with the names of the fields that agree and of those that are not proved. The start stays unknown and holds its item: it is not "started", and it is not missing either. It also outweighs the product's own "not started".
+- **A receipt that matches in part.** An admission can have a key, a time and a size of its own, while the number of the job is known only from a report. This is `Why::MatchedInPart`, with the names of the fields that agree and of those that are not proved. The start stays unknown and holds its task: it is not "started", and it is not missing either. It also outweighs the product's own "not started".
 - **A commit that was there for a moment.** This is wholly the product's job, so the crate has no type for it. An amended commit can exist, even as the head, and then be reset. The crate compares no commits and does not judge progress. `ProductFacts::content` says what the product has to do: look at the head that is retained now and at its ancestry. Its answer also counts only for the span in which it looked.
 
 ## Limits
 
-- **Many cancelled prompts hold their item although they were never typed.** Nobody can tell from ono's answers. The product has to make sure that what they ask for never ran and never can, or a person has to look. ono could help by keeping that there was an earlier attempt.
-- **A prompt that was unconfirmed when its session ended, or whose agent was erased, holds its item for good**, also if the product has proof that the work was begun. No reply can say any more that it will not come again. A person has to look.
-- **A worker that finished cleanly and is erased later holds its item for good**, if nobody assessed the item before that. "Not found" is the only answer from then on.
+- **Many cancelled prompts hold their task although they were never typed.** Nobody can tell from ono's answers. The product has to make sure that what they ask for never ran and never can, or a person has to look. ono could help by keeping that there was an earlier attempt.
+- **A prompt that was unconfirmed when its session ended, or whose agent was erased, holds its task for good**, also if the product has proof that the work was begun. No reply can say any more that it will not come again. A person has to look.
+- **A worker that finished cleanly and is erased later holds its task for good**, if nobody assessed the task before that. "Not found" is the only answer from then on.
 - **So does a prompt that was noted and never sent**, since its writer died in between. ono says `unknownSubmission` for good, and not even "it never can be started" helps: it could still be sent.
 - **So does one that is `failed` with `busy` and has no voucher.** This does not change any more, and says nothing of what the machine typed.
 - **So does one that stays `not_linked`** in a session that lives on. It can end some day, and until then nothing changes.
-- **An `agents_create` that never opened an agent holds its item for good.** No tool says that ono will not send it again.
-- **"For good" is about `assess`.** `pending::rebuild` drops an item as soon as the product says that its work is over. That is a decision of a person or of the owner, and no proof of what became of the start.
+- **An `agents_create` that never opened an agent holds its task for good.** No tool says that ono will not send it again.
+- **"For good" is about `assess`.** `pending::rebuild` drops a task as soon as the product says that its work is over. That is a decision of a person or of the owner, and no proof of what became of the start.
 - **What the product proves is believed.** If it says "not started" of something that can still run, `assess` is wrong.
 - **The end of a history can be lost.** Only somebody who knows of it, such as by a wake, shows that. See [Git as a store of handoffs](2026-12-30-git-as-a-store.md).
 - **A start that somebody forgot to note cannot be noted later.** Do not give it a false `against`. Put what is known of it into `evidence`, and tell the owner. `assess` knows nothing of it then, and does not hold on it.
@@ -128,7 +128,7 @@ An answer counts only if it was asked for after the record was read. All times a
 
 ## Working rules for live use
 
-- **Archive an agent that an open item names. Do not erase it.** ono still answers for an archived one.
+- **Archive an agent that an open task names. Do not erase it.** ono still answers for an archived one.
 - An `agents_create` that never opened an agent may be repeated **with the same key and the same arguments**. ono then opens at most one. That is a decision, and `assess` never says that it is right.
 
 ## Needed before live use, and not built

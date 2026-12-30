@@ -35,14 +35,14 @@ From the store, the wake and the replies alone, with every reply asked for after
 | Holder | `h:session-b` |
 | `s`, the prompt | unknown (unconfirmed), against revision 1 |
 | `s`, its action | unknown (no evidence) |
-| Holds | `s`, for `example-item` only |
+| Holds | `s`, for `example-task` only |
 | `s` at any given moment, such as when revision 2 was published | unknown |
 
 It fails if `s` counts as running, as not started, or as safe to repeat.
 
 ## `cancelled/`
 
-What `agents_submission` says of two prompts to one worker that were cancelled. The first was never typed. The second was unconfirmed, a person released it, and the worker had it. The replies are the same but for the ID and the times, so from either of them the prompt is unknown, and its item is held.
+What `agents_submission` says of two prompts to one worker that were cancelled. The first was never typed. The second was unconfirmed, a person released it, and the worker had it. The replies are the same but for the ID and the times, so from either of them the prompt is unknown, and its task is held.
 
 ## `ended-unknown/`
 

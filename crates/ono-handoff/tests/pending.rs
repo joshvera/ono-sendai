@@ -1,23 +1,23 @@
-//! The pending view is made anew from the store, the wakes and the product's word, and no item is missing from it.
+//! The pending view is made anew from the store, the wakes and the product's word, and no task is missing from it.
 
 use std::fs;
 
 use ono_handoff::facts::WorkFact;
 use ono_handoff::git::{GitStore, NAMESPACE, ref_of};
 use ono_handoff::names::Timestamp;
-use ono_handoff::pending::{Pending, PendingItem, State, rebuild};
-use ono_handoff::record::Item;
+use ono_handoff::pending::{Pending, PendingTask, State, rebuild};
+use ono_handoff::record::Task;
 use ono_handoff::store::{Damage, Receipt, Store, Trouble, Wake};
 
 mod common;
-use common::{Product, Repository, contents, item, request, revision, seen};
+use common::{Product, Repository, contents, request, revision, seen, task};
 
 const NOW: u64 = 1_000;
 
-fn publish(store: &GitStore, item: &Item, n: u32, last: Option<&Receipt>) -> Receipt {
+fn publish(store: &GitStore, task: &Task, n: u32, last: Option<&Receipt>) -> Receipt {
     let text = n.to_string();
     let next = request(
-        item,
+        task,
         &text,
         last.map(|receipt| &receipt.tip),
         contents(&text, vec![]),
@@ -29,18 +29,18 @@ fn list(store: &GitStore, wakes: &[Wake], product: &Product) -> Result<Pending, 
     rebuild(store, wakes, product, Timestamp(NOW))
 }
 
-fn pending(item: &Item, state: State) -> PendingItem {
-    PendingItem {
-        item: item.clone(),
+fn pending(task: &Task, state: State) -> PendingTask {
+    PendingTask {
+        task: task.clone(),
         state,
     }
 }
 
 #[test]
-fn an_item_leaves_the_list_only_by_a_new_word_that_it_is_over() {
+fn a_task_leaves_the_list_only_by_a_new_word_that_it_is_over() {
     let repository = Repository::new();
     let store = GitStore::open(&repository.0).unwrap();
-    let one = item("p", "one");
+    let one = task("p", "one");
     let tip = publish(&store, &one, 1, None).tip;
     let (open, unknown) = (State::Open(tip.clone()), State::Unknown(tip));
     let cases = [
@@ -62,21 +62,21 @@ fn an_item_leaves_the_list_only_by_a_new_word_that_it_is_over() {
             .map(|state| pending(&one, state))
             .collect();
         let found = list(&store, &[], &product).unwrap();
-        assert_eq!(found.items, expected, "{word:?}");
+        assert_eq!(found.tasks, expected, "{word:?}");
     }
 }
 
 /// The product calls all of them over.
 #[test]
-fn trouble_keeps_an_item_in_the_list_and_no_other_one() {
+fn trouble_keeps_a_task_in_the_list_and_no_other_one() {
     let repository = Repository::new();
     let store = GitStore::open(&repository.0).unwrap();
-    let items = ["broken", "lost", "over", "wake-only"].map(|scope| item("p", scope));
-    let [broken, lost, over, wake_only] = &items;
+    let tasks = ["broken", "lost", "over", "wake-only"].map(|scope| task("p", scope));
+    let [broken, lost, over, wake_only] = &tasks;
     let mut product = Product::default();
-    for item in &items {
+    for task in &tasks {
         let word = seen(WorkFact::Over, NOW + 1, NOW + 1);
-        product.work.insert(item.scope.to_string(), word);
+        product.work.insert(task.scope.to_string(), word);
     }
     publish(&store, broken, 1, None);
     publish(&store, over, 1, None);
@@ -84,7 +84,7 @@ fn trouble_keeps_an_item_in_the_list_and_no_other_one() {
     let second = publish(&store, lost, 2, Some(&first));
     let gone = publish(&store, wake_only, 1, None);
     let wakes = [first.wake(), second.wake(), gone.wake()];
-    assert_eq!(list(&store, &wakes, &product).unwrap().items, []);
+    assert_eq!(list(&store, &wakes, &product).unwrap().tasks, []);
 
     fs::write(repository.0.join(ref_of(broken)), "garbage\n").unwrap();
     let back = first.tip.position.as_str();
@@ -94,10 +94,10 @@ fn trouble_keeps_an_item_in_the_list_and_no_other_one() {
     repository.git(&["update-ref", &unnamed, back], b"");
     let found = list(&store, &wakes, &product).unwrap();
     assert_eq!(found.unnamed, [unnamed]);
-    let [a, b, c] = found.items.as_slice() else {
-        panic!("{:?}", found.items)
+    let [a, b, c] = found.tasks.as_slice() else {
+        panic!("{:?}", found.tasks)
     };
-    assert_eq!(a.item, *broken);
+    assert_eq!(a.task, *broken);
     assert!(matches!(
         &a.state,
         State::Held(Trouble::Broken {
@@ -116,14 +116,14 @@ fn trouble_keeps_an_item_in_the_list_and_no_other_one() {
 
     // Without the wakes nobody knows of a loss, and the broken one stays.
     let found = list(&store, &[], &product).unwrap();
-    assert_eq!(found.items.len(), 1);
+    assert_eq!(found.tasks.len(), 1);
 }
 
 #[test]
-fn a_list_that_may_lack_an_item_is_no_list() {
+fn a_list_that_may_lack_a_task_is_no_list() {
     let repository = Repository::new();
     let store = GitStore::open(&repository.0).unwrap();
-    let one = item("p", "one");
+    let one = task("p", "one");
     publish(&store, &one, 1, None);
     let dir = repository.0.join(NAMESPACE).join("p");
     common::writable(&dir, 0o000);

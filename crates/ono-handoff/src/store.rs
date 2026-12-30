@@ -1,15 +1,15 @@
-//! Where the revisions of each item are, whatever keeps them. By default that is Git: see [`crate::git`].
+//! Where the revisions of each task are, whatever keeps them. By default that is Git: see [`crate::git`].
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::names::{Digest, OperationId, Position, Revision, StartId, Timestamp};
-use crate::record::{Contents, Invalid, Item, Record};
+use crate::record::{Contents, Invalid, Record, Task};
 
-/// Keeps every revision of every item. A revision is never changed, and each item goes on by itself.
+/// Keeps every revision of every task. A revision is never changed, and each task goes on by itself.
 pub trait Store {
-    /// Adds one revision, if the tip of the item is still the expected one.
+    /// Adds one revision, if the tip of the task is still the expected one.
     ///
     /// Trying the same request again is always safe, also after a crash or an error. If it was published before, the answer is
     /// the first receipt, even if there are later revisions by now. The store never moves a request to a newer tip.
@@ -20,21 +20,21 @@ pub trait Store {
     fn publish(&self, request: &Request) -> Result<Receipt, PublishError>;
 
     /// The latest revision, after the whole history behind it was checked, and that it has what each wake names. Wakes of other
-    /// items do not count. An old one does: after a loss, it may be the only one that shows it.
+    /// tasks do not count. An old one does: after a loss, it may be the only one that shows it.
     ///
     /// It is the latest one also if every wake names an earlier one. `now` is when the caller began: see [`Latest::read_at`].
-    fn read(&self, item: &Item, wakes: &[Wake], now: Timestamp) -> Result<Latest, Trouble>;
+    fn read(&self, task: &Task, wakes: &[Wake], now: Timestamp) -> Result<Latest, Trouble>;
 
-    /// Every item that has anything in the store, also one that cannot be read. An error if the list may lack one.
-    fn items(&self) -> Result<Vec<Listed>, Trouble>;
+    /// Every task that has anything in the store, also one that cannot be read. An error if the list may lack one.
+    fn tasks(&self) -> Result<Vec<Listed>, Trouble>;
 }
 
 /// What is to be published. Write it down first, and keep it until there is an answer that says how it ended.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
-    pub item: Item,
-    /// Names this request among all of the item. For other contents, or after another tip, take another one.
+    pub task: Task,
+    /// Names this request among all of the task. For other contents, or after another tip, take another one.
     pub operation: OperationId,
     /// The tip that the writer has read, or None if there was no revision.
     pub expected: Option<Tip>,
@@ -56,7 +56,7 @@ pub struct Tip {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Receipt {
-    pub item: Item,
+    pub task: Task,
     pub operation: OperationId,
     pub tip: Tip,
 }
@@ -64,7 +64,7 @@ pub struct Receipt {
 impl Receipt {
     pub fn wake(&self) -> Wake {
         Wake {
-            item: self.item.clone(),
+            task: self.task.clone(),
             revision: self.tip.revision,
             record: self.tip.record.clone(),
         }
@@ -75,7 +75,7 @@ impl Receipt {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Wake {
-    pub item: Item,
+    pub task: Task,
     /// The latest when it was sent.
     pub revision: Revision,
     /// The digest of that record, which has the digest of the one before. A history that does not have it there has lost
@@ -83,7 +83,7 @@ pub struct Wake {
     pub record: Digest,
 }
 
-/// The latest revision of an item, with a sound history behind it.
+/// The latest revision of a task, with a sound history behind it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Latest {
     pub record: Record,
@@ -94,12 +94,12 @@ pub struct Latest {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Listed {
-    Item(Item),
-    /// Something that is where items are, and whose name is not that of one.
+    Task(Task),
+    /// Something that is where tasks are, and whose name is not that of one.
     Unnamed(String),
 }
 
-/// Why an item has no latest revision that can be trusted. It holds this item, and an older revision does not stand in.
+/// Why a task has no latest revision that can be trusted. It holds this task, and an older revision does not stand in.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Trouble {
@@ -114,7 +114,7 @@ pub enum Trouble {
     Diverged(Revision),
     /// Something in the history is wrong. Without a revision, it is not clear where.
     Broken { at: Option<Revision>, why: Damage },
-    /// The store does not answer. This says nothing of the item.
+    /// The store does not answer. This says nothing of the task.
     Unavailable(String),
 }
 
@@ -124,7 +124,7 @@ pub enum Damage {
     /// It is not there, it cannot be read, or it is not what the store once stored.
     Corrupt(String),
     Invalid(Invalid),
-    /// The record is about another item or another revision than its place says.
+    /// The record is about another task or another revision than its place says.
     Misplaced,
     /// It does not continue the revision before: that has another digest, or the starts are not those of before, in their order and
     /// as they were, followed by new ones against this very revision.

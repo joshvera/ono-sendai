@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use ono_handoff::facts::{ActionFact, ContentFact, Observed, ProductFacts, WorkFact};
 use ono_handoff::names::{Digest, ProjectId, Revision, Scope, Timestamp};
-use ono_handoff::record::{ContentRef, Contents, How, Item, Record, Start};
+use ono_handoff::record::{ContentRef, Contents, How, Record, Start, Task};
 use ono_handoff::store::{Request, Tip};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -44,8 +44,8 @@ pub fn digest(bytes: &[u8]) -> Digest {
     Digest::try_from(hex).unwrap()
 }
 
-pub fn item(project: &str, scope: &str) -> Item {
-    Item {
+pub fn task(project: &str, scope: &str) -> Task {
+    Task {
         project: ProjectId::try_from(project).unwrap(),
         scope: Scope::try_from(scope).unwrap(),
     }
@@ -82,9 +82,9 @@ pub fn contents(text: &str, starts: Vec<Start>) -> Contents {
     }
 }
 
-pub fn request(item: &Item, operation: &str, expected: Option<&Tip>, next: Contents) -> Request {
+pub fn request(task: &Task, operation: &str, expected: Option<&Tip>, next: Contents) -> Request {
     Request {
-        item: item.clone(),
+        task: task.clone(),
         operation: format!("operation-{operation}")
             .as_str()
             .try_into()
@@ -207,18 +207,18 @@ pub fn seen<T>(fact: T, asked_at: u64, answered_at: u64) -> Observed<T> {
 }
 
 impl ProductFacts for Product {
-    fn content(&self, _: &Item, content: &ContentRef) -> Observed<ContentFact> {
+    fn content(&self, _: &Task, content: &ContentRef) -> Observed<ContentFact> {
         let known = self.contents.get(content.locator.as_str());
         known.copied().unwrap_or(seen(ContentFact::Unknown, 0, 0))
     }
 
-    fn start(&self, _: &Item, start: &Start) -> Vec<Observed<ActionFact>> {
+    fn start(&self, _: &Task, start: &Start) -> Vec<Observed<ActionFact>> {
         let known = self.starts.get(start.id.as_str());
         known.cloned().unwrap_or_default()
     }
 
     fn work(&self, record: &Record) -> Observed<WorkFact> {
-        let known = self.work.get(record.item().scope.as_str());
+        let known = self.work.get(record.task().scope.as_str());
         known.copied().unwrap_or(seen(WorkFact::Unknown, 0, 0))
     }
 }

@@ -1,4 +1,4 @@
-//! The store on real repositories: who gets a receipt, what holds an item, and what never comes back as an older revision.
+//! The store on real repositories: who gets a receipt, what holds a task, and what never comes back as an older revision.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -7,13 +7,13 @@ use std::thread;
 
 use ono_handoff::git::{GitStore, NAMESPACE, Published, ref_of};
 use ono_handoff::names::{Digest, Revision, Timestamp};
-use ono_handoff::record::{Contents, Invalid, Item, Record};
+use ono_handoff::record::{Contents, Invalid, Record, Task};
 use ono_handoff::store::{
     Damage, Latest, Listed, PublishError, Receipt, Request, Store, Tip, Trouble, Wake,
 };
 
 mod common;
-use common::{Repository, contents, digest, fixture, item, path, request, revision, start, stored};
+use common::{Repository, contents, digest, fixture, path, request, revision, start, stored, task};
 
 const NOW: Timestamp = Timestamp(1_000);
 
@@ -21,21 +21,21 @@ fn open(repository: &Repository) -> GitStore {
     GitStore::open(&repository.0).unwrap()
 }
 
-fn one() -> Item {
-    item("project-example", "one")
+fn one() -> Task {
+    task("project-example", "one")
 }
 
-fn two() -> Item {
-    item("project-example", "two")
+fn two() -> Task {
+    task("project-example", "two")
 }
 
-/// That many revisions of an item, without starts.
-fn publish(store: &GitStore, item: &Item, revisions: u32) -> Vec<Receipt> {
+/// That many revisions of a task, without starts.
+fn publish(store: &GitStore, task: &Task, revisions: u32) -> Vec<Receipt> {
     let mut receipts: Vec<Receipt> = Vec::new();
     for n in 1..=revisions {
         let expected = receipts.last().map(|receipt| &receipt.tip);
         let next = request(
-            item,
+            task,
             &n.to_string(),
             expected,
             contents(&n.to_string(), vec![]),
@@ -45,8 +45,8 @@ fn publish(store: &GitStore, item: &Item, revisions: u32) -> Vec<Receipt> {
     receipts
 }
 
-fn tip(store: &GitStore, item: &Item, wakes: &[Wake]) -> Result<Tip, Trouble> {
-    store.read(item, wakes, NOW).map(|latest| latest.tip)
+fn tip(store: &GitStore, task: &Task, wakes: &[Wake]) -> Result<Tip, Trouble> {
+    store.read(task, wakes, NOW).map(|latest| latest.tip)
 }
 
 fn corrupt_at(trouble: Trouble) -> Option<Revision> {
@@ -74,7 +74,7 @@ fn the_requests_of_the_falsifier_give_its_store_and_its_receipt() {
     let store = open(&made);
     let receipts = requests.each_ref().map(|next| store.publish(next).unwrap());
     assert_eq!(receipts[1], fixture("falsifier/receipt.json"));
-    let name = ref_of(&requests[0].item);
+    let name = ref_of(&requests[0].task);
     assert_eq!(
         made.line(&["rev-parse", &name]),
         imported.line(&["rev-parse", &name])
@@ -83,7 +83,7 @@ fn the_requests_of_the_falsifier_give_its_store_and_its_receipt() {
     let wake: Wake = fixture("falsifier/wake.json");
     for repository in [&made, &imported] {
         let latest = open(repository)
-            .read(&requests[0].item, std::slice::from_ref(&wake), NOW)
+            .read(&requests[0].task, std::slice::from_ref(&wake), NOW)
             .unwrap();
         let record: Record = fixture("falsifier/records/2.json");
         let expected = Latest {
@@ -133,7 +133,7 @@ fn an_operation_is_not_used_for_anything_else() {
     let reused = Err(PublishError::OperationReused(first.clone()));
     assert_eq!(again(None, "other"), reused, "with other contents");
     assert_eq!(again(Some(&first), "1"), reused, "after another tip");
-    // Another item has operations of its own.
+    // Another task has operations of its own.
     assert_eq!(publish(&store, &two(), 1)[0].tip.revision, revision(1));
 }
 
@@ -228,7 +228,7 @@ fn one_request_that_is_tried_by_many_is_published_once() {
 }
 
 #[test]
-fn a_lock_stays_and_holds_only_the_writers_of_its_item() {
+fn a_lock_stays_and_holds_only_the_writers_of_its_task() {
     let repository = Repository::new();
     let store = open(&repository);
     let first = publish(&store, &one(), 1).remove(0).tip;
@@ -243,16 +243,16 @@ fn a_lock_stays_and_holds_only_the_writers_of_its_item() {
     assert_eq!(tip(&store, &one(), &[]), Ok(first), "it can be read");
     publish(&store, &two(), 2);
     assert_eq!(
-        store.items().unwrap(),
-        [Listed::Item(one()), Listed::Item(two())],
-        "a lock is no item"
+        store.tasks().unwrap(),
+        [Listed::Task(one()), Listed::Task(two())],
+        "a lock is no task"
     );
     // A person has made sure that nobody is at work.
     fs::remove_file(&lock).unwrap();
     assert_eq!(store.publish(&next).unwrap().tip.revision, revision(2));
 }
 
-/// Both items have the same commits, except for the item itself.
+/// Both tasks have the same commits, except for the task itself.
 #[test]
 fn a_commit_that_no_ref_leads_to_is_not_published() {
     let repository = Repository::new();
@@ -261,7 +261,7 @@ fn a_commit_that_no_ref_leads_to_is_not_published() {
     let name = ref_of(&one());
     repository.git(&["update-ref", "-d", &name], b"");
     assert_eq!(tip(&store, &one(), &[]), Err(Trouble::Nothing));
-    assert_eq!(store.items().unwrap(), []);
+    assert_eq!(store.tasks().unwrap(), []);
 }
 
 // ─── Loss ────────────────────────────────────────────────────────────────────
@@ -316,14 +316,14 @@ fn every_wake_counts_and_a_loss_shows_by_any_of_them() {
     assert_eq!(
         tip(&store, &two(), &wakes),
         Err(Trouble::Nothing),
-        "wakes of another item do not count"
+        "wakes of another task do not count"
     );
 }
 
 // ─── Damage ──────────────────────────────────────────────────────────────────
 
 /// Of each of the four objects behind that revision, for each thing that can happen to it.
-fn whatever_is_wrong_holds_its_item_and_no_other(damaged: usize) {
+fn whatever_is_wrong_holds_its_task_and_no_other(damaged: usize) {
     let repository = Repository::new();
     let store = open(&repository);
     let receipts = publish(&store, &one(), 3);
@@ -366,24 +366,24 @@ fn whatever_is_wrong_holds_its_item_and_no_other(damaged: usize) {
 }
 
 #[test]
-fn whatever_is_wrong_with_the_first_revision_holds_the_item() {
-    whatever_is_wrong_holds_its_item_and_no_other(1);
+fn whatever_is_wrong_with_the_first_revision_holds_the_task() {
+    whatever_is_wrong_holds_its_task_and_no_other(1);
 }
 
 #[test]
-fn whatever_is_wrong_with_one_in_the_middle_holds_the_item() {
-    whatever_is_wrong_holds_its_item_and_no_other(2);
+fn whatever_is_wrong_with_one_in_the_middle_holds_the_task() {
+    whatever_is_wrong_holds_its_task_and_no_other(2);
 }
 
 #[test]
-fn whatever_is_wrong_with_the_last_revision_holds_the_item() {
-    whatever_is_wrong_holds_its_item_and_no_other(3);
+fn whatever_is_wrong_with_the_last_revision_holds_the_task() {
+    whatever_is_wrong_holds_its_task_and_no_other(3);
 }
 
 /// The same record by another operation, or another record by the same one. Each reads as a sound history, and only the names of the
 /// objects say that it is not the one that was published.
 #[test]
-fn an_object_that_is_sound_elsewhere_holds_the_item_as_well() {
+fn an_object_that_is_sound_elsewhere_holds_the_task_as_well() {
     for (operation, text) in [("other", "1"), ("1", "other")] {
         for revisions in [1, 2] {
             for (name, kind) in ["", "^{tree}"].into_iter().zip(["commit", "tree"]) {
@@ -420,7 +420,7 @@ fn an_object_that_is_sound_elsewhere_holds_the_item_as_well() {
 
 /// Git leaves such a ref out, with a warning or without one.
 #[test]
-fn a_ref_that_cannot_be_followed_holds_its_item_and_is_listed() {
+fn a_ref_that_cannot_be_followed_holds_its_task_and_is_listed() {
     let repository = Repository::new();
     let store = open(&repository);
     let first = publish(&store, &one(), 1).remove(0).tip;
@@ -442,8 +442,8 @@ fn a_ref_that_cannot_be_followed_holds_its_item_and_is_listed() {
         );
         assert_eq!(tip(&store, &two(), &[]), Ok(beside.clone()), "{what}");
         assert_eq!(
-            store.items().unwrap(),
-            [Listed::Item(one()), Listed::Item(two())],
+            store.tasks().unwrap(),
+            [Listed::Task(one()), Listed::Task(two())],
             "{what}"
         );
     };
@@ -473,23 +473,23 @@ fn a_ref_that_cannot_be_followed_holds_its_item_and_is_listed() {
 
 /// Git says nothing at all of that.
 #[test]
-fn a_list_that_may_lack_an_item_is_an_error() {
+fn a_list_that_may_lack_a_task_is_an_error() {
     let repository = Repository::new();
     let store = open(&repository);
-    let hidden = item("project-hidden", "one");
+    let hidden = task("project-hidden", "one");
     publish(&store, &hidden, 1);
     publish(&store, &two(), 1);
     let name = ref_of(&hidden);
     let dir = repository.0.join(&name).parent().unwrap().to_owned();
     common::writable(&dir, 0o000);
-    let items = store.items();
+    let tasks = store.tasks();
     common::writable(&dir, 0o755);
-    assert!(matches!(items, Err(Trouble::Unavailable(_))), "{items:?}");
-    assert_eq!(store.items().unwrap().len(), 2);
+    assert!(matches!(tasks, Err(Trouble::Unavailable(_))), "{tasks:?}");
+    assert_eq!(store.tasks().unwrap().len(), 2);
 }
 
 #[test]
-fn what_is_no_item_is_listed_by_its_name() {
+fn what_is_no_task_is_listed_by_its_name() {
     let repository = Repository::new();
     let store = open(&repository);
     let first = publish(&store, &one(), 1).remove(0).tip;
@@ -502,11 +502,11 @@ fn what_is_no_item_is_listed_by_its_name() {
     repository.git(&["pack-refs", "--all"], b"");
     repository.git(&["update-ref", "-d", &names[1]], b"");
     let listed: BTreeSet<String> = store
-        .items()
+        .tasks()
         .unwrap()
         .into_iter()
         .map(|listed| match listed {
-            Listed::Item(item) => ref_of(&item),
+            Listed::Task(task) => ref_of(&task),
             Listed::Unnamed(name) => format!("unnamed {name}"),
         })
         .collect();
@@ -532,8 +532,8 @@ fn a_history_that_does_not_hold_together_is_broken_where_it_does_not() {
             record: digest(record),
         })
     };
-    let record = |item: Item, n: u32, previous: Option<Digest>, contents: Contents| {
-        stored(&Record::new(item, revision(n), previous, contents).unwrap())
+    let record = |task: Task, n: u32, previous: Option<Digest>, contents: Contents| {
+        stored(&Record::new(task, revision(n), previous, contents).unwrap())
     };
     let s = || vec![start("s", 1)];
     let base = record(one(), 1, None, contents("1", s()));
@@ -661,7 +661,7 @@ fn packed_objects_and_refs_are_as_good() {
     let receipts = publish(&store, &one(), 3);
     repository.git(&["gc", "--quiet", "--prune=now"], b"");
     assert!(!repository.0.join(ref_of(&one())).exists());
-    assert_eq!(store.items().unwrap(), [Listed::Item(one())]);
+    assert_eq!(store.tasks().unwrap(), [Listed::Task(one())]);
     let last = receipts[2].tip.clone();
     let next = request(&one(), "4", Some(&last), contents("4", vec![]));
     assert_eq!(store.publish(&next).unwrap().tip.revision, revision(4));
@@ -670,7 +670,7 @@ fn packed_objects_and_refs_are_as_good() {
     let mut text = fs::read_to_string(&packed).unwrap();
     text.push_str("no line of such a file\n");
     fs::write(&packed, text).unwrap();
-    assert!(matches!(store.items(), Err(Trouble::Unavailable(_))));
+    assert!(matches!(store.tasks(), Err(Trouble::Unavailable(_))));
     let nothing = tip(&store, &two(), &[]);
     assert!(
         matches!(nothing, Err(Trouble::Unavailable(_))),
@@ -786,7 +786,7 @@ fn the_environment_of_the_caller_leads_nowhere() {
     let expected = Repository::new();
     let receipts = publish(&open(&expected), &one(), 2);
     assert_eq!(tip(&open(&mine), &one(), &[]), Ok(receipts[1].tip.clone()));
-    assert_eq!(open(&other).items().unwrap(), []);
+    assert_eq!(open(&other).tasks().unwrap(), []);
     let log = fs::read_to_string(mine.0.join("logs").join(ref_of(&one()))).unwrap();
     assert!(log.contains("ono-handoff <> 0 +0000"), "{log}");
 }

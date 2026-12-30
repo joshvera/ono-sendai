@@ -1,13 +1,13 @@
 {
-  "item": {
+  "task": {
     "project": "project-example",
-    "scope": "example-item"
+    "scope": "example-task"
   },
   "operation": "publish-2",
   "expected": {
     "revision": 1,
-    "record": "be4a2c42194d0a4dd9599b4807cf1d0427d2e18bc2284536bc080e651511c8da",
-    "position": "58a23b6cb5e621aa2b21521de08e380c29c1f04c"
+    "record": "180a4d99628e769d5cae1fd18952e7fa64cb656ab70da370575687ba8d8cfb9c",
+    "position": "b578026735d5fc43516a445426ecde0114fc46dd"
   },
   "next": {
     "owner": "lead",

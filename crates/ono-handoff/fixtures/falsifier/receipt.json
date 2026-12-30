@@ -1,12 +1,12 @@
 {
-  "item": {
+  "task": {
     "project": "project-example",
-    "scope": "example-item"
+    "scope": "example-task"
   },
   "operation": "publish-2",
   "tip": {
     "revision": 2,
-    "record": "52b2ecf278aec08e4dfd5bb9db22d791f85a7ea9f6bef543357db9d7d1465f5f",
-    "position": "42d480148e3d23c98e30b17758a924a248127bf0"
+    "record": "61949cd472fdb810693d4a35f7c4d582725c09367441f6cf3d85a89c1cd35694",
+    "position": "f79f074a23bce65a7dab64f427ef362beb496c30"
   }
 }

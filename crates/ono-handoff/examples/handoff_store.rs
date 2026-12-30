@@ -44,11 +44,11 @@ enum Maybe<T> {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-enum Item {
+enum Task {
     One,
     Two,
 }
-const ITEMS: [Item; 2] = [Item::One, Item::Two];
+const TASKS: [Task; 2] = [Task::One, Task::Two];
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 enum Text {
@@ -88,7 +88,7 @@ struct Body {
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct Entry {
-    item: Item,
+    task: Task,
     operation: String,
     body: Body,
 }
@@ -97,7 +97,7 @@ type History = Vec<Entry>;
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct Request {
-    item: Item,
+    task: Task,
     expected: History,
     entry: Entry,
 }
@@ -148,7 +148,7 @@ enum Shown {
 enum Told {
     Silence,
     Read(Answer),
-    View(Vec<(Item, Shown)>),
+    View(Vec<(Task, Shown)>),
     Receipt(u32),
     Stale(u32),
     Reused(u32),
@@ -163,17 +163,17 @@ enum Told {
 
 #[derive(Serialize)]
 struct View {
-    refs: Vec<(Item, History)>,
+    refs: Vec<(Task, History)>,
     objects: BTreeSet<History>,
-    broken: BTreeSet<Item>,
-    locked: BTreeSet<Item>,
+    broken: BTreeSet<Task>,
+    locked: BTreeSet<Task>,
     requests: Vec<(String, Maybe<Request>)>,
     steps: Vec<(String, Step)>,
     gits: Vec<Git>,
-    work: Vec<(Item, Work)>,
-    word_before: Vec<(Item, Work)>,
-    cache: BTreeSet<Item>,
-    known: Vec<(Item, BTreeSet<History>)>,
+    work: Vec<(Task, Work)>,
+    word_before: Vec<(Task, Work)>,
+    cache: BTreeSet<Task>,
+    known: Vec<(Task, BTreeSet<History>)>,
     told: Told,
     power_failures: u32,
     damages: u32,
@@ -234,15 +234,15 @@ fn edited(before: &[Start], revision: u32, edit: Edit) -> Option<Vec<Start>> {
 
 // ─── And as the crate has it ─────────────────────────────────────────────────
 
-fn item(item: Item) -> Result<record::Item> {
+fn task(task: Task) -> Result<record::Task> {
     // They differ in the project alone, and there only by what a disk may not tell apart.
-    let project = match item {
-        Item::One => "Project",
-        Item::Two => "project",
+    let project = match task {
+        Task::One => "Project",
+        Task::Two => "project",
     };
-    Ok(record::Item {
+    Ok(record::Task {
         project: project.try_into()?,
-        scope: "item".try_into()?,
+        scope: "task".try_into()?,
     })
 }
 
@@ -278,7 +278,7 @@ fn made(body: &Body) -> Result<Contents> {
 }
 
 /// The other way round.
-fn entry(of: Item, published: &Published, record: &Record) -> Result<Entry> {
+fn entry(of: Task, published: &Published, record: &Record) -> Result<Entry> {
     let contents = record.contents();
     let mut starts = Vec::new();
     for start in &contents.starts {
@@ -301,7 +301,7 @@ fn entry(of: Item, published: &Published, record: &Record) -> Result<Entry> {
     };
     let operation = published.operation.as_str();
     Ok(Entry {
-        item: of,
+        task: of,
         operation: operation.trim_start_matches("operation-").to_owned(),
         body: Body { text, starts },
     })
@@ -312,19 +312,19 @@ const BEGAN: Timestamp = Timestamp(10);
 
 /// The product's word on the work, and nothing else.
 struct Word {
-    work: BTreeMap<record::Item, Work>,
+    work: BTreeMap<record::Task, Work>,
     is_old: bool,
 }
 
 impl ProductFacts for Word {
-    fn content(&self, _: &record::Item, _: &ContentRef) -> Observed<ContentFact> {
+    fn content(&self, _: &record::Task, _: &ContentRef) -> Observed<ContentFact> {
         self.at(ContentFact::Unknown)
     }
-    fn start(&self, _: &record::Item, _: &record::Start) -> Vec<Observed<ActionFact>> {
+    fn start(&self, _: &record::Task, _: &record::Start) -> Vec<Observed<ActionFact>> {
         vec![]
     }
     fn work(&self, record: &Record) -> Observed<WorkFact> {
-        self.at(match self.work.get(record.item()) {
+        self.at(match self.work.get(record.task()) {
             Some(Work::Open) => WorkFact::Open,
             Some(Work::Over) => WorkFact::Over,
             Some(Work::Unsaid) | None => WorkFact::Unknown,
@@ -466,14 +466,14 @@ struct Driver {
     store: GitStore,
     /// The history that each commit stands for, and what a tip of it is.
     commits: BTreeMap<String, (History, Tip)>,
-    broken: BTreeSet<Item>,
+    broken: BTreeSet<Task>,
     requests: BTreeMap<String, Request>,
     writers: BTreeMap<String, Writer>,
     gits: BTreeMap<Git, Held>,
-    work: BTreeMap<Item, Work>,
-    word_before: BTreeMap<Item, Work>,
-    cache: BTreeSet<Item>,
-    known: BTreeMap<Item, BTreeSet<History>>,
+    work: BTreeMap<Task, Work>,
+    word_before: BTreeMap<Task, Work>,
+    cache: BTreeSet<Task>,
+    known: BTreeMap<Task, BTreeSet<History>>,
     told: Told,
     power_failures: u32,
     damages: u32,
@@ -537,10 +537,10 @@ impl Driver {
             requests: BTreeMap::new(),
             writers: BTreeMap::new(),
             gits: BTreeMap::new(),
-            work: ITEMS.map(|item| (item, Work::Open)).into(),
-            word_before: ITEMS.map(|item| (item, Work::Open)).into(),
+            work: TASKS.map(|task| (task, Work::Open)).into(),
+            word_before: TASKS.map(|task| (task, Work::Open)).into(),
             cache: BTreeSet::new(),
-            known: ITEMS.map(|item| (item, BTreeSet::new())).into(),
+            known: TASKS.map(|task| (task, BTreeSet::new())).into(),
             told: Told::Silence,
             power_failures: 0,
             damages: 0,
@@ -551,12 +551,12 @@ impl Driver {
         self.dir.join("store.git")
     }
 
-    fn file_of(&self, item_: Item) -> Result<PathBuf> {
-        Ok(self.repository().join(ref_of(&item(item_)?)))
+    fn file_of(&self, task_: Task) -> Result<PathBuf> {
+        Ok(self.repository().join(ref_of(&task(task_)?)))
     }
 
-    fn lock_of(&self, item: Item) -> Result<PathBuf> {
-        let mut file = self.file_of(item)?.into_os_string();
+    fn lock_of(&self, task: Task) -> Result<PathBuf> {
+        let mut file = self.file_of(task)?.into_os_string();
         file.push(".lock");
         Ok(file.into())
     }
@@ -596,10 +596,10 @@ impl Driver {
         };
         let published: Published = self.part(commit, "operation.json")?;
         let record: Record = self.part(commit, "record.json")?;
-        let of = ITEMS
+        let of = TASKS
             .into_iter()
-            .find(|one| item(*one).is_ok_and(|item| item == *record.item()))
-            .ok_or("no such item")?;
+            .find(|one| task(*one).is_ok_and(|task| task == *record.task()))
+            .ok_or("no such task")?;
         history.push(entry(of, &published, &record)?);
         let tip = Tip {
             revision: record.revision(),
@@ -624,8 +624,8 @@ impl Driver {
         Ok(Some(&found.ok_or("no such commit")?.1))
     }
 
-    fn chain(&self, item: Item) -> Result<History> {
-        match fs::read_to_string(self.file_of(item)?) {
+    fn chain(&self, task: Task) -> Result<History> {
+        match fs::read_to_string(self.file_of(task)?) {
             Ok(id) => self.at(id.trim_end()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(vec![]),
             Err(error) => Err(error.into()),
@@ -671,7 +671,7 @@ impl Driver {
         let noted = self.dir.join(name);
         let request = &self.requests[name];
         let real = store::Request {
-            item: item(request.item)?,
+            task: task(request.task)?,
             operation: format!("operation-{}", request.entry.operation)
                 .as_str()
                 .try_into()?,
@@ -762,10 +762,10 @@ impl Driver {
         self.told = match outcome {
             Outcome::Receipt(receipt) => {
                 let history = self.at(receipt.tip.position.as_str())?;
-                let known = self.known.entry(request.item).or_default();
+                let known = self.known.entry(request.task).or_default();
                 told_of(known, &history);
                 if self.has_readers {
-                    self.cache.insert(request.item);
+                    self.cache.insert(request.task);
                 }
                 Told::Receipt(receipt.tip.revision.get())
             }
@@ -867,20 +867,20 @@ impl Driver {
         let Some(held) = self.gits.remove(git) else {
             return Ok(false);
         };
-        self.kill(held, leaves_a_lock.then_some(git.request.item))?;
+        self.kill(held, leaves_a_lock.then_some(git.request.task))?;
         self.is_over(git)?;
         Ok(true)
     }
 
     /// With a lock, the real git is killed while it holds one. If it did not come so far, since the ref had moved or there was a
     /// lock already, it could still have been killed when it did.
-    fn kill(&self, mut held: Held, locks: Option<Item>) -> Result<()> {
-        if let Some(item) = locks {
+    fn kill(&self, mut held: Held, locks: Option<Task>) -> Result<()> {
+        if let Some(task) = locks {
             writeln!(held.gate, "lock")?;
             if receive(&held.gate)? != "ended" {
                 return Err("a git was lost".into());
             }
-            let lock = self.lock_of(item)?;
+            let lock = self.lock_of(task)?;
             if !lock.exists() {
                 fs::create_dir_all(lock.parent().ok_or("no directory")?)?;
                 fs::write(lock, "")?;
@@ -916,7 +916,7 @@ impl Driver {
     fn asks(
         &mut self,
         name: &str,
-        of: Item,
+        of: Task,
         operation: String,
         text: Text,
         edit: Edit,
@@ -931,12 +931,12 @@ impl Driver {
             return Ok(false);
         };
         let entry = Entry {
-            item: of,
+            task: of,
             operation,
             body: Body { text, starts },
         };
         let request = Request {
-            item: of,
+            task: of,
             expected,
             entry,
         };
@@ -945,12 +945,12 @@ impl Driver {
         Ok(true)
     }
 
-    fn wakes(&self, of: Item, histories: &[History]) -> Result<Vec<Wake>> {
+    fn wakes(&self, of: Task, histories: &[History]) -> Result<Vec<Wake>> {
         let mut wakes = Vec::new();
         for history in histories {
             if let Some(tip) = self.tip_of(history)? {
                 wakes.push(Wake {
-                    item: item(of)?,
+                    task: task(of)?,
                     revision: tip.revision,
                     record: tip.record.clone(),
                 });
@@ -959,9 +959,9 @@ impl Driver {
         Ok(wakes)
     }
 
-    fn reads(&mut self, of: Item, histories: &[History]) -> Result<bool> {
+    fn reads(&mut self, of: Task, histories: &[History]) -> Result<bool> {
         let wakes = self.wakes(of, histories)?;
-        self.told = Told::Read(match self.store.read(&item(of)?, &wakes, BEGAN) {
+        self.told = Told::Read(match self.store.read(&task(of)?, &wakes, BEGAN) {
             Ok(latest) => {
                 let history = self.at(latest.tip.position.as_str())?;
                 let (_, tip) = &self.commits[latest.tip.position.as_str()];
@@ -992,16 +992,16 @@ impl Driver {
         };
         let mut work = BTreeMap::new();
         for (of, word) in words {
-            work.insert(item(*of)?, *word);
+            work.insert(task(*of)?, *word);
         }
         let found = rebuild(&self.store, &wakes, &Word { work, is_old }, BEGAN)?;
         if !found.unnamed.is_empty() {
             return Err(format!("{:?}", found.unnamed).into());
         }
         let mut view = Vec::new();
-        for of in ITEMS {
-            let real = item(of)?;
-            let state = found.items.iter().find(|pending| pending.item == real);
+        for of in TASKS {
+            let real = task(of)?;
+            let state = found.tasks.iter().find(|pending| pending.task == real);
             view.push((
                 of,
                 match state.map(|pending| &pending.state) {
@@ -1012,7 +1012,7 @@ impl Driver {
                 },
             ));
         }
-        let is_shown = |(_, shown): &&(Item, Shown)| !matches!(shown, Shown::Absent);
+        let is_shown = |(_, shown): &&(Task, Shown)| !matches!(shown, Shown::Absent);
         self.cache = view.iter().filter(is_shown).map(|(of, _)| *of).collect();
         self.told = Told::View(view);
         Ok(true)
@@ -1068,7 +1068,7 @@ impl Driver {
     }
 
     /// One object behind its first revision, and another one each time.
-    fn damages(&mut self, of: Item, seed: u64) -> Result<bool> {
+    fn damages(&mut self, of: Task, seed: u64) -> Result<bool> {
         let chain = self.chain(of)?;
         let Some(first) = self.tip_of(chain.get(..1).unwrap_or_default())? else {
             return Ok(false);
@@ -1099,9 +1099,9 @@ impl Driver {
     }
 
     fn power_fails(&mut self, left: [usize; 2], leaves_a_lock: bool) -> Result<bool> {
-        let at_work = self.gits.keys().next().map(|git| git.request.item);
+        let at_work = self.gits.keys().next().map(|git| git.request.task);
         self.stop_all();
-        for (of, left) in ITEMS.into_iter().zip(left) {
+        for (of, left) in TASKS.into_iter().zip(left) {
             let chain = self.chain(of)?;
             let tip = self.tip_of(chain.get(..left).ok_or("it never had so many")?)?;
             match tip {
@@ -1132,8 +1132,8 @@ impl Driver {
         }
         match action {
             "writer_asks" => {
-                let (name, item, operation, text, edit): (String, _, _, _, _) = of(args)?;
-                self.asks(&name, item, operation, text, edit)
+                let (name, task, operation, text, edit): (String, _, _, _, _) = of(args)?;
+                self.asks(&name, task, operation, text, edit)
             }
             "writer_looks" => self.looks(&one::<String>(args)?),
             "writer_writes_the_commit" => self.writes(&one::<String>(args)?),
@@ -1153,8 +1153,8 @@ impl Driver {
                 Ok(fs::remove_file(self.lock_of(one(args)?)?).is_ok())
             }
             "somebody_reads" => {
-                let (item, a, b) = of(args)?;
-                self.reads(item, &[a, b])
+                let (task, a, b) = of(args)?;
+                self.reads(task, &[a, b])
             }
             "somebody_lists" => {
                 let (has_wakes, is_old) = of(args)?;
@@ -1165,9 +1165,9 @@ impl Driver {
                 Ok(!std::mem::take(&mut self.cache).is_empty())
             }
             "the_product_says" => {
-                let (item, work): (Item, Work) = of(args)?;
-                if let Some(before) = self.work.insert(item, work) {
-                    self.word_before.insert(item, before);
+                let (task, work): (Task, Work) = of(args)?;
+                if let Some(before) = self.work.insert(task, work) {
+                    self.word_before.insert(task, before);
                 }
                 self.told = Told::Silence;
                 Ok(true)
@@ -1184,10 +1184,10 @@ impl Driver {
     fn view(&self, names: &[String]) -> Result<View> {
         let mut refs = Vec::new();
         let mut locked = BTreeSet::new();
-        for item in ITEMS {
-            refs.push((item, self.chain(item)?));
-            if self.lock_of(item)?.exists() {
-                locked.insert(item);
+        for task in TASKS {
+            refs.push((task, self.chain(task)?));
+            if self.lock_of(task)?.exists() {
+                locked.insert(task);
             }
         }
         let request = |name: &String| match self.requests.get(name) {

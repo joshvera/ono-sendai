@@ -14,7 +14,7 @@ use ono_handoff::facts::{
     ProductFacts, PromptFact, Reply, Why, WhyNoHolder, WorkFact, assess,
 };
 use ono_handoff::names::{Position, Revision, Timestamp};
-use ono_handoff::record::{ContentRef, Contents, How, Item, Record, Start};
+use ono_handoff::record::{ContentRef, Contents, How, Record, Start, Task};
 use ono_handoff::store::{Latest, Tip};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -80,10 +80,10 @@ impl Product {
 }
 
 impl ProductFacts for Product {
-    fn content(&self, _: &Item, _: &ContentRef) -> facts::Observed<ContentFact> {
+    fn content(&self, _: &Task, _: &ContentRef) -> facts::Observed<ContentFact> {
         self.content
     }
-    fn start(&self, _: &Item, _: &Start) -> Vec<facts::Observed<ActionFact>> {
+    fn start(&self, _: &Task, _: &Start) -> Vec<facts::Observed<ActionFact>> {
         self.start.clone()
     }
     fn work(&self, _: &Record) -> facts::Observed<WorkFact> {
@@ -110,9 +110,9 @@ fn latest(project: &str, role: &str, starts: Vec<Start>, read_at: Time) -> Resul
             sha256: digest().as_str().try_into()?,
         })
     };
-    let item = Item {
+    let task = Task {
         project: project.try_into()?,
-        scope: "item".try_into()?,
+        scope: "task".try_into()?,
     };
     let contents = Contents {
         owner: role.to_owned().try_into()?,
@@ -122,7 +122,7 @@ fn latest(project: &str, role: &str, starts: Vec<Start>, read_at: Time) -> Resul
         starts,
     };
     Ok(Latest {
-        record: Record::new(item, Revision::FIRST, None, contents)?,
+        record: Record::new(task, Revision::FIRST, None, contents)?,
         tip: Tip {
             revision: Revision::FIRST,
             record: digest().as_str().try_into()?,
@@ -863,7 +863,7 @@ impl World for Direct {
                     },
                 };
                 let latest = latest("project-example", "lead", vec![start(how)?], 0)?;
-                // Somebody has the role, so that only the start can hold the item.
+                // Somebody has the role, so that only the start can hold the task.
                 let mut world = Holder::new();
                 world.project = Maybe::Some(AboutTheProject {
                     asked: 1,

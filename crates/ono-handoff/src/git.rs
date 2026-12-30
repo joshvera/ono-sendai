@@ -3,7 +3,7 @@
 //! The repository is the product's: bare, on one machine, apart from every source checkout, and never pushed. Only plumbing
 //! touches it, so there is no index, no checkout, no branch that moves and no network.
 //!
-//! - Each item has the ref [`ref_of`]. It leads to the commit of the latest revision.
+//! - Each task has the ref [`ref_of`]. It leads to the commit of the latest revision.
 //! - The commit of revision 1 has no parent. Every other one has a single parent, the commit of the revision before.
 //! - Its tree has two files: `record.json`, a [`crate::record::Record`], and `operation.json`, a [`Published`].
 //! - Its author, its date and its message are always the same, so that one request always gives one commit. When it was made
@@ -26,7 +26,7 @@ use crate::git::command::Git;
 use crate::git::objects::{Chain, Failure, Id, Raw};
 use crate::history::{History, Verdict};
 use crate::names::{Digest, OperationId, Position, ProjectId, Revision, Scope, Timestamp};
-use crate::record::{Item, Record, stored};
+use crate::record::{Record, Task, stored};
 use crate::store::{Damage, Latest, Listed, PublishError, Receipt, Request, Store, Trouble, Wake};
 
 /// Every ref of this crate is below it, and nothing else is.
@@ -43,9 +43,9 @@ pub struct Published {
 
 /// `refs/ono-handoff/v1/<project>/<scope>`. In the project, each byte but `a-z`, `0-9`, `_` and `-` is `%` and two digits: Git
 /// refuses some of them in a name, and a disk may not tell uppercase from lowercase.
-pub fn ref_of(item: &Item) -> String {
+pub fn ref_of(task: &Task) -> String {
     let mut name = String::from(NAMESPACE);
-    for byte in item.project.as_str().bytes() {
+    for byte in task.project.as_str().bytes() {
         if byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-') {
             name.push(char::from(byte));
         } else {
@@ -53,12 +53,12 @@ pub fn ref_of(item: &Item) -> String {
         }
     }
     name.push('/');
-    name.push_str(item.scope.as_str());
+    name.push_str(task.scope.as_str());
     name
 }
 
 /// None if [`ref_of`] never gives this name.
-pub fn item_of(name: &str) -> Option<Item> {
+pub fn task_of(name: &str) -> Option<Task> {
     let (project, scope) = name.strip_prefix(NAMESPACE)?.split_once('/')?;
     let mut parts = project.split('%');
     let mut text = parts.next()?.to_owned();
@@ -67,12 +67,12 @@ pub fn item_of(name: &str) -> Option<Item> {
         text.push(char::from(u8::from_str_radix(code, 16).ok()?));
         text.push_str(rest);
     }
-    let item = Item {
+    let task = Task {
         project: ProjectId::try_from(text).ok()?,
         scope: Scope::try_from(scope).ok()?,
     };
-    // One item has one name.
-    (ref_of(&item) == name).then_some(item)
+    // One task has one name.
+    (ref_of(&task) == name).then_some(task)
 }
 
 /// Git 2.47 is the first with `git refs verify`, by which a person can look at a store. Nothing older was tried.
@@ -155,9 +155,9 @@ impl GitStore {
     }
 
     /// The whole history that the ref leads to. A commit that no ref leads to is not published, and is not looked for.
-    fn history(&self, item: &Item) -> Result<History, Trouble> {
-        let mut history = History::new(item.clone());
-        let Some(tip) = self.tip(&ref_of(item))? else {
+    fn history(&self, task: &Task) -> Result<History, Trouble> {
+        let mut history = History::new(task.clone());
+        let Some(tip) = self.tip(&ref_of(task))? else {
             return Ok(history);
         };
         let Chain {
@@ -273,7 +273,7 @@ impl GitStore {
         let tree = self.write("tree", &tree)?;
         let parent = request.expected.as_ref().map(|tip| tip.position.as_str());
         let commit = self.write("commit", &objects::commit(&tree, parent))?;
-        let name = ref_of(&request.item);
+        let name = ref_of(&request.task);
         let from = parent.unwrap_or(&self.zero);
         let moved = self
             .git
@@ -304,7 +304,7 @@ impl GitStore {
             for entry in entries {
                 let entry = entry.map_err(failed)?;
                 let name = entry.file_name().to_string_lossy().into_owned();
-                // As Git does. A lock is no ref, and one without a ref beside it is of an item that has nothing yet.
+                // As Git does. A lock is no ref, and one without a ref beside it is of a task that has nothing yet.
                 if name.starts_with('.') || name.ends_with(".lock") {
                     continue;
                 }
@@ -345,7 +345,7 @@ impl GitStore {
 
 impl Store for GitStore {
     fn publish(&self, request: &Request) -> Result<Receipt, PublishError> {
-        let history = self.history(&request.item).map_err(PublishError::Trouble)?;
+        let history = self.history(&request.task).map_err(PublishError::Trouble)?;
         let next = match history.verdict(request) {
             Verdict::Published(receipt) => return Ok(receipt),
             Verdict::Refused(refusal) => return Err(refusal),
@@ -354,7 +354,7 @@ impl Store for GitStore {
         let moved = self.advance(request, &next);
         // However that ended, and also if git says that it went well: only the history can say.
         let history = self
-            .history(&request.item)
+            .history(&request.task)
             .map_err(|trouble| PublishError::Unsure(trouble.to_string()))?;
         match history.verdict(request) {
             Verdict::Published(receipt) => Ok(receipt),
@@ -369,8 +369,8 @@ impl Store for GitStore {
         }
     }
 
-    fn read(&self, item: &Item, wakes: &[Wake], now: Timestamp) -> Result<Latest, Trouble> {
-        let (record, tip) = self.history(item)?.latest(wakes)?;
+    fn read(&self, task: &Task, wakes: &[Wake], now: Timestamp) -> Result<Latest, Trouble> {
+        let (record, tip) = self.history(task)?.latest(wakes)?;
         Ok(Latest {
             record,
             tip,
@@ -378,10 +378,10 @@ impl Store for GitStore {
         })
     }
 
-    fn items(&self) -> Result<Vec<Listed>, Trouble> {
+    fn tasks(&self) -> Result<Vec<Listed>, Trouble> {
         let names = self.names().map_err(Trouble::Unavailable)?;
-        let listed = |name: String| match item_of(&name) {
-            Some(item) => Listed::Item(item),
+        let listed = |name: String| match task_of(&name) {
+            Some(task) => Listed::Task(task),
             None => Listed::Unnamed(name),
         };
         Ok(names.into_iter().map(listed).collect())

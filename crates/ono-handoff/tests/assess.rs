@@ -1,4 +1,4 @@
-//! What follows from ono's answers and the product's evidence: which facts are known, when they were so, and what holds an item.
+//! What follows from ono's answers and the product's evidence: which facts are known, when they were so, and what holds a task.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,7 +14,7 @@ use ono_handoff::store::{Latest, Store, Tip, Wake};
 use serde_json::{Value, json};
 
 mod common;
-use common::{Product, Repository, contents, digest, fixture, item, path, seen, start};
+use common::{Product, Repository, contents, digest, fixture, path, seen, start, task};
 
 /// The record is read then, and everything is asked for after that, unless a test says otherwise.
 const READ_AT: u64 = 1_000;
@@ -54,8 +54,8 @@ fn unread<T>(fact: T) -> Observed<T> {
 }
 
 fn latest_with(contents: Contents) -> Latest {
-    let item = item("project-example", "example-item");
-    let record = Record::new(item, Revision::FIRST, None, contents).unwrap();
+    let task = task("project-example", "example-task");
+    let record = Record::new(task, Revision::FIRST, None, contents).unwrap();
     let tip = Tip {
         revision: Revision::FIRST,
         record: digest(b"of the record"),
@@ -68,7 +68,7 @@ fn latest_with(contents: Contents) -> Latest {
     }
 }
 
-/// A record with this one start, and contents that match, so that only the start can hold the item.
+/// A record with this one start, and contents that match, so that only the start can hold the task.
 fn about(start: &Start, ono: &OnoFacts, evidence: Vec<Observed<ActionFact>>) -> Assessment {
     let latest = latest_with(contents("acceptance", vec![start.clone()]));
     let mut product = Product::default();
@@ -136,7 +136,7 @@ fn the_new_holder_learns_what_is_known_and_that_the_prompt_is_not() {
     let wake: Wake = fixture("falsifier/wake.json");
     let read_at = Timestamp(READ_AT);
     let latest = store
-        .read(&wake.item, std::slice::from_ref(&wake), read_at)
+        .read(&wake.task, std::slice::from_ref(&wake), read_at)
         .unwrap();
     let ono = about_prompt(recorded("falsifier/replies/start"), Busy::Unknown);
 
@@ -178,10 +178,10 @@ fn the_new_holder_learns_what_is_known_and_that_the_prompt_is_not() {
 
 // ─── A prompt ────────────────────────────────────────────────────────────────
 
-/// For each answer: what it proves, and whether the start holds the item with no evidence, with a proof that it was started, with
+/// For each answer: what it proves, and whether the start holds the task with no evidence, with a proof that it was started, with
 /// one that it never can be, and with a receipt that matches in part.
 #[test]
-fn a_prompt_holds_its_item_until_it_is_settled_and_cannot_come_again() {
+fn a_prompt_holds_its_task_until_it_is_settled_and_cannot_come_again() {
     use Busy::{NeverTyped, Unknown as Unvouched};
     let unknown = PromptFact::Unknown;
     let always = [true; 4];
@@ -371,7 +371,7 @@ fn both_histories_of_a_cancelled_prompt_are_unknown_and_so_are_both_unknown_ends
 }
 
 #[test]
-fn a_reply_that_says_nothing_of_this_prompt_holds_the_item_whatever_is_proved() {
+fn a_reply_that_says_nothing_of_this_prompt_holds_the_task_whatever_is_proved() {
     let of = |field: &str| {
         let mut content = submission("completed", None);
         content["submission"][field] = json!("h:another");
@@ -520,7 +520,7 @@ fn all_evidence_is_weighed_together() {
 
 /// ono says that the agent has the prompt, or that nobody ever had it.
 #[test]
-fn what_speaks_against_a_known_prompt_holds_the_item() {
+fn what_speaks_against_a_known_prompt_holds_the_task() {
     let old = |fact| seen(fact, READ_AT, ANSWERED);
     let new = |fact| seen(fact, ASKED, ANSWERED);
     let taken = about_prompt(submission("completed", None), Busy::Unknown);
@@ -607,7 +607,7 @@ fn a_span_the_wrong_way_round_says_nothing_of_any_moment() {
 }
 
 #[test]
-fn a_content_holds_the_item_unless_it_is_known_to_match() {
+fn a_content_holds_the_task_unless_it_is_known_to_match() {
     let latest = latest_with(contents("acceptance", vec![]));
     let acceptance = &latest.record.contents().acceptance;
     for fact in [

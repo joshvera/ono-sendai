@@ -1,8 +1,8 @@
-//! All revisions of one item, whatever keeps them: whether they are one sound history, and what follows from it for a request
+//! All revisions of one task, whatever keeps them: whether they are one sound history, and what follows from it for a request
 //! and for a wake.
 
 use crate::names::{Digest, OperationId, Position, Revision};
-use crate::record::{Item, Record, Start, Unreadable};
+use crate::record::{Record, Start, Task, Unreadable};
 use crate::store::{Damage, PublishError, Receipt, Request, Tip, Trouble, Wake};
 
 struct Entry {
@@ -13,7 +13,7 @@ struct Entry {
 
 /// Every revision continues the one before it. Without any, nothing was published.
 pub(crate) struct History {
-    item: Item,
+    task: Task,
     entries: Vec<Entry>,
 }
 
@@ -26,9 +26,9 @@ pub(crate) enum Verdict {
 }
 
 impl History {
-    pub(crate) fn new(item: Item) -> Self {
+    pub(crate) fn new(task: Task) -> Self {
         Self {
-            item,
+            task,
             entries: Vec::new(),
         }
     }
@@ -55,7 +55,7 @@ impl History {
             None => Some(Revision::FIRST),
             Some(entry) => entry.tip.revision.next(),
         };
-        if record.item() != &self.item || Some(record.revision()) != revision {
+        if record.task() != &self.task || Some(record.revision()) != revision {
             return Err(Damage::Misplaced);
         }
         let starts = before.map_or(&[][..], |entry| &entry.record.contents().starts);
@@ -80,7 +80,7 @@ impl History {
     /// The latest revision, if the history has what each wake names.
     pub(crate) fn latest(&self, wakes: &[Wake]) -> Result<(Record, Tip), Trouble> {
         let last = self.entries.last();
-        let mine = || wakes.iter().filter(|wake| wake.item == self.item);
+        let mine = || wakes.iter().filter(|wake| wake.task == self.task);
         let readable = last.map(|entry| entry.tip.revision);
         if let Some(known) = mine().map(|wake| wake.revision).max()
             && Some(known) > readable
@@ -127,7 +127,7 @@ impl History {
                 .ok_or_else(|| PublishError::NotPublished("no revision is left".to_owned()))?,
         };
         let next = Record::new(
-            self.item.clone(),
+            self.task.clone(),
             revision,
             request.expected.as_ref().map(|tip| tip.record.clone()),
             request.next.clone(),
@@ -136,7 +136,7 @@ impl History {
             // The record has its revision and the digest of the one before, so it is the same only after the same tip.
             return match next {
                 Ok(next) if next == entry.record => Ok(Verdict::Published(Receipt {
-                    item: self.item.clone(),
+                    task: self.task.clone(),
                     operation: entry.operation.clone(),
                     tip: entry.tip.clone(),
                 })),

@@ -1,9 +1,9 @@
 {
   "version": 1,
   "project": "project-example",
-  "scope": "example-item",
+  "scope": "example-task",
   "revision": 2,
-  "previous": "be4a2c42194d0a4dd9599b4807cf1d0427d2e18bc2284536bc080e651511c8da",
+  "previous": "180a4d99628e769d5cae1fd18952e7fa64cb656ab70da370575687ba8d8cfb9c",
   "owner": "lead",
   "decision": {
     "locator": "contents/decision-1.md",

@@ -1,20 +1,20 @@
 blob
 mark :1
-original-oid 13f49b9b3b099a0b9ffe32c769f3b668d4cfa42b
+original-oid 97441721e815b77db29f0ff2e340bf95a1221c14
 data 111
 {
   "operation": "publish-1",
-  "record": "be4a2c42194d0a4dd9599b4807cf1d0427d2e18bc2284536bc080e651511c8da"
+  "record": "180a4d99628e769d5cae1fd18952e7fa64cb656ab70da370575687ba8d8cfb9c"
 }
 
 blob
 mark :2
-original-oid c9a5e8a43cf809bfc345471ccca078442c9dc25c
+original-oid 056af84bdbfb8f2087ca7694058a1efedfbd4d5d
 data 773
 {
   "version": 1,
   "project": "project-example",
-  "scope": "example-item",
+  "scope": "example-task",
   "revision": 1,
   "previous": null,
   "owner": "lead",
@@ -46,10 +46,10 @@ data 773
   ]
 }
 
-reset refs/ono-handoff/v1/project-example/example-item
-commit refs/ono-handoff/v1/project-example/example-item
+reset refs/ono-handoff/v1/project-example/example-task
+commit refs/ono-handoff/v1/project-example/example-task
 mark :3
-original-oid 58a23b6cb5e621aa2b21521de08e380c29c1f04c
+original-oid b578026735d5fc43516a445426ecde0114fc46dd
 author ono-handoff <> 0 +0000
 committer ono-handoff <> 0 +0000
 data 0
@@ -58,23 +58,23 @@ M 100644 :2 record.json
 
 blob
 mark :4
-original-oid ad92367f14df73a12b43bdcc9c0a231cf413f7f2
+original-oid 4c4f596f68168bc9d367e71b238289daa236e77a
 data 111
 {
   "operation": "publish-2",
-  "record": "52b2ecf278aec08e4dfd5bb9db22d791f85a7ea9f6bef543357db9d7d1465f5f"
+  "record": "61949cd472fdb810693d4a35f7c4d582725c09367441f6cf3d85a89c1cd35694"
 }
 
 blob
 mark :5
-original-oid ac43b5e785f9211b41ff6a7442592bbbfd22d8ad
+original-oid cd74cd79ee5261ff0bdb71346b786db6d2217a8b
 data 835
 {
   "version": 1,
   "project": "project-example",
-  "scope": "example-item",
+  "scope": "example-task",
   "revision": 2,
-  "previous": "be4a2c42194d0a4dd9599b4807cf1d0427d2e18bc2284536bc080e651511c8da",
+  "previous": "180a4d99628e769d5cae1fd18952e7fa64cb656ab70da370575687ba8d8cfb9c",
   "owner": "lead",
   "decision": {
     "locator": "contents/decision-1.md",
@@ -104,9 +104,9 @@ data 835
   ]
 }
 
-commit refs/ono-handoff/v1/project-example/example-item
+commit refs/ono-handoff/v1/project-example/example-task
 mark :6
-original-oid 42d480148e3d23c98e30b17758a924a248127bf0
+original-oid f79f074a23bce65a7dab64f427ef362beb496c30
 author ono-handoff <> 0 +0000
 committer ono-handoff <> 0 +0000
 data 0

@@ -1,14 +1,14 @@
 //! Lets a new holder of a role recover an active handoff without the transcript of the holder before it.
 //!
-//! The product publishes a [`record::Record`] for each item of work: which decision and acceptance count, and what was
+//! The product publishes a [`record::Record`] for each task: which decision and acceptance count, and what was
 //! started. Whoever holds the role next reads the latest one, asks ono and the product what is the case now, and is told what
-//! is known, what is not, and which item that holds. Nothing here starts, repeats, cancels or permits anything.
+//! is known, what is not, and which task that holds. Nothing here starts, repeats, cancels or permits anything.
 //!
 //! What ono answers was probed in `docs/research/2026-12-30-what-ono-answers-a-new-holder.md`, and what Git does in
 //! `docs/research/2026-12-30-git-as-a-store.md`. The rules are `specs/handoff-recovery.spock`, `specs/handoff-answers.spock` and
 //! `specs/handoff-store.spock`. What those leave out is in `docs/research/2026-12-30-handoff-models.md`.
 //!
-//! A caller needs three things: a [`store::Store`], which is [`git::GitStore`], then [`facts::assess`] for one item, and
+//! A caller needs three things: a [`store::Store`], which is [`git::GitStore`], then [`facts::assess`] for one task, and
 //! [`pending::rebuild`] for the list of all.
 //!
 //! - A store numbers each revision and names the digest of the one before it. The writer chooses neither.
@@ -21,9 +21,9 @@
 //!   "unknown".
 //! - Each fact keeps the span in which it was seen. [`facts::Observed::as_of`] answers for a given moment, or says that this is
 //!   unknown.
-//! - `rebuild` lists every item of the store and of the wakes, and heeds every wake of an item. It keeps nothing, and fails if an
-//!   item could be missing.
-//! - Some starts are held for good: see [`facts::Hold::Start`]. An item leaves the list all the same once the product says that its
+//! - `rebuild` lists every task of the store and of the wakes, and heeds every wake of a task. It keeps nothing, and fails if a
+//!   task could be missing.
+//! - Some starts are held for good: see [`facts::Hold::Start`]. A task leaves the list all the same once the product says that its
 //!   work is over. That is a decision of a person or of the owner, and proves nothing of the start.
 //! - How far the work has come is not judged here. That is the product's own matter, by what it retains now.
 

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::names::{FieldName, SessionAddress, StartId, Timestamp};
-use crate::record::{ContentRef, How, Item, Record, Start};
+use crate::record::{ContentRef, How, Record, Start, Task};
 use crate::replies::{self, Named};
 use crate::store::Latest;
 
@@ -97,7 +97,7 @@ pub struct AboutPrompt {
     /// `agents_submission`, with the session and the request that the start names. Asked of the new holder instead, ono does not
     /// know the request.
     pub reply: Reply,
-    /// What is known of the machine that this very prompt was sent to. Another start of the item can have gone to another one.
+    /// What is known of the machine that this very prompt was sent to. Another start of the task can have gone to another one.
     pub busy: Busy,
 }
 
@@ -112,7 +112,7 @@ pub trait ProductFacts {
     /// be reset. This crate knows nothing of commits, so it cannot notice.
     ///
     /// If the look fails, that is [`ContentFact::Unknown`], and not `Missing`.
-    fn content(&self, item: &Item, content: &ContentRef) -> Observed<ContentFact>;
+    fn content(&self, task: &Task, content: &ContentRef) -> Observed<ContentFact>;
 
     /// Every piece of evidence that the product has on what this start asked for, also if they contradict each other. Empty if it
     /// has none. `assess` weighs them, so leave nothing out:
@@ -134,17 +134,17 @@ pub trait ProductFacts {
     ///   number that only a report names.
     ///
     /// Say nothing of what ono answers. That a prompt was cancelled or refused says nothing of a job.
-    fn start(&self, item: &Item, start: &Start) -> Vec<Observed<ActionFact>>;
+    fn start(&self, task: &Task, start: &Start) -> Vec<Observed<ActionFact>>;
 
-    /// Whether the item needs anybody any more, by the product's own decision. That every turn has ended does not say so. An
-    /// answer from before the list was begun counts as [`WorkFact::Unknown`], since the product may have opened the item again.
+    /// Whether the task needs anybody any more, by the product's own decision. That every turn has ended does not say so. An
+    /// answer from before the list was begun counts as [`WorkFact::Unknown`], since the product may have opened the task again.
     fn work(&self, record: &Record) -> Observed<WorkFact>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorkFact {
     Open,
-    /// The item leaves the pending view.
+    /// The task leaves the pending view.
     Over,
     Unknown,
 }
@@ -324,7 +324,7 @@ pub enum WhyNoHolder {
     Unreadable,
 }
 
-/// What a new holder can know of one item. Nothing in it permits anything, and that there is no hold does not either.
+/// What a new holder can know of one task. Nothing in it permits anything, and that there is no hold does not either.
 ///
 /// Each fact has the span of the answer that it rests on. See [`Holder`] for the one that rests on two.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -339,7 +339,7 @@ pub struct Assessment {
     pub contents: Vec<Observed<ContentFact>>,
     /// One for each start of the record, in its order.
     pub starts: Vec<StartState>,
-    /// What has to be cleared up first. All of them are about this item only.
+    /// What has to be cleared up first. All of them are about this task only.
     pub holds: Vec<Hold>,
 }
 
@@ -365,7 +365,7 @@ pub enum Hold {
     ///
     /// No later answer can clear these, so they are held for good:
     ///
-    /// - A prompt whose agent was erased, also one that took it and finished. So archive an agent that an open item names, and do
+    /// - A prompt whose agent was erased, also one that took it and finished. So archive an agent that an open task names, and do
     ///   not erase it.
     /// - A prompt that was unconfirmed when its session ended.
     /// - A prompt that was published here and never sent, since the writer died in between.
@@ -374,7 +374,7 @@ pub enum Hold {
     /// - An `agents_create` that never opened an agent. To repeat it with the same key and arguments is safe in ono, and it is a
     ///   decision that is never made here.
     ///
-    /// Only the product's word that the work is over takes such an item off the [pending list](crate::pending::rebuild). That is a
+    /// Only the product's word that the work is over takes such a task off the [pending list](crate::pending::rebuild). That is a
     /// decision, and no proof of what became of the start.
     Start(StartId),
     /// Nobody is known to hold the role.
@@ -399,7 +399,7 @@ pub fn assess(latest: &Latest, ono: &OnoFacts, product: &impl ProductFacts) -> A
     let seen: Vec<Observed<ContentFact>> = refs
         .iter()
         .map(|content| {
-            let seen = product.content(record.item(), content);
+            let seen = product.content(record.task(), content);
             if seen.is_since(*read_at) {
                 seen
             } else {
@@ -415,7 +415,7 @@ pub fn assess(latest: &Latest, ono: &OnoFacts, product: &impl ProductFacts) -> A
 
     let mut starts = Vec::new();
     for start in &contents.starts {
-        let evidence = product.start(record.item(), start);
+        let evidence = product.start(record.task(), start);
         let state = StartState {
             prompt: prompt(start, ono.starts.get(&start.id), *read_at),
             action: action(&evidence, *read_at),
@@ -447,7 +447,7 @@ fn holder(record: &Record, ono: &OnoFacts, read_at: Timestamp) -> (Observed<Hold
         _ => return (Observed::unread(unread, read_at), None),
     };
     let role = &record.contents().owner;
-    let (named, revision) = replies::holder(&project.content, &record.item().project, role);
+    let (named, revision) = replies::holder(&project.content, &record.task().project, role);
     let fact = match named {
         Named::Known(holder) => holder,
         Named::IfItLives(session) => match &ono.holder {

@@ -1,12 +1,12 @@
-//! The fixture is a store as real Git keeps it, and every item has a name there of its own.
+//! The fixture is a store as real Git keeps it, and every task has a name there of its own.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use ono_handoff::git::{NAMESPACE, Published, item_of, ref_of};
+use ono_handoff::git::{NAMESPACE, Published, ref_of, task_of};
 use ono_handoff::names::{Digest, OperationId, ProjectId, Scope};
-use ono_handoff::record::{Item, Record};
+use ono_handoff::record::{Record, Task};
 use ono_handoff::store::{Receipt, Request, Tip, Wake};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -38,8 +38,8 @@ fn digest(bytes: &[u8]) -> Digest {
     Digest::try_from(hex).unwrap()
 }
 
-fn item(project: &str, scope: &str) -> Item {
-    Item {
+fn task(project: &str, scope: &str) -> Task {
+    Task {
         project: ProjectId::try_from(project).unwrap(),
         scope: Scope::try_from(scope).unwrap(),
     }
@@ -102,7 +102,7 @@ fn the_store_of_the_falsifier_has_what_was_asked_for() {
 
     let mut before: Option<Tip> = None;
     let requests: [Request; 2] = [fixture("requests/1.json"), fixture("requests/2.json")];
-    let commits = store.line(&["rev-list", "--reverse", &ref_of(&requests[0].item)]);
+    let commits = store.line(&["rev-list", "--reverse", &ref_of(&requests[0].task)]);
     let commits: Vec<&str> = commits.lines().collect();
     assert_eq!(commits.len(), requests.len());
 
@@ -131,8 +131,8 @@ fn the_store_of_the_falsifier_has_what_was_asked_for() {
         );
         let record: Record = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
-            (record.item(), record.contents()),
-            (&request.item, &request.next)
+            (record.task(), record.contents()),
+            (&request.task, &request.next)
         );
 
         let published = store.git(
@@ -156,7 +156,7 @@ fn the_store_of_the_falsifier_has_what_was_asked_for() {
 
     let [_, last] = requests;
     let receipt = Receipt {
-        item: last.item,
+        task: last.task,
         operation: last.operation,
         tip: before.unwrap(),
     };
@@ -172,14 +172,14 @@ fn the_late_wake_is_of_the_first_revision() {
     let receipt: Receipt = fixture("receipt.json");
     let later = receipt.wake();
     assert_eq!(
-        (&later.item, later.revision, &later.record),
-        (&wake.item, receipt.tip.revision, &receipt.tip.record)
+        (&later.task, later.revision, &later.record),
+        (&wake.task, receipt.tip.revision, &receipt.tip.record)
     );
     assert!(later.revision > wake.revision);
 }
 
 #[test]
-fn each_item_has_a_ref_that_git_and_the_disk_tell_from_others() {
+fn each_task_has_a_ref_that_git_and_the_disk_tell_from_others() {
     let store = Repository::new("names");
     let projects = [
         "p",
@@ -198,10 +198,10 @@ fn each_item_has_a_ref_that_git_and_the_disk_tell_from_others() {
     ];
     let mut names: Vec<String> = Vec::new();
     for project in projects {
-        let item = item(project, "item");
-        let name = ref_of(&item);
+        let task = task(project, "task");
+        let name = ref_of(&task);
         store.git(&["check-ref-format", &name], Stdio::null());
-        assert_eq!(item_of(&name), Some(item));
+        assert_eq!(task_of(&name), Some(task));
         assert_eq!(name, name.to_lowercase(), "a disk may not tell case apart");
         names.push(name);
     }
@@ -209,20 +209,20 @@ fn each_item_has_a_ref_that_git_and_the_disk_tell_from_others() {
     names.dedup();
     assert_eq!(names.len(), projects.len());
     assert_eq!(
-        ref_of(&item("h:P.0", "s-1")),
+        ref_of(&task("h:P.0", "s-1")),
         "refs/ono-handoff/v1/h%3a%50%2e0/s-1"
     );
 }
 
 #[test]
-fn a_ref_that_no_item_has_is_not_taken_for_one() {
+fn a_ref_that_no_task_has_is_not_taken_for_one() {
     for rest in [
         "p", "p/", "/s", "p/s/t", "P/s", "p/S", "p%2E0/s", "p%70/s", "p%/s", "p%2/s", "p%+f/s",
         "p%ff/s", ".p/s",
     ] {
-        assert_eq!(item_of(&format!("{NAMESPACE}{rest}")), None, "{rest}");
+        assert_eq!(task_of(&format!("{NAMESPACE}{rest}")), None, "{rest}");
     }
-    assert_eq!(item_of("refs/heads/p/s"), None);
+    assert_eq!(task_of("refs/heads/p/s"), None);
 }
 
 #[test]
