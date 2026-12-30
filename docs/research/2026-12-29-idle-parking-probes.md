@@ -5,8 +5,9 @@ revision 69) and Codex 0.180.0. It covers the unmeasured assumptions in findings
 `specs/idle-parking.spock` at `8e1e542`. Times are UTC. One run of each case, unless it says otherwise.
 
 **Everything ran apart from the user's setup:** a private Rex server, a private `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, and a
-stand-in model service on `127.0.0.1` that recorded each request. No real model answered, and `onod`, the ono daemon and the user's Rex
-server were not involved. Claude Code used a dummy API key with `DISABLE_TELEMETRY=1`, so **subscription behaviour and feature
+stand-in model service on `127.0.0.1` that recorded each request. No real model answered, and `onod` and the ono daemon were not
+involved. The user's Rex server was only read, for section 5: its API description, its client list, and the view and size of the
+probing session's own pane. Claude Code used a dummy API key with `DISABLE_TELEMETRY=1`, so **subscription behaviour and feature
 flags that come from a real account are not covered.**
 
 ## Results
@@ -27,6 +28,7 @@ flags that come from a real account are not covered.**
 | `block.close` on a tab that was moved, hidden by ⌘W or already closed | `not_found`, the same in all three |
 | Closing one pane of a split | The neighbour's program goes on |
 | Codex effort on a plain resume | Kept, also one changed in the tab |
+| Can Rex guarantee that parking never closes a focused or typed-into tab? | **No** |
 
 ## Method
 
@@ -247,6 +249,85 @@ codex --no-daemon resume --model gpt-6.2-sol -c 'model_reasoning_effort="high"' 
 So the case that [the earlier note](2026-12-23-model-effort-and-read-receipts.md) left open is settled: a plain resume keeps the
 conversation's effort.
 
+## 5. Focus and input in Rex
+
+The question: can parking be sure never to close a tab that has focus, or that a person typed into? **No.** Rex reports neither a
+person's focus nor any input, and `block.close` takes no condition.
+
+### What Rex reports
+
+From the API description (`rex api call help.all`, `session.describe_block`):
+
+- **A focus, per session, not per person.** `session.view` has `active_window_id` and each window's `focused_block_id`. It is one
+  value that every client shares and writes.
+- **Nothing about a client's screen.** A client has `client_id`, `connected_at`, `connection_state`, `info` (kind, platform, name,
+  version, label), `principal` and `session_ids`. No field or method says whether its app is in front, or which session or tab it
+  shows.
+- **No input time.** No method returns one. A terminal block has 15 events, none for input or focus: `bell`, `child_exited`,
+  `clipboard_written`, `desktop_notification`, `ports_changed`, `process_changed`, `program_resume_changed`,
+  `program_status_changed`, `program_status_removed`, `progress_report`, `pwd_changed`, `selection_copied`, `size_changed`,
+  `title_changed` and `url_clicked`.
+- **`com.superlogical.terminal.size`** has an `owner` and, per client, the `updated_at` of a size request. Neither is focus or input.
+- **`block.close`** takes `session_id`, `block_id` or `window_id`, `keep_last` and `undoable_for_secs`. It has no "only if
+  unfocused" and no expected revision, so any check before it can be out of date when it runs.
+
+The real app (Rex 1.0.3-snapshot.2532), read only: it was listed with those fields alone, and it was attached to all six sessions of
+the server at once. So "attached" does not say which session a person sees. The probing pane's `owner` was an `ono` client, not the
+app.
+
+### What changes it
+
+In the private server, with a client that called itself the app, another for `onod`, one that only listened, and a program in each
+pane that turned on focus reporting and logged its input. The view was read 0.7 s after each step. `ESC[I` and `ESC[O` are the
+terminal's focus-in and focus-out.
+
+| Step | What the server said | What the program got |
+|---|---|---|
+| "app" switches window (`session.focus_window`) | `active_window_changed`, `session_view_changed` | `ESC[O` the old pane, `ESC[I` the new |
+| "app" focuses a split pane (`session.focus_block`) | `session_view_changed` | the same |
+| **the other client** switches window, the "app" does nothing | the same as for the app | the same |
+| "app" sends `block.event` focus-in to a pane that is not the focused one | nothing; view unchanged | `ESC[I` |
+| "app" types or pastes with `block.event` | **nothing** | the key; the bracketed paste |
+| "onod" types with `terminal.input` (paste, enter) | **nothing** | **the same bytes a person's paste and return would give** |
+| `rex send` | only that client joining and leaving | the text |
+| "app" claims the pane (`session.own_block`) | `block_owner_changed`; `size.owner` is the app | |
+| input while claimed, and after `disown_block` | nothing; the owner does not change | the input |
+| "app" drops its connection | `client_connection_changed`; client listed as `lost` | nothing |
+| after that | the view still shows the same focused blocks, with no time on them | |
+| `block.close` on the focused block of the active window | ok | |
+
+So:
+
+- **Focus is fresh but means something else.** It says where typing would go in that session, also when no app is open, and another
+  program can move it. A program's focus events follow it, so they do not show a person either.
+- **Person input cannot be told from typed delivery.** Neither raises an event or changes any state, and the program reads the same
+  bytes. The focus-in that a client sends is delivered and not recorded.
+
+### What could be done in part (inference)
+
+- Skip the focused block of each session's active window. That spares one tab per session whether or not anyone looks at it, misses a
+  tab a person reads in another split, and still races with the close.
+- ono can know of a prompt that a person **submitted**, from a `UserPromptSubmit` that ono did not send. The strict "finished" rule
+  already refuses a tab whose last prompt was not ono's. It cannot see a draft, a key press or a `/model` this way.
+
+The user's rule is that closing is acceptable where Rex cannot guarantee the protection. That is the case here.
+
+### Not measured here
+
+What the real app calls when a person switches tabs, windows or apps, and how it sends their typing. It was not driven, because
+that would have taken over the user's screen. The "app" above is a stand-in. None of this can give the guarantee, but it decides how
+good "skip the focused tab" would be. To measure it, run this in two tabs of a throwaway session (`node focuslog.mjs /tmp/a.log`),
+switch between them and to another app and back, and read the logs beside `rex api call -s SESSION session.view`:
+
+```js
+import fs from 'node:fs';
+process.stdin.setRawMode(true);
+process.stdin.on('data', d => fs.appendFileSync(process.argv[2], `${new Date().toISOString()} ${JSON.stringify(d.toString())}\n`));
+process.stdout.write('\x1b[?1004h\x1b[?2004h ready\r\n');
+```
+
+Also not found: the `block.event` payload for a focus-out (four guesses delivered nothing).
+
 ## What follows (inference, not measured)
 
 - **A park stops every schedule.** No process means nothing fires. A resume brings crons back, but only something else can cause
@@ -257,6 +338,7 @@ conversation's effort.
 - **A resume is not transparent**: a model or effort chosen in the tab is reverted, and an added directory is gone.
 - **A resume need not end at an empty prompt**: folder trust, a missed durable one-shot and, on a subscription, the resume dialog.
 - **`not_found` does not say that the tab is gone.** `onod` has to look for it, as `close_wherever` does, and can lose that race.
+- **The spec cannot promise to spare a focused or typed-into tab.**
 
 ## Not measured
 
@@ -264,6 +346,7 @@ conversation's effort.
   the user's own configuration, which this run was not to change, and a long real conversation.
 - Real elapsed time of an hour or a day, a login change, and real models.
 - A real ⌘W in the app, and the size change of a split's neighbour there.
+- What the real app does about focus and input (section 5), and whether a close loses a draft left in the composer.
 - Crons past their expiry, crons of subagents or teammates, a durable cron taken up by another session in the same folder.
 - Permission modes other than `acceptEdits`, and a directory added with "remember".
 - `agy` daemon jobs and Pi background processes: not run. Each needs a stand-in of its own, and the first version is to cover
