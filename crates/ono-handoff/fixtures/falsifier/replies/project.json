@@ -1,0 +1,49 @@
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "{\"revision\":6,\"project\":{\"id\":\"project-example\",\"name\":\"Example\",\"icon\":\"\",\"instructions\":\"\",\"orchestratorInstructions\":\"\",\"workerInstructions\":\"\",\"workerRoles\":{\"lead\":\"Leads.\"},\"roleBindings\":{\"lead\":{\"id\":\"h:session-b\",\"host\":\"h\",\"hostId\":\"h\",\"sessionId\":\"session-b\"}},\"pinned\":false,\"archived\":false,\"silentAfterMinutes\":30,\"orchestrator\":\"vacant\",\"sessions\":[{\"id\":\"h:session-a\",\"host\":\"h\",\"hostId\":\"h\",\"sessionId\":\"session-a\"},{\"id\":\"h:session-b\",\"host\":\"h\",\"hostId\":\"h\",\"sessionId\":\"session-b\"}]},\"timers\":[]}"
+    }
+  ],
+  "structuredContent": {
+    "revision": 6,
+    "project": {
+      "id": "project-example",
+      "name": "Example",
+      "icon": "",
+      "instructions": "",
+      "orchestratorInstructions": "",
+      "workerInstructions": "",
+      "workerRoles": {
+        "lead": "Leads."
+      },
+      "roleBindings": {
+        "lead": {
+          "id": "h:session-b",
+          "host": "h",
+          "hostId": "h",
+          "sessionId": "session-b"
+        }
+      },
+      "pinned": false,
+      "archived": false,
+      "silentAfterMinutes": 30,
+      "orchestrator": "vacant",
+      "sessions": [
+        {
+          "id": "h:session-a",
+          "host": "h",
+          "hostId": "h",
+          "sessionId": "session-a"
+        },
+        {
+          "id": "h:session-b",
+          "host": "h",
+          "hostId": "h",
+          "sessionId": "session-b"
+        }
+      ]
+    },
+    "timers": []
+  }
+}

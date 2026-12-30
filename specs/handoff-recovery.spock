@@ -1,0 +1,673 @@
+// What a new holder of a role may conclude about an active handoff, without the transcript of the holder before it
+// (`assess` in crates/ono-handoff). What ono answers was probed: docs/research/2026-12-30-what-ono-answers-a-new-holder.md.
+//
+// A record says what the work is, and that S was started against revision 1: a prompt that was sent to A. Everything else has
+// to be asked: ono, who holds the role and what became of S, and the product, about its own receipts. The parts here are what
+// is the case (`taken_by`, `ran`), what ono knows of it (`status`), and what the reader was answered.
+//
+// "Taken" is by an agent. "Ran" is what the product cares about: the agent took it, and the product had not shut it out.
+//
+// Not here, so it needs tests: that a reply is about this project, this session and this request, the digests of the
+// contents, and starts of other kinds, for which ono has no evidence at all. The files are specs/handoff-files.spock.
+
+const AMENDMENTS: Int;
+const MOVES: Int;
+const PERSON_RELEASES: Bool;
+// Each is a rule of `assess`. A control turns one off.
+const READS_THE_ERROR_CODE: Bool;
+const NOT_FOUND_IS_OPEN: Bool;
+const KNOWS_WHO_MAIL_FOLLOWS: Bool;
+const ASKS_ANEW: Bool;
+const TAKES_THE_LATEST_REVISION: Bool;
+const ASKS_WHO_HOLDS_THE_ROLE: Bool;
+const LOOKS_AT_THE_HOLDER: Bool;
+const KEEPS_STARTS: Bool;
+const KEEPS_THEIR_REVISION: Bool;
+const HOLDS_ONLY_THE_ITEM: Bool;
+const PRODUCT_WAITS_FOR_ONO: Bool;
+
+type Session =
+    | A
+    | B
+
+type Revision = 1..=(1 + AMENDMENTS);
+
+type Status =
+    | Queued
+    | Cancelled
+    | Busy
+    | Unconfirmed
+    | NotLinked
+    | Linked
+    | Ended
+
+// What a reply says of S. ono gives an unconfirmed prompt the state "running", and tells it apart only by `error.code`.
+type Reply =
+    | Unread
+    | Says(Status)
+    // `unknownAgent`. ono says so too of an agent that took S and was erased since.
+    | NotFound
+
+type Fact =
+    | NotStarted
+    | CanStillCome
+    | Taken
+    | Unknown
+
+type Who =
+    | Is(Session)
+    | Vacant
+    | Nobody
+
+struct Found {
+    revision: Revision,
+    // The revision that S was made against, as the reader has it.
+    start: Option<Revision>,
+    who: Who,
+    fact: Fact,
+    held: Bool,
+    another_item_held: Bool,
+}
+
+struct Handoff {
+    // ─── The record ───
+    revision: Revision,
+    start: Option<Revision>,
+    // ─── ono ───
+    // The orchestrator role is vacant once its holder ends. Any other role goes on naming it.
+    is_orchestrator: Bool,
+    holder: Option<Session>,
+    live: Set<Session>,
+    moves: 0..=MOVES,
+    // A prompt to the orchestrator is for whoever has the role when it is delivered. The start says that this can be so.
+    follows_the_role: Bool,
+    status: Status,
+    // Attempts that ono still waits for.
+    out: Set<Session>,
+    erased: Bool,
+    // ─── What is the case ───
+    // Typed into its tab, and not taken yet.
+    typed: Set<Session>,
+    taken_by: Set<Session>,
+    ran: Bool,
+    // The product has seen to it that S can never run.
+    shut_out: Bool,
+    // ─── The reader ───
+    reads: Bool,
+    is_fresh: Bool,
+    reply: Reply,
+    who: Option<Who>,
+    // The latest revision when it began, and who has held the role and lived since.
+    from: Revision,
+    held_since: Set<Session>,
+    found: Option<Found>,
+}
+
+impl Handoff {
+    action init() -> Handoff {
+        any is_orchestrator: Bool,
+        follows_the_role: Bool {
+            require follows_the_role ==> is_orchestrator;
+            Handoff {
+                revision: 1,
+                start: Some(1),
+                is_orchestrator,
+                holder: Some(A),
+                live: {A, B},
+                moves: 0,
+                follows_the_role,
+                status: Queued,
+                out: {},
+                erased: false,
+                typed: {},
+                taken_by: {},
+                ran: false,
+                shut_out: false,
+                reads: false,
+                is_fresh: false,
+                reply: Unread,
+                who: None,
+                from: 1,
+                held_since: {},
+                found: None,
+            }
+        }
+    }
+
+    // ─── The holder before, or whoever amends the record ─────────────────────
+
+    action amend(self) -> Handoff {
+        require self.revision < 1 + AMENDMENTS;
+        let next = self.revision + 1;
+        Self {
+            ..self,
+            revision: next,
+            start:
+                if !KEEPS_STARTS {
+                    None
+                } else if !KEEPS_THEIR_REVISION {
+                    Some(next)
+                } else {
+                    self.start
+                },
+        }
+    }
+
+    // ─── ono ─────────────────────────────────────────────────────────────────
+
+    // Whose tab S is for now.
+    fn recipient(self) -> Option<Session> {
+        let to = if self.follows_the_role { self.holder } else { Some(A) };
+        match to {
+            Some(s) => if s in self.live { to } else { None },
+            None => None,
+        }
+    }
+
+    action deliver(self) -> Handoff {
+        require let Some(to) = self.recipient();
+        require self.status == Queued && !(to in self.out);
+        Self {
+            ..self,
+            out: self.out | {to},
+            typed: self.typed | {to},
+        }
+    }
+
+    // The machine answers that it typed nothing. A prompt that was to go in at once is then refused.
+    action nothing_was_typed(self, s: Session, at_once: Bool) -> Handoff {
+        require self.status == Queued && s in self.out && s in self.typed;
+        require at_once ==> !self.follows_the_role && self.typed == {s} && self.taken_by == {};
+        Self {
+            ..self,
+            out: self.out - {s},
+            typed: self.typed - {s},
+            status: if at_once { Busy } else { Queued },
+        }
+    }
+
+    // Also long after ono has given up on it.
+    action agent_takes(self, s: Session) -> Handoff {
+        require s in self.typed && s in self.live;
+        Self {
+            ..self,
+            typed: self.typed - {s},
+            taken_by: self.taken_by | {s},
+            ran: self.ran || !self.shut_out,
+        }
+    }
+
+    // Only of the tab that S is for by now. Of a cancelled one it wants to hear nothing.
+    action ono_hears_of_it(self, s: Session) -> Handoff {
+        require s in self.taken_by
+        && self.status in {Queued, Unconfirmed}
+        && self.recipient() == Some(s);
+        Self {
+            ..self,
+            status: NotLinked,
+            out: {},
+        }
+    }
+
+    // The attempt was abandoned. If S is for somebody else by now, it just goes on waiting.
+    action ono_gives_up(self, s: Session) -> Handoff {
+        require self.status == Queued && s in self.out;
+        Self {
+            ..self,
+            out: self.out - {s},
+            status: if self.recipient() == Some(s) { Unconfirmed } else { Queued },
+        }
+    }
+
+    action turn_is_linked(self) -> Handoff {
+        require self.status == NotLinked;
+        Self {
+            ..self,
+            status: Linked,
+        }
+    }
+
+    // Completed, or failed after the delivery. Neither says that the work is finished.
+    action turn_ends(self) -> Handoff {
+        require self.status in {NotLinked, Linked};
+        Self {
+            ..self,
+            status: Ended,
+        }
+    }
+
+    // ono refuses while an attempt is out, and not once it has given up on one.
+    action cancel(self) -> Handoff {
+        require self.status == Queued && self.out == {};
+        Self {
+            ..self,
+            status: Cancelled,
+        }
+    }
+
+    action person_resends(self) -> Handoff {
+        // They looked, and the agent does not have it.
+        require self.status == Unconfirmed && self.taken_by == {};
+        Self {
+            ..self,
+            status: Queued,
+            typed: {},
+        }
+    }
+
+    // It waits again for whoever it is for now. Nobody has said whether the agent had it.
+    action person_releases(self) -> Handoff {
+        require PERSON_RELEASES && self.status == Unconfirmed;
+        Self {
+            ..self,
+            status: Queued,
+        }
+    }
+
+    action role_moves(self, to: Option<Session>) -> Handoff {
+        require self.moves < MOVES && self.holder != to;
+        require match to {
+            Some(s) => s in self.live,
+            None => true,
+        };
+        self.is_held_by(to)
+    }
+
+    fn is_held_by(self, to: Option<Session>) -> Handoff {
+        // A decision about the old tab no longer matters to ono: S waits for the new one.
+        let is_released = self.follows_the_role && self.status == Unconfirmed;
+        Handoff {
+            ..self,
+            holder: to,
+            moves: if self.moves < MOVES { self.moves + 1 } else { self.moves },
+            status: if is_released { Queued } else { self.status },
+            held_since:
+                match to {
+                    Some(s) => if s in self.live { self.held_since | {s} } else { self.held_since },
+                    None => self.held_since,
+                },
+        }
+    }
+
+    action session_ends(self, s: Session) -> Handoff {
+        require s in self.live;
+        let is_vacated = self.is_orchestrator && self.holder == Some(s);
+        let now = if is_vacated { self.is_held_by(None) } else { self };
+        let is_over = !self.follows_the_role && s == A;
+        Handoff {
+            ..now,
+            live: self.live - {s},
+            typed: self.typed - {s},
+            out: now.out - {s},
+            status:
+                if !is_over || now.status != Queued {
+                    now.status
+                } else if A in self.out {
+                    Unconfirmed
+                } else {
+                    Cancelled
+                },
+        }
+    }
+
+    action requested_session_is_erased(self) -> Handoff {
+        require !(A in self.live) && !self.erased;
+        Self {
+            ..self,
+            erased: true,
+        }
+    }
+
+    // ─── The product ─────────────────────────────────────────────────────────
+
+    // It takes back what S needs in order to run. Only this lets it say "not started".
+    action product_shuts_it_out(self) -> Handoff {
+        require !self.ran && !self.shut_out;
+        Self {
+            ..self,
+            shut_out: true,
+        }
+    }
+
+    // ─── The reader ──────────────────────────────────────────────────────────
+
+    // A new process, woken for revision 1. It may find answers that somebody was given before.
+    action reader_begins(self) -> Handoff {
+        require !self.reads;
+        Self {
+            ..self,
+            reads: true,
+            is_fresh: false,
+            from: self.revision,
+            held_since:
+                match self.holder {
+                    Some(s) => ({s} & self.live),
+                    None => ({}),
+                },
+        }
+    }
+
+    fn who_ono_names(self) -> Who {
+        match self.holder {
+            Some(s) => if s in self.live || !LOOKS_AT_THE_HOLDER { Is(s) } else { Nobody },
+            None => Vacant,
+        }
+    }
+
+    fn what_ono_says(self) -> Reply {
+        if self.erased { NotFound } else { Says(self.status) }
+    }
+
+    // Before it begins, it is somebody else who asks.
+    action ask(self) -> Handoff {
+        require self.found == None && !self.is_fresh;
+        Self {
+            ..self,
+            reply: self.what_ono_says(),
+            who: Some(self.who_ono_names()),
+            is_fresh: self.reads,
+        }
+    }
+
+    fn of(self, status: Status) -> Fact {
+        match status {
+            Queued => CanStillCome,
+            Cancelled => if self.follows_the_role && KNOWS_WHO_MAIL_FOLLOWS {
+                Unknown
+            } else {
+                NotStarted
+            },
+            Busy => NotStarted,
+            Unconfirmed => if READS_THE_ERROR_CODE { Unknown } else { Taken },
+            NotLinked => if READS_THE_ERROR_CODE { Unknown } else { Taken },
+            Linked => Taken,
+            Ended => Taken,
+        }
+    }
+
+    // The product's "not started" counts where ono will never say more. Elsewhere a later answer can still settle it.
+    fn fact(self, reply: Reply) -> Fact {
+        let by_ono = match reply {
+            Unread => Unknown,
+            Says(status) => self.of(status),
+            NotFound => if NOT_FOUND_IS_OPEN { Unknown } else { NotStarted },
+        };
+        let is_final = reply == NotFound || reply == Says(Cancelled);
+        if by_ono == Unknown && self.shut_out && (is_final || !PRODUCT_WAITS_FOR_ONO) {
+            NotStarted
+        } else {
+            by_ono
+        }
+    }
+
+    action assess(self) -> Handoff {
+        require self.reads && self.found == None;
+        let is_answered = self.is_fresh || !ASKS_ANEW;
+        let fact = self.fact(if is_answered { self.reply } else { Unread });
+        let who = if !ASKS_WHO_HOLDS_THE_ROLE {
+            Is(A)
+        } else if is_answered {
+            match self.who {
+                Some(who) => who,
+                None => Nobody,
+            }
+        } else {
+            Nobody
+        };
+        let held = fact == Unknown || !(who in {Is(A), Is(B)});
+        Self {
+            ..self,
+            found:
+                Some(Found {
+                    revision: if TAKES_THE_LATEST_REVISION { self.revision } else { 1 },
+                    start: self.start,
+                    who,
+                    fact,
+                    held,
+                    another_item_held: held && !HOLDS_ONLY_THE_ITEM,
+                }),
+        }
+    }
+
+    action next(self) -> Handoff {
+        any {
+            self.amend(),
+            self.deliver(),
+            any s: Session {
+                any at_once: Bool {
+                    self.nothing_was_typed(s, at_once)
+                },
+                self.agent_takes(s),
+                self.ono_hears_of_it(s),
+                self.ono_gives_up(s),
+                self.session_ends(s),
+                self.role_moves(Some(s)),
+            },
+            self.role_moves(None),
+            self.turn_is_linked(),
+            self.turn_ends(),
+            self.cancel(),
+            self.person_resends(),
+            self.person_releases(),
+            self.requested_session_is_erased(),
+            self.product_shuts_it_out(),
+            self.reader_begins(),
+            self.ask(),
+            self.assess(),
+        }
+    }
+
+    // ─── What has to hold, also of everything that happens after the answer ──
+
+    fn found_all(self, holds: fn(Found) -> Bool) -> Bool {
+        match self.found {
+            Some(f) => holds(f),
+            None => true,
+        }
+    }
+
+    // Whoever starts it again because of this answer does not start it twice.
+    fn not_started_never_runs(self) -> Bool {
+        self.found_all(fn(f: Found) { f.fact == NotStarted ==> !self.ran })
+    }
+
+    fn taken_was_taken(self) -> Bool {
+        self.found_all(fn(f: Found) { f.fact == Taken ==> self.taken_by != {} })
+    }
+
+    fn the_revision_is_the_latest(self) -> Bool {
+        self.found_all(fn(f: Found) { f.revision >= self.from })
+    }
+
+    fn the_start_is_kept_as_it_was(self) -> Bool {
+        self.found_all(fn(f: Found) { f.start == Some(1) })
+    }
+
+    fn the_holder_held_it_meanwhile(self) -> Bool {
+        self.found_all(
+            fn(f: Found) {
+                match f.who {
+                    Is(s) => s in self.held_since,
+                    Vacant => true,
+                    Nobody => true,
+                }
+            }
+        )
+    }
+
+    fn what_is_unknown_holds_the_item(self) -> Bool {
+        self.found_all(fn(f: Found) { f.fact == Unknown ==> f.held })
+    }
+
+    // Not even the product's word settles a delivery that ono itself still has open.
+    fn an_open_delivery_is_unknown(self) -> Bool {
+        self.found_all(
+            fn(f: Found) {
+                self.is_fresh
+                && self.reply in {Says(Unconfirmed), Says(NotLinked)}
+                ==> f.fact == Unknown
+            }
+        )
+    }
+
+    fn another_item_goes_on(self) -> Bool {
+        self.found_all(fn(f: Found) { !f.another_item_held })
+    }
+
+    // ─── Witnesses ───────────────────────────────────────────────────────────
+
+    // The falsifier of H1.
+    fn the_falsifier_never_comes(self) -> Bool {
+        self.found_all(
+            fn(f: Found) {
+                !(
+                    f.revision == 2
+                    && f.start == Some(1)
+                    && f.who == Is(B)
+                    && f.fact == Unknown
+                    && f.held
+                    && self.reply == Says(Unconfirmed)
+                    && A in self.live
+                )
+            }
+        )
+    }
+
+    // The role was A's again when the reader asked, and B's meanwhile.
+    fn no_role_comes_back(self) -> Bool {
+        self.found_all(
+            fn(f: Found) {
+                !(f.who == Is(A) && self.moves == 2 && self.taken_by == {B})
+            }
+        )
+    }
+
+    fn nothing_is_ever_settled(self) -> Bool {
+        self.found_all(fn(f: Found) { !(f.fact == NotStarted && !f.held) })
+    }
+}
+
+model recovery {
+    const AMENDMENTS = 1;
+    const MOVES = 2;
+    const PERSON_RELEASES = false;
+    const READS_THE_ERROR_CODE = true;
+    const NOT_FOUND_IS_OPEN = true;
+    const KNOWS_WHO_MAIL_FOLLOWS = true;
+    const ASKS_ANEW = true;
+    const TAKES_THE_LATEST_REVISION = true;
+    const ASKS_WHO_HOLDS_THE_ROLE = true;
+    const LOOKS_AT_THE_HOLDER = true;
+    const KEEPS_STARTS = true;
+    const KEEPS_THEIR_REVISION = true;
+    const HOLDS_ONLY_THE_ITEM = true;
+    const PRODUCT_WAITS_FOR_ONO = true;
+    init = Handoff::init;
+    next = Handoff::next;
+    invariants = [
+        Handoff::not_started_never_runs,
+        Handoff::taken_was_taken,
+        Handoff::the_revision_is_the_latest,
+        Handoff::the_start_is_kept_as_it_was,
+        Handoff::the_holder_held_it_meanwhile,
+        Handoff::what_is_unknown_holds_the_item,
+        Handoff::an_open_delivery_is_unknown,
+        Handoff::another_item_goes_on,
+    ];
+    deadlock = false;
+}
+
+// Controls. Each one has to fail.
+model ignores_the_error_code {
+    ..recovery;
+    const READS_THE_ERROR_CODE = false;
+    expect = invariant(Handoff::taken_was_taken);
+}
+
+model takes_not_found_for_not_started {
+    ..recovery;
+    const NOT_FOUND_IS_OPEN = false;
+    expect = invariant(Handoff::not_started_never_runs);
+}
+
+// A typed it, the role moved, S waited for B and was cancelled there. ono says "cancelled", and A runs it.
+model takes_cancelled_for_never_typed {
+    ..recovery;
+    const KNOWS_WHO_MAIL_FOLLOWS = false;
+    expect = invariant(Handoff::not_started_never_runs);
+}
+
+model believes_the_product_too_early {
+    ..recovery;
+    const PRODUCT_WAITS_FOR_ONO = false;
+    expect = invariant(Handoff::an_open_delivery_is_unknown);
+}
+
+model takes_answers_from_before {
+    ..recovery;
+    const ASKS_ANEW = false;
+    expect = invariant(Handoff::the_holder_held_it_meanwhile);
+}
+
+model recovers_what_the_wake_names {
+    ..recovery;
+    const TAKES_THE_LATEST_REVISION = false;
+    expect = invariant(Handoff::the_revision_is_the_latest);
+}
+
+model takes_the_requested_session_for_the_holder {
+    ..recovery;
+    const ASKS_WHO_HOLDS_THE_ROLE = false;
+    expect = invariant(Handoff::the_holder_held_it_meanwhile);
+}
+
+model takes_an_ended_session_for_the_holder {
+    ..recovery;
+    const LOOKS_AT_THE_HOLDER = false;
+    expect = invariant(Handoff::the_holder_held_it_meanwhile);
+}
+
+model an_amendment_loses_the_start {
+    ..recovery;
+    const KEEPS_STARTS = false;
+    expect = invariant(Handoff::the_start_is_kept_as_it_was);
+}
+
+model an_amendment_rewrites_the_start {
+    ..recovery;
+    const KEEPS_THEIR_REVISION = false;
+    expect = invariant(Handoff::the_start_is_kept_as_it_was);
+}
+
+model holds_everything {
+    ..recovery;
+    const HOLDS_ONLY_THE_ITEM = false;
+    expect = invariant(Handoff::another_item_goes_on);
+}
+
+// A limit, not a mistake: a person releases an unconfirmed prompt to a worker, without a word on whether the agent has it, and
+// it is cancelled. ono keeps no trace of that, so `assess` cannot tell it from one that was never typed.
+model a_person_releases_what_was_typed {
+    ..recovery;
+    const PERSON_RELEASES = true;
+    expect = invariant(Handoff::not_started_never_runs);
+}
+
+// Witnesses.
+model the_falsifier {
+    ..recovery;
+    invariants = [Handoff::the_falsifier_never_comes];
+    expect = invariant(Handoff::the_falsifier_never_comes);
+}
+
+model a_role_can_come_back {
+    ..recovery;
+    invariants = [Handoff::no_role_comes_back];
+    expect = invariant(Handoff::no_role_comes_back);
+}
+
+model something_is_settled {
+    ..recovery;
+    invariants = [Handoff::nothing_is_ever_settled];
+    expect = invariant(Handoff::nothing_is_ever_settled);
+}

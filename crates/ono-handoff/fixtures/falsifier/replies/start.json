@@ -1,0 +1,25 @@
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "{\"submission\":{\"id\":\"h:request-s\",\"quiet\":false,\"agentId\":\"h:session-a\",\"requestId\":\"request-s\",\"delivery\":\"followUp\",\"createdAt\":11000,\"updatedAt\":12000,\"state\":\"running\",\"error\":{\"code\":\"unconfirmed\",\"message\":\"Delivery could not be confirmed. A person has to decide in the viewer; do not resend.\"}},\"waitsOn\":null}"
+    }
+  ],
+  "structuredContent": {
+    "submission": {
+      "id": "h:request-s",
+      "quiet": false,
+      "agentId": "h:session-a",
+      "requestId": "request-s",
+      "delivery": "followUp",
+      "createdAt": 11000,
+      "updatedAt": 12000,
+      "state": "running",
+      "error": {
+        "code": "unconfirmed",
+        "message": "Delivery could not be confirmed. A person has to decide in the viewer; do not resend."
+      }
+    },
+    "waitsOn": null
+  }
+}

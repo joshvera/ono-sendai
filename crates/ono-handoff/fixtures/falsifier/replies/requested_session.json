@@ -1,0 +1,23 @@
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "{\"agent\":{\"id\":\"h:session-a\",\"sessionId\":\"h:session-a\",\"createdAt\":4000,\"name\":\"\",\"harness\":\"claude-code\",\"status\":\"idle\",\"workspace\":\"file://h/w\",\"requested\":{\"model\":null,\"effort\":null}}}"
+    }
+  ],
+  "structuredContent": {
+    "agent": {
+      "id": "h:session-a",
+      "sessionId": "h:session-a",
+      "createdAt": 4000,
+      "name": "",
+      "harness": "claude-code",
+      "status": "idle",
+      "workspace": "file://h/w",
+      "requested": {
+        "model": null,
+        "effort": null
+      }
+    }
+  }
+}

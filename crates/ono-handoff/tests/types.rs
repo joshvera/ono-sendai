@@ -1,0 +1,216 @@
+//! The fixtures are what the types say, and the types refuse what is no record.
+
+use std::fs;
+use std::path::PathBuf;
+
+use ono_handoff::files::Wake;
+use ono_handoff::names::{Digest, ProjectId, Revision, Role, RoleName, Scope, SessionAddress};
+use ono_handoff::record::{How, Invalid, Reaches, Record};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+
+fn fixture(name: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/falsifier")
+        .join(name);
+    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+fn record(name: &str) -> Record {
+    serde_json::from_str(&fixture(name)).unwrap()
+}
+
+fn digest(text: &str) -> Digest {
+    let hex: String = Sha256::digest(text)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Digest::try_from(hex).unwrap()
+}
+
+/// Revision 2 of the fixture with one change.
+fn changed(change: impl FnOnce(&mut Value)) -> Result<Record, String> {
+    let mut value: Value = serde_json::from_str(&fixture("records/2.json")).unwrap();
+    change(&mut value);
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
+#[test]
+fn a_record_is_written_as_it_is_in_the_fixtures() {
+    for name in ["records/1.json", "records/2.json"] {
+        let written = serde_json::to_string_pretty(&record(name)).unwrap();
+        assert_eq!(format!("{written}\n"), fixture(name), "{name}");
+    }
+}
+
+#[test]
+fn the_amendment_names_the_revision_before_and_keeps_the_start() {
+    let (one, two) = (record("records/1.json"), record("records/2.json"));
+    assert_eq!(one.revision(), Revision::FIRST);
+    assert_eq!(Some(two.revision()), one.revision().next());
+    assert_eq!(two.previous(), Some(&digest(&fixture("records/1.json"))));
+    assert_ne!(one.contents().acceptance, two.contents().acceptance);
+    assert_eq!(one.contents().starts, two.contents().starts);
+    let [start] = two.contents().starts.as_slice() else {
+        panic!("one start")
+    };
+    assert_eq!(start.against, Revision::FIRST);
+    assert_eq!(
+        two.contents().owner,
+        Role::Custom(RoleName::try_from("lead").unwrap())
+    );
+}
+
+#[test]
+fn each_content_has_the_digest_that_the_records_name() {
+    for name in ["records/1.json", "records/2.json"] {
+        let record = record(name);
+        let contents = record.contents();
+        for content in [&contents.decision, &contents.acceptance]
+            .into_iter()
+            .chain(&contents.evidence)
+        {
+            assert_eq!(
+                digest(&fixture(content.locator.as_str())),
+                content.sha256,
+                "{}",
+                content.locator
+            );
+        }
+    }
+}
+
+#[test]
+fn the_wake_names_the_revision_that_was_superseded() {
+    let wake: Wake = serde_json::from_str(&fixture("wake.json")).unwrap();
+    assert_eq!(wake.revision, Revision::FIRST);
+    assert_eq!(&wake.item, record("records/2.json").item());
+}
+
+/// If this fails after the probe was run again, ono answers differently, and the rules have to be looked at.
+#[test]
+fn the_replies_are_those_of_the_falsifier() {
+    let reply = |name: &str| -> Value {
+        let result: Value =
+            serde_json::from_str(&fixture(&format!("replies/{name}.json"))).unwrap();
+        result["structuredContent"].clone()
+    };
+    let two = record("records/2.json");
+    let How::Prompt {
+        session,
+        request,
+        reaches,
+    } = &two.contents().starts[0].how
+    else {
+        panic!("a prompt")
+    };
+    assert_eq!(*reaches, Reaches::Session);
+
+    let submission = &reply("start")["submission"];
+    assert_eq!(submission["agentId"], session.as_str());
+    assert_eq!(submission["requestId"], request.as_str());
+    assert_eq!(
+        (&submission["state"], &submission["error"]["code"]),
+        (&json!("running"), &json!("unconfirmed"))
+    );
+
+    let project = &reply("project")["project"];
+    assert_eq!(project["id"], two.item().project.as_str());
+    let holder = &project["roleBindings"]["lead"]["id"];
+    assert_eq!(holder, "h:session-b");
+    assert_ne!(
+        holder,
+        session.as_str(),
+        "the prompt went to the old holder"
+    );
+    assert_eq!(&reply("holder")["agent"]["id"], holder);
+    let requested = &reply("requested_session")["agent"];
+    assert_eq!(
+        (&requested["id"], &requested["status"]),
+        (&json!(session.as_str()), &json!("idle"))
+    );
+}
+
+#[test]
+fn a_file_that_says_less_or_more_is_no_record() {
+    assert!(changed(|_| ()).is_ok());
+    for field in [
+        "version",
+        "project",
+        "scope",
+        "revision",
+        "previous",
+        "owner",
+        "decision",
+        "acceptance",
+        "evidence",
+        "starts",
+    ] {
+        let error = changed(|record| {
+            record.as_object_mut().unwrap().remove(field);
+        });
+        assert!(error.is_err(), "without {field}");
+    }
+    assert!(
+        changed(|record| record["accepted"] = json!(true)).is_err(),
+        "a decision has no place here"
+    );
+    assert!(changed(|record| record["starts"][0]["against"] = json!(0)).is_err());
+    assert!(
+        changed(|record| record["starts"][0]["how"]["prompt"]["holder"] = json!("h:session-b"))
+            .is_err()
+    );
+}
+
+#[test]
+fn a_record_that_contradicts_itself_is_refused() {
+    let refused = |invalid: Invalid, change: fn(&mut Value)| {
+        assert_eq!(changed(change).unwrap_err(), invalid.to_string());
+    };
+    let s = || record("records/2.json").contents().starts[0].id.clone();
+    let revision = |n| Revision::new(n).unwrap();
+    refused(Invalid::Version(2), |record| record["version"] = json!(2));
+    refused(Invalid::Previous(revision(2)), |record| {
+        record["previous"] = Value::Null
+    });
+    refused(Invalid::Previous(revision(1)), |record| {
+        record["revision"] = json!(1)
+    });
+    refused(Invalid::StartFromLater(s()), |record| {
+        record["starts"][0]["against"] = json!(3)
+    });
+    refused(Invalid::StartTwice(s()), |record| {
+        let mut again = record["starts"][0].clone();
+        again["how"] = json!({ "create": { "key": "another-attempt" } });
+        record["starts"].as_array_mut().unwrap().push(again);
+    });
+    refused(Invalid::StartTwice("t".try_into().unwrap()), |record| {
+        let mut again = record["starts"][0].clone();
+        again["id"] = json!("t");
+        record["starts"].as_array_mut().unwrap().push(again);
+    });
+}
+
+#[test]
+fn a_name_that_leads_elsewhere_is_refused() {
+    for text in ["", ".", "..", "../x", "a/b", ".hidden", "a b", "a\0"] {
+        assert!(ProjectId::try_from(text).is_err(), "{text:?}");
+        assert!(Scope::try_from(text).is_err(), "{text:?}");
+    }
+    assert!(ProjectId::try_from("44fd-0.project.0").is_ok());
+    assert!(
+        Scope::try_from("Item").is_err(),
+        "a disk may not tell it from another"
+    );
+    for text in ["session", ":session", "host:"] {
+        assert!(SessionAddress::try_from(text).is_err(), "{text:?}");
+    }
+    assert!(
+        Role::try_from("worker".to_owned()).is_err(),
+        "many have it at once"
+    );
+    assert_eq!(
+        Role::try_from("orchestrator".to_owned()),
+        Ok(Role::Orchestrator)
+    );
+}

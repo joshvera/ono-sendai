@@ -272,6 +272,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ono-handoff"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "ono-harnesses"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,457 @@
+// The numbered files of a handoff (`publish` and `read` in crates/ono-handoff). Each scope has a directory, and each revision is
+// one file in it that nobody changes again. What a new holder makes of the latest one is specs/handoff-recovery.spock.
+//
+// A writer reads the latest revision, writes the next one beside it under a name that no reader looks at, syncs it, and links
+// it to its number. The link fails if the number is taken. Then it syncs the directory, and only then says that it published.
+//
+// `named` is the latest revision that anybody can speak of: one that a writer has said it published, or that a reader has
+// read. A wake that names a later revision than there is on disk shows that files are missing. Without such a wake, the loss of
+// the last file cannot be seen, and this does not claim otherwise.
+//
+// Not here, so it needs tests: that a file is valid if it can be parsed, is about its own path, and continues the one before it
+// by its digest.
+
+const NUMBERS: Int;
+// With both at three revisions the model is too large, so one model has one scope, and another has two.
+const BOTH_SCOPES: Bool;
+const POWER_FAILURES: Int;
+const DAMAGES: Int;
+// Each is a rule of the code. A control turns one off.
+const SYNCS_BEFORE_IT_LINKS: Bool;
+const LINK_FAILS_IF_TAKEN: Bool;
+const SYNCS_THE_DIRECTORY: Bool;
+const SYNCS_WHAT_IT_READ: Bool;
+const REFUSES_A_LOST_START: Bool;
+const HOLDS_WHAT_IS_BROKEN: Bool;
+const HEEDS_THE_WAKE: Bool;
+const SCOPES_ARE_APART: Bool;
+
+type Number = 1..=NUMBERS;
+
+type Scope =
+    | One
+    | Two
+
+type Writer =
+    | X
+    | Y
+
+type File =
+    | Absent
+    // Also one that somebody else has changed.
+    | Torn
+    // Whether it still has the start that revision 1 has.
+    | Whole(Writer, Bool)
+
+type Work =
+    | Nothing
+    | Knows(Scope, 0..=NUMBERS)
+    // Under its own name. Whether it has the start, and whether it is synced.
+    | Drafted(Scope, Number, Bool, Bool)
+    | Linked(Scope, Number)
+
+type Answer =
+    | Empty
+    | At(Number)
+    | Held
+
+struct Shelf {
+    files: Map<Scope, Map<Number, File>>,
+    // Its bytes are on the disk, or its name is. Until then a power failure can take them.
+    has_bytes: Set<(Scope, Number)>,
+    has_name: Set<(Scope, Number)>,
+    work: Map<Writer, Work>,
+    power_failures: 0..=POWER_FAILURES,
+    damaged: Set<Scope>,
+    // ─── History ───
+    published: Set<(Scope, Number, Writer)>,
+    named: Map<Scope, 0..=NUMBERS>,
+}
+
+impl Shelf {
+    action init() -> Shelf {
+        Shelf {
+            files: {s -> {n -> Absent for n: Number} for s: Scope},
+            has_bytes: {},
+            has_name: {},
+            work: {w -> Nothing for w: Writer},
+            power_failures: 0,
+            damaged: {},
+            published: {},
+            named: {s -> 0 for s: Scope},
+        }
+    }
+
+    // ─── Reading ─────────────────────────────────────────────────────────────
+
+    fn is_whole(self, s: Scope, n: Int) -> Bool {
+        exists w: Writer,
+        has_start: Bool {
+            self.files[s][n] == Whole(w, has_start)
+        }
+    }
+
+    // The number up to which every revision is there and whole.
+    fn sound(self, s: Scope) -> Int {
+        let broken = {n for n: Number if !self.is_whole(s, n)};
+        if broken == {} {
+            NUMBERS
+        } else {
+            (
+                choose n in broken {
+                    all m in broken {
+                        n <= m
+                    }
+                }
+            ) - 1
+        }
+    }
+
+    fn is_broken(self, s: Scope) -> Bool {
+        let sound = self.sound(s);
+        exists n: Number {
+            n > sound && self.files[s][n] != Absent
+        }
+    }
+
+    fn read(self, s: Scope, wake: Int) -> Answer {
+        let sound = self.sound(s);
+        let is_broken = self.is_broken(s)
+        || !SCOPES_ARE_APART
+        && exists t: Scope {
+            self.is_broken(t)
+        };
+        if is_broken && HOLDS_WHAT_IS_BROKEN || wake > sound && HEEDS_THE_WAKE {
+            Held
+        } else if sound == 0 {
+            Empty
+        } else {
+            At(sound)
+        }
+    }
+
+    // What was read must not be gone after a power failure, since somebody acts on it now.
+    fn keeps_names(self, s: Scope) -> Shelf {
+        Shelf {
+            ..self,
+            has_name: self.has_name | {(s, n) for n: Number if self.files[s][n] != Absent},
+        }
+    }
+
+    action somebody_reads(self, s: Scope) -> Shelf {
+        require let At(n) = self.read(s, self.named[s]);
+        require n > self.named[s];
+        let now = if SYNCS_WHAT_IT_READ { self.keeps_names(s) } else { self };
+        Shelf {
+            ..now,
+            named: self.named.update(s, n),
+        }
+    }
+
+    // ─── Publishing ──────────────────────────────────────────────────────────
+
+    fn does(self, w: Writer, work: Work) -> Shelf {
+        Shelf {
+            ..self,
+            work: self.work.update(w, work),
+        }
+    }
+
+    action writer_reads(self, w: Writer, s: Scope) -> Shelf {
+        require self.work[w] == Nothing && (s == One || BOTH_SCOPES);
+        let answer = self.read(s, self.named[s]);
+        require answer != Held;
+        let base = match answer {
+            At(n) => n,
+            Empty => 0,
+            Held => 0,
+        };
+        let now = if SYNCS_WHAT_IT_READ { self.keeps_names(s) } else { self };
+        now.does(w, Knows(s, base))
+    }
+
+    // Revision 1 has the start. A caller can leave it out of a later one.
+    action writer_drafts(self, w: Writer, has_start: Bool) -> Shelf {
+        require let Knows(s, base) = self.work[w];
+        require base < NUMBERS;
+        require has_start || base > 0 && !REFUSES_A_LOST_START;
+        self.does(w, Drafted(s, base + 1, has_start, false))
+    }
+
+    action writer_syncs(self, w: Writer) -> Shelf {
+        require let Drafted(s, n, has_start, false) = self.work[w];
+        self.does(w, Drafted(s, n, has_start, true))
+    }
+
+    action writer_links(self, w: Writer) -> Shelf {
+        require let Drafted(s, n, has_start, is_synced) = self.work[w];
+        require is_synced || !SYNCS_BEFORE_IT_LINKS;
+        if self.files[s][n] != Absent && LINK_FAILS_IF_TAKEN {
+            self.does(w, Nothing)
+        } else {
+            let now = self.does(w, Linked(s, n));
+            Shelf {
+                ..now,
+                files: self.files.update(s, self.files[s].update(n, Whole(w, has_start))),
+                has_bytes:
+                    if is_synced { self.has_bytes | {(s, n)} } else { self.has_bytes - {(s, n)} },
+            }
+        }
+    }
+
+    action writer_says_so(self, w: Writer) -> Shelf {
+        require let Linked(s, n) = self.work[w];
+        let now = if SYNCS_THE_DIRECTORY { self.keeps_names(s) } else { self };
+        Shelf {
+            ..now.does(w, Nothing),
+            published: self.published | {(s, n, w)},
+            named: self.named.update(s, if n > self.named[s] { n } else { self.named[s] }),
+        }
+    }
+
+    // ─── Trouble ─────────────────────────────────────────────────────────────
+
+    // A writer is killed at any moment. What it drafted stays under a name that nobody reads.
+    action writer_dies(self, w: Writer) -> Shelf {
+        require self.work[w] != Nothing;
+        self.does(w, Nothing)
+    }
+
+    // Of the names that are not synced, any can be gone, in any order.
+    action power_fails(self, lost: Set<Number>) -> Shelf {
+        require self.power_failures < POWER_FAILURES;
+        require all n in lost {
+            exists s: Scope {
+                self.files[s][n] != Absent && !((s, n) in self.has_name)
+            }
+        };
+        Self {
+            ..self,
+            power_failures: self.power_failures + 1,
+            work: {w -> Nothing for w: Writer},
+            files:
+                {
+                    s -> {
+                        n -> if n in lost && !((s, n) in self.has_name) {
+                            Absent
+                        } else if self.is_whole(s, n) && !((s, n) in self.has_bytes) {
+                            Torn
+                        } else {
+                            self.files[s][n]
+                        } for n: Number
+                    } for s: Scope
+                },
+        }
+    }
+
+    // By somebody who does not go through this code.
+    action somebody_damages(self, s: Scope, n: Number, to: File) -> Shelf {
+        require self.damaged.len() < DAMAGES && !(s in self.damaged);
+        require to in {Absent, Torn} && self.files[s][n] != Absent && self.files[s][n] != to;
+        Self {
+            ..self,
+            damaged: self.damaged | {s},
+            files: self.files.update(s, self.files[s].update(n, to)),
+        }
+    }
+
+    action next(self) -> Shelf {
+        any {
+            any w: Writer {
+                any s: Scope {
+                    self.writer_reads(w, s)
+                },
+                any has_start: Bool {
+                    self.writer_drafts(w, has_start)
+                },
+                self.writer_syncs(w),
+                self.writer_links(w),
+                self.writer_says_so(w),
+                self.writer_dies(w),
+            },
+            any s: Scope {
+                self.somebody_reads(s),
+                any n: Number {
+                    any to in {Absent, Torn} {
+                        self.somebody_damages(s, n, to)
+                    }
+                },
+            },
+            any lost: Set<Number> {
+                self.power_fails(lost)
+            },
+        }
+    }
+
+    // ─── What has to hold ────────────────────────────────────────────────────
+
+    // If somebody else removes the last file, its number is free again, and nothing on the disk shows that.
+    fn a_number_has_one_winner(self) -> Bool {
+        all s: Scope,
+        n: Number {
+            (s, n, X) in self.published && (s, n, Y) in self.published ==> s in self.damaged
+        }
+    }
+
+    fn what_was_published_stays(self) -> Bool {
+        all s: Scope,
+        n: Number,
+        w: Writer {
+            (s, n, w) in self.published
+            && !(s in self.damaged)
+            ==> self.files[s][n] == Whole(w, true) || self.files[s][n] == Whole(w, false)
+        }
+    }
+
+    // Whatever has happened to the files, and also if the last ones are gone.
+    fn no_superseded_revision_is_read(self) -> Bool {
+        all s: Scope {
+            match self.read(s, self.named[s]) {
+                At(n) => n >= self.named[s],
+                Empty => self.named[s] == 0,
+                Held => true,
+            }
+        }
+    }
+
+    // Also for a reader whose wake is old.
+    fn a_broken_history_holds(self) -> Bool {
+        all s: Scope {
+            self.is_broken(s) ==> self.read(s, 1) == Held
+        }
+    }
+
+    fn the_start_is_kept(self) -> Bool {
+        all s: Scope {
+            match self.read(s, 0) {
+                At(n) => exists w: Writer {
+                    self.files[s][n] == Whole(w, true)
+                },
+                Empty => true,
+                Held => true,
+            }
+        }
+    }
+
+    // Neither a power failure nor trouble in another scope holds a scope.
+    fn only_damage_holds_a_scope(self) -> Bool {
+        all s: Scope {
+            !(s in self.damaged) ==> self.read(s, self.named[s]) != Held
+        }
+    }
+
+    // Witnesses.
+    fn no_race_is_lost(self) -> Bool {
+        !(
+            exists s: Scope {
+                self.files[s][3] != Absent
+                && exists has_start: Bool {
+                    self.work[X] == Drafted(s, 3, has_start, true)
+                    && self.files[s][3] == Whole(Y, true)
+                }
+            }
+        )
+    }
+
+    fn no_scope_goes_on_beside_a_broken_one(self) -> Bool {
+        !(self.read(One, 0) == Held && self.read(Two, 0) == At(2))
+    }
+}
+
+model files {
+    const NUMBERS = 3;
+    const BOTH_SCOPES = false;
+    const POWER_FAILURES = 1;
+    const DAMAGES = 1;
+    const SYNCS_BEFORE_IT_LINKS = true;
+    const LINK_FAILS_IF_TAKEN = true;
+    const SYNCS_THE_DIRECTORY = true;
+    const SYNCS_WHAT_IT_READ = true;
+    const REFUSES_A_LOST_START = true;
+    const HOLDS_WHAT_IS_BROKEN = true;
+    const HEEDS_THE_WAKE = true;
+    const SCOPES_ARE_APART = true;
+    init = Shelf::init;
+    next = Shelf::next;
+    invariants = [
+        Shelf::a_number_has_one_winner,
+        Shelf::what_was_published_stays,
+        Shelf::no_superseded_revision_is_read,
+        Shelf::a_broken_history_holds,
+        Shelf::the_start_is_kept,
+        Shelf::only_damage_holds_a_scope,
+    ];
+    deadlock = false;
+}
+
+model two_scopes {
+    ..files;
+    const NUMBERS = 2;
+    const BOTH_SCOPES = true;
+}
+
+// Controls. Each one has to fail.
+model links_before_it_syncs {
+    ..files;
+    const SYNCS_BEFORE_IT_LINKS = false;
+    expect = invariant(Shelf::only_damage_holds_a_scope);
+}
+
+// As with a rename.
+model a_link_replaces_what_is_there {
+    ..files;
+    const LINK_FAILS_IF_TAKEN = false;
+    invariants = [Shelf::a_number_has_one_winner];
+    expect = invariant(Shelf::a_number_has_one_winner);
+}
+
+model says_so_before_the_name_is_synced {
+    ..files;
+    const SYNCS_THE_DIRECTORY = false;
+    invariants = [Shelf::what_was_published_stays];
+    expect = invariant(Shelf::what_was_published_stays);
+}
+
+model builds_on_a_name_that_is_not_synced {
+    ..files;
+    const SYNCS_WHAT_IT_READ = false;
+    expect = invariant(Shelf::only_damage_holds_a_scope);
+}
+
+model a_start_can_be_left_out {
+    ..files;
+    const REFUSES_A_LOST_START = false;
+    expect = invariant(Shelf::the_start_is_kept);
+}
+
+model falls_back_to_what_is_whole {
+    ..files;
+    const HOLDS_WHAT_IS_BROKEN = false;
+    invariants = [Shelf::a_broken_history_holds];
+    expect = invariant(Shelf::a_broken_history_holds);
+}
+
+model does_not_miss_what_the_wake_names {
+    ..files;
+    const HEEDS_THE_WAKE = false;
+    expect = invariant(Shelf::no_superseded_revision_is_read);
+}
+
+model one_broken_scope_holds_all {
+    ..two_scopes;
+    const SCOPES_ARE_APART = false;
+    expect = invariant(Shelf::only_damage_holds_a_scope);
+}
+
+// Witnesses.
+model two_writers_can_race {
+    ..files;
+    invariants = [Shelf::no_race_is_lost];
+    expect = invariant(Shelf::no_race_is_lost);
+}
+
+model a_scope_goes_on_beside_a_broken_one {
+    ..two_scopes;
+    invariants = [Shelf::no_scope_goes_on_beside_a_broken_one];
+    expect = invariant(Shelf::no_scope_goes_on_beside_a_broken_one);
+}
