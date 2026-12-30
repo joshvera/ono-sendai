@@ -17,7 +17,7 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::PathBuf,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         atomic::{AtomicU32, Ordering},
         mpsc::{self, Receiver as Lines},
@@ -40,6 +40,21 @@ struct Mcp {
 }
 impl Mcp {
     fn start() -> Self {
+        let (mut mcp, output) = Self::unheard();
+        let (tell, said) = mpsc::channel();
+        thread::spawn(move || {
+            for line in output.lines() {
+                let line = serde_json::from_str(&line.unwrap()).unwrap();
+                if tell.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        mcp.said = said;
+        mcp
+    }
+    /// It says nothing more once the pipe is full, until the test reads.
+    fn unheard() -> (Self, BufReader<ChildStdout>) {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         // A socket's path must be short.
         let (id, next) = (std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
@@ -54,22 +69,14 @@ impl Mcp {
             .spawn()
             .unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
-        let (tell, said) = mpsc::channel();
-        thread::spawn(move || {
-            for line in output.lines() {
-                let line = serde_json::from_str(&line.unwrap()).unwrap();
-                if tell.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        Self {
+        let mcp = Self {
             input: child.stdin.take(),
             child,
-            said,
+            said: mpsc::channel().1,
             onod,
             socket,
-        }
+        };
+        (mcp, output)
     }
 
     fn write(&mut self, text: &str) {
@@ -120,6 +127,17 @@ impl Mcp {
             thread::sleep(Duration::from_millis(5));
         }
     }
+    /// The connection of the call that says `done`. Any other is of a cancelled one.
+    fn accept_done(&self) -> UnixStream {
+        loop {
+            let stream = self.accept();
+            match asked(&stream) {
+                Some((ReportState::Done, ..)) => return stream,
+                Some(_) => assert!(hangs_up(&stream), "onod would think that it still waits"),
+                None => {}
+            }
+        }
+    }
     fn nobody_asks_onod(&self) {
         let error = self.onod.accept().unwrap_err();
         assert_eq!(error.kind(), ErrorKind::WouldBlock);
@@ -156,6 +174,12 @@ fn asked(stream: &UnixStream) -> Option<(ReportState, String, Vec<Mark>)> {
 /// Waits for the end of the connection.
 fn is_closed(mut stream: &UnixStream) -> bool {
     matches!(stream.read(&mut [0]), Ok(0))
+}
+
+/// Before its own five seconds are over.
+fn hangs_up(stream: &UnixStream) -> bool {
+    let start = Instant::now();
+    is_closed(stream) && start.elapsed() < Duration::from_secs(2)
 }
 
 #[test]
@@ -258,9 +282,7 @@ fn a_cancelled_call_closes_its_connection_and_the_next_call_works() {
     let stopped = mcp.accept();
     assert_eq!(asked(&stopped).unwrap().0, ReportState::Blocked);
     mcp.say(&cancel(1));
-    let start = Instant::now();
-    assert!(is_closed(&stopped), "onod would think that it still waits");
-    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(hangs_up(&stopped), "onod would think that it still waits");
 
     mcp.call(2, "done");
     let next = mcp.accept();
@@ -276,16 +298,78 @@ fn a_call_that_is_cancelled_at_once_leaves_nothing_open() {
     let mut mcp = Mcp::start();
     let next = call(2, "done");
     mcp.write(&format!("{}\n{}\n{next}\n", call(1, "blocked"), cancel(1)));
-    let next = loop {
-        let stream = mcp.accept();
-        match asked(&stream) {
-            Some((ReportState::Done, ..)) => break stream,
-            Some(_) => assert!(is_closed(&stream)),
-            None => {}
-        }
-    };
+    let next = mcp.accept_done();
     ipc::send(&next, &Response::Done).unwrap();
     assert!(!mcp.told(2).0);
+}
+
+/// No harness should use an ID twice, and one could. The first call's thread can still be at
+/// work then. Twenty rounds, since it depends on who is faster.
+#[test]
+fn a_cancelled_call_does_not_go_on_as_the_next_one_with_its_id() {
+    let mut mcp = Mcp::start();
+    for is_cancelled_too in [false, true].repeat(10) {
+        let (first, next) = (call(1, "blocked"), call(1, "done"));
+        mcp.write(&format!("{first}\n{}\n{next}\n", cancel(1)));
+        let next = mcp.accept_done();
+        if is_cancelled_too {
+            mcp.say(&cancel(1));
+            assert!(hangs_up(&next), "the first one's connection was closed");
+        } else {
+            ipc::send(&next, &Response::Done).unwrap();
+            assert!(!mcp.told(1).0);
+        }
+    }
+}
+
+#[test]
+fn a_cancelled_call_does_not_end_the_next_one_with_its_id() {
+    let mut mcp = Mcp::start();
+    for _ in 0..20 {
+        mcp.call(1, "blocked");
+        let stopped = mcp.accept();
+        assert_eq!(asked(&stopped).unwrap().0, ReportState::Blocked);
+        mcp.write(&format!("{}\n{}\n", cancel(1), call(1, "done")));
+        let next = mcp.accept();
+        let report = asked(&next).expect("the next call has its connection");
+        assert_eq!(report.0, ReportState::Done);
+        assert!(hangs_up(&stopped));
+        ipc::send(&next, &Response::Done).unwrap();
+        assert!(!mcp.told(1).0);
+    }
+}
+
+/// An answer can wait for the one before it to be read, and its call be cancelled meanwhile.
+#[test]
+fn a_cancelled_call_does_not_answer_for_the_next_one_with_its_id() {
+    let (mut mcp, mut output) = Mcp::unheard();
+    let refuse = |onod: &UnixStream, message: String| {
+        ipc::send(onod, &Response::Error { message }).unwrap();
+    };
+    mcp.call(1, "done");
+    // Far more than a pipe holds.
+    refuse(&mcp.accept_done(), "x".repeat(1 << 20));
+    assert!(!output.fill_buf().unwrap().is_empty());
+
+    mcp.call(2, "blocked");
+    let stopped = mcp.accept();
+    asked(&stopped).unwrap();
+    refuse(&stopped, "the first".into());
+    assert!(hangs_up(&stopped));
+    mcp.write(&format!("{}\n{}\n", cancel(2), call(2, "done")));
+    let next = mcp.accept_done();
+
+    let mut hear = || -> Value {
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    assert_eq!(hear()["id"], 1);
+    refuse(&next, "the next".into());
+    let answer = hear();
+    assert_eq!(answer["id"], 2);
+    let text = &answer["result"]["content"][0]["text"];
+    assert_eq!(text, "Not reported: the next.");
 }
 
 #[test]

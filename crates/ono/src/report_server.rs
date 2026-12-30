@@ -66,7 +66,7 @@ pub fn run(mut args: Args) -> Outcome {
         calls: Mutex::new(Calls::default()),
     });
     let heard = listen(&server);
-    server.calls().cancel_all();
+    server.calls().waiting.iter_mut().for_each(Waiting::cancel);
     heard.map_err(|e| format!("standard input: {e}"))?;
     Ok(ExitCode::SUCCESS)
 }
@@ -153,43 +153,73 @@ impl Said {
     }
 }
 
-/// The calls without an answer yet, with their connections once they have one.
-#[derive(Default)]
-struct Calls(Vec<(RequestId, Option<UnixStream>)>);
-impl Calls {
-    fn is_pending(&self, id: &RequestId) -> bool {
-        self.0.iter().any(|(pending, _)| pending == id)
+/// A call, until its own thread is done with it.
+struct Waiting {
+    /// No other call has it, so this is what the thread goes by.
+    number: u64,
+    /// The harness goes by this. None once the call is cancelled: from then on the harness can
+    /// give the same ID to another call.
+    id: Option<RequestId>,
+    /// None as long as it has none, and again once the call is cancelled.
+    connection: Option<UnixStream>,
+}
+impl Waiting {
+    fn has(&self, id: &RequestId) -> bool {
+        self.id.as_ref() == Some(id)
     }
-    /// False if the call was cancelled before it had a connection.
-    fn connected(&mut self, id: &RequestId, stream: UnixStream) -> bool {
-        let call = self.0.iter_mut().find(|(pending, _)| pending == id);
-        call.map(|(_, connection)| *connection = Some(stream))
-            .is_some()
-    }
-    /// Closes its connection at once, whatever its own thread is waiting for. False if there
-    /// is no such call.
-    fn end(&mut self, id: &RequestId) -> bool {
-        let Some(at) = self.0.iter().position(|(pending, _)| pending == id) else {
-            return false;
-        };
-        hang_up(self.0.swap_remove(at).1);
-        true
-    }
-    fn cancel_all(&mut self) {
-        for (_, connection) in self.0.drain(..) {
-            hang_up(connection);
+    /// Closes its connection at once, whatever its own thread is waiting for.
+    fn cancel(&mut self) {
+        self.id = None;
+        if let Some(stream) = self.connection.take() {
+            // Not only this copy of it. If onod has closed it already, that is as good.
+            let _ = stream.shutdown(Shutdown::Both);
         }
     }
 }
-fn hang_up(connection: Option<UnixStream>) {
-    if let Some(stream) = connection {
-        // Not only this copy of it. If onod has closed it already, that is as good.
-        let _ = stream.shutdown(Shutdown::Both);
+
+/// One for each thread, also for those of cancelled calls.
+#[derive(Default)]
+struct Calls {
+    begun: u64,
+    waiting: Vec<Waiting>,
+}
+impl Calls {
+    /// The number of the new call, or the answer to it.
+    fn begin(&mut self, id: &RequestId) -> Result<u64, Said> {
+        if self.waiting.iter().any(|call| call.has(id)) {
+            let twice = "a call with this ID is still running";
+            return Err(Said::error(INVALID_REQUEST, twice));
+        }
+        self.begun += 1;
+        self.waiting.push(Waiting {
+            number: self.begun,
+            id: Some(id.clone()),
+            connection: None,
+        });
+        Ok(self.begun)
+    }
+    /// False if the call was cancelled before it had a connection.
+    fn connected(&mut self, number: u64, stream: UnixStream) -> bool {
+        let mut calls = self.waiting.iter_mut();
+        let call = calls.find(|call| call.number == number && call.id.is_some());
+        call.map(|call| call.connection = Some(stream)).is_some()
+    }
+    fn cancel(&mut self, id: &RequestId) {
+        if let Some(call) = self.waiting.iter_mut().find(|call| call.has(id)) {
+            call.cancel();
+        }
+    }
+    /// The ID to answer under. None if the call was cancelled.
+    fn end(&mut self, number: u64) -> Option<RequestId> {
+        let at = self.waiting.iter().position(|call| call.number == number)?;
+        self.waiting.swap_remove(at).id
     }
 }
 
 struct Server {
     socket: PathBuf,
+    /// Whoever needs both takes this one first. The harness can be slow to read, and until it
+    /// has, the calls can still be cancelled.
     output: Mutex<io::Stdout>,
     calls: Mutex<Calls>,
 }
@@ -198,20 +228,20 @@ impl Server {
     fn calls(&self) -> MutexGuard<'_, Calls> {
         self.calls.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    fn output(&self) -> MutexGuard<'_, io::Stdout> {
+        self.output.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     fn say(&self, id: Option<&RequestId>, outcome: Said) {
-        let answer = Answer {
-            jsonrpc: "2.0",
-            id,
-            outcome,
-        };
-        let Ok(mut line) = serde_json::to_vec(&answer) else {
-            return;
-        };
-        line.push(b'\n');
-        let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
-        // A harness that has stopped listening closes the input too.
-        let _ = output.write_all(&line).and_then(|()| output.flush());
+        write(&mut self.output(), id, outcome);
+    }
+    /// Answers a call, unless it is cancelled before its answer can be written.
+    fn finish(&self, number: u64, result: Result<String, String>) {
+        let mut output = self.output();
+        let id = self.calls().end(number);
+        if let Some(id) = id {
+            write(&mut output, Some(&id), Said::tool(result));
+        }
     }
 
     fn hear(self: &Arc<Self>, line: &[u8]) {
@@ -234,7 +264,7 @@ impl Server {
             (None, Some("notifications/cancelled")) => {
                 // One that cannot be read names no call.
                 if let Ok(Cancelled { id }) = serde_json::from_value(message.params) {
-                    self.calls().end(&id);
+                    self.calls().cancel(&id);
                 }
             }
             _ => {}
@@ -265,26 +295,19 @@ impl Server {
             summary: report.summary,
             marks: call.meta.keys().filter_map(|key| Mark::of(key)).collect(),
         };
-        {
-            let mut calls = self.calls();
-            if calls.is_pending(&id) {
-                let twice = "a call with this ID is still running";
-                drop(calls);
-                return self.say(Some(&id), Said::error(INVALID_REQUEST, twice));
-            }
-            calls.0.push((id.clone(), None));
-        }
+        let begun = self.calls().begin(&id);
+        let number = match begun {
+            Ok(number) => number,
+            Err(refusal) => return self.say(Some(&id), refusal),
+        };
         let server = Arc::clone(self);
         thread::spawn(move || {
-            let result = server.ask(&id, &request);
-            // Nobody waits for the answer to a call that was cancelled.
-            if server.calls().end(&id) {
-                server.say(Some(&id), Said::tool(result));
-            }
+            let result = server.ask(number, &request);
+            server.finish(number, result);
         });
     }
 
-    fn ask(&self, id: &RequestId, request: &Request) -> Result<String, String> {
+    fn ask(&self, number: u64, request: &Request) -> Result<String, String> {
         let deadline = Instant::now() + TIMEOUT;
         let unreachable = |e: io::Error| {
             format!(
@@ -294,7 +317,7 @@ impl Server {
         };
         let stream = UnixStream::connect(&self.socket).map_err(unreachable)?;
         let held = stream.try_clone().map_err(unreachable)?;
-        if !self.calls().connected(id, held) {
+        if !self.calls().connected(number, held) {
             return Err("cancelled".into());
         }
         let exchange = || -> io::Result<Option<Response>> {
@@ -305,7 +328,10 @@ impl Server {
             stream.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
             Receiver::new(&stream).receive()
         };
-        match exchange() {
+        let answer = exchange();
+        // Nobody waits for onod any more, though the harness may have to wait for this.
+        let _ = stream.shutdown(Shutdown::Both);
+        match answer {
             Ok(Some(Response::Done)) => Ok("Reported. Your turn goes on until you end it.".into()),
             Ok(Some(Response::Error { message })) => Err(format!("Not reported: {message}.")),
             Ok(Some(_)) => Err("onod gave an answer that does not belong to a report.".into()),
@@ -322,6 +348,20 @@ impl Server {
             ),
         }
     }
+}
+
+fn write(output: &mut io::Stdout, id: Option<&RequestId>, outcome: Said) {
+    let answer = Answer {
+        jsonrpc: "2.0",
+        id,
+        outcome,
+    };
+    let Ok(mut line) = serde_json::to_vec(&answer) else {
+        return;
+    };
+    line.push(b'\n');
+    // A harness that has stopped listening closes the input too.
+    let _ = output.write_all(&line).and_then(|()| output.flush());
 }
 
 fn answer(method: &str, params: Value) -> Said {
@@ -354,5 +394,33 @@ fn answer(method: &str, params: Value) -> Said {
         }]})),
         // Some harnesses ask for `server/discover` first, and go on after this.
         other => Said::error(METHOD_NOT_FOUND, format!("there is no method {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    /// The first call's thread comes last here, which it rarely does by itself.
+    #[test]
+    fn a_cancelled_call_leaves_the_next_one_with_its_id_as_it_is() {
+        let id = RequestId::Text("the same".into());
+        let mut calls = Calls::default();
+        let first = calls.begin(&id).ok().unwrap();
+        calls.cancel(&id);
+        let next = calls.begin(&id).ok().unwrap();
+        let (connection, mut onod) = UnixStream::pair().unwrap();
+        assert!(calls.connected(next, connection));
+
+        let (late, _onod) = UnixStream::pair().unwrap();
+        assert!(!calls.connected(first, late));
+        assert_eq!(calls.end(first), None);
+        // It is the next call's connection that this one closes.
+        onod.set_nonblocking(true).unwrap();
+        assert!(onod.read(&mut [0]).is_err());
+        calls.cancel(&id);
+        assert_eq!(onod.read(&mut [0]).unwrap(), 0);
+        assert_eq!(calls.end(next), None);
     }
 }
