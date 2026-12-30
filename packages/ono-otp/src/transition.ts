@@ -12,7 +12,7 @@ import { submission } from "#otp/queries";
 import * as projects from "#otp/projects";
 import { waitsOn } from "#otp/queued";
 import * as stuck from "#otp/stuck";
-import { answerToOlder, fromHost, toHost } from "#otp/tabs";
+import { answerToOlder, fromHost, refusalTo, toHost } from "#otp/tabs";
 import * as timers from "#otp/timers";
 import * as waiting from "#otp/waiting";
 
@@ -29,7 +29,7 @@ export const transition: Transition = (state, input, context) => {
   const draft = new Draft(state, context);
   const heard = fromHost(state, input);
   const error = heard ? apply(draft, heard) : undefined;
-  if (error) return { ok: false, error };
+  if (error) return { ok: false, error: refusalTo(input, error) };
   // Before anything is sent, so that no alert is sent that is over. dispatch then gives up on attempts that are too old.
   stuck.sync(draft);
   dispatch(draft);

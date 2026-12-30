@@ -22,7 +22,7 @@ import type { Question } from "#worker/questions";
 import { Store } from "#worker/store";
 import { unresolvedOf, view } from "#worker/view";
 import { restartable, restored } from "ono-otp/restart";
-import { ownerOf, tabFor, tabsOf, workerOf } from "ono-otp/tabs";
+import { ownerOf, tabFor, tabOf, tabsOf, workerOf } from "ono-otp/tabs";
 
 /**
  * Kept with the socket, so it survives hibernation. A host has one socket for control, and one for
@@ -287,7 +287,10 @@ export class Account extends DurableObject {
     const names = { ...(name !== null && { name }), ...(emoji !== null && { emoji }) };
     const issue = adoptionIssue(names);
     if (issue !== null) return issue;
-    const agentId = workerOf(this.#machine.state, session)?.id ?? session;
+    const owner = ownerOf(this.#machine.state, session);
+    // The first tab has the worker's ID, so a command with the name of that one would be about the worker as it is now.
+    if (owner && tabOf(owner) !== session) return explainAdoption({ code: "not_found", resource: "session", id: session });
+    const agentId = owner?.id ?? session;
     const result = this.#apply({ type: "command", command: { name: "agents_adopt", args: { host, agentId, ...names } } });
     return result.ok ? null : explainAdoption(result.error);
   }
@@ -467,7 +470,8 @@ export class Account extends DurableObject {
    */
   #carryOut(effect: Effect, { before, state }: Applied, from: WebSocket | undefined): void {
     const toSession = (tab: string, message: WorkerMessage) => {
-      const host = (workerOf(state, tab) ?? workerOf(before, tab))?.host;
+      // Also the host of an older tab, which hears that its rename has been taken.
+      const host = (ownerOf(state, tab) ?? ownerOf(before, tab))?.host;
       if (host !== undefined) this.#send(host, message);
     };
     switch (effect.type) {

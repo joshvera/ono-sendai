@@ -180,6 +180,42 @@ test("an older tab's event is acknowledged and changes nothing, and no other hos
   assert.ok(!onod.closes.includes(4403));
 });
 
+test("an event of a second tab that comes too early is refused by the tab's name", async t => {
+  const all = await team(t);
+  const { onod, crew: [worker] } = all;
+  await goesOn(all, worker, "second");
+  onod.say({ type: "event", event: { id: "early", session: "second", sequence: 99, event: { type: "working" } } });
+  const refused = await eventually(() => onod.heard.find(({ type }) => type === "refused"));
+  assert.deepEqual(refused, { type: "refused", session: "second", id: "early", error: { code: "sequence_gap", session: "second", expected: 2 } });
+});
+
+test("a rename of an older tab is taken once, and the worker keeps its name", async t => {
+  const all = await team(t);
+  const { worker: cloud, onod, crew: [worker] } = all;
+  await goesOn(all, worker, "second", "third");
+  const nameOf = async () => (await cloud.tool("agents_get", { agentId: worker.agentId })).agent.name;
+  const name = await nameOf();
+  const told = () => onod.heard.filter(({ type, session }) => type === "name" && session !== "third");
+  onod.heard.length = 0;
+  for (const session of [worker.session, "second"]) {
+    onod.tabs.get(session).rename("Late");
+    await eventually(() => told().some(heard => heard.session === session), `${session} to hear that it is taken`);
+  }
+  assert.deepEqual(told(), [worker.session, "second"].map(session => ({ type: "name", session, label: "Late", taken: 1 })));
+  assert.equal(await nameOf(), name);
+  // onod says each rename again that nobody has taken.
+  const said = [];
+  const say = onod.say.bind(onod);
+  onod.say = message => {
+    said.push(message.type);
+    say(message);
+  };
+  await cloud.disconnect(onod);
+  await cloud.connect(onod);
+  await quiet();
+  assert.ok(!said.includes("renamed"));
+});
+
 // ─── Commands ────────────────────────────────────────────────────────────────
 
 test("agents_configure and agents_delete of a worker on its second tab get the host's answer", async t => {
@@ -246,6 +282,38 @@ test("ono adopt of a worker's current tab finds that it has been adopted", async
   assert.deepEqual(await ask(onod, { type: "adopt", session: "second", name: null, emoji: null }, "adopt_result"),
     await ask(onod, { type: "adopt", session: all.boss.session, name: null, emoji: null }, "adopt_result"));
   assert.equal((await cloud.view()).sessions.length, 2);
+});
+
+test("ono adopt of an older tab finds nobody, also if it has the worker's ID", async t => {
+  const all = await team(t);
+  const { worker: cloud, onod, crew: [worker] } = all;
+  await goesOn(all, worker, "second", "third");
+  const adopt = (session, name) => ask(onod, { type: "adopt", session, name, emoji: null }, "adopt_result");
+  const nobody = await adopt("nobody", null);
+  assert.notEqual(nobody.error, null);
+  for (const session of [worker.session, "second"]) {
+    for (const name of [null, "Other"]) assert.deepEqual(await adopt(session, name), nobody);
+  }
+  assert.deepEqual(await adopt("third", null), { error: null });
+  assert.equal((await cloud.view()).sessions.length, 2);
+});
+
+test("agents_create goes on from a worker that has ended, whichever of its tabs is named", async t => {
+  const all = await team(t);
+  const { worker: cloud, onod, project, crew: [worker] } = all;
+  const tab = await goesOn(all, worker, "second", "third");
+  tab.end("normal", false);
+  await acknowledged(onod);
+  const args = (host, name) => ({
+    idempotencyKey: `again-${host}-${name}`, harness: "claude-code", workspace: "file://mac/w", projectId: project.id, sessionId: `${host}:${name}`,
+  });
+  for (const name of [worker.session, "second", "third"]) {
+    await cloud.tool("agents_create", args("mac", name));
+    assert.equal(onod.heard.findLast(({ type }) => type === "host_command").resumedFrom, "third");
+    assert.equal(await cloud.refused("agents_create", args("linux", name)), "unknownAgent");
+  }
+  assert.equal(await cloud.refused("agents_create", args("mac", "nobody")), "unknownAgent");
+  assert.equal(await cloud.refused("agents_get", { agentId: "mac:second" }), "unknownAgent", "an agent has one ID");
 });
 
 test("an onod says that it knows agents_park with the name park", () => {

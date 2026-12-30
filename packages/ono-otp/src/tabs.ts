@@ -2,7 +2,7 @@
 // In ono-otp everything is keyed by the worker, so names are translated where a host speaks and where it is spoken to.
 //
 // The worker's ID is also the name of its first tab. So a name does not say which of the two it is: that depends on who says it.
-import type { Effect, HostCommand, Input, Placement, Session, State } from "./contract";
+import type { ContractError, Effect, HostCommand, Input, Placement, Session, State } from "./contract";
 import { without, type Draft } from "#otp/draft";
 
 type Sessions = Pick<State, "sessions">;
@@ -100,9 +100,15 @@ export function answerToOlder(input: Input): readonly Effect[] {
     case "unresolved": return [{ type: "ack_unresolved", key: input.key }];
     case "taken": return [{ type: "confirm", key: input.key }];
     case "reply": return input.result.type === "delivered" ? [{ type: "confirm", key: input.key }] : [];
+    // The tab keeps the name that it got, and the worker keeps its own.
+    case "renamed": return [{ type: "name", session: input.session, label: input.label, taken: input.count }];
     default: return [];
   }
 }
+
+/** Why the input was refused, with the tab that the host named and not its worker. */
+export const refusalTo = (input: Input, error: ContractError): ContractError =>
+  input.type === "event" && error.code === "sequence_gap" ? { ...error, session: input.event.session } : error;
 
 // ─── What a host is told ─────────────────────────────────────────────────────
 

@@ -521,6 +521,28 @@ fn a_write_whose_answer_was_lost_is_nobodys_rename() {
     }
 }
 
+/// So the worker answers a rename of an older tab of an agent (RFD 0014), whose name is another by now.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn a_tab_that_has_ended_repeats_its_rename_until_it_hears_its_own_name() {
+    let mut rig = Rig::with(Some("First"));
+    rig.settle();
+    rig.rename("s", Some("Mine"));
+    rig.settle();
+    let tab = rig.tab("s");
+    let args = json!({"session_id":tab.session(),"block_id":tab.block(),"undoable":false});
+    person(&rig.server, "block.close", args);
+    until(rig.engine(), "the end", |e| {
+        e.log.session("s").unwrap().ended()
+    });
+    rig.restart();
+    assert_eq!(rig.untaken(), [renamed("s", 1, Some("Mine"))]);
+    rig.tell("s", Some("Mine"), 1);
+    assert_eq!(rig.untaken(), []);
+    rig.restart();
+    assert_eq!(rig.untaken(), [], "that is on file");
+}
+
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
 fn a_window_keeps_the_name_of_the_agent_that_was_there_first() {

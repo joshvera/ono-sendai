@@ -5,7 +5,7 @@ import type {
 } from "ono-otp/contract";
 import * as queries from "ono-otp/queries";
 import { waitsOn } from "ono-otp/queued";
-import { workerOfCommand } from "ono-otp/tabs";
+import { ownerOf, workerOfCommand } from "ono-otp/tabs";
 import type { Applied, Machine } from "#worker/machine";
 import type { Answer } from "#worker/protocol";
 
@@ -60,7 +60,7 @@ export class AccountOtp implements Otp {
     projects_list: args => ok(queries.projects(this.#state, args)),
     projects_get: args => queries.project(this.#state, args),
     agents_list: args => queries.agents(this.#state, args),
-    agents_get: ({ agentId }) => this.#session(agentId),
+    agents_get: args => "tab" in args ? found(ownerOf(this.#state, args.tab), "session", args.tab) : this.#session(args.agentId),
     agents_submission: async ({ agentId, submissionId, waitMs = 0 }) => {
       const result = await this.#submission(agentId, submissionId, waitMs);
       if (!result.ok) return result;

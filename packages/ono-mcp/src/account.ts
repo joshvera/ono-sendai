@@ -26,10 +26,19 @@ export class Account {
   }
 
   // An address names a host as well. Refuse one that names the wrong host.
-  async session(address: string): Promise<Session> {
+  session(address: string): Promise<Session> {
+    return this.#session(address, agentId => ({ agentId }));
+  }
+
+  /** The agent that has or had this tab. `ono ls` shows the names of tabs, and only the first is the agent's own ID. */
+  sessionOfTab(address: string): Promise<Session> {
+    return this.#session(address, tab => ({ tab }));
+  }
+
+  async #session(address: string, by: (id: string) => Queries["agents_get"]["args"]): Promise<Session> {
     const parsed = parseAddress(address);
     if (!parsed) throw new ToolFailure({ type: "unknownAgent", id: address });
-    const session = await this.query("agents_get", { agentId: parsed.id });
+    const session = await this.query("agents_get", by(parsed.id));
     if (session.host !== parsed.host) throw new ToolFailure({ type: "unknownAgent", id: address });
     return session;
   }

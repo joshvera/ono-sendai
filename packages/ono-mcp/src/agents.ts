@@ -122,7 +122,7 @@ export const agentTools = [
       const { session, created } = await account.command("agents_create", await withDigest({
         ...rest,
         ...(chosen === undefined ? {} : { harness: toHarness(chosen) }),
-        ...(sessionId === undefined ? {} : { sessionId: (await account.session(sessionId)).id }),
+        ...(sessionId === undefined ? {} : { sessionId: (await account.sessionOfTab(sessionId)).id }),
         ...(workspace === undefined ? {} : { workspace: await parseWorkspace(account, workspace) }),
         ...(place === undefined ? {} : { placement: await resolvePlacement(account, place) }),
         ...(supervisorId === undefined ? {} : { supervisor: supervisorId }),

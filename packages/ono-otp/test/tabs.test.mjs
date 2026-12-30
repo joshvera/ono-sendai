@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { command } from "../src/agents.ts";
 import { Draft } from "../src/draft.ts";
 import { addTab, ownerOf, tabOf, tabsOf, workerOf } from "../src/tabs.ts";
+import { transition } from "../src/transition.ts";
 import { Account, completed } from "./helpers.mjs";
 
 const RECENT = ["effort", "names", "recovery", "adopt"];
@@ -62,6 +63,15 @@ test("a tab leads to its worker as long as it is the current one, also once the 
 });
 
 // ─── What a host says ────────────────────────────────────────────────────────
+
+test("an event that comes too early is refused by the name of its tab", () => {
+  const a = resumed();
+  for (const [id, tab, expected] of [[a.worker, "second", 1], [a.orchestrator, a.orchestrator, session(a, a.orchestrator).sequence + 1]]) {
+    const event = { id: `early-${id}`, session: tab, sequence: 99, event: { type: "ready" } };
+    const { ok, error } = transition(a.state, { type: "event", event }, { now: a.clock, inputId: "early", mailboxLimit: 50 });
+    assert.deepEqual([ok, error], [false, { code: "sequence_gap", session: tab, expected }]);
+  }
+});
 
 test("what the current tab does, the worker does, and it is answered under the tab's name", () => {
   const a = resumed();
@@ -158,7 +168,7 @@ test("what an older tab says changes nothing, and gets the answer that ends its 
       [{ type: "composer_refusal", session: tab, refused: true }, []],
       [{ type: "composer_refusals", host: "h", sessions: [tab] }, []],
       [{ type: "stop_result", stop: { session: tab, turn: "third:1" }, result: "already_over" }, []],
-      [{ type: "renamed", session: tab, count: 7, label: "Eve" }, []],
+      [{ type: "renamed", session: tab, count: 7, label: "Eve" }, [{ type: "name", session: tab, label: "Eve", taken: 7 }]],
       [{ type: "received", session: tab, record: "r" }, []],
       [{ type: "activity", host: "h", sessions: [{ session: tab, quietSeconds: 0 }] }, []],
     ]) {

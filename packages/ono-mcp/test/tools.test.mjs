@@ -219,6 +219,18 @@ test("agents_create resolves an explicit supervisor, an opt-out and a resumed se
   assert.equal(last(otp, "agents_create").sessionId, "w1");
 });
 
+test("agents_create takes the name of any tab of the session that it goes on from", async () => {
+  const otp = account();
+  otp.add({ id: "w9", tabs: ["w9", "second", "third"] });
+  for (const [n, tab] of ["w9", "second", "third"].entries()) {
+    await ok(otp, "agents_create", { idempotencyKey: `create-0${n}`, harness: "pi", sessionId: `mac:${tab}` });
+    assert.equal(last(otp, "agents_create").sessionId, "w9");
+  }
+  for (const sessionId of ["linux:second", "mac:nobody"]) {
+    assert.equal((await refused(otp, "agents_create", { idempotencyKey: "create-09", harness: "pi", sessionId }))[0], "unknownAgent");
+  }
+});
+
 test("workspace accepts Axo's spellings", async () => {
   const spellings = { "file://mac/a b": "file://mac/a b", "file://mac:/a": "file://mac/a", "file://mac": "file://mac", "mac:/a": "file://mac/a", mac: "file://mac", "/a": "/a" };
   for (const [given, sent] of Object.entries(spellings)) {

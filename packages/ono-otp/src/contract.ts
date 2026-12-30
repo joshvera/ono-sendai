@@ -351,7 +351,8 @@ export type Queries = {
   projects_get: Operation<ProjectId | { name: string }, ProjectSnapshot>;
   projects_usage: Operation<ProjectId & { sessions?: readonly string[] }, readonly { session: string; tokens: number }[]>;
   agents_list: Operation<Page & { projectId?: string; status?: readonly string[] }, List<Session>>;
-  agents_get: Operation<Agent, Session>;
+  // By a tab: the worker that has or had it, whose ID is the name of its first one.
+  agents_get: Operation<Agent | { tab: string }, Session>;
   agents_history: Operation<Agent & Page & { turnId?: string; from?: HistoryEnd; format?: "messages" }, HistoryPage>;
   agents_models: Operation<{ agentId?: string; harness?: Harness; host?: string }, readonly { id: string; provider: string }[]>;
   agents_submission: Operation<Agent & { submissionId: string; waitMs?: number }, Submission & {

@@ -1,5 +1,6 @@
 // An in-memory ono-otp. It keeps enough state to refuse what the real one refuses.
 import { project, projects } from "ono-otp/queries";
+import { ownerOf } from "ono-otp/tabs";
 import type {
   Adoptable, Commands, ContractError, HistoryPage, Host, Otp, Project, Queries, Result, Session, State, Submission, Supervision,
   WaitsOn,
@@ -114,9 +115,9 @@ export class Stub implements Otp {
       const end = start + Math.min(limit, this.pageSize);
       return ok({ items: all.slice(start, end), cursor: end < all.length ? String(end) : null });
     },
-    agents_get: ({ agentId }) => {
-      const found = this.sessions.get(agentId);
-      return found ? ok(found) : missing("session", agentId);
+    agents_get: args => {
+      const found = "tab" in args ? ownerOf(this, args.tab) : this.sessions.get(args.agentId);
+      return found ? ok(found) : missing("session", "tab" in args ? args.tab : args.agentId);
     },
     agents_adoptable: () => ok(this.found),
     agents_history: () => ok(this.history),
