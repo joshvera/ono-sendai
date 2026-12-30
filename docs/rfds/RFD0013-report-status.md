@@ -93,6 +93,8 @@ The worker cannot end its turn while it waits for the answer, unless somebody st
 
 - `ono mcp` lives as long as the agent, but opens **one connection to `onod` for each `tools/call`**, and never sends a call again by itself.
 - It goes on reading its input during a call. On `notifications/cancelled` for that call, or at the end of its input, it closes that connection.
+- The harness's ID names a call only until then. The next call can have the same one while the first is still being wound up, so `ono mcp` keeps its calls apart by a number of its own.
+- It takes no message longer than 8 MiB, and no more calls at once than `onod` takes reports of a turn.
 - Step 4 then drops the report. It has to come after the read: that is where the time goes by.
 
 **Two things are assumed, and the model shows what breaks without them:**
@@ -116,7 +118,7 @@ It ends up in the prompt of an agent that can prompt others. Someone who control
 | Longer than 300 Unicode scalar values, or blank | refused |
 | Unpaired surrogates | cannot reach `onod`. `ono-worker` refuses them, since JSON can carry them |
 
-The call says which rule it broke, so the model can write another.
+The call says which rule it broke, so the model can write another. `ono mcp` looks before it asks `onod`, which hangs up on a message that is too long for it, and that would read like an `onod` that is too old.
 
 **`onod` and `ono-worker` both check**, since a host can be older, or not be `onod`. `ono-worker` must not treat a bad one as malformed, because that closes the connection of the whole host. It takes the event, moves on in the sequence, and keeps nothing of it.
 

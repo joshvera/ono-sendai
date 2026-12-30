@@ -6,7 +6,7 @@ mod support;
 use ono_harnesses::event::{Harness, Lifecycle, ReportState};
 use onod::{
     ipc::{self, Receiver, Request, Response},
-    report::Mark,
+    report::{MOST, Mark},
 };
 use serde_json::{Value, json};
 use std::{
@@ -228,16 +228,25 @@ fn what_cannot_be_read_is_answered_and_the_next_message_is_heard() {
     let answer = mcp.ask(1, "tools/call", other);
     assert_eq!(answer["error"]["code"], -32602);
     // The model has written these, so it reads why.
-    for arguments in [
-        json!({"state": "finished", "summary": SUMMARY}),
-        json!({"state": "done"}),
-        json!({"state": "done", "summary": SUMMARY, "turn": "another"}),
+    for (arguments, why) in [
+        (json!({"state": "finished", "summary": SUMMARY}), "finished"),
+        (json!({"state": "done"}), "summary"),
+        (
+            json!({"state": "done", "summary": SUMMARY, "turn": "another"}),
+            "turn",
+        ),
+        // onod would refuse this one too, if the message is not too long for it.
+        (
+            json!({"state": "done", "summary": "x".repeat(301)}),
+            "the summary has 301 characters, and at most 300 are allowed",
+        ),
     ] {
         let params = json!({"name": "report_status", "arguments": arguments});
         let result = &mcp.ask(2, "tools/call", params)["result"];
         assert_eq!(result["isError"], true, "{result}");
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(text.starts_with("Not reported: "), "{text}");
+        assert!(text.contains(why), "{text}");
     }
     mcp.nobody_asks_onod();
 }
@@ -262,7 +271,9 @@ fn onod_hears_what_the_model_said_and_the_model_hears_what_onod_says() {
     assert_eq!(mcp.told(1), (true, refused));
 
     // Each call has a connection of its own, and two can wait at once.
-    mcp.call(2, "done");
+    let mut unmarked = call(2, "done");
+    unmarked["params"]["_meta"] = Value::Null;
+    mcp.say(&unmarked);
     let second = mcp.accept();
     mcp.call(3, "failed");
     let third = mcp.accept();
@@ -370,6 +381,45 @@ fn a_cancelled_call_does_not_answer_for_the_next_one_with_its_id() {
     assert_eq!(answer["id"], 2);
     let text = &answer["result"]["content"][0]["text"];
     assert_eq!(text, "Not reported: the next.");
+}
+
+/// More could not be taken of one turn. A call that is over makes room.
+#[test]
+fn only_so_many_calls_wait_at_once() {
+    let mut mcp = Mcp::start();
+    let most = u32::from(MOST);
+    let waiting: Vec<_> = (1..=most)
+        .map(|id| {
+            mcp.call(id, "done");
+            mcp.accept_done()
+        })
+        .collect();
+    mcp.call(most + 1, "done");
+    let (is_error, text) = mcp.told(most + 1);
+    assert!(is_error && text.starts_with("Not reported: "), "{text}");
+    mcp.nobody_asks_onod();
+
+    ipc::send(&waiting[0], &Response::Done).unwrap();
+    assert!(!mcp.told(1).0);
+    mcp.call(most + 2, "done");
+    ipc::send(&mcp.accept_done(), &Response::Done).unwrap();
+    assert!(!mcp.told(most + 2).0);
+}
+
+/// It is not kept until it ends, which it may never do.
+#[test]
+fn a_message_that_is_too_long_is_refused_before_its_end() {
+    let mut mcp = Mcp::start();
+    mcp.write(&"x".repeat(9 << 20));
+    let answer = mcp.hear();
+    assert_eq!(
+        (&answer["error"]["code"], &answer["id"]),
+        (&json!(-32600), &Value::Null)
+    );
+    // Its end is no message, and the next one is.
+    mcp.write(&format!("{}\n", call(1, "done")));
+    assert_eq!(mcp.ask(2, "ping", Value::Null)["result"], json!({}));
+    mcp.nobody_asks_onod();
 }
 
 #[test]

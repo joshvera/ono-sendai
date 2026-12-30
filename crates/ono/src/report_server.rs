@@ -8,13 +8,14 @@ use crate::{Outcome, args::Args, config::State};
 use ono_harnesses::event::ReportState;
 use onod::{
     ipc::{self, Receiver, Request, Response},
-    report::Mark,
+    report::{MOST, Mark, Summary},
 };
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    io::{self, BufRead, Write},
+    fmt::Display,
+    io::{self, BufRead, Read, Write},
     net::Shutdown,
     os::unix::net::UnixStream,
     path::PathBuf,
@@ -35,6 +36,8 @@ people: onod takes reports only from the agent of a tab.";
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 /// onod reads the tab meanwhile, which takes it less than a second.
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// In bytes. What this passes on to onod is no longer than the message it came in.
+const LONGEST: u64 = ipc::MAX_MESSAGE / 2;
 const TOOL: &str = "report_status";
 const DESCRIPTION: &str = "\
 Tell whoever supervises you how your current turn went. Call it at the end of the turn, before \
@@ -76,13 +79,20 @@ pub fn run(mut args: Args) -> Outcome {
 fn listen(server: &Arc<Server>) -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut line = Vec::new();
-    while input.read_until(b'\n', &mut line)? > 0 {
-        if !line.trim_ascii().is_empty() {
+    loop {
+        line.clear();
+        let mut start = input.by_ref().take(LONGEST);
+        if start.read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        if start.limit() == 0 && !line.ends_with(b"\n") {
+            let why = format!("a message has at most {LONGEST} bytes");
+            server.say(None, Said::error(INVALID_REQUEST, why));
+            input.skip_until(b'\n')?;
+        } else if !line.trim_ascii().is_empty() {
             server.hear(&line);
         }
-        line.clear();
     }
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,8 +126,8 @@ struct Call {
     #[serde(default)]
     arguments: Value,
     /// What the harness has put beside the call. Only which marks there are counts.
-    #[serde(default, rename = "_meta")]
-    meta: BTreeMap<String, IgnoredAny>,
+    #[serde(rename = "_meta")]
+    meta: Option<BTreeMap<String, IgnoredAny>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,6 +156,10 @@ impl Said {
         let text = result.unwrap_or_else(|why| why);
         let content = [json!({"type": "text", "text": text})];
         Self::Result(json!({"content": content, "isError": is_error}))
+    }
+    /// onod was not asked. The model can call again.
+    fn refused(why: impl Display) -> Self {
+        Self::tool(Err(format!("Not reported: {why}.")))
     }
     fn error(code: i32, message: impl Into<String>) -> Self {
         let message = message.into();
@@ -189,6 +203,9 @@ impl Calls {
         if self.waiting.iter().any(|call| call.has(id)) {
             let twice = "a call with this ID is still running";
             return Err(Said::error(INVALID_REQUEST, twice));
+        }
+        if self.waiting.len() >= usize::from(MOST) {
+            return Err(Said::refused(format!("{MOST} calls are waiting already")));
         }
         self.begun += 1;
         self.waiting.push(Waiting {
@@ -284,16 +301,18 @@ impl Server {
         }
         let report: Report = match serde_json::from_value(call.arguments) {
             Ok(report) => report,
-            // The model can write another.
-            Err(error) => {
-                let why = format!("Not reported: {error}.");
-                return self.say(Some(&id), Said::tool(Err(why)));
-            }
+            Err(error) => return self.say(Some(&id), Said::refused(error)),
         };
+        // onod looks for itself. But it hangs up on a message that is too long for it.
+        let summary = match Summary::new(&report.summary) {
+            Ok(summary) => summary,
+            Err(bad) => return self.say(Some(&id), Said::refused(bad)),
+        };
+        let marks = call.meta.iter().flat_map(BTreeMap::keys);
         let request = Request::ReportStatus {
             state: report.state,
-            summary: report.summary,
-            marks: call.meta.keys().filter_map(|key| Mark::of(key)).collect(),
+            summary: summary.as_str().to_owned(),
+            marks: marks.filter_map(|key| Mark::of(key)).collect(),
         };
         let begun = self.calls().begin(&id);
         let number = match begun {
