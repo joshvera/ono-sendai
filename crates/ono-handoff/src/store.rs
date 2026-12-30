@@ -13,6 +13,9 @@ pub trait Store {
     ///
     /// Trying the same request again is always safe, also after a crash or an error. If it was published before, the answer is
     /// the first receipt, even if there are later revisions by now. The store never moves a request to a newer tip.
+    ///
+    /// It looks in this order: whether the history can be trusted and has the expected tip, whether it has the operation, whether
+    /// the tip is still the expected one, and whether each start is there as it was.
     fn publish(&self, request: &Request) -> Result<Receipt, PublishError>;
 
     /// The latest revision, after the whole history behind it was checked, and that it continues what the wake names.
@@ -138,8 +141,9 @@ pub enum PublishError {
     Invalid(Invalid),
     /// The history cannot be continued. Also if the expected tip is not in it any more: then something was lost.
     Trouble(Trouble),
-    /// The store refused, and the tip is still the expected one. Try the same request again. If that does not help, a person has
-    /// to look: a writer that was killed can leave a lock, and only a person can know that it is dead.
+    /// The tip is still the expected one. This is only for now: if an earlier try was cut off, that one can still succeed. Keep
+    /// the request, and try the same one again. If that does not help, a person has to look: a writer that was killed can leave a
+    /// lock, and only a person can know that it is dead.
     NotPublished(String),
     /// It may have been published, and that could not be looked up. Try the same request again.
     Unsure(String),

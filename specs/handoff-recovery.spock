@@ -5,6 +5,19 @@
 // to be asked: ono, who holds the role and what became of S, and the product, about its own receipts. The parts here are what
 // is the case (`taken_by`, `ran`), what ono knows of it (`status`), and what the reader was answered.
 //
+// Begins with: S noted against revision 1, sent to A and waiting in ono, and A has the role.
+//
+// Steps: the record is amended, the role moves, sessions end. ono delivers S, hears of it or not, gives up, queues it again or
+// cancels it. A person resends it. The product shuts it out, or finds a receipt that matches in part. A new process asks and
+// assesses once, while all of that goes on. Whoever asked may start the same work again.
+//
+// What a caller sees is `found`. All other fields are what is the case.
+//
+// Bounds: one start, two sessions, two revisions, two moves of the role, one reader. Nothing is claimed beyond that.
+//
+// Taken for granted: ono answers as it was probed. A person who resends has looked, and is right. The product says "not started"
+// only once S can never run. Whether a prompt can follow the role is noted correctly in the start.
+//
 // "Taken" is by an agent. "Ran" is what the product cares about: the agent took it, and the product had not shut it out.
 //
 // Not here, so it needs tests: that a reply is about this project, this session and this request, the digests of the
@@ -29,6 +42,8 @@ const PRODUCT_WAITS_FOR_ONO: Bool;
 const A_MATCH_IN_PART_IS_NO_PROOF: Bool;
 const A_MATCH_IN_PART_IS_NOT_NOTHING: Bool;
 const KNOWS_WHEN_IT_WAS_ANSWERED: Bool;
+// This one is a rule of the caller: `assess` permits nothing.
+const STARTS_AGAIN_ONLY_WHAT_NEVER_STARTED: Bool;
 
 type Session =
     | A
@@ -112,6 +127,8 @@ struct Handoff {
     held_since: Set<Session>,
     was_taken_by_then: Bool,
     found: Option<Found>,
+    // Because of that answer, somebody started the same work once more.
+    started_again: Bool,
 }
 
 impl Handoff {
@@ -143,6 +160,7 @@ impl Handoff {
                 held_since: {},
                 was_taken_by_then: false,
                 found: None,
+                started_again: false,
             }
         }
     }
@@ -459,6 +477,16 @@ impl Handoff {
         }
     }
 
+    action caller_starts_it_again(self) -> Handoff {
+        require let Some(f) = self.found;
+        require !self.started_again;
+        require f.fact == NotStarted || f.fact == Unknown && !STARTS_AGAIN_ONLY_WHAT_NEVER_STARTED;
+        Self {
+            ..self,
+            started_again: true,
+        }
+    }
+
     action next(self) -> Handoff {
         any {
             self.amend(),
@@ -485,6 +513,7 @@ impl Handoff {
             self.reader_begins(),
             self.ask(),
             self.assess(),
+            self.caller_starts_it_again(),
         }
     }
 
@@ -500,6 +529,11 @@ impl Handoff {
     // Whoever starts it again because of this answer does not start it twice.
     fn not_started_never_runs(self) -> Bool {
         self.found_all(fn(f: Found) { f.fact == NotStarted ==> !self.ran })
+    }
+
+    // Also if S runs long after the answer.
+    fn the_work_is_done_once(self) -> Bool {
+        !(self.started_again && self.ran)
     }
 
     fn taken_was_taken(self) -> Bool {
@@ -573,6 +607,20 @@ impl Handoff {
         )
     }
 
+    // ono says "cancelled", and S runs after all.
+    fn nothing_cancelled_ever_runs(self) -> Bool {
+        self.found_all(
+            fn(f: Found) {
+                !(self.reply == Says(Cancelled) && f.fact == Unknown && self.ran)
+            }
+        )
+    }
+
+    // It was given to A, and after the role had moved to B again.
+    fn only_one_session_takes_it(self) -> Bool {
+        self.taken_by != {A, B}
+    }
+
     // The role was A's again when the reader asked, and B's meanwhile.
     fn no_role_comes_back(self) -> Bool {
         self.found_all(
@@ -605,10 +653,12 @@ model recovery {
     const A_MATCH_IN_PART_IS_NO_PROOF = true;
     const A_MATCH_IN_PART_IS_NOT_NOTHING = true;
     const KNOWS_WHEN_IT_WAS_ANSWERED = true;
+    const STARTS_AGAIN_ONLY_WHAT_NEVER_STARTED = true;
     init = Handoff::init;
     next = Handoff::next;
     invariants = [
         Handoff::not_started_never_runs,
+        Handoff::the_work_is_done_once,
         Handoff::taken_was_taken,
         Handoff::the_revision_is_the_latest,
         Handoff::the_start_is_kept_as_it_was,
@@ -640,6 +690,19 @@ model takes_cancelled_for_never_typed {
     ..recovery;
     const KNOWS_WHO_MAIL_FOLLOWS = false;
     expect = invariant(Handoff::not_started_never_runs);
+}
+
+model a_false_not_started_does_the_work_twice {
+    ..recovery;
+    const KNOWS_WHO_MAIL_FOLLOWS = false;
+    invariants = [Handoff::the_work_is_done_once];
+    expect = invariant(Handoff::the_work_is_done_once);
+}
+
+model starts_again_what_is_unknown {
+    ..recovery;
+    const STARTS_AGAIN_ONLY_WHAT_NEVER_STARTED = false;
+    expect = invariant(Handoff::the_work_is_done_once);
 }
 
 model believes_the_product_too_early {
@@ -721,6 +784,18 @@ model the_falsifier {
     ..recovery;
     invariants = [Handoff::the_falsifier_never_comes];
     expect = invariant(Handoff::the_falsifier_never_comes);
+}
+
+model a_cancelled_prompt_can_run {
+    ..recovery;
+    invariants = [Handoff::nothing_cancelled_ever_runs];
+    expect = invariant(Handoff::nothing_cancelled_ever_runs);
+}
+
+model two_sessions_can_take_it {
+    ..recovery;
+    invariants = [Handoff::only_one_session_takes_it];
+    expect = invariant(Handoff::only_one_session_takes_it);
 }
 
 model a_role_can_come_back {

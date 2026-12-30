@@ -4,7 +4,7 @@ Each item of work has a chain of records. Several processes may add to it, any o
 
 - Date: 2026-12-30, with git 2.54.0 on macOS, default formats (refs in files, SHA-1)
 - How: [`git-probe.sh`](../../crates/ono-handoff/fixtures/git-probe.sh), in a temporary repository
-- The rules that follow are `specs/handoff-store.spock`. The layout is in `crates/ono-handoff/src/git.rs`
+- The rules that follow are `specs/handoff-store.spock`, and [the models](2026-12-30-handoff-models.md) say what those leave out. The layout is in `crates/ono-handoff/src/git.rs`
 
 ## Findings
 

@@ -6,6 +6,7 @@
 //!
 //! What ono answers was probed in `docs/research/2026-12-30-what-ono-answers-a-new-holder.md`, and what Git does in
 //! `docs/research/2026-12-30-git-as-a-store.md`. The rules are `specs/handoff-recovery.spock` and `specs/handoff-store.spock`.
+//! What those leave out is in `docs/research/2026-12-30-handoff-models.md`.
 //!
 //! So far this crate has only the types and the names of refs. These follow once the types and the specs are reviewed:
 //!
