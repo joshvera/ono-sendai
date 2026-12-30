@@ -75,6 +75,25 @@ fn a_cause_is_a_kind_and_at_most_a_time() {
 }
 
 #[test]
+fn a_report_names_its_turn() {
+    for (state, name) in [
+        (ReportState::Done, "done"),
+        (ReportState::Blocked, "blocked"),
+        (ReportState::Failed, "failed"),
+    ] {
+        let wire = round_trip(Lifecycle::Reported {
+            turn: "t".into(),
+            state,
+            summary: "No access.".into(),
+        });
+        assert_eq!(
+            wire,
+            format!(r#"{{"type":"reported","turn":"t","state":"{name}","summary":"No access."}}"#)
+        );
+    }
+}
+
+#[test]
 fn assignment_uses_worker_field_names() {
     let wire = round_trip(Assignment {
         role: Role::Orchestrator,

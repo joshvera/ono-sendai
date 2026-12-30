@@ -23,6 +23,13 @@ pub enum Lifecycle {
     Continued {
         turn: String,
     },
+    // What the agent itself says of how this turn went (RFD 0013). It ends nothing and
+    // proves nothing.
+    Reported {
+        turn: String,
+        state: ReportState,
+        summary: String,
+    },
     // None identifies the main record. Other IDs and kinds come from the program.
     Blocked {
         on: String,
@@ -76,6 +83,14 @@ pub enum Subagents {
 pub enum SubagentOutcome {
     Finished,
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportState {
+    Done,
+    Blocked,
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

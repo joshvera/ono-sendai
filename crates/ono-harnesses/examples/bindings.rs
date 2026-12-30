@@ -19,6 +19,7 @@ fn main() {
         SettleAction::decl(&cfg),
         Subagents::decl(&cfg),
         SubagentOutcome::decl(&cfg),
+        ReportState::decl(&cfg),
         ExitEvidence::decl(&cfg),
         AttemptKey::decl(&cfg),
         HoldKey::decl(&cfg),
