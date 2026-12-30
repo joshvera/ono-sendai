@@ -143,6 +143,7 @@ impl Answer {
             (Refused::Unread(Unread::Closing), Self::Unread),
             (Refused::Unread(Unread::NoAnswer), Self::Unread),
             (Refused::NoTurn, Self::NoTurn),
+            (Refused::Unclear, Self::Unclear),
         ];
         let found = known.iter().find(|(why, _)| why.to_string() == message);
         found
