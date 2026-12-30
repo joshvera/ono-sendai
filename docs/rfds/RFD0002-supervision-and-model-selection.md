@@ -87,7 +87,8 @@ The other side of trusting Rex: an agent that leaves a development server runnin
 an agent is resting:
 
 - Claude Code's `Stop` hook lists running `background_tasks`, and `agy`'s says `fullyIdle: false`. If ten minutes pass after such a hook with the turn still open
-  and no later prompt or model-call hook, `onod` sends `resting { turn }`, once per turn.
+  and no later prompt or model-call hook, `onod` sends `resting { turn }`, once per turn. If the worker reports `blocked` or `failed` after that, the next rest
+  of the turn is told again ([RFD 0013](RFD0013-report-status.md#rests)).
 - `ono-otp` makes it `[Supervision: completed]`, saying that the agent has stopped but its background jobs still run. It does not end the turn or use up `once`,
   and `quiet` does not silence it.
 - **The gate does not wait for such jobs** (changed on 2026-12-25). It used to stay closed with the turn, so a `followUp` could wait for hours at an empty prompt. If only shells, monitors or MCP tasks of Claude Code run, a prompt is typed at once. It ends the turn

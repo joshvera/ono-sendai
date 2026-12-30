@@ -51,6 +51,8 @@ pub(super) struct Outgoing {
     tells_causes: bool,
     /// The same for a turn that goes on by itself.
     tells_continued: bool,
+    /// The same for what an agent reports of its turn.
+    tells_reports: bool,
     /// The same for writes to a transcript.
     tells_activity: bool,
     /// The last list of agents that nobody has adopted.
@@ -104,6 +106,8 @@ impl Outgoing {
                     // To that worker the agent looks idle until its next turn. A prompt gets
                     // `busy` meanwhile.
                     Lifecycle::Continued { .. } if !self.tells_continued => Some("onod/continued"),
+                    // onod takes one while there is no connection, and the worker can be another.
+                    Lifecycle::Reported { .. } if !self.tells_reports => Some("onod/reported"),
                     _ => None,
                 };
                 let event = match stand_in {
@@ -201,6 +205,7 @@ impl Outgoing {
         let knows = |name: &str| features.iter().any(|feature| feature == name);
         self.tells_causes = knows("causes");
         self.tells_continued = knows("continued");
+        self.tells_reports = knows("reports");
         self.tells_activity = knows("activity");
         if knows("recovery") {
             self.recovery = Recovery::Known;

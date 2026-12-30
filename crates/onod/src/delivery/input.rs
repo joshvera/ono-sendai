@@ -117,7 +117,7 @@ impl Session {
     }
     /// The agent works in the open turn, but maybe for a prompt that has ended it: the hook
     /// is still to come, or one came while Rex did not answer.
-    fn may_work_for_another(&self) -> bool {
+    pub(super) fn may_work_for_another(&self) -> bool {
         self.went_on || self.doubt == Some(Doubt::Any)
     }
     pub fn stop_answer(&self, turn: &str) -> Option<StopResult> {
@@ -413,7 +413,7 @@ impl Log {
         let session = self.session(id)?;
         if !session.ended
             && let Some(turn) = &session.turn
-            && !turn.rest_told
+            && turn.tells_rest()
         {
             let due = match moment {
                 Moment::Stopped { background: true } => {
@@ -705,14 +705,16 @@ impl Log {
         if s.closing || s.ended {
             return Ok(());
         }
+        let is_due = |t: &Turn| t.rest_due.is_some_and(|due| now >= due);
         if s.turn
             .as_ref()
-            .is_some_and(|t| t.published && t.rest_due.is_some_and(|due| now >= due))
+            .is_some_and(|t| t.published && t.tells_rest() && is_due(t))
         {
             self.update(id, |s| {
                 if let Some(t) = &mut s.turn {
                     t.rest_due = None;
                     t.rest_told = true;
+                    t.owes_rest = false;
                     let turn = t.id.clone();
                     s.emit(Lifecycle::Resting { turn })?;
                 }

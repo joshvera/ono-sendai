@@ -18,6 +18,7 @@ pub mod names;
 pub mod opens;
 pub mod placeholder;
 pub mod process;
+pub mod report;
 pub mod requests;
 pub mod restarted;
 pub mod worker;

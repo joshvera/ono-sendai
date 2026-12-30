@@ -14,6 +14,7 @@ use onod::{
     delivery::{Adoption, Conversation, Sighting},
     ipc,
     names::{Era, Names, Now},
+    report::Summary,
     worker::{WorkerStatus, link::Link},
 };
 use serde::Deserialize;
@@ -621,6 +622,101 @@ fn an_older_worker_gets_a_turn_that_goes_on_as_an_event_that_changes_nothing_the
     for event in &logged[at..] {
         assert_eq!(&worker.event(), event);
     }
+}
+
+/// In a turn, whose agent has said that it is stuck.
+fn stuck() -> Host {
+    let mut host = Host::new(Harness::Claude);
+    host.report(Status::Idle);
+    host.report(Status::Working);
+    let summary = Summary::new("No write access to the release bucket.").unwrap();
+    let taken = host.log.report(
+        "s",
+        ReportState::Blocked,
+        &summary,
+        &mut host.tab,
+        &host.time,
+        || true,
+    );
+    assert_eq!(taken.unwrap(), Ok(()));
+    host
+}
+fn is_report(e: &Event) -> bool {
+    matches!(e.event, Lifecycle::Reported { .. })
+}
+
+/// It would close the connection of the whole host over a kind that it does not know.
+#[test]
+fn an_older_worker_gets_a_report_as_an_event_that_changes_nothing_there() {
+    let mut host = stuck();
+    host.report(Status::Done);
+    let logged: Vec<_> = host.s().events().iter().cloned().collect();
+    let at = logged.iter().position(is_report).expect("a report");
+    let machine = Machine::linked(Some(host));
+
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.sequences(at);
+    // Nothing behind it is said before onod knows which worker this is.
+    worker.hello(&["names", "recovery", "continued"]);
+    let stand_in = worker.event();
+    assert_eq!(
+        (&stand_in.id, stand_in.sequence),
+        (&logged[at].id, logged[at].sequence)
+    );
+    assert!(
+        matches!(&stand_in.event, Lifecycle::Unblocked { record: Some(_) }),
+        "{stand_in:?}"
+    );
+    for event in &logged[at + 1..] {
+        assert_eq!(&worker.event(), event);
+    }
+    drop(worker);
+
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.sequences(at);
+    worker.hello(&["names", "recovery", "continued", "reports"]);
+    for event in &logged[at..] {
+        assert_eq!(&worker.event(), event);
+    }
+}
+
+#[test]
+fn a_report_is_told_until_the_worker_has_it_also_by_an_onod_that_starts_again() {
+    let host = stuck();
+    let logged: Vec<_> = host.s().events().iter().cloned().collect();
+    let features = ["names", "recovery", "continued", "reports"];
+    let mut machine = Machine::linked(Some(host));
+    for _ in 0..2 {
+        let mut worker = machine.accept(TOKEN);
+        worker.holds();
+        worker.sequences(logged.len() - 1);
+        worker.hello(&features);
+        let told = worker.event();
+        assert!(is_report(&told), "{told:?}");
+        assert_eq!(Some(&told), logged.last());
+        drop(worker);
+        machine.daemon = None;
+        machine.start();
+    }
+
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.sequences(logged.len() - 1);
+    worker.hello(&features);
+    worker.event();
+    for event in &logged {
+        worker.ack(event);
+    }
+    worker.nothing_more();
+    drop(worker);
+    machine.daemon = None;
+    machine.start();
+    let mut worker = machine.accept(TOKEN);
+    worker.holds();
+    worker.hello(&features);
+    worker.nothing_more();
 }
 
 #[test]

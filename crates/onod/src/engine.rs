@@ -43,6 +43,7 @@ use std::{
 mod adoption;
 pub(crate) use adoption::Adopted;
 mod deciding;
+mod reporting;
 mod restarting;
 pub(crate) use deciding::{Question, Restarted, Told};
 pub(crate) use restarting::{CloseOf, Refused};

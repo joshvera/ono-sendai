@@ -4,12 +4,14 @@ use crate::{
     caller::{self, Caller},
     engine::{Action, Engine, HookAnswer, HostCommand, Next, Question, Settings, Told, new_id},
     ipc::{self, Patience, Receiver, Request, Response},
+    report::{BadSummary, Mark, Refused, Summary},
     worker::{self, WorkerStatus},
 };
-use ono_harnesses::event::{Event, Harness, HostReport};
+use ono_harnesses::event::{Event, Harness, HostReport, ReportState};
 use ono_rex::MuxDriver;
 use std::{
     collections::BTreeMap,
+    fmt,
     fs::{self, Permissions},
     io::{self, Write},
     os::unix::{
@@ -270,14 +272,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             event,
             payload,
         } => {
-            let deadline = Instant::now() + UNKNOWN_TAB;
-            while shared.engine()?.may_know_soon(&caller) {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                shared.wait_for_change(left)?;
-            }
+            wait_for_tab(shared, &caller)?;
             let payload = payload.as_bytes();
             let answer = change(shared, |engine| {
                 hear(engine, &mut said, &caller, harness, &event, payload)
@@ -318,6 +313,21 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
                         "Rex did not say whether the tab opened. onod is finding out: see {} in `ono ls`",
                         command.session
                     ),
+                },
+            };
+            ipc::send(stream, &response)
+        }
+        Request::ReportStatus {
+            state,
+            summary,
+            marks,
+        } => {
+            let taken = take_report(shared, &mut said, &caller, state, &summary, &marks)?;
+            let response = match taken {
+                Ok(()) => Response::Done,
+                Err(Untaken::Report(Refused::HungUp)) => return Ok(()),
+                Err(why) => Response::Error {
+                    message: why.to_string(),
                 },
             };
             ipc::send(stream, &response)
@@ -412,6 +422,53 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
         }
         Request::Watch { session, all } => watch(shared, stream, session.as_deref(), all),
     }
+}
+
+/// The tab can be so new that onod does not know yet who runs in it.
+fn wait_for_tab(shared: &Shared, caller: &Caller) -> io::Result<()> {
+    let deadline = Instant::now() + UNKNOWN_TAB;
+    while shared.engine()?.may_know_soon(caller) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        shared.wait_for_change(left)?;
+    }
+    Ok(())
+}
+
+enum Untaken {
+    Summary(BadSummary),
+    Report(Refused),
+}
+impl fmt::Display for Untaken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Summary(why) => why.fmt(f),
+            Self::Report(why) => why.fmt(f),
+        }
+    }
+}
+
+fn take_report(
+    shared: &Shared,
+    said: &mut Receiver<&UnixStream>,
+    caller: &Caller,
+    state: ReportState,
+    summary: &str,
+    marks: &[Mark],
+) -> io::Result<Result<(), Untaken>> {
+    let summary = match Summary::new(summary) {
+        Ok(summary) => summary,
+        Err(why) => return Ok(Err(Untaken::Summary(why))),
+    };
+    wait_for_tab(shared, caller)?;
+    wait_for_hello(shared)?;
+    let taken = change(shared, |engine| {
+        let waits = || said.patience() == Patience::Waits;
+        engine.report_status(caller, marks, state, &summary, waits)
+    })?;
+    Ok(taken.map_err(Untaken::Report))
 }
 
 /// Until the worker has registered the agent and onod has drawn the line, or one of the

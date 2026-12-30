@@ -475,6 +475,8 @@ impl Session {
             Turn {
                 rest_due: kept.as_ref().and_then(|t| t.rest_due),
                 rest_told: kept.as_ref().is_some_and(|t| t.rest_told),
+                owes_rest: kept.as_ref().is_some_and(|t| t.owes_rest),
+                reports: kept.as_ref().map_or(0, |t| t.reports),
                 published,
                 possible,
                 unknown: kept.as_ref().map_or(gap, |t| t.unknown),
@@ -586,7 +588,7 @@ impl Session {
         let Some(turn) = &mut self.turn else {
             return;
         };
-        if rests && !turn.rest_told {
+        if rests && turn.tells_rest() {
             let due = clock.awake_ms().saturating_add(REST_MS);
             turn.rest_due.get_or_insert(due);
         } else if rested && !rests {

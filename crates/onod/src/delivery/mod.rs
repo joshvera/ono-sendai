@@ -7,6 +7,7 @@ mod input;
 mod marker;
 mod note;
 mod parts;
+mod report;
 mod rest;
 mod status;
 
@@ -142,6 +143,13 @@ struct Turn {
     rest_due: Option<u64>,
     #[serde(default)]
     rest_told: bool,
+    /// The agent has reported trouble since the last rest that was told, so the next one is
+    /// news too (RFD 0013, section 4).
+    #[serde(default)]
+    owes_rest: bool,
+    /// How many reports of this turn were taken.
+    #[serde(default)]
+    reports: u8,
     id: String,
     published: bool,
     possible: bool,
@@ -154,6 +162,13 @@ struct Turn {
     /// Why it is about to fail, if a hook has said so. Only a failure takes it along.
     #[serde(skip)]
     cause: Option<FailureCause>,
+}
+
+impl Turn {
+    /// Whether the worker is to hear of it when the agent rests.
+    fn tells_rest(&self) -> bool {
+        !self.rest_told || self.owes_rest
+    }
 }
 
 /// What may free a tab that is held, without a clear.

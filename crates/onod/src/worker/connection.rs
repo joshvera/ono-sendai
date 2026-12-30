@@ -261,6 +261,7 @@ impl Connection {
                 }
                 engine.worker_takes_decisions(features.iter().any(|f| f == "settle"));
                 engine.worker_takes_restarts(features.iter().any(|f| f == "restart"));
+                engine.worker_takes_reports(features.iter().any(|f| f == "reports"));
                 self.outgoing().greeted(engine, &features);
                 Ok(())
             }),

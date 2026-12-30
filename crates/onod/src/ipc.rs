@@ -1,11 +1,15 @@
 //! What `ono` and onod say to each other: one JSON line per message over a Unix
 //! socket that only its owner can open.
 //!
+//! `ReportStatus` only says something of the caller's own turn (RFD 0013).
+//!
 //! There is no request to deliver, clear, stop or approve. Those come from the worker,
 //! which knows the person. An agent can run `ono` too (RFD 0001, section 6). So `Settle`
 //! does nothing unless an administrator has approved the same decision.
-use crate::{decision::Undecided, worker::WorkerStatus};
-use ono_harnesses::event::{BusyState, Effort, Event, Harness, HostResult, Role, Settle};
+use crate::{decision::Undecided, report::Mark, worker::WorkerStatus};
+use ono_harnesses::event::{
+    BusyState, Effort, Event, Harness, HostResult, ReportState, Role, Settle,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
@@ -68,6 +72,14 @@ pub enum Request {
         session: Option<String>,
         name: Option<String>,
         emoji: Option<String>,
+    },
+    /// What the agent that runs `ono mcp` says of its own turn. It names no session and no
+    /// turn: onod finds both, and nothing in here can choose them. The answer is `Done` or an
+    /// `Error` that the model reads. A caller that hangs up first has said nothing.
+    ReportStatus {
+        state: ReportState,
+        summary: String,
+        marks: Vec<Mark>,
     },
     /// Which sessions `ono restart` means, and why any of them cannot be restarted.
     RestartPlan {

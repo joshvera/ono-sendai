@@ -175,6 +175,24 @@ pub fn session_of<'a>(caller: &Caller, roots: &'a Roots) -> Result<&'a str, Refu
     Err(refused(&programs, Refusal::NoTab))
 }
 
+/// The session whose tab's root process itself has started `caller`. A hook can come from
+/// anywhere below the tab's agent, but whatever stands in between can be another agent or a
+/// script. A pid alone is not enough: a later process can have it.
+pub fn started_by<'a>(caller: &Caller, roots: &'a Roots) -> Result<&'a str, Refusal> {
+    let Caller(chain) = caller;
+    if chain.is_empty() {
+        return Err(Refusal::Unidentified);
+    }
+    let tab_of = |a: &Ancestor| roots.iter().find(|(_, root)| **root == a.process);
+    if let Some((session, _)) = chain.get(1).and_then(tab_of) {
+        return Ok(session);
+    }
+    Err(match chain.iter().find_map(tab_of) {
+        Some(_) => Refusal::Nested,
+        None => Refusal::NoTab,
+    })
+}
+
 /// The agent that ran the hook, if it looks like a session of Claude Code's daemon. The
 /// daemon can run below a tab's agent, but not below another session of a daemon: an agent
 /// there has started one of its own.
@@ -328,6 +346,27 @@ mod tests {
         };
         let roots = Roots::from([("mine".into(), reused)]);
         assert_eq!(session_of(&caller, &roots), Err(Refusal::NoTab));
+    }
+
+    #[test]
+    fn only_what_a_tabs_own_root_process_has_started_reports_for_it() {
+        let pane = Pane::start();
+        let caller = Caller::of(pane.tool());
+        let tab = |root| Roots::from([("mine".into(), root)]);
+        assert_eq!(started_by(&caller, &tab(pane.root())), Ok("mine"));
+        let own = Caller::of(pane.root());
+        assert_eq!(started_by(&own, &tab(pane.root())), Err(Refusal::Nested));
+        // This process has started the shell, and that has started the caller.
+        let above = ProcessIdentity::of(std::process::id()).unwrap();
+        assert_eq!(started_by(&caller, &tab(above)), Err(Refusal::Nested));
+        let earlier = ProcessIdentity {
+            started: pane.root().started - 1,
+            ..pane.root()
+        };
+        assert_eq!(started_by(&caller, &tab(earlier)), Err(Refusal::NoTab));
+        let tab = tab(pane.root());
+        let unknown = Caller::default();
+        assert_eq!(started_by(&unknown, &tab), Err(Refusal::Unidentified));
     }
 
     #[test]

@@ -48,6 +48,8 @@ pub(super) struct Questions {
     is_known: bool,
     /// The same for restarts.
     takes_restarts: bool,
+    /// The same for what agents report of their turns.
+    pub(super) takes_reports: bool,
     posed: BTreeMap<String, Posed>,
 }
 
@@ -124,6 +126,7 @@ impl Engine {
     pub(super) fn end_questions(&mut self) {
         self.questions.is_known = false;
         self.questions.takes_restarts = false;
+        self.questions.takes_reports = false;
         for posed in self.questions.posed.values_mut() {
             posed.told.get_or_insert_with(|| {
                 Err(match posed.question {
