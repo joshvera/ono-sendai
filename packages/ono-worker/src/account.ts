@@ -3,11 +3,12 @@ import { DurableObject } from "cloudflare:workers";
 import type { DurableObjectState, WebSocket } from "@cloudflare/workers-types";
 import { adoptionIssue, explainAdoption } from "ono-mcp";
 import type {
-  Command, ContractError, Effect, HistoryPage, HistoryProblem, HistoryReader, HistoryRequest, HostFeature, Input, Queries, Result, RestartAnswer
+  Command, ContractError, Effect, HistoryPage, HistoryProblem, HistoryReader, HistoryRequest, HostFeature, Input, Queries, Result, RestartAnswer,
+  Session,
 } from "ono-otp/contract";
 import { introduced, RECHECK_HEADER } from "#worker/access";
 import type { Principal } from "#worker/access";
-import { LONGEST_CURSOR, parseHistoryReply, Reads } from "#worker/history";
+import { beginning, following, LONGEST_CURSOR, nextCursor, parseHistoryReply, placeIn, Reads } from "#worker/history";
 import { Machine } from "#worker/machine";
 import type { Applied } from "#worker/machine";
 import { handleMcp } from "#worker/mcp";
@@ -20,6 +21,7 @@ import type { Question } from "#worker/questions";
 import { Store } from "#worker/store";
 import { unresolvedOf, view } from "#worker/view";
 import { restartable, restored } from "ono-otp/restart";
+import { ownerOf, tabFor, tabsOf, workerOf } from "ono-otp/tabs";
 
 /**
  * Kept with the socket, so it survives hibernation. A host has one socket for control, and one for
@@ -236,7 +238,8 @@ export class Account extends DurableObject {
   #hear(socket: WebSocket, host: string, message: HostMessage): void {
     // Anybody could be meant by a list of agents for another host, so nobody is.
     if (message.type === "found" && message.host !== host) return;
-    const isForeign = (session: string) => (this.#machine.state.sessions.get(session)?.host ?? host) !== host;
+    // Also of an older tab, which is no worker's any more.
+    const isForeign = (tab: string) => (ownerOf(this.#machine.state, tab)?.host ?? host) !== host;
     // The session of a command can be erased before its answer, so the command says whose it is.
     const asked = message.type === "host_result" ? this.#machine.state.pendingHostCommands.get(message.request)?.host : undefined;
     if (sessionsOf(message).some(isForeign) || ("host" in message && message.host !== host)
@@ -254,7 +257,11 @@ export class Account extends DurableObject {
       return;
     }
     if (message.type === "ask_unresolved") {
-      const prompts = this.#isOn(host, message.session) ? unresolvedOf(this.#machine.state, message.session) : null;
+      const { session } = message;
+      const worker = this.#workerOn(host, session);
+      // Of the worker, but in the words of the host, which decides by this key.
+      const prompts = worker ? unresolvedOf(this.#machine.state, worker.id).map(prompt =>
+        ({ ...prompt, agentId: `${host}:${session}`, key: { ...prompt.key, session } })) : null;
       send(socket, { type: "unresolved_list", request: message.request, prompts });
       return;
     }
@@ -279,7 +286,8 @@ export class Account extends DurableObject {
     const names = { ...(name !== null && { name }), ...(emoji !== null && { emoji }) };
     const issue = adoptionIssue(names);
     if (issue !== null) return issue;
-    const result = this.#apply({ type: "command", command: { name: "agents_adopt", args: { host, agentId: session, ...names } } });
+    const agentId = workerOf(this.#machine.state, session)?.id ?? session;
+    const result = this.#apply({ type: "command", command: { name: "agents_adopt", args: { host, agentId, ...names } } });
     return result.ok ? null : explainAdoption(result.error);
   }
 
@@ -288,27 +296,33 @@ export class Account extends DurableObject {
    * decides only about its own sessions, and an `mcp` token has no way here.
    */
   #settle(host: string, settle: Decision): string | null {
-    if (!this.#isOn(host, settle.session)) return "There is no such session on this machine.";
-    return this.#apply({ type: "settle", settle }).ok ? null : "Nobody has to decide about this prompt any more.";
+    const worker = this.#workerOn(host, settle.session);
+    if (!worker) return "There is no such session on this machine.";
+    const { ok } = this.#apply({ type: "settle", settle: { ...settle, session: worker.id } });
+    return ok ? null : "Nobody has to decide about this prompt any more.";
   }
 
   /** For `ono restart`. A host restarts only its own sessions, and an `mcp` token has no way here. */
-  #restart(host: string, session: string, apply: boolean): RestartAnswer {
-    if (!this.#isOn(host, session)) return { successor: null, role: "unknown", error: "There is no such session on this machine." };
-    if (!apply) {
-      // Once it has ended, what onod asks is what has become of it.
-      const { state } = this.#machine;
-      return state.sessions.get(session)?.ended ? restored(state, session) : restartable(state, session);
-    }
-    const result = this.#apply({ type: "restart", session });
-    if (result.ok) return restored(this.#machine.state, session);
+  #restart(host: string, tab: string, apply: boolean): RestartAnswer {
+    const worker = this.#workerOn(host, tab);
+    if (!worker) return { successor: null, role: "unknown", error: "There is no such session on this machine." };
+    const { id, ended } = worker;
+    const said = (answer: RestartAnswer): RestartAnswer =>
+      ({ ...answer, successor: answer.successor === null ? null : tabFor(this.#machine.state, answer.successor) });
+    // Once it has ended, what onod asks is what has become of it.
+    if (!apply) return said((ended ? restored : restartable)(this.#machine.state, id));
+    const result = this.#apply({ type: "restart", session: id });
+    const answer = said(restored(this.#machine.state, id));
+    if (result.ok) return answer;
     const { error } = result;
     const why = "reason" in error && typeof error.reason === "string" ? error.reason : `The worker refused: ${error.code}.`;
-    return { ...restored(this.#machine.state, session), error: why };
+    return { ...answer, error: why };
   }
 
-  #isOn(host: string, session: string): boolean {
-    return this.#machine.state.sessions.get(session)?.host === host;
+  /** The worker whose current tab the host names. Of an older tab it hears the same as of one that is not there. */
+  #workerOn(host: string, tab: string): Session | undefined {
+    const worker = workerOf(this.#machine.state, tab);
+    return worker?.host === host ? worker : undefined;
   }
 
   #socket(host: string): WebSocket | undefined {
@@ -388,20 +402,41 @@ export class Account extends DurableObject {
     };
     if (!isAllowed()) return no("denied");
     if (cursor !== null && cursor.length > LONGEST_CURSOR) return no("stale_cursor");
-    const answered = await this.#reads.ask(session.host, { reader, session: agentId, turn: turnId, from, cursor, limit },
-      request => send(socket, request));
-    if (answered.type === "problem") return answered.reason === "offline" ? away() : no(answered.reason);
-    // Things may have changed while the host was reading.
-    const { sessions, submissions } = this.#machine.state;
-    if (!sessions.has(agentId)) return gone;
-    if (linkOf(socket).retired) return away();
-    if (!isAllowed()) return no("denied");
-    const { items, cursor: next, partial } = answered.page;
-    return { ok: true, value: { cursor: next, partial, items: items.map(({ turn, message, ...item }) => {
-      const submission = message === null ? undefined : submissions.get(message);
-      // One that was sent to another agent, such as the one that this one resumes, is not found under this one.
-      return { ...item, turnId: turn, submissionId: submission?.agentId === agentId ? submission.id : null };
-    }) } };
+    const tabs = tabsOf(session);
+    const begin = beginning(tabs, turnId, from);
+    let place = cursor === null ? { tab: begin, cursor: null } : placeIn(cursor);
+    if (turnId !== null && place.tab !== begin) return no("stale_cursor");
+    let isMissing = false;
+    // A page is of one tab. One with nothing in it is no page, as long as there is another tab to read.
+    while (true) {
+      const tab = tabs[place.tab];
+      if (tab === undefined) return no("stale_cursor");
+      const answered = await this.#reads.ask(session.host, { reader, session: tab, turn: turnId, from, cursor: place.cursor, limit },
+        request => send(socket, request));
+      const next = following(tabs.length, { tab: place.tab, turn: turnId, from });
+      // onod has no transcript of a tab before its agent's first hook. The other tabs can be read all the same.
+      const isUnread = answered.type === "problem" && answered.reason === "unsupported" && turnId === null && place.cursor === null
+        && tabs.length > 1 && place.tab === tabs.length - 1;
+      if (answered.type === "problem" && !isUnread) return answered.reason === "offline" ? away() : no(answered.reason);
+      // Things may have changed while the host was reading.
+      const { sessions, submissions } = this.#machine.state;
+      if (!sessions.has(agentId)) return gone;
+      if (linkOf(socket).retired) return away();
+      if (!isAllowed()) return no("denied");
+      const { items, cursor: own, partial } = answered.type === "page" ? answered.page : { items: [], cursor: null, partial: true };
+      isMissing ||= partial;
+      if (items.length === 0 && own === null && next !== null) {
+        place = next;
+        continue;
+      }
+      return { ok: true, value: {
+        cursor: nextCursor(own, place.tab, next, tabs.length), partial: isMissing, items: items.map(({ turn, message, ...item }) => {
+          const submission = message === null ? undefined : submissions.get(message);
+          // One that was sent to another agent, such as the one that this one resumes, is not found under this one.
+          return { ...item, turnId: turn, submissionId: submission?.agentId === agentId ? submission.id : null };
+        }),
+      } };
+    }
   }
 
   // ─── Inputs and effects ────────────────────────────────────────────────────
@@ -430,8 +465,8 @@ export class Account extends DurableObject {
    * keeps it until the host has answered, and #connect sends it again. onod repeats what was not acknowledged.
    */
   #carryOut(effect: Effect, { before, state }: Applied, from: WebSocket | undefined): void {
-    const toSession = (session: string, message: WorkerMessage) => {
-      const host = (state.sessions.get(session) ?? before.sessions.get(session))?.host;
+    const toSession = (tab: string, message: WorkerMessage) => {
+      const host = (workerOf(state, tab) ?? workerOf(before, tab))?.host;
       if (host !== undefined) this.#send(host, message);
     };
     switch (effect.type) {
@@ -448,7 +483,8 @@ export class Account extends DurableObject {
       case "name": return toSession(effect.session, effect);
       case "stop": return toSession(effect.stop.session, effect);
       case "deliver": return toSession(effect.delivery.session, effect);
-      case "confirm": return toSession(effect.key.session, effect);
+      // Also to whoever said it, which can be about an older tab. After a connection it is said once more, to the current one.
+      case "confirm": return from ? send(from, effect) : toSession(effect.key.session, effect);
       case "settle": return toSession(effect.settle.session, effect);
       case "clear": return toSession(effect.clear.session, effect);
     }

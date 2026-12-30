@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { Miniflare, Response } from "miniflare";
+import { decode, encode } from "../../src/store.ts";
 import { CF_ACCESS, Signer, TEAM } from "./cloudflare-access.mjs";
 import { Onod } from "./onod.ts";
 
@@ -155,6 +156,14 @@ export class Worker {
   async everything(account = "vera") {
     const storage = await this.#flare.unsafeGetDurableObjectStorage("ono", "Account", { name: account });
     return storage.exec("SELECT * FROM entries");
+  }
+
+  /** Changes one entry of the stored State, as a later version could have left it. The hosts have to connect again. */
+  async change(field, key, edit, account = "vera") {
+    const storage = await this.#flare.unsafeGetDurableObjectStorage("ono", "Account", { name: account });
+    const [row] = await storage.exec("SELECT value FROM entries WHERE field = ? AND key = ?", field, key);
+    await storage.exec("UPDATE entries SET value = ? WHERE field = ? AND key = ?", encode(edit(decode(row.value))), field, key);
+    await this.restart();
   }
 
   fetch(path, { token, headers, ...init } = {}) {

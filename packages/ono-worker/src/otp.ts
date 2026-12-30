@@ -5,6 +5,7 @@ import type {
 } from "ono-otp/contract";
 import * as queries from "ono-otp/queries";
 import { waitsOn } from "ono-otp/queued";
+import { workerOfCommand } from "ono-otp/tabs";
 import type { Applied, Machine } from "#worker/machine";
 import type { Answer } from "#worker/protocol";
 
@@ -204,14 +205,14 @@ export class AccountOtp implements Otp {
   }
 
   /** Waits for the host_result of a command just sent. Only a failure is returned. */
-  async #hostAnswer(session: string, name: Command["name"]): Promise<{ ok: false; error: ContractError } | null> {
+  async #hostAnswer(worker: string, name: Command["name"]): Promise<{ ok: false; error: ContractError } | null> {
     const pending = [...this.#state.pendingHostCommands.values()]
-      .findLast(other => other.session === session && other.command.name === name && !other.confirmed);
+      .findLast(other => workerOfCommand(other) === worker && other.command.name === name && !other.confirmed);
     if (!pending) return null;
     const result = await this.#machine.until<HostResult>(
-      // ono-otp ignores an answer that names another session, so it must not count here either.
+      // It names the tab that the command was sent with. ono-otp ignores one that names another, so it must not count here either.
       input => {
-        if (input.type === "host_result" && input.request === pending.request && input.session === session) return input.result;
+        if (input.type === "host_result" && input.request === pending.request && input.session === pending.session) return input.result;
         // Only an adoption is given up without an answer.
         return this.#state.pendingHostCommands.has(pending.request) ? undefined
           : { type: "failed", reason: "The machine is connected with an ono that is too old to adopt an agent. Update it there." };

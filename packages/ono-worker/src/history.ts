@@ -17,6 +17,39 @@ export type Read = {
 export type Page = Omit<Extract<HistoryReply, { type: "page" }>, "type" | "id">;
 type Answered = { type: "page"; page: Page } | { type: "problem"; reason: HistoryProblem };
 
+// ─── The tabs of one worker ──────────────────────────────────────────────────
+
+// onod gives each tab its own part of the transcript, and its cursors are hex numbers with a dash between them. In front of one goes
+// the place of the tab, with a dot, unless the worker has only had one tab. One without a place is about the first tab, since the
+// worker can have got another tab since. With nothing behind the dot, the tab has not been read yet.
+
+/** Where a read goes on: which tab, and onod's own cursor in it. */
+export type Place = { tab: number; cursor: string | null };
+
+export function placeIn(cursor: string): Place {
+  const [, tab, own] = /^(\d+)\.(.*)$/s.exec(cursor) ?? [];
+  return tab === undefined || own === undefined ? { tab: 0, cursor } : { tab: Number(tab), cursor: own === "" ? null : own };
+}
+
+const cursorAt = ({ tab, cursor }: Place, tabs: number) => tabs === 1 ? cursor : `${tab}.${cursor ?? ""}`;
+
+/** The tab in which a read begins. A turn has the name of its tab in front, and onod says no to one that it does not know. */
+export function beginning(tabs: readonly string[], turn: string | null, from: HistoryEnd): number {
+  if (turn !== null) return Math.max(0, tabs.findIndex(tab => turn.startsWith(`${tab}:`)));
+  return from === "end" ? tabs.length - 1 : 0;
+}
+
+/** Where to go after this page, or null at the end. A turn is all in one tab. */
+export function following(tabs: number, { tab, turn, from }: { tab: number; turn: string | null; from: HistoryEnd }): Place | null {
+  const next = from === "end" ? tab - 1 : tab + 1;
+  return turn !== null || next < 0 || next >= tabs ? null : { tab: next, cursor: null };
+}
+
+export const nextCursor = (own: string | null, tab: number, next: Place | null, tabs: number): string | null =>
+  own !== null ? cursorAt({ tab, cursor: own }, tabs) : next && cursorAt(next, tabs);
+
+// ─── Requests ────────────────────────────────────────────────────────────────
+
 /** What the hosts were asked for and have not answered. Lost with its connection, never sent again. */
 export class Reads {
   readonly #waiting = new Map<string, { host: string; done: (answered: Answered) => void }>();

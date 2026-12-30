@@ -26,7 +26,7 @@ const broken = {
   an_old_approval_settles_the_next_attempt: ["ono-otp/src/host.ts",
     "const pending = draft.next.unresolved.find(other => sameKey(other.key, key));",
     "const pending = draft.next.unresolved.find(other => other.key.session === key.session);"],
-  a_second_use_is_a_yes: ["ono-worker/src/account.ts", 'settle }).ok ? null : "Nobody has', 'settle }).ok ? null : null && "Nobody has'],
+  a_second_use_is_a_yes: ["ono-worker/src/account.ts", 'return ok ? null : "Nobody has', 'return ok ? null : null && "Nobody has'],
   the_token_of_agents_settles: ["ono-worker/src/account.ts",
     'if (principal.role !== "viewer") return refuse({ code: "forbidden" }, 403);', ""],
 };
