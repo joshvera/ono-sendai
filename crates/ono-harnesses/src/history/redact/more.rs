@@ -7,11 +7,14 @@
 //!   quotes that has letters outside ASCII. They can be a variable, a type, a path or the
 //!   label of a field.
 //! - The same after `_PASS` and vague names (`token`, `key`), if it is not `is_jumbled`.
+//! - After a vague flag such as `--key `: words and numbers, as in `linux-node-20`.
 //! - In quotes: what comes after the first space, or after a backslash if the quotes
 //!   have one themselves, and a value with a pair of brackets.
 //! - Without quotes: what comes after a quote, a backslash, `<` or `>`, a value with a
 //!   bracket, and one that begins like a variable (`$name`) or with a separator.
 //! - In a URL: a password with a quote, a space, `<` or `>`.
+//! - A cookie after a space and not after a `;` or `,`, and what `curl` gets on another line,
+//!   if no backslash joins them.
 
 use super::{
     Counts, LastRun, SURE_NAMES, Span, VAGUE_NAMES, begins_word, echoes, is_name, is_placeholder,
@@ -108,6 +111,7 @@ pub(super) fn spans(text: &str, lower: &str, found: &[Span]) -> Vec<Span> {
     authorizations(text, lower, &mut spans);
     named_values(text, lower, &mut spans);
     cookies(text, lower, &mut spans);
+    curl_cookies(text, &mut spans);
     let echoes = echoes(text, &spans, |secret, at| {
         // Letters alone can also be a part of other words.
         !is_usual(secret) && (has_digit(secret) || is_whole(text, secret, at))
@@ -343,8 +347,7 @@ fn named_values(text: &str, lower: &str, spans: &mut Vec<Span>) {
                         (is_random || is_jumbled(value)) && !has_uuid(value)
                     } else {
                         // `--cache-key linux-node-20`
-                        let is_one =
-                            is_sure || !sign.is_empty() || !value.contains(['-', '_', '.']);
+                        let is_one = is_sure || !sign.is_empty() || !is_words(value);
                         (is_random && is_one)
                             || is_jumbled(value)
                             || (is_sure
@@ -462,9 +465,12 @@ impl Assigned<'_> {
         // The rest is only for a line of a config.
         let mut line = before.bytes().rev();
         let first = line.find(|b| !matches!(b, b' ' | b'\t' | b'-' | b'*'));
-        let after = text[self.to..].trim_start_matches([' ', '\t']);
-        let is_line = first.is_none_or(|b| b == b'\n')
-            && (after.is_empty() || after.starts_with(['\n', '\r', '#']));
+        // Other names on the line can have values with the same end, and must not read the
+        // spaces behind it again.
+        let is_line = first.is_none_or(|b| b == b'\n') && {
+            let after = text[self.to..].trim_start_matches([' ', '\t']);
+            after.is_empty() || after.starts_with(['\n', '\r', '#'])
+        };
         let is_plain = is_one_word && !value.ends_with("ed");
         is_line
             && match sign {
@@ -476,8 +482,7 @@ impl Assigned<'_> {
     }
 }
 
-/// `Cookie: a=…; b=…`, `"set-cookie": ["a=…; Path=/", "b=…"]`, `document.cookie = "a=…"`,
-/// and what `curl` has for them.
+/// `Cookie: a=…; b=…`, `"set-cookie": ["a=…; Path=/", "b=…"]`, `document.cookie = "a=…"`.
 fn cookies(text: &str, lower: &str, spans: &mut Vec<Span>) {
     // A name in a header that was read is not the beginning of another one.
     let mut done = 0;
@@ -493,25 +498,47 @@ fn cookies(text: &str, lower: &str, spans: &mut Vec<Span>) {
             done = cookie_header(text, first, spans);
         }
     }
-    let mut at = 0;
-    for (nth, command) in text.split("curl").enumerate() {
-        for flag in ["-b ", "--cookie "] {
-            let mut done = 0;
-            for (found, _) in command.match_indices(flag).filter(|_| nth > 0) {
-                let from = at + found + flag.len();
-                let first = near(text, from, |b| is_quote(b) || b == b' ');
-                if first >= done {
-                    // Without quotes there is only one.
-                    let end = match quote_before(text, first) {
-                        Some(_) => text.len(),
-                        None => bare_end(text, first),
-                    };
-                    done = cookie_header(&text[..end], first, spans);
-                }
+}
+
+/// `curl -b 'a=…; b=…'`. Other commands have such a flag too, so it only counts on the line
+/// of `curl`, which goes on after a `\`. A `;`, `|` or `&&` begins another command, unless a
+/// quote comes after it: then it can be a part of `-H 'Accept: a; b'`.
+fn curl_cookies(text: &str, spans: &mut Vec<Span>) {
+    let (mut is_line, mut is_curl) = (false, false);
+    for (at, b) in text.bytes().enumerate() {
+        match b {
+            b'c' if text[at..].starts_with("curl") => (is_line, is_curl) = (true, true),
+            b'\n' if !text[..at].ends_with('\\') => (is_line, is_curl) = (false, false),
+            b';' | b'|' => is_curl = false,
+            b'&' if text[at..].starts_with("&&") => is_curl = false,
+            b'"' | b'\'' => is_curl = is_line,
+            b' ' if is_curl && ["-b", "--cookie"].iter().any(|f| text[..at].ends_with(f)) => {
+                let first = near(text, at, |b| is_quote(b) || b == b' ');
+                // The cookie ends with its word, which can go on after quotes or with them, as
+                // in `'a='b` and `a='b'`. If it ended with the text, each flag would read that.
+                let part = match quote_before(text, first) {
+                    Some(_) => after_quotes(text, first),
+                    None => bare_end(text, first),
+                };
+                let end = bare_end(text, run(text, part, is_quote));
+                cookie_header(&text[..end], first, spans);
             }
+            _ => {}
         }
-        at += command.len() + "curl".len();
     }
+}
+
+/// Where the quotes are closed that are open at `from`. In `"a \"b\" c"` those inside have
+/// more backslashes before them.
+fn after_quotes(text: &str, from: usize) -> usize {
+    let escapes = |quote: usize| {
+        let before = text[..quote].bytes().rev();
+        before.take_while(|b| *b == b'\\').count()
+    };
+    let (quote, open) = (&text[from - 1..from], escapes(from - 1));
+    let mut quotes = text[from..].match_indices(quote);
+    let close = quotes.find(|(length, _)| escapes(from + length) == open);
+    close.map_or(text.len(), |(length, _)| from + length + 1)
 }
 
 /// The header says that they are cookies, so a value need not look like a secret. A
@@ -519,7 +546,7 @@ fn cookies(text: &str, lower: &str, spans: &mut Vec<Span>) {
 fn cookie_header(text: &str, first: usize, spans: &mut Vec<Span>) -> usize {
     let is_cookie_name = |b: u8| is_word(b) || b"!#$%&*+-.^|~".contains(&b);
     let begins = |at| text[run(text, at, is_cookie_name)..].starts_with('=');
-    let mut at = first;
+    let (mut at, mut is_cookie) = (first, true);
     if !begins(at) {
         return at;
     }
@@ -529,21 +556,30 @@ fn cookie_header(text: &str, first: usize, spans: &mut Vec<Span>) -> usize {
         });
         match text.as_bytes().get(sign) {
             Some(b'=') => {
-                let mut names =
-                    text[at..sign].rsplit(|c: char| !c.is_ascii() || !is_cookie_name(c as u8));
-                let name = names.next().unwrap_or_default().to_ascii_lowercase();
+                // A name stands right after a `;` or `,`, or after the last value as in
+                // `a=b&c=d`. One after a space is no cookie, unless another header begins.
+                let before = &text[at..sign];
+                let separated = before.rsplit_once([';', ',']);
+                let name = separated.map_or(before, |(_, name)| name.trim_start());
+                let is_next = (is_cookie || separated.is_some()) && !name.contains([' ', '\t']);
+                is_cookie = is_next || before.to_ascii_lowercase().contains("cookie");
                 let from = run(text, sign + 1, is_quote);
-                let quote = quote_before(text, from).filter(|_| from > sign + 1);
+                // `a=""; b=c` has nothing in its quotes, and no value begins with a `;`.
+                let is_quoted = from > sign + 1 && !text[from..].starts_with(';');
+                let quote = quote_before(text, from).filter(|_| is_quoted);
                 let to = match quote {
                     Some(quote) => quoted_end(text, from, from, quote),
                     None => bare_end(text, from),
                 };
                 let value = beginning(text, from, to);
-                if value.len() >= 8
-                    && !COOKIE_ATTRIBUTES.contains(&name.as_str())
+                if is_cookie
+                    && value.len() >= 8
+                    && !COOKIE_ATTRIBUTES.contains(&name.to_ascii_lowercase().as_str())
                     && !is_usual(value)
                     && !is_variable(value)
                     && !is_template(value, true)
+                    // The bracket at its end is not in the value, so it is no template.
+                    && !value.starts_with("[REDACTED:")
                 {
                     spans.push(Span {
                         from,
@@ -568,7 +604,7 @@ fn cookie_header(text: &str, first: usize, spans: &mut Vec<Span>) -> usize {
                 if !text[sign..next].contains(',') || !begins(next) {
                     return sign;
                 }
-                at = next;
+                (at, is_cookie) = (next, true);
             }
             _ => return sign,
         }
@@ -616,6 +652,13 @@ fn is_usual(value: &str) -> bool {
 /// `DATABASE_PASSWORD`, which names what holds the secret.
 fn is_variable(value: &str) -> bool {
     value.contains('_') && value.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+}
+
+/// `linux-node-20`: each part is a word or a number. A token has both in one part.
+fn is_words(value: &str) -> bool {
+    value.split(['-', '_', '.']).all(|part| {
+        part.bytes().all(|b| b.is_ascii_alphabetic()) || part.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 /// The last word of the name says that the value is about the secret.
@@ -795,6 +838,15 @@ mod tests {
             hides("login --password ", &secret, "");
             hides("cli --token ", &secret, " --verbose");
         }
+        for secret in [
+            "9f8e7d6c-5b4a-3210-fedc-ba9876543210",
+            "tok_a1b2c3d4e5f6g7h8",
+            "a1b2c3d4.e5f6g7h8",
+            "a1b2c3d4-e5f6g7h8-i9j0",
+        ] {
+            hides("cli --token ", secret, " --verbose");
+            hides("cli --key '", secret, "'");
+        }
         hides("SMTP_PASS=", "sw0rdfishes", "");
         // Base64 has slashes, and is no path.
         let secret = format!("{}/K7/{}", randomish(8, 13), randomish(9, 20));
@@ -876,6 +928,13 @@ mod tests {
             "curl 'https://x.test/a' -b 'sid=1; other=2' --compressed",
             "curl --cookie \"sid=1\" https://x.test/a",
             "curl -b sid=1 https://x.test/a; NAME=ordinary-value",
+            "curl 'https://x.test/a' \\\n  -H 'Accept: a; b' \\\n  -b 'sid=1; other=2' \\\n  -L",
+            "curl https://x.test/?a=b&c=d -H \"Accept: a|b\" --cookie \"other=2\"",
+            "{\"run\": \"curl -H \\\"Accept: a; b\\\" -b \\\"sid=1; other=2\\\" x.test\"}",
+            "curl https://x.test/a; curl -b 'sid=1; other=2' https://x.test/b",
+            "curl -b 'sid=1', NAME=ordinary-value",
+            "curl -b \"a=\\\"b\\\"; other=2\" https://x.test/a",
+            "curl -b 'a=\"b' https://x.test/a; curl -b 'other=2' https://x.test/b",
             "{\"Cookie\": \"sid=1; other=2\", \"Accept\": \"text/html\"}",
             "{\\\"set-cookie\\\":[\\\"sid=1; Path=/\\\",\\\"other=2; Path=/\\\"]}",
             "{\n  \"set-cookie\": [\n    \"sid=1; Path=/\",\n    \"other=2; Path=/\"\n  ]\n}",
@@ -883,7 +942,12 @@ mod tests {
             "document.cookie = \"sid=1; path=/\";",
             "Cookie: sid=\"1\"; other=2",
             "Cookie: a=\"foo;bar\"; other=2",
+            "Cookie: a=\"\"; other=2",
             "Cookie: a=foo bar; other=2",
+            "Cookie: a=foo bar=baz, other=2",
+            "Cookie: a=b&other=2; user[id]=2",
+            "Cookie: a=user[id]=2",
+            "Cookie: a=b Set-Cookie: other=2; sid=1",
             "Cookie: __Host-sid=1; connect.sid=2",
         ] {
             let filled = |one: &str, two: &str| {
@@ -892,6 +956,7 @@ mod tests {
                     .replace("=2", &format!("={two}"))
             };
             assert_eq!(redact(&filled(&one, &two)), filled(GONE, GONE));
+            assert_eq!(redact(&filled(GONE, GONE)), filled(GONE, GONE));
         }
         // The header says that it is one, whatever it looks like.
         for secret in [
@@ -902,6 +967,10 @@ mod tests {
             "550e8400-e29b-41d4-a716-446655440000",
         ] {
             hides("Cookie: sid=", secret, "; Path=/");
+            // The word goes on after its quotes.
+            hides("curl -b 'sid='", secret, " https://x.test/a");
+            hides("curl -b 'sid='\"", secret, "\" https://x.test/a");
+            hides("curl -b sid='", secret, "' https://x.test/a");
         }
         let again = format!("Cookie: sid={one}\nThe session was {one}.");
         assert!(!redact(&again).contains(&one));
@@ -1000,6 +1069,7 @@ mod tests {
             "\"password\": \"Contraseña\"",
             "<input type=\"password\" name=\"password\" autocomplete=\"current-password\">",
             "tool --cache-key build-linux-stable-release-2",
+            "aws s3api get-object --key backup-2026-12-30.tar.gz",
             "cmd --primary-key \"user-account-identifier\"",
             "cli --token \"next_token_of_the_stream\"",
             "The --password argument is read once.",
@@ -1027,6 +1097,17 @@ mod tests {
             "cookie: Cookie;",
             "git checkout -b fix/redactor-gaps",
             "rg -b 'timeout=30000000' config.ini",
+            "The word curl appeared earlier.\nLater: rg -b 'timeout=30000000' config.ini",
+            "The word \"curl\" isn't new.\nLater: rg -b 'timeout=30000000' config.ini",
+            "curl https://x.test/a && grep -b \"version=1.2.3-beta\" Cargo.toml",
+            "curl 'https://x.test/a' | rg -b 'timeout=30000000'",
+            "curl \"$URL\"; tool --cookie 'theme=dark-and-blue'",
+            "Cookie: theme=dark  https://example.com/?redirect=dashboard",
+            "Cookie: theme=dark  https://example.com/?a=b&redirect=dashboard",
+            "Cookie: theme=dark (see https://example.com/?redirect=dashboard)",
+            "Cookie: theme=dark and then x=ordinary_value",
+            "Cookie: theme=dark && NAME=ordinary-value",
+            "Set-Cookie: theme=dark; Path=/   user=alice_smith",
             "curl -b cookies.txt https://x.test/a",
             "curl -b \"$JAR\"; NAME=ordinary-value-here",
             "claude --session-id=550e8400-e29b-41d4-a716-446655440000",

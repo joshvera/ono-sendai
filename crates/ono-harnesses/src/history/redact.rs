@@ -835,7 +835,10 @@ mod tests {
             std::hint::black_box(redact(text));
             start.elapsed()
         };
-        for (before, part) in [
+        // Each value goes on to the same spaces, and none of them is taken out.
+        let long = format!("password:{}", "a".repeat(130));
+        let with_end = [("x ", long.as_str(), " ")];
+        let repeated = [
             ("", "password="),
             ("", "PASSWORD="),
             ("", "password"),
@@ -854,7 +857,14 @@ mod tests {
             ("", "cookie="),
             ("", "cookie: a=b"),
             ("cookie: [\"a=b", "\", \"a=b"),
+            ("cookie: a=b", "; a"),
+            ("cookie: a=b", "&a=b"),
             ("", "curl -b a=b"),
+            ("", "curl=\"x -b \"a=1',"),
+            ("", "curl=\"x --cookie \"a=1',"),
+            // Each cookie would go on over all the others, if its quote did not end it.
+            ("curl ", "-b 'x=\";y=\\\""),
+            ("curl ", "-b \"a=1 -b '"),
             ("", "Authorization: Bearer "),
             ("", "bearer\t"),
             ("", "a://b:c/"),
@@ -867,8 +877,13 @@ mod tests {
                 "-----BEGIN PRIVATE KEY----- -----END ",
                 "-----BEGIN PRIVATE KEY",
             ),
-        ] {
-            let text = |length: usize| before.to_owned() + &part.repeat(length / part.len());
+        ];
+        let repeated = repeated.map(|(before, part)| (before, part, ""));
+        for (before, part, after) in repeated.into_iter().chain(with_end) {
+            let text = |length: usize| {
+                let (parts, end) = (part.repeat(length / part.len()), after.repeat(length));
+                format!("{before}{parts}{end}")
+            };
             let mut one = text(8 * 1024);
             // Step by step, so that it also fails soon.
             for _ in 0..3 {
