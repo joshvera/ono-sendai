@@ -206,6 +206,8 @@ enum Command {
     Delete { mode: Mode },
     #[serde(rename = "agents_configure")]
     Configure {},
+    #[serde(rename = "agents_park")]
+    Park { after: u32 },
     #[serde(rename = "agents_adopt")]
     Adopt {},
 }
@@ -241,6 +243,10 @@ impl HostCommand {
             } => Action::Delete {
                 erase: mode == Mode::Erase,
             },
+            What::Other {
+                command: Command::Park { after },
+                ..
+            } => Action::Park { after },
             What::Other {
                 command: Command::Adopt {},
                 label,
@@ -441,6 +447,26 @@ mod tests {
             r#"{"type":"elicit","host":"mac"}"#,
         ] {
             assert!(serde_json::from_str::<WorkerMessage>(message).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_park_says_up_to_which_event_the_worker_has_heard() {
+        let park = |args: &str| {
+            format!(
+                r#"{{"type":"host_command","request":"r","host":"mac","session":"s",
+                "command":{{"name":"agents_park","args":{args}}}}}"#
+            )
+        };
+        let Action::Park { after } = action(&park(r#"{"after":7}"#), Config::default()) else {
+            panic!("no park");
+        };
+        assert_eq!(after, 7);
+        for args in ["{}", r#"{"after":-1}"#, r#"{"after":"7"}"#] {
+            assert!(
+                serde_json::from_str::<WorkerMessage>(&park(args)).is_err(),
+                "{args}"
+            );
         }
     }
 

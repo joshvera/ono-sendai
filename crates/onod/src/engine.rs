@@ -120,6 +120,11 @@ pub enum Action {
     Delete {
         erase: bool,
     },
+    /// Closes the tab of a finished worker, if nothing speaks against it (RFD 0014). `after`
+    /// is the last event of the session that the worker had heard.
+    Park {
+        after: u32,
+    },
     /// Takes over an agent that a person started. `label` is what its tab was called.
     Adopt {
         label: Label,
@@ -1372,6 +1377,8 @@ impl Engine {
         let failed = |reason: String| done(request, session, HostResult::Failed { reason });
         let (call, opens) = match &command.action {
             Action::Refuse { reason } => return Ok(failed(reason.clone())),
+            // Nobody asks: this onod does not say that it knows `park`.
+            Action::Park { .. } => return Ok(failed("this onod cannot park a tab".into())),
             Action::Open(open) => {
                 let Some(link) = &self.link else {
                     return Ok(failed(NOT_CONNECTED.into()));
@@ -3475,6 +3482,20 @@ mod tests {
             state: BusyState::Typing,
         };
         assert_eq!(engine.deliver(&delivery).unwrap(), typing);
+    }
+
+    /// It has an answer, or the worker would ask again on each connection.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_park_is_refused_and_leaves_the_tab_open() {
+        let (mut engine, _server, state) = connected();
+        talker(&mut engine, &state);
+        let park = command("s", "p", Action::Park { after: 1 });
+        let Next::Done(HostReport::HostResult { result, .. }) = engine.begin(&park).unwrap() else {
+            panic!("no answer");
+        };
+        assert!(matches!(result, HostResult::Failed { .. }), "{result:?}");
+        assert!(!engine.log.session("s").unwrap().ended());
     }
 
     /// Closes wait for each other, and until then Rex still shows the tab as open.
