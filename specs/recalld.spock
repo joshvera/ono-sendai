@@ -1,0 +1,1713 @@
+// RFD 0015: what `recalld` must hold to when it keeps the transcripts of agents. Design: docs/rfds/RFD0015-recalld.md.
+//
+// There are five parts, each with its own models. The first four are steps 1 to 3 of the RFD, `Roles` is step 4:
+//
+// `Store`:  one transcript. The harness writes its file, and may delete it, compress it or write it anew. `recalld` copies it
+//           into the record, indexes the record, crashes, makes its index again, and forgets.
+// `Cleans`: one session with a secret that is named in one line and repeated in another. New rules, `recalld redact`, the
+//           index made again, forgetting, searches that are still running, and what a deletion leaves in the files.
+// `Family`: a session, its subagent, and the subagent's own. The person forgets the first.
+// `Reads`:  several searches at once while the file grows. Which lines each has to see, also of the sessions that it only
+//           counts, and what two readers would do. All wordings of one search are one search here: they wait for one pass.
+// `Roles`:  whose sessions a search covers if it says nothing of that: the caller's role, through `/clear` and handovers.
+//
+// A line is a number here, and a later line has a greater one. Lines are whole: the end of a file behind its last line
+// feed is not read. One action of `recalld` is at most one transaction in one of its two databases, and a crash can come
+// between any two.
+//
+// Not modeled, so they need tests: the redactor's rules, parsing, ranking, a file that is changed in place (none was seen to
+// do that), a disk that is full or loses what it had synced, copies of a session's text in other sessions, and that SQLite's
+// files have no bytes of what `Cleans` takes for erased. Vectors are step 6, and need a part of their own then.
+
+const LINES: Int;
+const REWRITES: Int;
+const COPIES_WHAT_IS_QUIET: Bool;
+const COMPARES_WHAT_IT_HAS_READ: Bool;
+const POSITION_IS_STORED_WITH_THE_LINES: Bool;
+const REBUILDS_IN_PLACE: Bool;
+const LEAVES_THE_INDEX_FIRST: Bool;
+const ONE_WRITER: Bool;
+
+type Line = 1..=LINES;
+
+type Generation = 0..=REWRITES;
+
+struct Passage {
+    // Of the file. A file whose earlier lines have changed is another generation.
+    generation: Generation,
+    place: Line,
+    line: Line,
+}
+
+struct Taken {
+    generation: Generation,
+    // Those behind the position, and where it is after them.
+    lines: Seq<Line>,
+    to: 0..=LINES,
+}
+
+type Forgetting =
+    | Nobody
+    // Written down before anything is removed.
+    | Asked
+    | OneIsEmpty
+    | BothAreEmpty
+    // The person was told so.
+    | Done
+
+struct Store {
+    // ─── The harness ───
+    file: Option<Seq<Line>>,
+    next_line: 1..=LINES + 1,
+    rewrites: Generation,
+    // 0: just written. 1: quiet for some minutes. 2: old enough for the harness to clean up.
+    age: 0..=2,
+    // ─── `record.db` ───
+    record: Map<Generation, Seq<Line>>,
+    generation: Generation,
+    // How many lines of the file are read, in this generation.
+    position: 0..=LINES,
+    forgetting: Forgetting,
+    // ─── `index.db` ───
+    index: Set<Passage>,
+    indexed: Map<Generation, 0..=LINES>,
+    // A second index that is to replace the first. Only an earlier draft had one.
+    beside: Option<Set<Passage>>,
+    // ─── In its memory ───
+    up: Bool,
+    // The file at the path is the one that it has read so far. It looks again whenever another is there.
+    known: Bool,
+    // Read, redacted, and not stored yet.
+    taken: Option<Taken>,
+    // Stored, while its position is not. Only if they are not one transaction.
+    unnoted: Option<0..=LINES>,
+    // ─── History ───
+    // `recalld` ran while the file was quiet, so it had the time to copy it.
+    had_time: Bool,
+    lost: Bool,
+    // Lines are gone in a way that the design admits.
+    excused: Bool,
+}
+
+impl Store {
+    action init() -> Store {
+        Store {
+            file: Some([]),
+            next_line: 1,
+            rewrites: 0,
+            age: 0,
+            record: {g -> [] for g: Generation},
+            generation: 0,
+            position: 0,
+            forgetting: Nobody,
+            index: {},
+            indexed: {g -> 0 for g: Generation},
+            beside: None,
+            up: true,
+            known: false,
+            taken: None,
+            unnoted: None,
+            had_time: false,
+            lost: false,
+            excused: false,
+        }
+    }
+
+    fn first(q: Seq<Line>, n: Int) -> Seq<Line> {
+        if n <= 0 || q.len() == 0 { [] } else { [q.head()] ++ Store::first(q.tail(), n - 1) }
+    }
+
+    fn behind(q: Seq<Line>, n: Int) -> Seq<Line> {
+        if n <= 0 || q.len() == 0 { q } else { Store::behind(q.tail(), n - 1) }
+    }
+
+    fn begins_with(q: Seq<Line>, start: Seq<Line>) -> Bool {
+        q.len() >= start.len() && Store::first(q, start.len()) == start
+    }
+
+    // ─── The harness ─────────────────────────────────────────────────────────
+
+    action harness_writes(self) -> Store {
+        require let Some(lines) = self.file;
+        require self.next_line <= LINES;
+        Self {
+            ..self,
+            file: Some(lines.push(self.next_line)),
+            next_line: self.next_line + 1,
+            age: 0,
+            had_time: false,
+        }
+    }
+
+    // Minutes, and then days. `recalld` copies a file within the days, if it runs.
+    action time_passes(self) -> Store {
+        require self.age < 2;
+        let copies = COPIES_WHAT_IS_QUIET && self.up && self.forgetting == Nobody;
+        let is_settled = self.known
+        && self.taken == None
+        && self.unnoted == None
+        && self.file == Some(self.record[self.generation]);
+        require !(self.age == 1 && copies && self.file != None) || is_settled;
+        Self {
+            ..self,
+            age: self.age + 1,
+            had_time: self.had_time || self.age == 1 && self.up && self.known,
+        }
+    }
+
+    // Another file, or none, is at the path. A pass opens the file, compares and reads it in one go, so it never mixes two.
+    fn is_replaced_by(self, file: Option<Seq<Line>>, is_admitted: Bool) -> Store {
+        let owes = self.file != Some(self.record[self.generation]) && self.forgetting == Nobody;
+        Store {
+            ..self,
+            file,
+            known: false,
+            lost: self.lost || owes && !is_admitted,
+            excused: self.excused || owes && is_admitted,
+        }
+    }
+
+    // Claude Code after 30 days, or as it is set. If `recalld` did not run in all that time, lines can be lost.
+    action harness_cleans_up(self) -> Store {
+        require self.file != None && self.age == 2;
+        self.is_replaced_by(None, !self.had_time)
+    }
+
+    // At any time. What was not copied yet is gone, as the person wanted.
+    action person_deletes(self) -> Store {
+        require self.file != None;
+        self.is_replaced_by(None, true)
+    }
+
+    // Codex compresses a file after 7 days, and unpacks it to go on with it. The lines are the same.
+    action harness_compresses(self) -> Store {
+        require self.file != None && self.age == 2 && self.rewrites < REWRITES;
+        Store {
+            ..self,
+            rewrites: self.rewrites + 1,
+            known: false,
+        }
+    }
+
+    // Codex can bring an old file into a newer format, which leaves lines out.
+    action harness_writes_it_anew(self) -> Store {
+        require let Some(lines) = self.file;
+        require lines.len() > 0 && self.age == 2 && self.rewrites < REWRITES;
+        // As new as any file that was just written.
+        Store {
+            ..Store {
+                ..self,
+                rewrites: self.rewrites + 1,
+            }.is_replaced_by(Some(lines.tail()), !self.had_time),
+            age: 0,
+            had_time: false,
+        }
+    }
+
+    // ─── `recalld` ───────────────────────────────────────────────────────────
+
+    action crashes(self) -> Store {
+        require self.up;
+        Self {
+            ..self,
+            up: false,
+            known: false,
+            taken: None,
+            unnoted: None,
+            beside: None,
+        }
+    }
+
+    // Nothing has to be repaired: what is left to do can be seen in the two databases.
+    action starts(self) -> Store {
+        require !self.up;
+        Self {
+            ..self,
+            up: true,
+        }
+    }
+
+    // A tombstone is looked at before the file is. The hash of all that was read is stored with the position.
+    action looks_at_the_path(self) -> Store {
+        require self.up && self.forgetting == Nobody && !self.known && self.taken == None;
+        require let Some(lines) = self.file;
+        let read = Store::first(self.record[self.generation], self.position);
+        if Store::begins_with(lines, read) || !COMPARES_WHAT_IT_HAS_READ {
+            Store {
+                ..self,
+                known: true,
+            }
+        } else {
+            require self.generation < REWRITES;
+            Store {
+                ..self,
+                known: true,
+                generation: self.generation + 1,
+                position: 0,
+            }
+        }
+    }
+
+    action takes_new_lines(self) -> Store {
+        require self.up && self.taken == None && self.unnoted == None;
+        require let Some(lines) = self.file;
+        require self.known;
+        require lines.len() > self.position;
+        Self {
+            ..self,
+            taken:
+                Some(Taken {
+                    generation: self.generation,
+                    lines: Store::behind(lines, self.position),
+                    to: lines.len(),
+                }),
+        }
+    }
+
+    // One transaction: the lines, the position, and the hash of all that was read.
+    action stores_them(self) -> Store {
+        require let Some(taken) = self.taken;
+        let g = taken.generation;
+        Self {
+            ..self,
+            taken: None,
+            record: self.record.update(g, self.record[g] ++ taken.lines),
+            position: if POSITION_IS_STORED_WITH_THE_LINES { taken.to } else { self.position },
+            unnoted: if POSITION_IS_STORED_WITH_THE_LINES { None } else { Some(taken.to) },
+        }
+    }
+
+    action stores_the_position(self) -> Store {
+        require let Some(to) = self.unnoted;
+        Self {
+            ..self,
+            position: to,
+            unnoted: None,
+        }
+    }
+
+    // From the record and never from the file. One transaction in the other database.
+    action indexes_a_line(self, g: Generation) -> Store {
+        require self.up && self.forgetting == Nobody;
+        require self.indexed[g] < self.record[g].len();
+        let place = self.indexed[g] + 1;
+        Self {
+            ..self,
+            index: self.index | {Passage { generation: g, place, line: self.record[g][place - 1] }},
+            indexed: self.indexed.update(g, place),
+        }
+    }
+
+    fn whole_index(self) -> Set<Passage> {
+        {
+            Passage { generation: g, place: p, line: self.record[g][p - 1] } for g: Generation,
+            p: Line if p <= self.record[g].len()
+        }
+    }
+
+    // `index.db` is deleted, and filled again line by line.
+    action rebuilds(self) -> Store {
+        require self.up;
+        if REBUILDS_IN_PLACE {
+            Store {
+                ..self,
+                index: {},
+                indexed: {g -> 0 for g: Generation},
+            }
+        } else {
+            require self.beside == None && self.forgetting == Nobody;
+            Store {
+                ..self,
+                beside: Some(self.whole_index()),
+            }
+        }
+    }
+
+    action the_other_index_replaces_it(self) -> Store {
+        require let Some(index) = self.beside;
+        Self {
+            ..self,
+            index,
+            beside: None,
+        }
+    }
+
+    action person_forgets(self) -> Store {
+        require self.up && self.forgetting == Nobody;
+        require self.taken == None || !ONE_WRITER;
+        Self {
+            ..self,
+            forgetting: Asked,
+            known: false,
+        }
+    }
+
+    fn without_its_passages(self) -> Store {
+        // FTS5 needs the text of a passage to erase it, and only the record has it.
+        let has_text = exists g: Generation {
+            self.record[g] != []
+        };
+        Store {
+            ..self,
+            index: if has_text { {} } else { self.index },
+            indexed: {g -> 0 for g: Generation},
+        }
+    }
+
+    fn without_its_lines(self) -> Store {
+        Store {
+            ..self,
+            record: {g -> [] for g: Generation},
+            position: 0,
+        }
+    }
+
+    action one_is_emptied(self) -> Store {
+        require self.up && self.forgetting == Asked;
+        let now = if LEAVES_THE_INDEX_FIRST {
+            self.without_its_passages()
+        } else {
+            self.without_its_lines()
+        };
+        Store {
+            ..now,
+            forgetting: OneIsEmpty,
+        }
+    }
+
+    action the_other_is_emptied(self) -> Store {
+        require self.up && self.forgetting == OneIsEmpty;
+        let now = if LEAVES_THE_INDEX_FIRST {
+            self.without_its_lines()
+        } else {
+            self.without_its_passages()
+        };
+        Store {
+            ..now,
+            forgetting: BothAreEmpty,
+        }
+    }
+
+    action says_so(self) -> Store {
+        require self.up && self.forgetting == BothAreEmpty;
+        Self {
+            ..self,
+            forgetting: Done,
+        }
+    }
+
+    action next(self) -> Store {
+        any {
+            self.harness_writes(),
+            self.time_passes(),
+            self.harness_cleans_up(),
+            self.person_deletes(),
+            self.harness_compresses(),
+            self.harness_writes_it_anew(),
+            self.crashes(),
+            self.starts(),
+            self.looks_at_the_path(),
+            self.takes_new_lines(),
+            self.stores_them(),
+            any g: Generation { self.indexes_a_line(g), },
+            self.rebuilds(),
+            self.person_forgets(),
+            self.one_is_emptied(),
+            self.the_other_is_emptied(),
+            self.says_so(),
+        }
+    }
+
+    // With the steps that only an earlier draft had.
+    action next_as_it_was(self) -> Store {
+        any { self.next(), self.stores_the_position(), self.the_other_index_replaces_it(), }
+    }
+
+    // ─── Properties ──────────────────────────────────────────────────────────
+
+    fn no_line_that_was_quiet_is_lost(self) -> Bool {
+        !self.lost
+    }
+
+    // Also while it starts, and in the middle of everything else. So no start has to compare the two databases.
+    fn a_hit_can_be_opened(self) -> Bool {
+        all p in self.index {
+            p.place <= self.record[p.generation].len()
+            && self.record[p.generation][p.place - 1] == p.line
+        }
+    }
+
+    fn what_counts_as_indexed_is_found(self) -> Bool {
+        all g: Generation,
+        p: Line {
+            p <= self.indexed[g]
+            ==> exists q in self.index {
+                q.generation == g && q.place == p
+            }
+        }
+    }
+
+    // In the order of the file, and none twice.
+    fn the_record_is_what_was_written(self) -> Bool {
+        all g: Generation,
+        p: Line,
+        q: Line {
+            p < q && q <= self.record[g].len() ==> self.record[g][p - 1] < self.record[g][q - 1]
+        }
+    }
+
+    // Or lines that the harness adds would never be read.
+    fn the_record_follows_the_file(self) -> Bool {
+        match self.file {
+            Some(lines) => self.known ==> Store::begins_with(lines, self.record[self.generation]),
+            None => true,
+        }
+    }
+
+    fn what_is_forgotten_stays_forgotten(self) -> Bool {
+        self.forgetting == Done
+        ==> self.index == {}
+        && all g: Generation {
+            self.record[g] == []
+        }
+    }
+
+    // So an address opens the same line for good. `redact` changes a line's text and not its number: see `Cleans`.
+    fn the_record_only_grows(self, next: Store) -> Bool {
+        next.forgetting != Nobody
+        || all g: Generation {
+            Store::begins_with(next.record[g], self.record[g])
+        }
+    }
+
+    // ─── Witnesses ───────────────────────────────────────────────────────────
+
+    fn no_second_generation_is_found(self) -> Bool {
+        !(
+            exists p in self.index {
+                p.generation > 0
+            }
+            && exists p in self.index {
+                p.generation == 0
+            }
+        )
+    }
+
+    fn nothing_is_forgotten_while_the_index_is_filled(self) -> Bool {
+        !(self.forgetting == Asked && self.indexed[0] > 0 && self.indexed[0] < self.record[0].len())
+    }
+
+    fn nothing_is_ever_excused(self) -> Bool {
+        !self.excused
+    }
+}
+
+// Spock needs a value for every constant in the file, so the other parts build on this model and have theirs here too.
+model store {
+    const LINES = 3;
+    const REWRITES = 1;
+    const COPIES_WHAT_IS_QUIET = true;
+    const COMPARES_WHAT_IT_HAS_READ = true;
+    const POSITION_IS_STORED_WITH_THE_LINES = true;
+    const REBUILDS_IN_PLACE = true;
+    const LEAVES_THE_INDEX_FIRST = true;
+    const ONE_WRITER = true;
+    const GATHERS_FROM_THE_BEGINNING = true;
+    const REDACTS_A_SESSION_AT_ONCE = true;
+    const WAITS_UNTIL_THE_LOG_IS_EMPTY = true;
+    const A_SEARCH_RUNS_UNTIL_ITS_ANSWER = true;
+    const TOMBSTONE_FOR_EACH_SUBAGENT = true;
+    const LOOKS_AT_THE_PARENTS_TOMBSTONE = true;
+    const READS_THE_PARENT_FIRST = true;
+    const SEARCHES = 2;
+    const READERS = 1;
+    const WAITS_FOR_A_LATER_PASS = true;
+    const PASS_CHECKS_WHERE_IT_BEGAN = true;
+    const SAYS_THAT_IT_IS_BEHIND = true;
+    const COUNTS_SAY_SO_TOO = true;
+    const CONVERSATIONS = 3;
+    const THE_CALL_NAMES_ITS_CONVERSATION = true;
+    const JOURNAL_COMES_FIRST = true;
+    const JOURNAL_FOLLOWS_A_CLEAR = true;
+    const JOURNAL_KEEPS_FORMER_HOLDERS = true;
+    init = Store::init;
+    next = Store::next;
+    invariants = [
+        Store::no_line_that_was_quiet_is_lost,
+        Store::a_hit_can_be_opened,
+        Store::what_counts_as_indexed_is_found,
+        Store::the_record_is_what_was_written,
+        Store::the_record_follows_the_file,
+        Store::what_is_forgotten_stays_forgotten,
+    ];
+    step_properties = [Store::the_record_only_grows];
+    deadlock = false;
+}
+
+model a_quiet_file_is_not_copied {
+    ..store;
+    const COPIES_WHAT_IS_QUIET = false;
+    expect = invariant(Store::no_line_that_was_quiet_is_lost);
+}
+
+model a_changed_file_goes_on_as_the_old_one {
+    ..store;
+    const COMPARES_WHAT_IT_HAS_READ = false;
+    expect = invariant(Store::the_record_follows_the_file);
+}
+
+model a_crash_comes_between_lines_and_position {
+    ..store;
+    const POSITION_IS_STORED_WITH_THE_LINES = false;
+    next = Store::next_as_it_was;
+    invariants = [Store::the_record_is_what_was_written];
+    expect = invariant(Store::the_record_is_what_was_written);
+}
+
+// The gate review's first finding: a rebuild of hours beside the old index, and the swap at its end.
+model a_rebuild_beside_the_index_brings_it_back {
+    ..store;
+    const REBUILDS_IN_PLACE = false;
+    next = Store::next_as_it_was;
+    invariants = [Store::what_is_forgotten_stays_forgotten];
+    expect = invariant(Store::what_is_forgotten_stays_forgotten);
+}
+
+model the_record_is_emptied_before_the_index {
+    ..store;
+    const LEAVES_THE_INDEX_FIRST = false;
+    invariants = [Store::what_is_forgotten_stays_forgotten];
+    expect = invariant(Store::what_is_forgotten_stays_forgotten);
+}
+
+model a_copy_ends_after_forgetting {
+    ..store;
+    const ONE_WRITER = false;
+    invariants = [Store::what_is_forgotten_stays_forgotten];
+    expect = invariant(Store::what_is_forgotten_stays_forgotten);
+}
+
+model two_generations_can_be_found {
+    ..store;
+    invariants = [Store::no_second_generation_is_found];
+    expect = invariant(Store::no_second_generation_is_found);
+}
+
+model a_session_can_be_forgotten_during_a_rebuild {
+    ..store;
+    invariants = [Store::nothing_is_forgotten_while_the_index_is_filled];
+    expect = invariant(Store::nothing_is_forgotten_while_the_index_is_filled);
+}
+
+model a_loss_can_be_excused {
+    ..store;
+    invariants = [Store::nothing_is_ever_excused];
+    expect = invariant(Store::nothing_is_ever_excused);
+}
+
+// ─── A secret, and what is left of it ────────────────────────────────────────
+
+const GATHERS_FROM_THE_BEGINNING: Bool;
+const REDACTS_A_SESSION_AT_ONCE: Bool;
+const WAITS_UNTIL_THE_LOG_IS_EMPTY: Bool;
+const A_SEARCH_RUNS_UNTIL_ITS_ANSWER: Bool;
+
+// Two lines, or a line and a long result beside the transcript.
+type Spot =
+    | NamesIt
+    // Nothing marks it there. It is known only from the other one.
+    | RepeatsIt
+
+type Text =
+    | WithSecret
+    | Redacted
+
+// What was deleted, and can still be in a database's file or its log.
+type Trace =
+    | OfTheSecret
+    | OfTheSession
+
+struct Snapshot {
+    has_secret: Bool,
+    has_session: Bool,
+}
+
+struct Rewritten {
+    // Those that were stored when it began.
+    spots: Set<Spot>,
+    knows_the_secret: Bool,
+}
+
+type Job =
+    | Rests
+    // The first of the two databases is done.
+    | Halfway(Rewritten)
+    | Rewrote
+
+struct Cleans {
+    up: Bool,
+    // The running `recalld` has the better rules, which know the name in the first line.
+    is_newer: Bool,
+    // In memory: the secrets that this session has named so far.
+    knows: Bool,
+    record: Map<Spot, Option<Text>>,
+    by_newer: Map<Spot, Bool>,
+    index: Map<Spot, Option<Text>>,
+    traces: Set<Trace>,
+    job: Job,
+    has_tombstone: Bool,
+    // It began before now, and sees both databases as they were then.
+    search: Option<Snapshot>,
+    // It has let go of the databases between two of its wordings, and keeps what it has found.
+    is_between: Bool,
+    said_clean: Bool,
+    said_forgotten: Bool,
+}
+
+impl Cleans {
+    action init() -> Cleans {
+        Cleans {
+            up: true,
+            is_newer: false,
+            knows: false,
+            record: {s -> None for s: Spot},
+            by_newer: {s -> false for s: Spot},
+            index: {s -> None for s: Spot},
+            traces: {},
+            job: Rests,
+            has_tombstone: false,
+            search: None,
+            is_between: false,
+            said_clean: false,
+            said_forgotten: false,
+        }
+    }
+
+    // The writer does one job after the other.
+    fn is_free(self) -> Bool {
+        self.up && (self.job == Rests || !ONE_WRITER)
+    }
+
+    fn has(texts: Map<Spot, Option<Text>>, text: Text) -> Bool {
+        exists s: Spot {
+            texts[s] == Some(text)
+        }
+    }
+
+    fn is_empty(texts: Map<Spot, Option<Text>>) -> Bool {
+        all s: Spot {
+            texts[s] == None
+        }
+    }
+
+    fn traces_of(self, texts: Map<Spot, Option<Text>>) -> Set<Trace> {
+        let secret = if Cleans::has(texts, WithSecret) { {OfTheSecret} } else { {} };
+        let session = if Cleans::is_empty(texts) { {} } else { {OfTheSession} };
+        self.traces | secret | session
+    }
+
+    action copies(self, s: Spot) -> Cleans {
+        require self.is_free() && !self.has_tombstone && self.record[s] == None;
+        require s == NamesIt || self.record[NamesIt] != None;
+        // To read new lines it reads the file from its beginning, and compares it. The secrets come with that.
+        let knows = self.knows || s == NamesIt || GATHERS_FROM_THE_BEGINNING;
+        let text = if self.is_newer && knows { Redacted } else { WithSecret };
+        Self {
+            ..self,
+            knows,
+            record: self.record.update(s, Some(text)),
+            by_newer: self.by_newer.update(s, self.is_newer),
+        }
+    }
+
+    action indexes(self, s: Spot) -> Cleans {
+        require self.is_free() && !self.has_tombstone;
+        require self.record[s] != None && self.index[s] == None;
+        Self {
+            ..self,
+            index: self.index.update(s, self.record[s]),
+        }
+    }
+
+    // The file is deleted, and nothing of it stays.
+    action rebuilds(self) -> Cleans {
+        require self.is_free();
+        Self {
+            ..self,
+            index: {s -> None for s: Spot},
+        }
+    }
+
+    action ends(self) -> Cleans {
+        require self.up;
+        Self {
+            ..self,
+            up: false,
+            knows: false,
+            job: Rests,
+            search: None,
+            is_between: false,
+        }
+    }
+
+    // Perhaps as a new version.
+    action starts(self, is_newer: Bool) -> Cleans {
+        require !self.up && (is_newer || !self.is_newer);
+        Self {
+            ..self,
+            up: true,
+            is_newer,
+        }
+    }
+
+    // ─── `recalld redact` ────────────────────────────────────────────────────
+
+    fn out_of_the_index(self) -> Cleans {
+        Cleans {
+            ..self,
+            index: {s -> None for s: Spot},
+            traces: self.traces_of(self.index),
+        }
+    }
+
+    fn into_the_record(self, new: Rewritten, spots: Set<Spot>) -> Cleans {
+        Cleans {
+            ..self,
+            record:
+                {
+                    s -> if !(s in spots) {
+                        self.record[s]
+                    } else if new.knows_the_secret || self.record[s] == Some(Redacted) {
+                        Some(Redacted)
+                    } else {
+                        Some(WithSecret)
+                    } for s: Spot
+                },
+            by_newer: {s -> self.by_newer[s] || s in spots for s: Spot},
+            traces: self.traces_of(self.record),
+        }
+    }
+
+    // Also if every line is by these rules already: an earlier run may have ended before the log was empty.
+    action redact_begins(self) -> Cleans {
+        require self.up && self.job == Rests && self.is_newer && !self.has_tombstone;
+        let spots = {s for s: Spot if self.record[s] != None && !self.by_newer[s]};
+        // In a line that is redacted already nobody can read it any more.
+        let new = Rewritten { spots, knows_the_secret: self.record[NamesIt] == Some(WithSecret), };
+        let now = if spots == {} {
+            self
+        } else if LEAVES_THE_INDEX_FIRST {
+            self.out_of_the_index()
+        } else {
+            self.into_the_record(new, spots)
+        };
+        Cleans {
+            ..now,
+            job: Halfway(new),
+        }
+    }
+
+    action redact_goes_on(self) -> Cleans {
+        require let Halfway(new) = self.job;
+        if new.spots == {} {
+            Cleans {
+                ..self,
+                job: Rewrote,
+            }
+        } else if !LEAVES_THE_INDEX_FIRST {
+            Cleans {
+                ..self.out_of_the_index(),
+                job: Rewrote,
+            }
+        } else if REDACTS_A_SESSION_AT_ONCE || !(NamesIt in new.spots) {
+            Cleans {
+                ..self.into_the_record(new, new.spots),
+                job: Rewrote,
+            }
+        } else {
+            // One part, and then the next.
+            Cleans {
+                ..self.into_the_record(new, {NamesIt}),
+                job:
+                    Halfway(Rewritten {
+                        ..new,
+                        spots: new.spots - {NamesIt},
+                    }),
+            }
+        }
+    }
+
+    fn nobody_reads(self) -> Bool {
+        self.search == None || self.is_between
+    }
+
+    // SQLite empties the log only while nobody reads. Else it says "busy", and the text stays there.
+    fn with_an_empty_log(self) -> Cleans {
+        Cleans {
+            ..self,
+            traces: if self.nobody_reads() { {} } else { self.traces },
+        }
+    }
+
+    action redact_says_so(self) -> Cleans {
+        require self.up && self.job == Rewrote;
+        require self.nobody_reads() || !WAITS_UNTIL_THE_LOG_IS_EMPTY;
+        Cleans {
+            ..self.with_an_empty_log(),
+            job: Rests,
+            said_clean: true,
+        }
+    }
+
+    // ─── `recalld forget` ────────────────────────────────────────────────────
+
+    action person_forgets(self) -> Cleans {
+        require self.is_free() && !self.has_tombstone;
+        Self {
+            ..self,
+            has_tombstone: true,
+        }
+    }
+
+    // Again after a crash, as often as it takes. The tombstone keeps the writer from everything else.
+    action forget_goes_on(self) -> Cleans {
+        require self.up && self.has_tombstone && !self.said_forgotten;
+        if !Cleans::is_empty(self.index) {
+            self.out_of_the_index()
+        } else {
+            require !Cleans::is_empty(self.record);
+            Cleans {
+                ..self,
+                record: {s -> None for s: Spot},
+                traces: self.traces_of(self.record),
+            }
+        }
+    }
+
+    action forget_says_so(self) -> Cleans {
+        require self.up && self.has_tombstone && !self.said_forgotten;
+        require Cleans::is_empty(self.index) && Cleans::is_empty(self.record);
+        require self.nobody_reads() || !WAITS_UNTIL_THE_LOG_IS_EMPTY;
+        Cleans {
+            ..self.with_an_empty_log(),
+            said_forgotten: true,
+        }
+    }
+
+    // ─── Searches ────────────────────────────────────────────────────────────
+
+    action search_begins(self) -> Cleans {
+        require self.up && self.search == None;
+        Self {
+            ..self,
+            search:
+                Some(Snapshot {
+                    has_secret:
+                        Cleans::has(self.index, WithSecret) || Cleans::has(self.record, WithSecret),
+                    has_session: !Cleans::is_empty(self.index) || !Cleans::is_empty(self.record),
+                }),
+        }
+    }
+
+    // With all its wordings, and with the text of its hits.
+    action search_ends(self) -> Cleans {
+        require self.search != None;
+        Self {
+            ..self,
+            search: None,
+            is_between: false,
+        }
+    }
+
+    action search_lets_go(self) -> Cleans {
+        require !A_SEARCH_RUNS_UNTIL_ITS_ANSWER && self.search != None && !self.is_between;
+        Self {
+            ..self,
+            is_between: true,
+        }
+    }
+
+    action next(self) -> Cleans {
+        any {
+            any s: Spot { self.copies(s), self.indexes(s), },
+            self.rebuilds(),
+            self.ends(),
+            any is_newer: Bool { self.starts(is_newer), },
+            self.redact_begins(),
+            self.redact_goes_on(),
+            self.redact_says_so(),
+            self.person_forgets(),
+            self.forget_goes_on(),
+            self.forget_says_so(),
+            self.search_begins(),
+            self.search_ends(),
+        }
+    }
+
+    // If each wording were a search of its own for the writer.
+    action next_wording_by_wording(self) -> Cleans {
+        any { self.next(), self.search_lets_go(), }
+    }
+
+    // ─── Properties ──────────────────────────────────────────────────────────
+
+    fn no_secret_that_the_rules_know_is_stored(self) -> Bool {
+        all s: Spot {
+            self.by_newer[s] ==> self.record[s] != Some(WithSecret)
+        }
+    }
+
+    fn what_is_said_to_be_clean_is_clean(self) -> Bool {
+        self.said_clean
+        ==> !Cleans::has(self.record, WithSecret)
+        && !Cleans::has(self.index, WithSecret)
+        && !(OfTheSecret in self.traces)
+        && self.no_search_has(true)
+    }
+
+    fn what_is_said_to_be_forgotten_is_gone(self) -> Bool {
+        self.said_forgotten
+        ==> Cleans::is_empty(self.record)
+        && Cleans::is_empty(self.index)
+        && self.traces == {}
+        && self.no_search_has(false)
+    }
+
+    fn no_search_has(self, only_the_secret: Bool) -> Bool {
+        match self.search {
+            Some(s) => !(if only_the_secret { s.has_secret } else { s.has_session }),
+            None => true,
+        }
+    }
+
+    // Witness: a session is redacted, and its secret was in the index.
+    fn no_secret_is_ever_removed(self) -> Bool {
+        !(self.said_clean && self.index[RepeatsIt] == Some(Redacted))
+    }
+
+    // Witness: the person forgets a session whose redaction was broken off.
+    fn nothing_is_forgotten_after_half_a_redaction(self) -> Bool {
+        !(
+            self.said_forgotten && !self.said_clean && self.is_newer && self.by_newer[NamesIt]
+            && self.by_newer[RepeatsIt]
+        )
+    }
+}
+
+model cleans {
+    ..store;
+    init = Cleans::init;
+    next = Cleans::next;
+    invariants = [
+        Cleans::no_secret_that_the_rules_know_is_stored,
+        Cleans::what_is_said_to_be_clean_is_clean,
+        Cleans::what_is_said_to_be_forgotten_is_gone,
+    ];
+    step_properties = [];
+}
+
+// The gate review's fourth finding, at the only place that is left for it: new lines after a restart.
+model a_restart_forgets_the_secrets {
+    ..cleans;
+    const GATHERS_FROM_THE_BEGINNING = false;
+    expect = invariant(Cleans::no_secret_that_the_rules_know_is_stored);
+}
+
+model redact_goes_part_by_part {
+    ..cleans;
+    const REDACTS_A_SESSION_AT_ONCE = false;
+    invariants = [Cleans::what_is_said_to_be_clean_is_clean];
+    expect = invariant(Cleans::what_is_said_to_be_clean_is_clean);
+}
+
+model redact_leaves_the_old_words_in_the_index {
+    ..cleans;
+    const LEAVES_THE_INDEX_FIRST = false;
+    invariants = [Cleans::what_is_said_to_be_clean_is_clean];
+    expect = invariant(Cleans::what_is_said_to_be_clean_is_clean);
+}
+
+model lines_are_indexed_during_redact {
+    ..cleans;
+    const ONE_WRITER = false;
+    invariants = [Cleans::what_is_said_to_be_clean_is_clean];
+    expect = invariant(Cleans::what_is_said_to_be_clean_is_clean);
+}
+
+model redact_brings_back_what_was_forgotten {
+    ..cleans;
+    const ONE_WRITER = false;
+    invariants = [Cleans::what_is_said_to_be_forgotten_is_gone];
+    expect = invariant(Cleans::what_is_said_to_be_forgotten_is_gone);
+}
+
+model forget_does_not_wait_for_the_log {
+    ..cleans;
+    const WAITS_UNTIL_THE_LOG_IS_EMPTY = false;
+    invariants = [Cleans::what_is_said_to_be_forgotten_is_gone];
+    expect = invariant(Cleans::what_is_said_to_be_forgotten_is_gone);
+}
+
+model redact_does_not_wait_for_the_log {
+    ..cleans;
+    const WAITS_UNTIL_THE_LOG_IS_EMPTY = false;
+    invariants = [Cleans::what_is_said_to_be_clean_is_clean];
+    expect = invariant(Cleans::what_is_said_to_be_clean_is_clean);
+}
+
+model a_search_lets_go_between_two_wordings {
+    ..cleans;
+    const A_SEARCH_RUNS_UNTIL_ITS_ANSWER = false;
+    next = Cleans::next_wording_by_wording;
+    invariants = [Cleans::what_is_said_to_be_forgotten_is_gone];
+    expect = invariant(Cleans::what_is_said_to_be_forgotten_is_gone);
+}
+
+model a_secret_can_be_removed {
+    ..cleans;
+    invariants = [Cleans::no_secret_is_ever_removed];
+    expect = invariant(Cleans::no_secret_is_ever_removed);
+}
+
+model a_session_can_be_forgotten_after_half_a_redaction {
+    ..cleans;
+    invariants = [Cleans::nothing_is_forgotten_after_half_a_redaction];
+    expect = invariant(Cleans::nothing_is_forgotten_after_half_a_redaction);
+}
+
+// ─── A session and its subagents ─────────────────────────────────────────────
+
+const TOMBSTONE_FOR_EACH_SUBAGENT: Bool;
+const LOOKS_AT_THE_PARENTS_TOMBSTONE: Bool;
+const READS_THE_PARENT_FIRST: Bool;
+
+type Member =
+// What the person forgets.
+    | First
+    | Subagent
+    // Begun by the subagent.
+    | Its
+
+struct Family {
+    // The harness's files. A subagent can begin at any time, also after its parent was forgotten.
+    begun: Set<Member>,
+    files: Set<Member>,
+    record: Set<Member>,
+    tombstones: Set<Member>,
+    is_asked: Bool,
+    is_done: Bool,
+    // The file of a subagent went away before `recalld` had seen it, so nothing says whose the next one is.
+    is_cut_off: Bool,
+}
+
+impl Family {
+    action init() -> Family {
+        Family {
+            begun: {First},
+            files: {First},
+            record: {},
+            tombstones: {},
+            is_asked: false,
+            is_done: false,
+            is_cut_off: false,
+        }
+    }
+
+    fn parent(m: Member) -> Option<Member> {
+        match m {
+            First => None,
+            Subagent => Some(First),
+            Its => Some(Subagent),
+        }
+    }
+
+    action begins(self, m: Member) -> Family {
+        require let Some(parent) = Family::parent(m);
+        require parent in self.begun && !(m in self.begun);
+        Self {
+            ..self,
+            begun: self.begun | {m},
+            files: self.files | {m},
+        }
+    }
+
+    action file_goes_away(self, m: Member) -> Family {
+        require m in self.files;
+        Self {
+            ..self,
+            files: self.files - {m},
+            is_cut_off: self.is_cut_off || !(m in self.record | self.tombstones),
+        }
+    }
+
+    // The first line names the parent. All that `recalld` knows of a parent is in the record or among the tombstones.
+    action pass_sees(self, m: Member) -> Family {
+        require m in self.files && !(m in self.record) && !(m in self.tombstones);
+        match Family::parent(m) {
+            Some(parent) => {
+                require !READS_THE_PARENT_FIRST
+                || !(parent in self.files)
+                || parent in self.record | self.tombstones;
+                if LOOKS_AT_THE_PARENTS_TOMBSTONE && parent in self.tombstones {
+                    Family {
+                        ..self,
+                        tombstones: self.tombstones | {m},
+                    }
+                } else {
+                    Family {
+                        ..self,
+                        record: self.record | {m},
+                    }
+                }
+            },
+            None => Family {
+                ..self,
+                record: self.record | {m},
+            },
+        }
+    }
+
+    // One transaction. What is in the record names its parent there, so all the known ones are found.
+    action person_forgets(self) -> Family {
+        require First in self.record && !self.is_asked;
+        Self {
+            ..self,
+            is_asked: true,
+            tombstones:
+                self.tombstones | (if TOMBSTONE_FOR_EACH_SUBAGENT { self.record } else { {First} }),
+        }
+    }
+
+    // Those that were known when the person asked.
+    action removes(self) -> Family {
+        require self.is_asked && !self.is_done;
+        Self {
+            ..self,
+            record: {},
+            is_done: true,
+        }
+    }
+
+    action next(self) -> Family {
+        any {
+            any m: Member { self.begins(m), self.file_goes_away(m), self.pass_sees(m), },
+            self.person_forgets(),
+            self.removes(),
+        }
+    }
+
+    fn no_subagent_brings_it_back(self) -> Bool {
+        self.is_done && !self.is_cut_off ==> self.record == {}
+    }
+
+    // Witness: a subagent that began after its parent was forgotten.
+    fn no_subagent_begins_later(self) -> Bool {
+        !(self.is_done && Its in self.tombstones && self.begun == self.files)
+    }
+}
+
+model family {
+    ..store;
+    init = Family::init;
+    next = Family::next;
+    invariants = [Family::no_subagent_brings_it_back];
+    step_properties = [];
+}
+
+model only_the_first_gets_a_tombstone {
+    ..family;
+    const TOMBSTONE_FOR_EACH_SUBAGENT = false;
+    expect = invariant(Family::no_subagent_brings_it_back);
+}
+
+// The gate review's first finding, as the draft was.
+model a_subagent_does_not_look_at_its_parent {
+    ..family;
+    const LOOKS_AT_THE_PARENTS_TOMBSTONE = false;
+    expect = invariant(Family::no_subagent_brings_it_back);
+}
+
+model a_subagent_is_read_before_its_parent {
+    ..family;
+    const READS_THE_PARENT_FIRST = false;
+    expect = invariant(Family::no_subagent_brings_it_back);
+}
+
+model a_subagent_can_begin_after_forgetting {
+    ..family;
+    invariants = [Family::no_subagent_begins_later];
+    expect = invariant(Family::no_subagent_begins_later);
+}
+
+// ─── Several searches at once ────────────────────────────────────────────────
+
+const SEARCHES: Int;
+const READERS: Int;
+const WAITS_FOR_A_LATER_PASS: Bool;
+const PASS_CHECKS_WHERE_IT_BEGAN: Bool;
+const SAYS_THAT_IT_IS_BEHIND: Bool;
+const COUNTS_SAY_SO_TOO: Bool;
+
+type Search = 1..=SEARCHES;
+
+type Reader = 1..=READERS;
+
+// Which sessions: those that the search covers, and the others, of which its answer has only a count.
+type Part =
+    | Within
+    | Beyond
+
+struct Pass {
+    part: Part,
+    from: 0..=LINES,
+    to: 0..=LINES,
+}
+
+type Asking =
+    | Idle
+    // The passes that were on when it came. None of them counts for it. And how much was on disk then.
+    | Waits { passes: Set<Reader>, had: Map<Part, 0..=LINES>, served: Set<Part> }
+    | Answered { had: Map<Part, 0..=LINES>, saw: Map<Part, 0..=LINES>, behind: Map<Part, Bool> }
+
+struct Reads {
+    disk: Map<Part, 0..=LINES>,
+    indexed: Map<Part, 0..=LINES>,
+    // How often each line is in the index.
+    times: Map<Part, Map<Line, 0..=2>>,
+    pass: Map<Reader, Option<Pass>>,
+    asking: Map<Search, Asking>,
+}
+
+impl Reads {
+    action init() -> Reads {
+        Reads {
+            disk: {p -> 0 for p: Part},
+            indexed: {p -> 0 for p: Part},
+            times: {p -> {l -> 0 for l: Line} for p: Part},
+            pass: {r -> None for r: Reader},
+            asking: {s -> Idle for s: Search},
+        }
+    }
+
+    action harness_adds(self, p: Part) -> Reads {
+        require self.disk[p] < LINES;
+        Self {
+            ..self,
+            disk: self.disk.update(p, self.disk[p] + 1),
+        }
+    }
+
+    action search_comes(self, s: Search) -> Reads {
+        require self.asking[s] == Idle;
+        let on = {r for r: Reader if self.pass[r] != None};
+        Self {
+            ..self,
+            asking: self.asking.update(s, Waits { passes: on, had: self.disk, served: {} }),
+        }
+    }
+
+    action pass_begins(self, r: Reader, p: Part) -> Reads {
+        require self.pass[r] == None;
+        require exists s: Search {
+            Reads::is_waiting(self.asking[s], p)
+        };
+        Self {
+            ..self,
+            pass:
+                self.pass.update(
+                    r,
+                    Some(Pass { part: p, from: self.indexed[p], to: self.disk[p] })
+                ),
+        }
+    }
+
+    fn is_waiting(asking: Asking, p: Part) -> Bool {
+        match asking {
+            Waits { passes: _, had: _, served } => !(p in served),
+            _ => false,
+        }
+    }
+
+    // A pass that was on when the search came may have looked before the last lines were there.
+    fn after(asking: Asking, r: Reader, p: Part) -> Asking {
+        match asking {
+            Waits { passes, had, served } => {
+                if r in passes && WAITS_FOR_A_LATER_PASS {
+                    Waits { passes: passes - {r}, had, served }
+                } else {
+                    Waits { passes: passes - {r}, had, served: served | {p} }
+                }
+            },
+            Idle => Idle,
+            Answered { had, saw, behind } => Answered { had, saw, behind },
+        }
+    }
+
+    // One transaction: the passages, and up to where the file is read.
+    action pass_ends(self, r: Reader) -> Reads {
+        require let Some(pass) = self.pass[r];
+        let p = pass.part;
+        let counts = pass.from == self.indexed[p] || !PASS_CHECKS_WHERE_IT_BEGAN;
+        let done = Reads {
+            ..self,
+            pass: self.pass.update(r, None),
+        };
+        if counts {
+            Reads {
+                ..done,
+                indexed:
+                    self.indexed.update(
+                        p,
+                        if pass.to > self.indexed[p] { pass.to } else { self.indexed[p] }
+                    ),
+                times:
+                    self.times.update(
+                        p,
+                        {
+                            l -> if l > pass.from && l <= pass.to && self.times[p][l] < 2 {
+                                self.times[p][l] + 1
+                            } else {
+                                self.times[p][l]
+                            } for l: Line
+                        },
+                    ),
+                asking: {s -> Reads::after(self.asking[s], r, p) for s: Search},
+            }
+        } else {
+            // Another was faster. Whoever waits for this one waits for the next.
+            done
+        }
+    }
+
+    // Once both parts are read, or when the time is up, as with a large file that is new. Each number says if it lacks something.
+    action search_is_answered(self, s: Search) -> Reads {
+        require let Waits { passes: _, had, served } = self.asking[s];
+        let behind = {
+            p -> !(p in served)
+            && SAYS_THAT_IT_IS_BEHIND
+            && (p == Within || COUNTS_SAY_SO_TOO) for p: Part
+        };
+        Self {
+            ..self,
+            asking: self.asking.update(s, Answered { had, saw: self.indexed, behind }),
+        }
+    }
+
+    action next(self) -> Reads {
+        any {
+            any p: Part { self.harness_adds(p), },
+            any r: Reader { any p: Part { self.pass_begins(r, p), }, self.pass_ends(r), },
+            any s: Search { self.search_comes(s), self.search_is_answered(s), },
+        }
+    }
+
+    fn is_honest(asking: Asking, p: Part) -> Bool {
+        match asking {
+            Answered { had, saw, behind } => behind[p] || saw[p] >= had[p],
+            _ => true,
+        }
+    }
+
+    // Also the lines of the turn that searches, since each harness has written them before it calls the tool.
+    fn a_search_sees_what_was_on_disk_or_says_that_it_is_behind(self) -> Bool {
+        all s: Search {
+            Reads::is_honest(self.asking[s], Within)
+        }
+    }
+
+    fn a_count_beyond_the_scope_is_right_or_says_that_it_is_behind(self) -> Bool {
+        all s: Search {
+            Reads::is_honest(self.asking[s], Beyond)
+        }
+    }
+
+    fn each_line_is_indexed_once(self) -> Bool {
+        all p: Part,
+        l: Line {
+            self.times[p][l] == if l <= self.indexed[p] { 1 } else { 0 }
+        }
+    }
+
+    // Witness: a search comes during a pass that has looked too early for it, and is answered in full.
+    fn no_search_waits_for_a_second_pass(self) -> Bool {
+        !(
+            exists s: Search,
+            r: Reader {
+                match (self.asking[s], self.pass[r]) {
+                    (Waits { passes, had, served: _ }, Some(pass)) => r in passes
+                    && pass.to < had[pass.part],
+                    _ => false,
+                }
+            }
+        )
+    }
+}
+
+model reads {
+    ..store;
+    const LINES = 2;
+    const SEARCHES = 2;
+    init = Reads::init;
+    next = Reads::next;
+    invariants = [
+        Reads::a_search_sees_what_was_on_disk_or_says_that_it_is_behind,
+        Reads::a_count_beyond_the_scope_is_right_or_says_that_it_is_behind,
+        Reads::each_line_is_indexed_once,
+    ];
+    step_properties = [];
+}
+
+// An old `recalld` that has not ended yet, beside the new one. The lock on the directory prevents it. This is what holds without it.
+model two_readers {
+    ..reads;
+    const READERS = 2;
+}
+
+model a_search_joins_the_pass_that_is_on {
+    ..reads;
+    const WAITS_FOR_A_LATER_PASS = false;
+    invariants = [Reads::a_search_sees_what_was_on_disk_or_says_that_it_is_behind];
+    expect = invariant(Reads::a_search_sees_what_was_on_disk_or_says_that_it_is_behind);
+}
+
+model a_search_does_not_say_that_it_is_behind {
+    ..reads;
+    const SAYS_THAT_IT_IS_BEHIND = false;
+    invariants = [Reads::a_search_sees_what_was_on_disk_or_says_that_it_is_behind];
+    expect = invariant(Reads::a_search_sees_what_was_on_disk_or_says_that_it_is_behind);
+}
+
+model a_count_does_not_say_that_it_is_behind {
+    ..reads;
+    const COUNTS_SAY_SO_TOO = false;
+    expect = invariant(Reads::a_count_beyond_the_scope_is_right_or_says_that_it_is_behind);
+}
+
+model two_readers_index_the_same_lines {
+    ..two_readers;
+    const PASS_CHECKS_WHERE_IT_BEGAN = false;
+    expect = invariant(Reads::each_line_is_indexed_once);
+}
+
+model a_search_can_come_during_a_pass {
+    ..reads;
+    invariants = [Reads::no_search_waits_for_a_second_pass];
+    expect = invariant(Reads::no_search_waits_for_a_second_pass);
+}
+
+// ─── Whose sessions a search covers ──────────────────────────────────────────
+
+const CONVERSATIONS: Int;
+const THE_CALL_NAMES_ITS_CONVERSATION: Bool;
+const JOURNAL_COMES_FIRST: Bool;
+const JOURNAL_FOLLOWS_A_CLEAR: Bool;
+const JOURNAL_KEEPS_FORMER_HOLDERS: Bool;
+
+type Tab =
+    | Left
+    | Right
+
+type Role =
+    | Director
+    | Critic
+
+type Conversation = 1..=CONVERSATIONS;
+
+type Scope =
+// The project of the caller, or the repository that it works in. Other sessions than those of a role.
+    | ItsProject
+    | Of(Role)
+
+struct Roles {
+    // The harness's own ID of the conversation in each tab. `/clear` begins another one.
+    here: Map<Tab, Conversation>,
+    // The one in which the tab's MCP server was started. It goes on after `/clear`.
+    started: Map<Tab, Conversation>,
+    begun: Conversation,
+    // The role that the agent has been told of.
+    told: Map<Tab, Option<Role>>,
+    // Of which `onod` has yet to tell the agent, or the journal.
+    pending: Map<Tab, Option<Role>>,
+    // What `onod` has written down: every conversation that held a role, and what each holds now.
+    journal: Set<(Conversation, Role)>,
+    holds: Map<Conversation, Option<Role>>,
+    // History: which conversations have held a role and known it.
+    held: Set<(Conversation, Role)>,
+}
+
+impl Roles {
+    action init() -> Roles {
+        Roles {
+            here: {t -> if t == Left { 1 } else { 2 } for t: Tab},
+            started: {t -> if t == Left { 1 } else { 2 } for t: Tab},
+            begun: 2,
+            told: {t -> None for t: Tab},
+            pending: {t -> None for t: Tab},
+            journal: {},
+            holds: {c -> None for c: Conversation},
+            held: {},
+        }
+    }
+
+    fn written(self, c: Conversation, role: Role) -> Roles {
+        let others = {(d, r) for (d, r) in self.journal if r != role};
+        Roles {
+            ..self,
+            journal:
+                (if JOURNAL_KEEPS_FORMER_HOLDERS { self.journal } else { others }) | {(c, role)},
+            holds: self.holds.update(c, Some(role)),
+        }
+    }
+
+    fn known(self, t: Tab, role: Role) -> Roles {
+        Roles {
+            ..self,
+            told: self.told.update(t, Some(role)),
+            held: self.held | {(self.here[t], role)},
+        }
+    }
+
+    // `ono` gives the tab a role that nobody holds.
+    action role_is_given(self, t: Tab, role: Role) -> Roles {
+        require self.pending[t] == None && self.told[t] != Some(role);
+        require all u: Tab {
+            self.told[u] != Some(role) && self.pending[u] != Some(role)
+        };
+        let now = Roles {
+            ..self,
+            pending: self.pending.update(t, Some(role)),
+        };
+        if JOURNAL_COMES_FIRST { now.written(self.here[t], role) } else { now.known(t, role) }
+    }
+
+    action the_rest_follows(self, t: Tab) -> Roles {
+        require let Some(role) = self.pending[t];
+        let now = Roles {
+            ..self,
+            pending: self.pending.update(t, None),
+        };
+        if JOURNAL_COMES_FIRST { now.known(t, role) } else { now.written(self.here[t], role) }
+    }
+
+    action role_is_taken_back(self, t: Tab) -> Roles {
+        require self.pending[t] == None && self.told[t] != None;
+        Self {
+            ..self,
+            told: self.told.update(t, None),
+            holds: self.holds.update(self.here[t], None),
+        }
+    }
+
+    // Up to the first hook of the new conversation, in which the agent hears of its role again. In Claude Code and Codex
+    // that is the start hook, in `agy` and Pi the one ahead of the first call to the model. In between no agent can search.
+    action person_clears(self, t: Tab) -> Roles {
+        require self.pending[t] == None && self.begun < CONVERSATIONS;
+        let c = self.begun + 1;
+        let now = Roles {
+            ..self,
+            begun: c,
+            here: self.here.update(t, c),
+        };
+        match self.told[t] {
+            Some(role) => if JOURNAL_FOLLOWS_A_CLEAR {
+                now.written(c, role).known(t, role)
+            } else {
+                now.known(t, role)
+            },
+            None => now,
+        }
+    }
+
+    action next(self) -> Roles {
+        any t: Tab {
+            self.the_rest_follows(t),
+            self.role_is_taken_back(t),
+            self.person_clears(t),
+            any role: Role {
+                self.role_is_given(t, role)
+            },
+        }
+    }
+
+    // What `recalld` makes of a search from this tab that names no scope.
+    fn scope(self, t: Tab) -> Scope {
+        let caller = if THE_CALL_NAMES_ITS_CONVERSATION { self.here[t] } else { self.started[t] };
+        match self.holds[caller] {
+            Some(role) => Of(role),
+            None => ItsProject,
+        }
+    }
+
+    fn a_holder_searches_its_own_role(self) -> Bool {
+        all t: Tab {
+            match self.told[t] {
+                Some(role) => self.pending[t] != None
+                && JOURNAL_COMES_FIRST
+                || self.scope(t) == Of(role),
+                None => true,
+            }
+        }
+    }
+
+    fn nobody_else_gets_a_role(self) -> Bool {
+        all t: Tab {
+            self.told[t] == None && self.pending[t] == None ==> self.scope(t) == ItsProject
+        }
+    }
+
+    fn a_role_covers_all_who_held_it(self) -> Bool {
+        self.held <= self.journal
+    }
+
+    // Witness: a role with two holders one after the other, the second after a `/clear`.
+    fn no_role_goes_to_another_tab(self) -> Bool {
+        !(
+            exists role: Role {
+                (1, role) in self.held && (2, role) in self.held && (3, role) in self.held
+            }
+        )
+    }
+}
+
+model roles {
+    ..store;
+    const CONVERSATIONS = 4;
+    init = Roles::init;
+    next = Roles::next;
+    invariants = [
+        Roles::a_holder_searches_its_own_role,
+        Roles::nobody_else_gets_a_role,
+        Roles::a_role_covers_all_who_held_it,
+    ];
+    step_properties = [];
+}
+
+model the_server_names_the_conversation_it_began_in {
+    ..roles;
+    const THE_CALL_NAMES_ITS_CONVERSATION = false;
+    expect = invariant(Roles::a_holder_searches_its_own_role);
+}
+
+model the_agent_hears_of_its_role_first {
+    ..roles;
+    const JOURNAL_COMES_FIRST = false;
+    expect = invariant(Roles::a_holder_searches_its_own_role);
+}
+
+model a_clear_is_not_written_down {
+    ..roles;
+    const JOURNAL_FOLLOWS_A_CLEAR = false;
+    expect = invariant(Roles::a_holder_searches_its_own_role);
+}
+
+model only_the_last_holder_is_known {
+    ..roles;
+    const JOURNAL_KEEPS_FORMER_HOLDERS = false;
+    expect = invariant(Roles::a_role_covers_all_who_held_it);
+}
+
+model a_role_can_go_from_tab_to_tab {
+    ..roles;
+    invariants = [Roles::no_role_goes_to_another_tab];
+    expect = invariant(Roles::no_role_goes_to_another_tab);
+}

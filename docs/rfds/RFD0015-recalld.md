@@ -1,0 +1,637 @@
+# RFD 0015: `recalld`, a memory of past sessions on the machine
+
+- Status: Draft. A review before the first code asked for changes, and this text answers it. Not reviewed again, nothing is built
+- Date: 2026-12-30
+- Issue: [#103](https://github.com/joshvera/ono-sendai/issues/103)
+- Models: [`specs/recalld.spock`](../../specs/recalld.spock)
+- Measurements: [transcripts as a record](../research/2026-12-30-transcripts-as-a-record.md), [embeddings and search](../research/2026-12-30-embeddings-and-search.md), [vectors against keywords](../research/2026-12-30-vectors-against-keywords.md)
+
+## Summary
+
+An agent cannot look up what was said or done in an earlier session, and the harness deletes the transcripts after a while. `recalld` keeps them and lets agents search them.
+
+1. **A daemon of its own.** It does not need `onod` or `ono-worker`, and they do not need it. It uses the transcript readers in `ono-harnesses`.
+2. **The record is the transcript's own lines**, with secrets taken out, compressed, in one SQLite file. Claude Code's long results, which it keeps in files beside the transcript, are in it too.
+3. **Every answer comes from the record**, never from the harness's file. So whatever an agent is shown went through the redactor once, with all that was known of its session.
+4. **The index can be deleted at any time** and is filled again from the record. It is a second file.
+5. **A search first copies what is new**, so it finds the turn that it is called in. If it cannot catch up in time, the answer says so.
+6. **Agents get three tools**: `search`, `open` and `scope`. What they find is a quote, marked with its source, and never an instruction.
+7. **Nothing expires.** `recalld forget` removes a session for good, and `recalld redact` takes out what better rules find.
+
+**This is half of issue #103.** The next holder of a role can look up what the last one learned, if it thinks of looking. A rule that it does not know of, it will not search for. The design has nothing for that. Ideas 1 and 19 in section 15 do.
+
+### What is built now, and what is not
+
+**Part 1 (sections 1 to 11) is steps 1 to 3, and is all that an implementer needs.** Part 2 is later or undecided. Nothing in part 1 waits for it.
+
+| Now | Later, and not to be prepared for |
+|---|---|
+| Step 1: the redactor, and readers for all four harnesses | Step 4: `onod`'s journal of roles, and searching by role or `ono` project |
+| Step 2: the daemon, the record, `status`, `forget`, `redact` | Step 5: `scan` (SQL for agents) |
+| Step 3: the index by keywords, `recalld mcp`, `search`, `open`, `scope` | Step 6: vectors, if a test on the queries that agents really send speaks for them |
+
+# Part 1: steps 1 to 3
+
+## 1. Processes
+
+```text
+agent ── MCP over stdio ── recalld mcp ── Unix socket ── recalld
+                           one per agent                 one per user
+```
+
+| | |
+|---|---|
+| **`recalld`** | A LaunchAgent (`dev.ono-sendai.recalld`), started at login and after each end, as `onod` is. It holds a lock on its directory for as long as it lives, so there is only one |
+| **`recalld mcp`** | A small program that the harness starts as a stdio server. It keeps nothing. It passes on each call, with the call's `_meta`, its own environment's session ID and its parent process. If the daemon ends, it connects again |
+| **`recalld status`, `forget`, `redact`, `rebuild`** | Commands for a person. They ask the daemon over the same socket, and never open the databases themselves. `recalld mcp` does not offer them |
+| **`recalld install`** | Sets up the LaunchAgent, and with step 3 adds one MCP server to each harness: with `claude mcp add` and `codex mcp add`, and for `agy` and Pi in their JSON files. `mcp.rs` in `ono-harnesses` knows where these are, but only reads. `recalld uninstall` takes both back and leaves the record |
+| **If the daemon is not there** | Whoever needs it asks launchd to start it and waits up to 5 s. Then it is an error that says so, and never "nothing found" |
+
+**One thread does all the writing, one job after the other.** A job is: copy at most one part (section 2), index at most one part, redact one session, or forget one session with its subagents. Nothing else is written while a job runs, so no job has to ask what another did meanwhile. What a search waits for goes ahead of everything else, and the first import comes last. Searches read on threads of their own.
+
+- **Why stdio and not HTTP.** All four harnesses can start a stdio server. It needs no port and no token, and the harness says more about the caller (section 6).
+- **`ono-harnesses` depends on `ono-rex`**, so `recalld` is built with it, though it never talks to Rex. If `recalld` moves out of this repository, the readers become a crate of their own first.
+- **It is a new crate, `crates/recalld`**, with threads and no async runtime, as `onod`. It adds two dependencies to the workspace, both decided: `rusqlite` with its own SQLite (3.42 or later, for section 7), and `zstd`.
+
+## 2. The record
+
+```text
+~/Library/Application Support/recalld/
+  record.db      cannot be made again: the lines, how far each file was read, what was forgotten
+  index.db       can be deleted at any time
+  lock, recalld.sock
+```
+
+Both databases are in WAL mode with `synchronous=FULL`, `fullfsync=ON` and `secure_delete=ON` from the first day. If `index.db` is there and `record.db` is not, or if `record.db` is damaged, `recalld` does not start and says so. It never begins a new record in place of a lost one, since the tombstones would be lost with it.
+
+```sql
+-- record.db
+session  (id, name UNIQUE, harness, parent, folder, repository, branch, started)
+source   (id, session, name, path, size, mtime, lines, bytes, hash, UNIQUE (session, name))
+part     (source, first, lines, rules, sha256, data, PRIMARY KEY (source, first))
+forgotten(hash PRIMARY KEY)
+```
+
+| | |
+|---|---|
+| **`session`** | `name` is the harness and its ID, such as `claude-4f1c…`. **A subagent is a session of its own**, whose `parent` is the name of the session that began it. In Claude Code it is `claude-<session>.<agent's ID>`. What the first lines do not say, such as the folder, is filled in when a later line does |
+| **`repository`** | Git's common directory of the folder, looked up when the session is first seen. If the folder is gone, that of the nearest directory above it that is still there. Else none |
+| **`source`** | One file. A transcript is named by its generation: `0`, and `1` after it was written anew. A long result is named by its file. `lines`, `bytes` and `hash` (SHA-256) are of all that was read of it, unpacked and before redaction |
+| **`part`** | Whole lines, as JSONL in zstd level 3, at most 4 MiB unpacked or 5,000 lines, or one longer line. `rules` is the version of the redactor |
+| **`forgotten`** | SHA-256 of a session's name (section 7) |
+
+**New lines, the position and the hash are one transaction**, which checks that the position is still where the pass began. So a crash leaves either all of it or nothing, and no start has to repair or compare anything. New lines are added to the last part, which is written again with them until it is full. If the disk is full, the transaction fails, nothing is lost that was stored, and `status` says so.
+
+**An address** is `claude-4f1c…/0:1234`: session, source, line. The line has this number for good: lines are only added, `redact` changes a line's text and not its number, and a file that was written anew is another source. In a long result it is `claude-4f1c…/b1x2c3d4e.txt:12`.
+
+| A line that | is stored |
+|---|---|
+| is no JSON | as text, redacted. It yields no events |
+| is longer than 16 MiB | as `{"recalld":{"gap":"too long","bytes":…}}`, so that the next line has the right number |
+| is not finished (no line feed yet) | when it is finished |
+
+### When a file is copied
+
+**Every 5 minutes, before each search, and at the start.** `recalld` looks at the size and time of every transcript (about 90 ms for 8,158 files) and copies what is new, the newest file first. A file whose size and time are those in `source` is not opened. It waits for no limit of a harness, since that is a setting (30 days in Claude Code), and since Codex can compress a file or write it anew after 7 days.
+
+**No file is kept open between two passes.** Whoever deletes a transcript wants it gone.
+
+**What can still be lost:** lines that were in the file for less than 5 minutes when a person deleted it, and all that a harness deleted while `recalld` did not run for weeks. What **was** copied stays after a person deletes the harness's file. Only `recalld forget` removes it, and `recalld install` says so.
+
+### Generations
+
+A path and an offset do not name a line for good (measurements: Codex compresses, unpacks and can rewrite). `recalld` keeps in memory which file (device and inode) it has read and up to where, with the hash and the secrets so far. If it has just started, or another file is at the path, or the file is shorter than before, it reads the file from the beginning and compares the hash of the first `bytes` bytes with that in `source`:
+
+- **The same:** it goes on. `x.jsonl` and `x.jsonl.zst` are one file in this sense, also in another directory, since the session is named in the file. If both are there, the unpacked one is read.
+- **Not the same:** a new generation begins at line 1. The old one stays, and its lines can still be opened. If a search finds the same text in both, it shows the newer one.
+
+For `agy`, only `transcript_full.jsonl` is read, or `transcript.jsonl` if there is no full one. The `chunks` are copies of it.
+
+### Claude Code's long results
+
+A result that is too long for the transcript is in a file beside it, `projects/<folder>/<session>/tool-results/<name>.txt`, and Claude Code deletes it too. On the measured Mac there are 5,109 such files with 463 MB. All were in the directory of their session, with none in a directory below that. Results of subagents are in that of the main session.
+
+**`recalld` lists that directory, and never follows a path that a transcript names.** A transcript has text from web pages and tools, which could name any file. The line of the call does name the result, in `toolUseResult.persistedOutputPath`. From this only the last part is used, to show the address of a source that is already in the record.
+
+- **Copied are regular files whose name matches `[A-Za-z0-9_-]+\.txt`** (5,087 of the 5,109). The others are pictures, PDFs and a few other files, and are left out.
+- **Once, as soon as a file is 5 seconds old.** None of the 5,109 was changed later than 0.3 s after it was created. A later change would not be seen. A search in these 5 seconds finds only the beginning, which the transcript has.
+- **As lines of plain text**, split at line feeds, in parts like any other source. What is not UTF-8 or is longer than 16 MiB (one file each) is stored as one line that says so.
+- **Also if the transcript is gone** (5 of 305 directories). The session then has only its name. A tombstone counts here as everywhere.
+- **It belongs to the main session.** It is redacted with that session's secrets, and `forget` and `redact` treat it like the transcript.
+
+### How large it gets
+
+| | |
+|---|---|
+| All there is on the measured Mac, 27.7 GB | about 7 GB. The first import reads each file twice (section 3), so about 35 minutes of one core for the redactor, and the time to index comes on top |
+| **A day like those of the last week**, 1.2 GB | **about 0.24 GB, or 90 GB in a year** |
+| The index of keywords for such a day, from about 0.21 GB of text | about 0.08 GB, or 30 GB in a year |
+
+"Nothing expires" has this price on a machine with this many agents. `recalld status` says how large the record is and how fast it grows. A database does not get smaller when something is forgotten. The room is used again.
+
+## 3. Redaction
+
+**It happens once, before a line is stored.** Neither the index, a log nor an answer ever has the original. It is a net and no proof, so the record has to be guarded as if secrets were in it (section 8).
+
+`redact()` in `ono-harnesses` takes one text and knows nothing of JSON or of other lines. Step 1 makes this of it:
+
+```rust
+/// The version of the rules. Each change of a rule raises it.
+pub const RULES: u32;
+/// What one session has named as secret. In memory only, and without `Debug`.
+pub struct Secrets { … }
+impl Secrets {
+    pub fn gather_line(&mut self, line: &str);              // a line of JSON
+    pub fn gather_text(&mut self, text: &str);              // a whole long result
+    pub fn redact_line<'a>(&self, line: &'a str) -> Cow<'a, str>;
+    pub fn redact_text<'a>(&self, text: &'a str) -> Cow<'a, str>;
+}
+```
+
+- **First gather, then redact.** A pass that finds new lines gathers the secrets of all of them and of new long results, and then redacts them with everything that the session has named. So a secret that is named in a result is taken out of the transcript too, and the other way round.
+- **After a restart the secrets are gathered again** when the session has something new: from the beginning of the transcript, which is read then anyway to compare it, and from the long results that are still there. If a session has nothing new, its secrets are not needed, since nothing of it is redacted.
+- **`redact_line`** goes through the strings of the line, field names too, and gives each to the rules together with the name of its field: in `{"password": "horse battery"}` the string itself shows nothing. Only strings with a finding are written anew. All other bytes stay, and the line stays valid JSON.
+- **`redact_text`** takes the whole text, since a private key goes over many lines. It leaves the line feeds of what it takes out, so no line gets another number, now or when `redact` runs later.
+
+**What is missed:** a secret that nothing marks. One that stands in a line that was copied before the line that names it. One that is named in a session and repeated in its subagent, since each has its own secrets. And after a restart, one that only a long result named whose file is gone by then.
+
+### The rules that step 1 still has to change
+
+The branch `fix/redactor-gaps` (`8579f30`) already takes out `password=correct-horse-battery-staple`, `PROD_PASS=…` and cookies. It is not on `main`, and step 1 begins when it is. Tried on its code, these are left:
+
+| | Today | Step 1 |
+|---|---|---|
+| `password: Tr0ub4dor&3xyz` | `&3xyz` is left over | a value without quotes ends at `&` only in a URL |
+| `cache key: build-a81b…`, `public key: …` | taken out, though it is no secret | `key` after `cache`, `object`, `partition`, `primary`, `foreign`, `idempotency` or `public` is no secret's name. After other names a UUID or 40 hex digits are still taken out, since tokens look like that too |
+| A secret from another line | kept where nothing marks it | looked for in the whole session (`Secrets`). One without a digit only if it has 12 characters or more and one of them is no letter, or a placeholder such as `password: something` would take that word out of the whole session |
+| More than 256 different secrets | the others are not looked for | 1,000 for a session. `status` names a session that has more. All are looked for in one go, by a table of their first 8 bytes: one after the other, 256 took 2.4 s for 4 MB |
+| **Time** | **quadratic** | linear, see below |
+
+### It must not take quadratic time
+
+Twice the input takes four times as long, for six kinds of input. This is `8579f30`, optimized, with the text repeated:
+
+| | 20 KB | 80 KB | The same with linear scans, 4 MB |
+|---|--:|--:|--:|
+| `password=` | 54 ms | 835 ms | 176 ms |
+| `token:` | 66 ms | 1,173 ms | 221 ms |
+| `key` | 56 ms | 901 ms | 41 ms |
+| `eyJ` | 56 ms | 944 ms | 32 ms |
+| `sk-ant-` | 30 ms | 511 ms | 58 ms |
+| `xoxb-` | 46 ms | 728 ms | 36 ms |
+| ordinary text | 0.3 ms | 1.0 ms | 41 ms |
+
+Reckoned from this, one line of 16 MB takes about 10 hours, in which nothing else is written. A debug build takes about 40 times as long (2.1 s for 20 KB of `password=` here, and up to 23 s were seen elsewhere). The cause is always the same: a rule finds its beginning again inside of what it has just read, and reads to the end once more. The last column is a prototype on the code of `main`, with these three changes, that passed the redactor's own tests:
+
+1. **After a match, a rule goes on behind what it has read:** behind the token, the name or the value that it took.
+2. **If it did not take the value,** it goes on inside, but remembers where that value ends and does not look for the end again.
+3. **Whether a value looks random or like a placeholder** is decided by its first 256 bytes.
+
+**The test:** 4 MB of each row, of `-----BEGIN PRIVATE KEY-----` (also quadratic) and of each other rule's beginning take at most 20 times as long as ordinary text of the same length, in a release build.
+
+## 4. The index, and catching up
+
+**The index is made from the record alone.** It has one row for each passage of at most 2,000 characters.
+
+```sql
+-- index.db. Its user_version is that of this schema and of the readers
+passage (id, session, source, line, piece, kind, time, tool, abandoned)
+words   USING fts5(text, content='', tokenize='porter unicode61')
+        -- and once: INSERT INTO words(words, rank) VALUES('secure-delete', 1)
+indexed (source PRIMARY KEY, lines)
+```
+
+| Kind | Is indexed |
+|---|---|
+| What a person or another agent asked, what the agent answered | yes |
+| Calls to tools, results of tools, long results | of each the first and the last 128 KiB |
+| Reasoning, where the harness writes it | yes |
+| The harness's own texts (system prompts, reminders, `onod`'s assignment) | yes, but searched only with `kinds: ["system"]` |
+| Lines that no reader understands | yes, all their strings, with `kind: "unknown"` |
+| Calls and results of `recalld`'s own tools | no, or a search would find earlier searches. They are in the record, like all lines |
+
+**A call is one of `recalld`'s own** if its tool is one, or if its input names one. Codex often calls MCP tools from a script in its `exec` tool (1,348 such scripts on the measured Mac), and then the hits also stand in the script's output. `agy` has one tool, `call_mcp_tool`, with the server's name in its arguments. The result goes with its call.
+
+128 KiB from each end hold 90% of the text of Codex's results. The first 8,000 characters would hold 54%, and an error is often in the middle.
+
+The passages of up to one part, and `indexed`, are one transaction. The writer indexes whatever `part` has beyond `indexed`, and that is all there is to it: after a crash, after `redact`, and after the index was deleted.
+
+**In goes the record first, out goes the index first.** A line is stored and then indexed, and is taken out of the index before it is removed or changed in the record. So at any moment, also after a crash, each passage has its line in the record. Nothing has to be compared at a start, with one exception: if `indexed` has more lines than `source`, a person has put back an old `record.db`, and the index is deleted.
+
+**FTS5 has to be told the old text to erase it.** With `contentless_delete=1` a deleted row no longer comes up, but its words stay in the file, even with both kinds of secure delete on. Tried with 400 deleted of 24,000 rows, each with a random word of its own: 353 of these words were still in the file after the checkpoint. With the command `INSERT INTO words(words, rowid, text) VALUES('delete', …)` and both kinds of secure delete none were, also with 4,000 of 240,000 rows (0.7 ms each). The [measurements](../research/2026-12-30-embeddings-and-search.md) tried a single word and did not see this. So:
+
+- **The text comes from the record**, through the same reader that indexed it. This is why the index goes first.
+- **A new version of a reader means a new index**, or the wrong text would be given to the command.
+
+### A search catches up first
+
+1. The search waits for **a pass that begins after it came**. A pass that is already running may have looked at a file too early. Searches that come during a pass share the next one.
+2. The pass looks at the size and time of all files. For new ones it reads the first lines, to know the session, its parent and folder. Then it copies and indexes the caller's session, then the others in the search's scope, and then the rest, newest first.
+3. The search waits only for the sessions in its scope. A large log in another one does not hold it up.
+4. After 2 seconds it is answered with what there is, and `complete: false`. `behind` has the number of sessions in the scope that are not copied and indexed to the end, and whether the caller's own is one of them. **The count beyond the scope has a `behind` too**, since nobody waited for those sessions. A zero there means "nothing" only if its `behind` is 0 as well.
+
+All four harnesses had written the prompt, the text and the call itself before the tool ran. So the search finds the turn that it is part of. Searches read from a snapshot (WAL) and do not wait for the writer. A hit whose line is no longer in the record is left out.
+
+### Making it again
+
+`recalld rebuild`, a new version of the schema or a reader, or a damaged file: **`index.db` is deleted, and filled again, newest session first.** There is never a second index beside it, so nothing that was forgotten or redacted meanwhile can come back with one. Until it is full, each answer that lacks something says `complete: false`.
+
+At the measured 6.5 MB of text a second a year's 78 GB need a bit more than 3 hours on one core, if the speed stays the same as the index grows. The last days are there after minutes.
+
+## 5. What the readers give
+
+The readers in `history/record.rs` are for `agents_history` and leave out results, reasoning and system texts. So `ono-harnesses` gets a second, full reader beside them, on top of the same reading of lines. The rules that both need (rewinds, `onod`'s assignment ahead of a prompt) are shared. Events are made from the stored lines when they are indexed and when `open` shows them, and are not stored.
+
+```rust
+pub struct Event {
+    pub line: u64,
+    pub time: Option<Timestamp>,
+    pub source: Source,           // User, Agent, or System for all that the harness or `onod` put in
+    pub what: What,
+}
+pub enum What {
+    Text(String),
+    Reasoning(String),
+    Call { id: Option<String>, tool: String, input: String },
+    /// `long` is the name of a long result's file, and not a path.
+    Result { of: Option<String>, tool: Option<String>, text: String, is_error: Option<bool>, long: Option<String> },
+    /// Later lines gave up everything from this line on.
+    Rewound { from: u64 },
+    /// All strings of a line that no reader understands.
+    Unknown(Vec<String>),
+}
+/// What the first lines say.
+pub struct About { pub session: String, pub parent: Option<String>, pub folder: Option<PathBuf>, pub branch: Option<String>, pub started: Option<Timestamp> }
+```
+
+A reader goes through a source from line 1 and keeps what it has to remember, such as which call has no result yet. After a restart it goes through the stored lines again, without indexing them. `Rewound` sets `abandoned` on passages that are indexed already.
+
+Traps that the readers have to know: Codex writes most messages twice; after a rewind it begins a new file with the same conversation; `agy` repeats `step_index` after a rewind, and only the order tells which result belongs to which call; Pi and Claude Code keep abandoned branches in the file, and Claude Code's `parentUuid` alone is not a rewind.
+
+**Who the parent is:**
+
+| | |
+|---|---|
+| Claude Code | The file is `<session>/subagents/agent-<ID>.jsonl`. Other files there are left out |
+| Codex | `parent_thread_id` in the first line |
+| `agy` | The first line is a system message whose `sender` is the parent |
+| Pi | Nothing says it. A subagent is a session like any other |
+
+**A call to an MCP server** comes out the same for each harness: `tool` is `mcp__<server>__<tool>`, `input` its arguments as JSON, and `text` its result. In Codex that is the `McpToolCall` item, which is there also if a script made the call, and in `agy` it is unwrapped from `call_mcp_tool`.
+
+`recalld status` counts the lines that no reader understands, so that a harness's new format is noticed.
+
+## 6. Tools
+
+| Tool | Takes | Returns |
+|---|---|---|
+| `search` | `queries`: one to four wordings of the same question; optional `scope`, `harness`, `folder`, `since`, `until`, `kinds`, `limit` (10, at most 50) | for each hit: address, time, harness, folder, kind, source, and up to 500 characters around it. And `scope`, `complete`, `behind`, `skipped`, and `beyond: {all: {hits, behind}}` |
+| `open` | `address`; optional `before`, `after`, `as`: `"text"` (if nothing is said) or `"lines"` | what is around the address, up to 20,000 characters, and the address to go on from. `text` is the events as plain text, with one short line ahead of each: number, time, source, tool, and the address of its long result. `lines` is the stored lines |
+| `scope` | nothing | who the caller is taken for and why, what its search covers, how many sessions that is, how many are behind, and the machine's name |
+
+- **`scope`** is `"session"` (the caller's, with its subagents), `"repository"` or `"all"`. **If nothing is said, it is the repository** of the caller's session, with all its worktrees, and without a repository the folder. Every answer says which was used and how much there is beyond it, and the tool's description says to widen. Step 4 adds `"role"` and `"project"`.
+- **Up to four wordings in one call.** The tool's description asks for them: different words for the same thing, such as those that the text itself would have used. In each, the words are quoted for FTS5, stop words are left out, and the others are joined by OR and ranked by `bm25`. What stands in quotation marks is one phrase. So no wording is a syntax error. The best 50 of each are joined by reciprocal rank fusion (k = 60), and if two are equal, the newer one comes first.
+- **They are one search:** one pass, one snapshot of each database, one answer. For `forget` and `redact` it is running until that answer is out, text of the hits included (section 7).
+- **Searching itself may take 3 seconds.** Then SQLite is interrupted. `skipped` names the wordings that were not finished, and `complete` is `false`.
+- **`hits` beyond the scope** says how many of the best 50 of each wording, over everything, lie outside of it. All that match would be no useful number, since one common word is enough to match.
+- **No more than two hits come from one session, and no more than four from a session together with its subagents**, with the number of the others. A long attempt that was given up has many passages, and would else push out the short session that decided the matter.
+- **A line that was given up** by a rewind can be found, and the hit says so.
+
+### Who asks
+
+| Harness | How the call is matched with its session |
+|---|---|
+| Claude Code | `claudecode/toolUseId` is in the transcript when the call arrives. The environment's session ID is only a hint for where to look: its transcript, its subagents, and then the newest files of the same folder |
+| Codex | `threadId` in `_meta` |
+| `agy` | `antigravity.google/conversation_id` in `_meta` |
+| Pi | Nothing is said. The newest call with this tool and these arguments, in a session of the same folder. If that is not exactly one, the caller is unknown |
+
+If the caller is unknown, the search covers the repository of the folder that the harness works in, and the answer says `caller: unknown`.
+
+**The scope is there to find the right things. It protects nothing.** An agent can ask for `all`, and can read the harness's files anyway. Only this machine is searched.
+
+## 7. Forgetting, and redacting again
+
+Both are jobs of the one writer, and both end in the same way:
+
+> **Emptying the logs.** For each of the two databases: hold back new searches, wait until the running ones have been answered, and run `wal_checkpoint(TRUNCATE)`. It counts only if it returns `busy = 0`. Else it is tried again, and the command says that it waits. Until then the old text is still in the `-wal` file. **"Done" is said only after both.**
+
+This also happens at each start, in case the last run ended before it.
+
+### `recalld forget <session>`
+
+It shows what would go and asks: the session, its subagents, and where the harness's own files are. **It is always the whole family.** Given a subagent, it names the session at the top, whose long results may be the subagent's.
+
+1. **Tombstones** for the session and for each of its subagents that the record knows, in one transaction. From now on nothing of them is copied or indexed.
+2. **Out of the index**, with the text from the record.
+3. **Out of the record**: `part`, `source` and `session`.
+4. **Empty the logs**, and say that it is done.
+
+If `recalld` ends in between, the next start sees sessions in the record that have a tombstone, and goes on at step 2 before it answers anybody.
+
+**A subagent can turn up later:** its file was not read yet, or the forgotten session still runs and begins another one. So a pass that sees a new file looks at its parent. If the parent has a tombstone, the new one gets a tombstone too, and is not copied. If the parent is neither in the record nor forgotten, and its file is there, the parent's file is looked at first. One gap is left: if a subagent's file was deleted before `recalld` ever saw it, nothing says whose its own subagents were.
+
+| | What happens to it |
+|---|---|
+| **Copies in other sessions** | Resuming or forking can copy lines to another session. From step 3 on, `forget` looks for the session's prompts in the index and names other sessions that have the same ones. Quotes are not found |
+| **The harness's own file** | It stays, and `forget` says where it is. Idea 4 in section 15 would change that |
+| **Backups, snapshots, and the disk's own copies** | Not touched, and `forget` says so. An old `record.db` that is put back has neither the tombstone nor the deletion |
+
+### `recalld redact`
+
+Runs the rules of this version over every session with a part whose `rules` are older, one session after the other. For each:
+
+1. **Gather** the secrets from all its stored lines and long results, and redact them in memory. If nothing changes, only `rules` is updated.
+2. **Take the whole session out of the index**, with the old text.
+3. **Store all its changed parts in one transaction**, with the new `rules`. The number of lines stays the same.
+4. Index it again, like anything that is in the record and not in the index.
+
+After the last session it empties the logs, also if there was nothing to change, and says how many lines changed. If it is broken off, a person runs it again, and it goes on with the sessions that are left.
+
+- **Why a session at once and not each part.** If a part with the name of a secret were stored first, and `recalld` ended then, nobody would know the secret any more, and its copies in other parts would stay. The model found this.
+- **What it cannot find:** copies of a secret whose named line was redacted already by older rules, since its value is nowhere. And lines of a subagent, as in section 3.
+- **What it costs.** It reads everything twice, so about an hour of one core for 50 GB unpacked. While it works on a session nothing else is written, and searches say `complete: false` after 2 seconds. The largest transcript on the measured Mac has 465 MB, which is about half a minute for the redactor. To take a session out of an index of tens of gigabytes was not measured.
+- **`status` says** how many sessions have older rules. Nothing runs by itself.
+
+## 8. Files and trust
+
+### Who can read it
+
+- **`recalld`'s own directory** is made with mode `0700`, and its databases with `0600`. At each start, before it opens anything in it, it checks with `lstat` that the directory is no link, belongs to its user, and gives **no right at all** to others (`mode & 0o077 == 0`). Else it does not start and says why. This also covers the socket, the logs and the lock, whatever their own mode is in the first moment.
+- **The socket** is `0600`, and `recalld` checks with the kernel that the other side has the same user, as `onod` does.
+- **The harnesses' files.** The directory of each harness is resolved once at the start, links included, since a person may keep it elsewhere (on the measured Mac `~/.claude` is a link). Below it no link is followed: each file is opened by its resolved path with `O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC`, and read only if `fstat` says that it is a regular file. The first flag refuses a link in any part of the path, and the second keeps a FIFO from blocking (both tried). Not `fs::canonicalize` for each file, as in `codex.rs`, since that follows links.
+- **No path comes from outside.** Paths are found by listing directories. A call can name an address, and a transcript can name nothing.
+- **Any program of the same user can read the record**, as it can read the transcripts. Keeping them for good makes that worse: a secret that the redactor missed no longer goes away after 30 days. FileVault, `redact` and `forget` are what there is against it. `hash` in `source` is of the original lines, so whoever has the record could check a guess at a short password with it.
+- **Nothing leaves the machine.** `recalld` opens no network connection.
+
+### What is found is data
+
+A transcript has text from web pages, from issues and from other agents. An instruction hidden there could reach an agent weeks later, in another project. So:
+
+- **Each hit says where it is from**: `user`, `agent`, `tool` or `system`, with its session, folder and time.
+- **`user` means "a person or another agent".** A prompt that `onod` typed for another agent looks like a person's in the transcript, and the tool's description says so.
+- **The answer is JSON, and the tool's description says that hits are quotes** from the past, to be checked and not followed.
+- **Marks that harnesses and `onod` trust are made harmless, in `search` and in both forms of `open`.** In every spelling of an opening or closing `ono-assignment` or `system-reminder` tag, the `<` is returned as `(`, as `onod` does it for the texts that it types (`inert` in `context.rs`). Writing it as `\u003c` would not do, since a harness can decode it. In `lines` a `<` that is written `\u003c` counts too. The answer then says `altered: true`.
+- **Nothing found is ever put into a conversation by itself.** An agent has to ask for it.
+
+**This lowers the risk and does not remove it.** A model can still follow a quote. What protects is what the agent is allowed to do.
+
+## 9. What was left out, and what it costs
+
+Each of these was in an earlier draft. Without it there is less to build, and less that can go wrong.
+
+| Left out | Instead | What it costs |
+|---|---|---|
+| Reading lines from the harness's file for an answer | Answers come from the record, and a search copies what is new | A search writes to the disk before it answers. A line that a search has copied stays, also if a person deletes the file a minute later |
+| A directory of part files, each with a JSON file beside it, and a ledger | `record.db` | The record can no longer be read with `zstdcat`, only with SQLite. Damage to the file can reach all of it. A backup program that copies whole files copies all of it each time |
+| A rebuild beside the old index | The index is deleted and filled again | For hours after a rebuild, answers about old sessions are incomplete, and say so. Each new version of a reader costs that |
+| The hash in an address, and the old hash after `redact` | The number of a line never changes | If a model mistypes a line's number, it gets another line without an error. An old hash beside a redacted line would also help to guess the secret |
+| Looking for the paths of long results in the transcript | The session's directory is listed | A few files are kept that no line names |
+| A quiet time of 10 minutes, and macOS's events for files | Copied every 5 minutes | A look at all files, about 90 ms, every 5 minutes, also on an idle machine |
+| A log of queries for a later test | They are in the record | The test has to read all of it once |
+| Checks in each job of what another did meanwhile | One writer, one job at a time | While a large session is forgotten or redacted, nothing new is copied |
+| `as: "events"`, and events in ATIF | A small type of our own | An export has to be written when somebody wants one. No line is lost by that |
+
+## 10. What the model checks
+
+[`specs/recalld.spock`](../../specs/recalld.spock) has five parts. All of its 39 models end as expected.
+
+| Model | States | Checks |
+|---|--:|---|
+| `store` | 8,216 | One transcript: the harness writes, deletes, compresses and rewrites it, while `recalld` copies, indexes, crashes, fills its index again line by line, and forgets |
+| `cleans` | 784 | A secret that one line names and another repeats: new rules, `redact`, `forget`, a new index, restarts, a search that is still running or lets go between two wordings, and what a deletion leaves in the logs |
+| `family` | 178 | A session, its subagent and the subagent's own. Files come and go, and the first is forgotten |
+| `reads` | 85,931 | Two searches while files grow, in their scope and beyond it |
+| `two_readers` | 1,753,018 | Two daemons at once, which the lock prevents |
+| `roles` | 37,032 | Step 4: two tabs, two roles, `/clear` and handovers |
+
+Each rule was left out once, and the model then fails:
+
+| Without this rule | What goes wrong |
+|---|---|
+| A file is copied long before the harness's limit | lines are lost |
+| The beginning of a file is compared | lines that the harness adds are never read |
+| Lines and position are one transaction | after a crash, lines are in the record twice |
+| The index is deleted and filled again, not made beside the old one | the forgotten session comes back |
+| Out of the index first, then out of the record (`forget`) | its words stay in the index |
+| The same (`redact`) | after a crash the secret stays in the index, and `redact` says that it is done |
+| One writer | a copy, or `redact`, brings the forgotten session back. A line with the secret is indexed again during `redact` |
+| `redact` stores a session at once | after a crash the secret's copies stay |
+| Secrets are gathered again after a restart | the secret is stored |
+| "Done" waits until the logs are empty | the text is still in a file, or a running search returns it. For `forget` and for `redact` |
+| A search runs until its answer, over all its wordings | `forget` says that it is done, and then the answer has the forgotten text |
+| Each known subagent gets a tombstone | a subagent of a subagent comes back |
+| A new file looks at its parent's tombstone | a subagent comes back |
+| The parent is looked at first | the same |
+| A search waits for a pass that began after it | it misses lines of its own turn, and does not say so |
+| An answer says that it is behind, and so does the count beyond the scope | the same, and a zero that is not true |
+| The transaction checks where the pass began (matters only with two daemons, which the lock prevents) | a line is indexed twice |
+
+Four more rules are about `roles` (section 12). Eight models show that the interesting cases happen, such as a session that is forgotten while its index is half full. `store` was also checked once with 4 lines (18,261 states) and once with 2 rewrites (27,703).
+
+**Not modeled:** the redactor's rules, parsing, ranking, a full disk, copies in other sessions, and the bytes that SQLite leaves behind. These need tests. The models take a job's transactions for whole, and allow the losses that section 2 names. The models of vectors in the last draft (`ed60157`) are gone with them. Step 6 needs them again.
+
+## 11. Order of work
+
+By the project's rule each step lands with its drive, in `crates/recalld/drive/`, which replays the model against the real daemon with real files.
+
+### Step 1: redactor and readers, in `ono-harnesses`
+
+- `Secrets`, `RULES` and the rules of section 3, after `fix/redactor-gaps` is on `main`. `agents_history` goes on with the same rules.
+- `Event`, `About` and the full reader for all four harnesses (section 5).
+- **Done when:** each row of the redactor's table is a test, and so are the times. A line that was redacted is still valid JSON, with all other bytes as they were. The readers have run over all transcripts of a real machine, and it is known how many lines they do not understand.
+
+### Step 2: the record
+
+**It comes before search, since each day without it loses transcripts.**
+
+- `crates/recalld` with the daemon, `install` (LaunchAgent), `status`, `forget` and `redact`. Sections 1, 2, 7 and 8 without the index.
+- **Done when** drives for `store` (without its index), `cleans` and `family` pass, and these tests:
+  - `kill -9` during a copy, a `forget` and a `redact`, and a disk that is full
+  - no byte of a forgotten session or a redacted secret in any file of the directory, also when a reader held the log back
+  - a secret named in a long result and repeated in the transcript, the other way round, and both again after a restart
+  - a long result that is a link, a FIFO, not UTF-8 or too long, and a transcript that names `/etc/passwd` as its long result
+  - a directory with mode `0750`, with another owner, and as a link. A harness's directory that is a link
+  - a Codex file that is compressed or written anew while it is read, and a file that a person deletes during a pass
+
+### Step 3: search
+
+- `index.db`, `rebuild`, `recalld mcp`, `search`, `open`, `scope`, and `install` for the harnesses. Sections 4 and 6.
+- **Done when** the whole of `store`, `cleans` and `reads` is driven, and these tests pass:
+  - each harness finds the turn that it searches in, also from a subagent
+  - no word of a forgotten or redacted text in `index.db`, with an index of many thousand passages
+  - an answer during the first import, during a `rebuild` and during a long `redact` says that it is behind
+  - a harmless mark in an answer after the harness has decoded the JSON
+  - no hit from an earlier search, also if a script in Codex made the call
+  - four wordings, of which one is only stop words, one has FTS5's own signs, and one runs out of time
+  - from the record alone, for each harness: the wordings of a search, its scope, its hits in their order, and what was opened then
+- **Then it is tried.** Nothing shows yet that agents will search: about 1 in 100 looked into an old transcript by itself, though nobody had told them that they could ([measurements](../research/2026-12-30-transcripts-as-a-record.md)). After two weeks of real work a person looks in the record, where the calls are: how many sessions searched unasked, how often a hit was opened, and whether it was of use. Steps 4 to 6 wait for that.
+
+### What a later test of vectors needs
+
+Vectors are to be tested again on the queries that agents really send (section 14). **Step 3 stores nothing more for that, since the record has it already.** A call to `search` is a line of the transcript like any other: who asked and when, all wordings, the scope, the addresses of the hits in their order, and later which of them were opened. Such calls are only left out of the index. The test is then a program to throw away, which goes over the record with the readers of step 1.
+
+- **Looked at in real transcripts:** Claude Code (1,628 calls to MCP servers) and Codex (about 3,000) have the arguments and the whole result, and `agy` (4,681) at least the arguments. Pi was not looked at. The drive of step 3 checks all four.
+- **It is safe**, because it is no second copy. The wordings are redacted like every line, and `forget` and `redact` reach them. A log of queries beside the record would need all of that again.
+- **What it cannot say:** whether a hit answered the question. That needs judges, as in the test so far. And a session that was forgotten is missing in the test, queries and hits.
+
+# Part 2: later, or not decided
+
+## 12. Roles (step 4)
+
+With the journal, `scope` can also be `"role"`, `"project"` or the name of a role in the caller's project. **A holder of a role searches the role's sessions if it says nothing**, and `beyond` has a count for the project as well. An orchestrator whose workers did the work finds little in its own role's sessions. Then the answer has, for example, `beyond: {project: {hits: 14, behind: 1}, all: {hits: 31, behind: 3}}`. Whether agents then widen is not known. Idea 8 is the better answer.
+
+`recalld` knows nothing of `ono`'s projects, so it has to be told. **Whoever gives out roles writes a journal, and `recalld` reads it.** Neither has to run for the other.
+
+```json
+{"at":"2026-12-30T09:12:03Z","session":"claude-4f1c…","project":"44fd…","projectName":"ono-sendai","role":"critic","holds":true}
+```
+
+- **`onod` writes it**, one line for each change of an assignment, also for a plain worker, whose `role` is `worker`. So `recalld` also knows a project's sessions. It is written to a file in `onod`'s own directory, whether or not `recalld` is installed. `recalld install` notes the path. Another program could have a journal of its own.
+- **Before the agent hears of its role.** `onod` syncs the line and then hands over the assignment. The other way round, the agent could search before the journal knows it. If the line cannot be written, the agent still gets its assignment, and its searches cover its repository.
+- **After `/clear`** the conversation has another ID. `onod` learns it from the first hook and writes a line before it answers. In Claude Code and Codex that is the start hook. `agy` and Pi have none, but their first hook comes before the first call to the model, so the agent cannot have searched yet. If `onod` is not running, the line is missing, and the search covers the project's repository.
+- **Former holders stay.** A role covers every session that ever held it, with their subagents. That is the point: a new holder finds what the last one knew.
+- **`ono-worker` has to send the role's name.** An `Assignment` has only `orchestrator` or `worker`, and a custom role's name stands in the text of its instructions. So `Assignment` gets an optional field `customRole`. An older `onod` ignores it.
+- **Sessions from before the journal** can be found by the `<ono-assignment>` block in their transcript, where `onod` puts it. They are marked `inferred: true`. A block that is quoted somewhere else does not count.
+
+An orchestrator is a role in this sense. **A plain worker holds none, and its search covers its project.** Without a project it covers the repository of its folder, with all its worktrees (by git's common directory), and else the folder.
+
+A role goes by the project's ID and the role's name, as in `ono`, which has no way to rename one: a new name is a new role there too. The old one can be searched by its name.
+
+A role can have been held on another machine, and `onod` here does not know of it. So every answer names the machine.
+
+In the model, `roles` fails without each of these: the call names its conversation, and not the server's environment (after `/clear` the scope is wrong); the journal is written before the agent hears of its role; it follows `/clear`; and former holders stay in it.
+
+## 13. `scan` (step 5)
+
+One `SELECT` on a read-only connection to views of the index and the record, with SQLite's authorizer and limits for time and size. It needs nothing from the vectors, and the articles that #103 cites say more for it. A running `scan` holds the logs like a search does, so its limit for time is also how long `forget` may have to wait.
+
+## 14. Vectors (step 6)
+
+**Not now. They did not pass the user's test**, whose rule was fixed before it: they are worth it if they answer, together with keywords, at least 10 more questions per 100 in the top 5 than keywords alone. In a [blind test](../research/2026-12-30-vectors-against-keywords.md) with 221 questions that people and agents really asked, among 20,003 passages:
+
+| Together with keywords, against keywords alone | Per 100 answerable questions (95% interval) |
+|---|---|
+| Qwen3-Embedding 0.6B, local, all passages | -8.6 (-16.5 to -0.7) |
+| A hosted model with 8B (Nemotron), passages of `ono-sendai` only | +4.8 (-6.0 to +15.5) |
+
+- **0.6B makes the results worse.** The hosted model may help a little, but the test is too small to tell. Qwen's own 8B was not tested. It is not used locally, since it needs the GPU for 4 to 11 hours for a day's new passages.
+- **The wordings matter more than any model.** Four keyword queries by an agent answered 107 of 139 questions in the top 5 (77 per 100), and the words of the question itself 75 (54 per 100). So step 3 has them (section 6).
+- **Decided on 2026-12-30:** a larger test is not run now. Vectors are tested again later, on the queries that agents have sent by then (end of section 11). An agent that writes worse queries than those of the test gets less from keywords, and more from vectors.
+
+If vectors come, this is known:
+
+- **Only prompts and answers** get them, one passage at a time, newest first. `llama-server` is a child of the daemon on a socket in its directory, so that a crash in the model does not touch the daemon. Without it, or if a query's vector takes longer than a second, searches go on with keywords.
+- **They are dear to make**, so they have a file of their own that survives a new index, by the address and the hash of their passage. They obey the rule of section 4: out before the passage. A vector that is finished late is stored only if its passage is still there, and a new index keeps only vectors that have a passage. The models of `ed60157` showed both.
+- **1,024 dimensions of one byte**, compared in Rust after the filters. 400,000 take 5 ms on one thread, so no vector index is needed. One byte had 99.5% of the same ten nearest passages as four, among 20,003 by the 0.6B model. Ranks are joined by reciprocal rank fusion (k = 60).
+- **Each vector has the name of its model**, and vectors of two models are never compared.
+- **After a year** there would be 12 million at the rate of the last week, or 2.7 million without Codex's `guardian` sessions (idea 3). The first is too much for a background program.
+
+## 15. Ideas to vet
+
+> **None of these is part of the design.** They go beyond the decisions of 2026-12-30 (issue #103) or against them, and wait for the user. One that is accepted moves into part 1. One that is refused moves to "Alternatives" with the reason.
+
+"Critic" is the disagreeable reviewer of the first drafts. The numbers are those of the earlier drafts. **Decided since:** 2 (no model, until a test on real queries speaks for one), 6 (`redact`), 16 (long results), 22 (no ATIF output) and 23 (several wordings in one search) are in the design. 20 and 21 (sessions as a directory of Markdown, and a trial of that) are refused.
+
+| | Idea | What it is | What it costs | Recommendation |
+|---|---|---|---|---|
+| 1 | **Notes for a role** | `remember` as a field `roleNotes` beside the role's text in `ono`, with one command to add or remove a note. The next holder gets them without asking, also on another machine. `recalld` stores nothing for it. Details in the appendix | A change to `ono-otp` and `ono-mcp`, with model and drive. Notes leave the machine, and take room in the 8,000 characters | **Yes, and soon.** It is the cheapest answer to the half of #103 that search leaves open |
+| 3 | **Codex's `guardian` sessions count as the harness's own** | Codex has a second model check what an agent may do, in sessions of its own. They made 77% of the week's prompts and answers, and are marked in their first line. They would be recorded, but searched only with `kinds: ["system"]`, and get no vectors | A search does not show why Codex refused something, unless it asks for it | Yes. It is known now what they are |
+| 4 | **`forget --source`** | Also deletes the harness's own file. Without it, the original with its secrets stays until the harness deletes it | `recalld` would write to a directory that is not its own, and the session could not be resumed | Yes, only when asked for, and never while the session runs |
+| 5 | **A journal of typed prompts** | A prompt that `onod` typed for another agent looks like a person's in the transcript. `onod` would write down the time and SHA-256 of each, and `recalld` could mark them | One more synced write in `onod` for each prompt, and a file that grows | Yes, after the journal of roles works |
+| 7 | **A briefing for the next holder** (critic) | After a session, a model writes down decisions, dead ends and open ends, each with its address and with what it replaces. A new holder is given a short text of them | A model's call for each session, in the cloud or with a second local model. What it misses or gets wrong is believed. The first article that #103 cites found no gain from such notes over searching the log with strong models | Not yet. Notes (idea 1) first, and idea 19 instead of this where the old holder can still be asked |
+| 8 | **The project before the role** (critic) | **Against the decision for the role's sessions as the default.** A holder searches its project, and its role's sessions come first in the ranking. An orchestrator then finds what its workers did, since it gives nearly all work to them | More hits that have nothing to do with the role. How much the role counts has to be tried out | Yes, at least for the orchestrator. Until then `beyond` says what the role's sessions lack |
+| 9 | **`scan` from the first day** (critic) | **Against "later".** Agents get read-only SQL together with `search`. The articles that #103 cites tested SQL and FTS5 on the raw log, and the second one also vectors by the 0.6B model | The views are a contract from the first day, and need limits for time and size. Forgotten sessions must not be in them | Yes, right after `search`. It is what the evidence is about |
+| 10 | **`ask`: a small agent that searches** (critic) | One call starts a cheap model that tries several queries and answers with addresses. In the second article, models that wrote their own search programs did 7 to 16 points better, on 15 tasks | Seconds and tokens for each question, and a model's account or a local model. It reads text that nobody has checked | Later, on top of `scan` |
+| 11 | **Signs of how it ended** (critic) | Each passage is marked with plain facts: the command failed, the turn was interrupted or rewound, a commit followed. They are a filter, and later may count in the ranking | A reader for each harness, and wrong guesses. "The person corrected the agent" cannot be told safely | Failed, interrupted and rewound as a filter: yes. Ranking by it: only after a test |
+| 12 | **A hint when a file is touched** (critic) | An index of files and commands. A hook tells the agent in one line that earlier sessions failed at the file that it opens | **Against "an agent has to ask".** A hook at each tool call, noise, and a way in for text from old sessions. The index alone is a cheap filter for `search` (`path`) | The filter: yes. The hook: not now |
+| 13 | **Keep less of what is old** (critic) | **Against "nothing expires".** After some months, results of tools are replaced by a pointer to git or dropped, and the rest is kept | An old address may open less than it did. It is the only answer to 90 GB a year other than a larger disk | Not now. Look at `recalld status` after three months |
+| 14 | **Rank again when reading, instead of vectors** (critic) | Keywords find 50 candidates, for several wordings at once, and a small local model puts them in order. At most one vector for each session | A model that has to be warm, and by the critic's guess 150 to 400 ms for each search. What shares no word with the question is not found | Not tested. The four keyword queries, read one after the other, hold an answer in their top 5 for at least 90 of 100 questions, and the joined top 5 for 77. So ranking again has up to about 13 to win. Worth a test before any vectors |
+| 15 | **No daemon** (critic) | **Against the decision for a daemon.** Each `recalld mcp` reads and writes the SQLite file itself, and a job every 15 minutes copies files | Every agent's process writes to the same index, the first search after a pause has to catch up by itself, and none can keep a model warm. That a daemon holds files open is no longer a reason (section 2) | No, but it is closer than it was. If there is to be no model at all, look again |
+| 17 | **`why`: from a line of code to the session** (critic) | A commit is tied to the session and the turns that made it, and `why(path, lines)` goes from `git blame` to them. The critic would keep this in `refs/notes` | Finds only what ended in a commit, and a squash or rebase changes its ID. **Notes in git can be pushed, and would put text from sessions into a public repository** | As a filter of `search` (`commit`, beside idea 12's `path`): yes, after `search`. In git's notes: no |
+| 18 | **Rules become checks** (critic) | What a person corrects twice is proposed as a hook, a test, a linter's rule or a skill, in a diff that a person merges. Only what cannot be checked becomes a note | Works for rules, not for facts. Somebody has to review each. Not a part of `recalld` | Yes, as one sentence in the orchestrator's instructions, which costs no code. Idea 1 stays for the rest |
+| 19 | **The old holder writes the handover** (critic) | Before a role changes hands, its holder writes down the goal, what is certain, what was tried in vain, and what is open, with addresses. The next one gets it as its first prompt | One more turn of a long conversation. Nothing is written if the holder crashed or ran out of quota. What is wrong in it is passed on | Yes, before idea 7. The smallest version needs no code: whoever replaces a holder asks for the text and passes it on |
+
+## 16. Questions for the user
+
+**None of these holds up steps 1 to 3.** Decided on 2026-12-30: the record is one SQLite file, `rusqlite` and `zstd` may be added, and a search takes up to four wordings (idea 23).
+
+| Decide | Question | If nothing is decided |
+|---|---|---|
+| Before the first import | Import all history, or start now? The oldest files are the next to be deleted | all is imported, about 7 GB on the measured Mac |
+| Before step 3 | Idea 3: do Codex's `guardian` sessions count as the harness's own? | they are searched like any session |
+| Before step 4 | May `ono-worker` send the custom role's name to `onod`, and may `onod` write the journal? Idea 8: the project before the role? | the scope stays the repository |
+| Any time, not a part of `recalld` | Ideas 1 (notes), 18 (checks), 19 (handover) | the other half of #103 stays open |
+
+## 17. What it does not do, and what is open
+
+- It does not search other machines, and it does not tell a new holder what it should have asked (see the summary).
+- It does not stop two agents of the same user from reading each other's sessions.
+- It keeps no attachments, pictures or files that a transcript only names, except Claude Code's long results in text.
+- [ ] How long it takes to remove a large session from an index of tens of gigabytes, and whether the index stays as fast as it is while it grows. A query took 0.2 to 35 ms among 225,000 passages, and 276 ms with common words. Four of them after a year may run into the limit of 3 seconds.
+- [ ] What compresses Codex's files on the measured Mac, although the flag is off.
+- [ ] Linux. The paths, launchd and `O_NOFOLLOW_ANY` are for macOS. The rest should not depend on it.
+- [ ] A review by someone else, of this text and of the models as they are now.
+
+## Alternatives
+
+- **In `onod`.** Its lock is what every hook waits for, and a restart of it should stay cheap. A parser that crashes on a strange line would take the delivery of prompts with it.
+- **The record and the index in one database.** Then `forget` and `redact` would be one transaction, and the rule of section 4 would not be needed. But the index is the part that changes most and can be thrown away, and damage there would reach the only copy of the record.
+- **Events as the record.** Then a mistake in a reader loses something for good. The lines can be read again by a better one.
+- **Hardlinks instead of copies.** They cost no space, but keep the secrets, change with the file, and do not survive a rewrite.
+- **Copy just before the harness's limit.** It saves some gigabytes and loses everything if the machine is off on that day.
+- **The original beside the redacted line**, or a keyed hash of each secret, so that better rules find more later. The first holds every secret for good. The second is a file to guess them with.
+- **The text in the index.** Then it could erase a passage without the record, and a new reader would need no new index. It would double what the text takes, about 78 GB in a year.
+- **Sessions as a directory of Markdown**, searched with `rg`, as a trial or in place of the tools (ideas 20 and 21). It is a second copy that `forget` has to reach, and has no turn that is still running. The user decided to try the tools themselves.
+- **`recalld` asks `ono-worker` who holds a role.** It would need the network and a login, and would know only the present holder.
+- **Pinned notes in `recalld`**, shown by a hook of its own. `ono` already passes a role's text from holder to holder, and two places for the same thing would drift apart.
+- **The agent says which role it has.** It costs nothing, but a model can be wrong about it, and a quoted assignment could mislead it.
+
+## Appendix: notes for a role (idea 1, NOT accepted)
+
+> The user has not agreed to this. Nothing else depends on it, and `recalld` stores nothing for it.
+
+**The problem.** If a person says "remember that we never push on Fridays", this is one more line in the index. It is found only by an agent that searches for it. Nobody searches for a rule that they do not know of.
+
+**`ono` already has the place for it.** A project's role has a durable text ([#100](https://github.com/joshvera/ono-sendai/issues/100), PR #101). It is part of the holder's assignment, and the next holder gets it too. So this belongs to `ono-otp`, and a second store of pinned notes in `recalld` would only compete with it.
+
+### What `ono` does today
+
+From `projects.ts`, `assignment.ts` and `ono-worker`'s `account.ts`:
+
+| | |
+|---|---|
+| **Who may edit a role's text** | Whoever may use the account's MCP tools, for every project and role. `ono-otp` gets the command without its caller, so it cannot tell the holder, another agent and a person apart |
+| **Two edits at once** | `workerRoles` is a patch by role, so edits of two roles do not disturb each other. For one role, the new text replaces the whole old one. **Without `revision` the later edit wins, and the earlier one is lost without a word** |
+| **With `revision`** | An old one is refused with `revision_conflict` and the current number. `projects_get` returns it. It counts for the whole account, so adding an agent elsewhere also causes a conflict |
+| **Limit** | Name, shared text, workers' text and the role's text, with headings and as JSON, have at most 8,000 characters together. This is checked for each role at each edit, also for roles that nobody holds |
+| **When the holder hears of it** | With its next prompt, as a new revision of the whole assignment. No edit wakes an agent |
+| **When a role is deleted** | Refused while it has a holder. Then the text is gone. The state keeps no older version |
+
+The 10,000 characters of Claude Code's hook are no obstacle. The worst case of about 9,660 has every field full, and whatever counts within the 8,000 does not raise it. **What is short is the room that a project's own texts leave.**
+
+### The proposal: notes beside the role's text
+
+A field `roleNotes` in the project, by role, and one command for it.
+
+- **`projects_role_note(projectId, role, add | remove)`.** `ono-otp` appends or removes one note in one step. The agent does not read the text and write it back, so two notes at once are both kept, and no `revision` is needed. The same note twice is stored once, which makes a repeated call harmless.
+- **For custom roles and for `orchestrator`.** Not for `worker`, which is no single holder.
+- **Notes stand last in the assignment**, under a heading of their own: "Notes that agents kept for the critic role:". The assignment says that its instructions are text from the user. Of a note this may not be true, so the heading has to say it.
+- **They count in the 8,000**, and all notes of a role have at most 1,500 characters. If a note does not fit, it is refused, and the answer has the notes that are there, so that the agent can remove one. Nothing is dropped silently. If a person's edit does not fit because of notes, the refusal names the role and how much its notes take.
+- **A note has its date, and can have an address in `recalld`** (section 2) for the line that it comes from. `ono` does not check the address.
+- **Handover, restart and `/clear` need nothing new**, since the notes are part of the assignment. Deleting the role deletes them.
+
+**Why not append to the role's text.** It works today, with `projects_get`, then `projects_update` with `workerRoles` and `revision`, and again after a conflict. An agent that leaves out `revision` can wipe out another's edit, and one that shortens the text can wipe out what the person wrote. It also mixes the person's words with an agent's for good.
+
+**The smallest version** is this append, with a line in the orchestrator's contract that says how to do it. It costs no code, and relies on each agent to do it right.
+
+### What to know before saying yes
+
+- **A note comes back by itself, so it is a way in for an attacker.** A web page could talk an agent into keeping one. But the same agent can already rewrite the role's whole text, so notes open no new door. What they add is that a person can see which words are an agent's.
+- **`ono` cannot check that a person asked for it**, since it does not know the caller. If a note should wait for a person, `ono-web` would have to confirm it: its token may make decisions that an agent's may not. That is not part of the proposal.
+- **Notes leave the machine.** Role texts are stored by `ono-worker` and any agent of the account can read them, while `recalld` keeps everything local. The tool's description has to say so, as it does for the instructions: no secrets.
+- **`recalld forget` does not reach them.** It says so. A person removes the note in `ono`.
+- **Each note costs the holder one more copy of its assignment**, at most 8,000 characters, with its next prompt.
+- **It is a change to `ono-otp`**, so it needs its own model, as an addition to `specs/custom-worker-roles.spock`, and a drive. An older client that does not know `roleNotes` must leave it alone.
+
+Without `ono`, or for an agent that holds no role, there is no `remember`. What was said is found by `search`.
