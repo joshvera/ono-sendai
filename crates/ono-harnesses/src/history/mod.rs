@@ -7,7 +7,10 @@ mod wire;
 
 pub use wire::*;
 
-use crate::{context::without_assignment, event::Harness};
+use crate::{
+    context::{behind_block, without_assignment},
+    event::Harness,
+};
 use lines::{Backward, Forward, Line};
 use record::{Block, Record, Status};
 use std::{collections::HashMap, fmt, fs::File, io, os::unix::fs::MetadataExt, path::Path};
@@ -631,21 +634,22 @@ impl Sheet<'_> {
         match record {
             Record::Prompt(prompt) if prompt.is_persons => {
                 let linked = self.proven(at, &prompt)?;
-                let text = linked.and_then(|linked| linked.unwrapped(&prompt.text));
-                let text = text.unwrap_or(&prompt.text);
                 let message = linked.map(|linked| linked.message.clone());
-                let mut draft = self.said(at, 0, &without_assignment(text), |text| {
-                    HistoryContent::User {
-                        text,
-                        truncated: false,
-                    }
+                let text = match linked.and_then(|linked| linked.unwrapped(&prompt.text)) {
+                    // The markers are off. Any that are left are the message's own.
+                    Some(text) => behind_block(text).unwrap_or(text).to_owned(),
+                    None => without_assignment(prompt.text),
+                };
+                let mut draft = self.said(at, 0, &text, |text| HistoryContent::User {
+                    text,
+                    truncated: false,
                 });
                 draft.size += message.as_ref().map_or(0, |id| SUBMISSION.max(json(id)));
                 draft.item.message = message;
                 Ok((vec![draft], vec![]))
             }
             Record::Aside(text) => {
-                let draft = self.said(at, 0, &without_assignment(&text), |text| {
+                let draft = self.said(at, 0, &without_assignment(text), |text| {
                     HistoryContent::User {
                         text,
                         truncated: false,

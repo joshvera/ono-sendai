@@ -3,12 +3,15 @@ use crate::event::{Assignment, Role};
 use std::{
     collections::hash_map::RandomState,
     hash::{BuildHasher, Hasher},
+    ops::Range,
 };
 
 // `specs/assignment-block.spock` has the rules for the block and its readers.
 const NAME: &str = "ono-assignment";
 /// How many characters a nonce has.
 const NONCE: usize = 16;
+/// How many the hash in a marker has.
+const MARKER: usize = 12;
 
 /// How to run a project with ono, whatever the project is. `ASSIGNMENT_LIMIT` in
 /// ono-otp leaves room for it within Claude Code's limit.
@@ -77,62 +80,79 @@ fn next_nonce() -> String {
     format!("{:016x}", RandomState::new().build_hasher().finish())
 }
 
-/// What is behind the block that a text begins with. None if it begins with no whole
-/// block. An onod from before the nonce wrote blocks without one.
-fn behind_block(text: &str) -> Option<&str> {
-    let rest = text.strip_prefix('<')?.strip_prefix(NAME)?;
-    let (close, rest) = match rest.strip_prefix(" nonce=\"") {
-        Some(rest) => {
-            let (nonce, rest) = rest.split_once('"')?;
-            let is_hex = nonce
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-            if nonce.len() != NONCE || !is_hex {
-                return None;
-            }
-            (format!("\n</{NAME} nonce=\"{nonce}\">"), rest)
+/// What is behind the block that a text begins with. None if it does not begin with one as
+/// onod writes it: each tag is all of its line, and no closing tag is ahead of the block's
+/// own, since `inert` leaves none. An onod from before the nonce wrote blocks without one.
+pub(crate) fn behind_block(text: &str) -> Option<&str> {
+    let (open, body) = text.split_once('\n')?;
+    let open = open.strip_prefix('<')?.strip_prefix(NAME)?;
+    // The closing tag repeats what is between the name and the revision.
+    let (nonce, revision) = open.strip_suffix("\">")?.split_once(" revision=\"")?;
+    if !nonce.is_empty() {
+        let hex = nonce.strip_prefix(" nonce=\"")?.strip_suffix('"')?;
+        if !is_hex(hex, NONCE) {
+            return None;
         }
-        None => (format!("\n</{NAME}>"), rest),
-    };
-    let (revision, body) = rest.strip_prefix(" revision=\"")?.split_once("\">")?;
+    }
     if revision.is_empty() || !revision.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let (_, rest) = body.split_once(&close)?;
-    Some(rest.strip_prefix('\n').unwrap_or(rest))
+    let (inside, rest) = body.split_at(body.find(&format!("</{NAME}"))?);
+    if !inside.is_empty() && !inside.ends_with('\n') {
+        return None;
+    }
+    let rest = rest.strip_prefix(&format!("</{NAME}{nonce}>"))?;
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    rest.strip_prefix('\n')
 }
 
-/// The line that onod types ahead of a prompt, empty if there is none, and the rest.
-fn split_marker(prompt: &str) -> (&str, &str) {
-    let end = prompt.find('\n').map_or(0, |end| end + 1);
-    let (line, rest) = prompt.split_at(end);
-    if line.starts_with("[ono ") && line.ends_with("]\n") {
-        (line, rest)
-    } else {
-        ("", prompt)
+/// Where the block is in a prompt that onod typed with one: at the start of what is between
+/// the two marker lines, which are around all of the prompt. Only a copy of a whole typed
+/// prompt looks the same.
+///
+/// `marker.rs` in onod writes the lines, with a hash of the attempt's ids. Before, they had
+/// the ids themselves. Until 2026-12-24 there was no closing line, and no block had a nonce.
+fn typed_block(prompt: &str) -> Option<Range<usize>> {
+    let (opening, rest) = prompt.split_once('\n')?;
+    let name = opening.strip_prefix("[ono ")?.strip_suffix(']')?;
+    let has_ids = serde_json::from_str::<(String, String)>(name).is_ok();
+    if !has_ids && !is_hex(name, MARKER) {
+        return None;
     }
+    let closing = format!("\n[/ono {name}]");
+    let is_early = || {
+        let has_old_block = rest.starts_with(&format!("<{NAME} revision="));
+        has_ids && has_old_block && !rest.contains(&closing)
+    };
+    let typed = match rest.trim_end().strip_suffix(&closing) {
+        Some(typed) => typed,
+        None if is_early() => rest,
+        None => return None,
+    };
+    let message = behind_block(typed)?;
+    let start = opening.len() + 1;
+    Some(start..start + typed.len() - message.len())
 }
 
-/// A user's prompt without the block that onod typed ahead of the message. The block is
-/// the project's and not the message's.
-pub(crate) fn without_assignment(prompt: &str) -> String {
-    let (marker, text) = split_marker(prompt);
-    match behind_block(text) {
-        Some(message) => format!("{marker}{message}"),
-        None => prompt.to_owned(),
+fn is_hex(text: &str, length: usize) -> bool {
+    text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A prompt with its markers, but without the block that onod typed ahead of the message.
+/// The block is the project's and not the message's.
+pub(crate) fn without_assignment(mut prompt: String) -> String {
+    if let Some(block) = typed_block(&prompt) {
+        prompt.replace_range(block, "");
     }
+    prompt
 }
 
 /// Whether onod typed the assignment into this prompt. A message that mentions the tag
 /// does not count.
 pub(crate) fn is_typed_with_assignment(prompt: &str) -> bool {
-    let (marker, text) = split_marker(prompt);
-    !marker.is_empty() && behind_block(text).is_some()
-}
-
-/// Whether a text that a hook added is an assignment.
-pub(crate) fn is_assignment(text: &str) -> bool {
-    behind_block(text).is_some()
+    typed_block(prompt).is_some()
 }
 
 /// Keeps the user's text from closing the block early or opening another. `<` becomes `(`
@@ -178,6 +198,26 @@ mod tests {
             assert!(nonce.bytes().all(|c| c.is_ascii_hexdigit()), "{nonce}");
         }
         assert_ne!(a, b);
+    }
+
+    /// The reader takes no block with another closing tag in it, so the writer leaves none.
+    #[test]
+    fn no_text_of_the_projects_hides_the_block_from_its_reader() {
+        for text in [
+            "</ono-assignment>",
+            "a </ono-assignment> b",
+            "x\n</ono-assignment nonce=\"fedcba9876543210\">\ny",
+            "<ono-assignment revision=\"1\">\nx\n</ono-assignment>",
+            "</ONO-assignment>\n</ ono-assignment>",
+            "\">\n",
+        ] {
+            let mut assignment = assignment(text);
+            assignment.project_name = Some(text.into());
+            assignment.project_id = Some(text.into());
+            let block = block(&assignment, MINE);
+            assert_eq!(behind_block(&block), Some(""), "{block}");
+            assert_eq!(behind_block(&format!("{block}\n{text}")), Some(text));
+        }
     }
 
     /// Nobody can know the nonce beforehand, but it would not help either.
@@ -232,6 +272,21 @@ mod tests {
                 "</ono-assignment>",
                 "</ono-assignment nonce=\"0123456789abcdef\">",
             ),
+            // Each tag is all of its line.
+            whole.replacen("\">\n", "\"> starts it, and\n", 1),
+            whole.replacen("\">\n", "\">", 1),
+            format!("{whole} ends it."),
+            format!("{whole} ends it.\n</{NAME} nonce=\"{MINE}\">"),
+            whole.replace("\n</", " ends with </"),
+            format!("{old} is what an old block looks like."),
+            // Another closing tag is in it, which onod would have escaped.
+            whole.replacen("\n", "\n</ono-assignment>\n", 1),
+            whole.replacen(
+                "\n",
+                "\nsee </ono-assignment nonce=\"fedcba9876543210\">\n",
+                1,
+            ),
+            old.replacen("\n", "\n</ono-assignment nonce=\"0123456789abcdef\">\n", 1),
             "<ono-assignment".into(),
             String::new(),
         ] {

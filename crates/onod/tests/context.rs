@@ -2,15 +2,19 @@
 //! `specs/assignment.spock` has the rules.
 mod common;
 use common::*;
-use ono_harnesses::{Moment, event::*};
+use ono_harnesses::{
+    Moment,
+    event::*,
+    history::{HistoryContent, HistoryEnd, Query, Transcript},
+};
 use ono_rex::*;
 use onod::{
     delivery::{Conversation, Injection, Slot},
     names::Names,
     process::ProcessIdentity,
 };
-use serde_json::Value;
-use std::fs;
+use serde_json::{Value, json};
+use std::fs::{self, File};
 
 fn adopt(h: &mut Host) {
     let names = Names::adopted(Some("Mine".into()), None);
@@ -168,6 +172,53 @@ fn a_prompt_is_full_only_if_the_conversation_may_lack_the_assignment() {
     let cleared = chat.hook(Moment::Clear, None).unwrap();
     chat.answered(&cleared);
     assert!(!chat.prompt());
+}
+
+/// What `agents_history` shows of a prompt that it has no link for, so that it only has the
+/// text to go by.
+fn shown(h: &Host, prompt: &str) -> String {
+    let path = h.dir.0.join("shown.jsonl");
+    let line = json!({
+        "type": "user", "origin": { "kind": "human" },
+        "message": { "role": "user", "content": prompt },
+    });
+    fs::write(&path, format!("{line}\n")).unwrap();
+    let file = File::open(&path).unwrap();
+    let transcript =
+        Transcript::open(Harness::Claude, "shown", &path, &file, (0, None), &[]).unwrap();
+    let query = Query {
+        turn: None,
+        from: HistoryEnd::Start,
+        position: None,
+        limit: 1,
+    };
+    let page = transcript.read(&query).unwrap();
+    let HistoryContent::User { text, .. } = &page.items[0].content else {
+        panic!("no prompt");
+    };
+    text.clone()
+}
+
+/// The reader is in `ono-harnesses`, and knows the markers and the block by their form.
+#[test]
+fn history_knows_the_block_in_what_onod_types() {
+    let mut chat = Chat::new(Harness::Claude);
+    assert!(chat.paste());
+    let full = chat.h.tab.pastes.last().unwrap();
+    let bare = typed_text("a1");
+    assert_eq!(shown(&chat.h, full), bare);
+    // As an onod from before the short markers typed it.
+    let markers = |text: &str| {
+        let (opening, rest) = text.split_once('\n').unwrap();
+        let (_, closing) = rest.rsplit_once('\n').unwrap();
+        [opening.to_owned(), closing.to_owned()]
+    };
+    let old = old_text("a1");
+    let mut old_full = full.clone();
+    for (now, then) in markers(&bare).iter().zip(markers(&old)) {
+        old_full = old_full.replace(now, &then);
+    }
+    assert_eq!(shown(&chat.h, &old_full), old);
 }
 
 const HARNESSES: [Harness; 4] = [Harness::Claude, Harness::Codex, Harness::Agy, Harness::Pi];

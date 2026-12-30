@@ -648,16 +648,126 @@ fn an_answer_that_begins_with_a_whole_block_is_shown_whole() {
     }
 }
 
-/// Without a link, nothing tells that the marker is onod's, so it stays.
 #[test]
-fn a_block_behind_a_marker_that_is_not_linked_is_hidden() {
+fn a_sentence_that_begins_with_a_tag_is_no_line_of_a_block() {
+    for (open, close) in [(OPEN, CLOSE), (OLD_OPEN, OLD_CLOSE)] {
+        let quotes = [
+            format!("{open} is the opening tag, and\n{close} is the closing tag. KEEP THIS"),
+            format!("{open} is the opening tag, and\nx\n{close}\nKEEP THIS"),
+            format!("{open}\nRole: worker\n{close} is what a block looks like."),
+            format!("{open}\nRole: worker\n{close} ends it, not\n{close}\nKEEP THIS"),
+            format!("{open}\nit ends with {close}\nKEEP THIS"),
+        ];
+        for harness in HARNESSES {
+            for quote in &quotes {
+                let mut file = Written::new(harness);
+                file.turn("bare", quote, "one");
+                file.turn("full", &format!("{OPEN}\nx\n{CLOSE}\n{quote}"), "two");
+                file.prompt("native-hand", quote);
+                let page = file.whole(Start, None, 200);
+                assert_eq!(texts(&page), [quote, "one", quote, "two", quote]);
+            }
+        }
+    }
+}
+
+/// Without a link, nothing proves that the markers are onod's, so they stay.
+#[test]
+fn a_block_between_markers_that_are_not_linked_is_hidden() {
     for (open, close) in [(OPEN, CLOSE), (OLD_OPEN, OLD_CLOSE)] {
         for harness in HARNESSES {
-            let mut file = Written::new(harness);
-            file.deliver("a", &format!("{open}\nCANARY\n{close}\none"));
-            let marker = file.linked.remove(0).markers.remove(0);
-            let shown = format!("{}\none\n{}", marker.opening, marker.closing);
-            assert_eq!(texts(&file.whole(Start, None, 200)), [shown], "{harness:?}");
+            for form in [0, 1] {
+                let mut file = Written::new(harness);
+                let text = format!("{open}\nCANARY\n{close}\none");
+                file.deliver_in(form, "a", &text);
+                let marker = file.linked.remove(0).markers.remove(form);
+                let shown = format!("{}\none\n{}", marker.opening, marker.closing);
+                assert_eq!(texts(&file.whole(Start, None, 200)), [shown], "{harness:?}");
+            }
+        }
+    }
+}
+
+const IDS: &str = r#"[ono ["message","attempt"]]"#;
+
+/// Until 2026-12-24 onod typed only the opening marker, with both ids in it.
+#[test]
+fn a_block_of_an_early_prompt_is_hidden() {
+    for harness in HARNESSES {
+        let mut file = Written::new(harness);
+        let block = format!("{OLD_OPEN}\nCANARY\n{OLD_CLOSE}");
+        file.prompt("native-a", &format!("{IDS}\n{block}\none"));
+        let page = file.whole(Start, None, 200);
+        assert_eq!(texts(&page), [format!("{IDS}\none")], "{harness:?}");
+    }
+}
+
+#[test]
+fn a_block_that_a_person_typed_is_shown() {
+    const HASH: &str = "[ono 0a1b2c3d4e5f]";
+    const HASH_END: &str = "[/ono 0a1b2c3d4e5f]";
+    const IDS_END: &str = r#"[/ono ["message","attempt"]]"#;
+    for (open, close) in [(OPEN, CLOSE), (OLD_OPEN, OLD_CLOSE)] {
+        let quote = format!("{open}\nRole: worker\n{close}\nWhy did this appear?");
+        let mut quotes = vec![
+            quote.clone(),
+            // These only look like onod's markers.
+            format!("[ono bug]\n{quote}"),
+            format!("[ono bug]\n{quote}\n[/ono bug]"),
+            format!("[ono 0a1b2c]\n{quote}\n[/ono 0a1b2c]"),
+            format!("[ono 0A1B2C3D4E5F]\n{quote}\n[/ono 0A1B2C3D4E5F]"),
+            format!("[ono [\"m\"]]\n{quote}\n[/ono [\"m\"]]"),
+            // A pair of onod's is around all of the prompt.
+            format!("{HASH}\n{quote}"),
+            format!("{HASH}\n{quote}\n[/ono 0a1b2c3d4e50]"),
+            format!("{HASH}\n{quote}\n{HASH_END}\nis what I see"),
+            format!("{IDS}\n{quote}\n{IDS_END}\nis what I see"),
+            format!("look:\n{HASH}\n{quote}\n{HASH_END}"),
+            format!("{HASH}\nlook:\n{quote}\n{HASH_END}"),
+        ];
+        if open == OPEN {
+            // Nobody typed the ids alone when blocks had a nonce.
+            quotes.push(format!("{IDS}\n{quote}"));
+        }
+        for harness in HARNESSES {
+            for quote in &quotes {
+                let mut file = Written::new(harness);
+                file.prompt("native-hand", quote);
+                let mut expected = vec![quote.as_str()];
+                if harness == Harness::Claude {
+                    file.line(json!({ "type": "attachment", "attachment": {
+                        "type": "queued_command", "origin": { "kind": "human" }, "prompt": quote,
+                    }}));
+                    expected.push(quote);
+                }
+                let page = file.whole(Start, None, 200);
+                assert_eq!(texts(&page), expected, "{harness:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn markers_come_off_a_linked_prompt_only_once() {
+    let mark = |name: &str, text: &str| format!("[ono {name}]\n{text}\n[/ono {name}]");
+    for (open, close) in [(OPEN, CLOSE), (OLD_OPEN, OLD_CLOSE)] {
+        let quote = format!("{open}\nRole: worker\n{close}\nWhy did this appear?");
+        let messages = [
+            format!("[ono note]\n{quote}"),
+            mark("note", &quote),
+            mark("0a1b2c3d4e5f", &quote),
+            mark(r#"["message","attempt"]"#, &quote),
+        ];
+        for harness in HARNESSES {
+            for message in &messages {
+                for form in [0, 1] {
+                    let mut file = Written::new(harness);
+                    file.deliver_in(form, "bare", message);
+                    file.deliver_in(form, "full", &format!("{OPEN}\nx\n{CLOSE}\n{message}"));
+                    let page = file.whole(Start, None, 200);
+                    assert_eq!(texts(&page), [message; 2], "{harness:?}");
+                }
+            }
         }
     }
 }
@@ -721,7 +831,7 @@ fn reasoning_tool_arguments_results_and_system_text_never_leave_the_file() {
     for harness in HARNESSES {
         for assignment in [
             "<ono-assignment revision=\"3\">\nCANARY\n</ono-assignment>\n",
-            "<ono-assignment nonce=\"0123456789abcdef\" revision=\"3\">\nCANARY\n</ono-assignment>\nCANARY\n</ono-assignment nonce=\"fedcba9876543210\">\nCANARY\n</ono-assignment nonce=\"0123456789abcdef\">\n",
+            "<ono-assignment nonce=\"0123456789abcdef\" revision=\"3\">\nCANARY\n(/ono-assignment>\nCANARY\n</ono-assignment nonce=\"0123456789abcdef\">\n",
         ] {
             let mut file = Written::new(harness);
             file.deliver("a", &format!("{assignment}one"));

@@ -5,6 +5,9 @@
 //! Nothing has to find the ids from it, since onod only looks for attempts that it has on
 //! record. An older onod wrote the ids themselves, `[ono ["message","attempt"]]`. Those lines
 //! count as well: they can be in a tab that outlived that onod, and are in old transcripts.
+//!
+//! `typed_block` in `context.rs` of ono-harnesses knows both forms by their looks. It takes the
+//! assignment out of what `agents_history` shows, so a new form has to go there too.
 use ono_harnesses::{event::Unresolved, history::Markers};
 use sha2::{Digest, Sha256};
 

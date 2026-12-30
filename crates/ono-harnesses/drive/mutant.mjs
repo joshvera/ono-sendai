@@ -9,6 +9,8 @@ const files = {
   history: "crates/ono-harnesses/src/history/mod.rs",
   agy: "crates/ono-harnesses/src/agy.rs",
 };
+const linked = "behind_block(text).unwrap_or(text).to_owned()";
+const unlinked = "None => without_assignment(prompt.text),";
 // [module, unique expression, replacement]
 const rules = {
   // The escape.
@@ -16,19 +18,29 @@ const rules = {
   an_open_is_not_escaped: ["context", "let is_ours = name\n", "let is_ours = after.trim_start().starts_with('/') && name\n"],
   capitals_are_not_escaped: ["context", "name.eq_ignore_ascii_case(NAME)", "name == NAME"],
   spaces_are_not_escaped: ["context", ".unwrap_or(name).trim_start();", ".unwrap_or(name);"],
-  // History.
-  a_quote_is_cut_out_anywhere: ["context", "None => prompt.to_owned(),", "None => prompt.match_indices('<').find_map(|(at, _)| Some(format!(\"{}{}\", &prompt[..at], behind_block(&prompt[at..])?))).unwrap_or_else(|| prompt.to_owned()),"],
-  a_quote_behind_the_block_goes_too: ["context", "Some(message) => format!(\"{marker}{message}\"),", "Some(message) => format!(\"{marker}{}\", without_assignment(message)),"],
-  the_marker_hides_the_block: ["context", "let (marker, text) = split_marker(prompt);\n    match", "let (marker, text) = (\"\", prompt);\n    match"],
-  an_unclosed_quote_takes_the_rest: ["context", "body.split_once(&close)?", "body.split_once(&close).unwrap_or_default()"],
-  any_tag_closes: ["context", "let (_, rest) = body.split_once(&close)?;", "let (_, rest) = body.split_once(&close[..close.find(' ').unwrap_or(close.len() - 1)])?;\n    let (_, rest) = rest.split_once('>')?;"],
-  an_old_block_is_shown: ["context", "None => (format!(\"\\n</{NAME}>\"), rest),", "None => return None,"],
-  an_answer_loses_its_quote: ["history", "self.said(at, nth, &text, |text|", "self.said(at, nth, &without_assignment(&text), |text|"],
-  an_aside_keeps_its_block: ["history", "self.said(at, 0, &without_assignment(&text), |text|", "self.said(at, 0, &text, |text|"],
+  // What a block is.
+  an_open_in_a_sentence_counts: ["context", "open.strip_suffix(\"\\\">\")?.split_once(", "open.rsplit_once(\"\\\">\")?.0.split_once("],
+  a_close_in_a_sentence_counts: ["context", "    rest.strip_prefix('\\n')\n", "    Some(rest.strip_prefix('\\n').unwrap_or(rest))\n"],
+  any_tag_closes: ["context", "let rest = rest.strip_prefix(&format!(\"</{NAME}{nonce}>\"))?;", "let (_, rest) = rest.split_once('>')?;"],
+  a_later_close_counts: ["context", "body.find(&format!(\"</{NAME}\"))?", "body.find(&format!(\"</{NAME}{nonce}>\"))?"],
+  an_unclosed_quote_takes_the_rest: ["context", "let (inside, rest) = body.split_at(body.find(&format!(\"</{NAME}\"))?);", "let Some(at) = body.find(&format!(\"</{NAME}\")) else { return Some(\"\") };\n    let (inside, rest) = body.split_at(at);"],
+  an_old_block_is_shown: ["context", "if !nonce.is_empty() {", "if nonce.is_empty() { return None; } else {"],
+  // Where it is.
+  a_quote_is_cut_out_anywhere: ["history", linked, "text.match_indices('<').find_map(|(at, _)| Some(format!(\"{}{}\", &text[..at], behind_block(&text[at..])?))).unwrap_or_else(|| text.to_owned())"],
+  a_quote_behind_the_block_goes_too: ["history", linked, "behind_block(text).map_or(text, |text| behind_block(text).unwrap_or(text)).to_owned()"],
+  a_quote_typed_by_hand_is_hidden: ["history", unlinked, "None => behind_block(&prompt.text).map(str::to_owned).unwrap_or_else(|| without_assignment(prompt.text.clone())),"],
+  a_block_without_a_link_is_shown: ["history", unlinked, "None => prompt.text,"],
+  markers_come_off_twice: ["history", linked, "behind_block(text).map_or_else(|| without_assignment(text.to_owned()), str::to_owned)"],
+  any_brackets_are_a_marker: ["context", "if !has_ids && !is_hex(name, MARKER) {", "if name.is_empty() {"],
+  a_marker_alone_is_enough: ["context", "has_ids && has_old_block", "has_old_block"],
+  an_early_prompt_shows_its_block: ["context", "None if is_early() => rest,", ""],
+  an_early_marker_takes_any_block: ["context", "has_ids && has_old_block", "has_ids"],
+  an_answer_loses_its_quote: ["history", "self.said(at, nth, &text, |text|", "self.said(at, nth, &without_assignment(text), |text|"],
+  an_aside_keeps_its_block: ["history", "self.said(at, 0, &without_assignment(text), |text|", "self.said(at, 0, &text, |text|"],
   // `agy`.
-  a_mention_counts: ["agy", "is_typed_with_assignment(prompt)", "prompt.contains(\"<ono-assignment\")"],
-  a_prompt_without_the_marker_counts: ["context", "!marker.is_empty() && behind_block(text).is_some()", "marker.len() < usize::MAX && behind_block(text).is_some()"],
-  any_system_message_counts: ["agy", "added_by_hook(content).is_some_and(is_assignment)", "added_by_hook(content).is_some_and(is_assignment) || content.contains(\"<ono-assignment\")"],
+  a_mention_counts: ["agy", "is_typed_with_assignment(requested(content))", "content.contains(\"<ono-assignment\")"],
+  a_quote_typed_by_hand_counts: ["agy", "is_typed_with_assignment(requested(content))", "is_typed_with_assignment(requested(content)) || behind_block(requested(content)).is_some()"],
+  any_system_message_counts: ["agy", "added_by_hook(content).and_then(behind_block).is_some()", "content.contains(\"<ono-assignment\")"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));

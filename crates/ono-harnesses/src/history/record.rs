@@ -1,6 +1,6 @@
 //! One line of a transcript, as far as a reader needs it. Everything else in it, such as
 //! reasoning, tool results and system messages, goes no further than here.
-use crate::{event::Harness, history::ToolStatus};
+use crate::{agy::requested, event::Harness, history::ToolStatus};
 use serde_json::Value;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -298,15 +298,6 @@ fn agy(line: &Value) -> Record {
         }),
         _ => Record::Other,
     }
-}
-
-/// `agy` puts the prompt into a tag, and what it adds itself behind that.
-fn requested(text: &str) -> &str {
-    let inner = || {
-        let rest = text.strip_prefix("<USER_REQUEST>\n")?;
-        Some(rest.rsplit_once("\n</USER_REQUEST>")?.0)
-    };
-    inner().unwrap_or(text)
 }
 
 fn pi(line: &Value) -> Record {

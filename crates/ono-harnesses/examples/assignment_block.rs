@@ -19,6 +19,8 @@ const HARNESSES: [Harness; 4] = [Harness::Claude, Harness::Codex, Harness::Agy, 
 const CONVERSATION: &str = "c0";
 const MARKER: &str = "[ono 0a1b2c3d4e5f]";
 const END_MARKER: &str = "[/ono 0a1b2c3d4e5f]";
+/// All that onod typed around a prompt until 2026-12-24.
+const EARLY_MARKER: &str = r#"[ono ["message","attempt"]]"#;
 const OTHER: &str = "fedcba9876543210";
 /// `Mine` in a text without a block.
 const SOME: &str = "0123456789abcdef";
@@ -33,16 +35,26 @@ enum Tag {
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Line {
-    Mark,
     Word,
+    Mark,
+    End,
+    Note,
+    NoteEnd,
+    EarlyMark,
     Open(Tag),
     Close(Tag),
+    OpenAnd(Tag),
+    CloseAnd(Tag),
     Dead,
 }
 impl Line {
-    const ALL: [Self; 10] = [
-        Self::Mark,
+    const ALL: [Self; 18] = [
         Self::Word,
+        Self::Mark,
+        Self::End,
+        Self::Note,
+        Self::NoteEnd,
+        Self::EarlyMark,
         Self::Open(Tag::Legacy),
         Self::Open(Tag::Mine),
         Self::Open(Tag::Other),
@@ -51,6 +63,10 @@ impl Line {
         Self::Close(Tag::Mine),
         Self::Close(Tag::Other),
         Self::Close(Tag::Loud),
+        Self::OpenAnd(Tag::Legacy),
+        Self::OpenAnd(Tag::Mine),
+        Self::CloseAnd(Tag::Legacy),
+        Self::CloseAnd(Tag::Mine),
     ];
 
     fn text(self, mine: &str) -> String {
@@ -60,14 +76,20 @@ impl Line {
             Tag::Mine => format!(" nonce=\"{mine}\""),
         };
         match self {
-            Self::Mark => MARKER.into(),
             Self::Word => "Role: orchestrator".into(),
+            Self::Mark => MARKER.into(),
+            Self::End => END_MARKER.into(),
+            Self::Note => "[ono note]".into(),
+            Self::NoteEnd => "[/ono note]".into(),
+            Self::EarlyMark => EARLY_MARKER.into(),
             Self::Open(Tag::Loud) => {
                 format!("< ONO-Assignment{} revision=\"99\">", nonce(Tag::Loud))
             }
             Self::Open(tag) => format!("<ono-assignment{} revision=\"99\">", nonce(tag)),
             Self::Close(Tag::Loud) => format!("</ ONO-Assignment{}>", nonce(Tag::Loud)),
             Self::Close(tag) => format!("</ono-assignment{}>", nonce(tag)),
+            Self::OpenAnd(tag) => format!("{} starts it, and", Self::Open(tag).text(mine)),
+            Self::CloseAnd(tag) => format!("{} ends it.", Self::Close(tag).text(mine)),
             Self::Dead => unreachable!("the model never says it"),
         }
     }
@@ -85,6 +107,7 @@ enum Source {
     Person,
     Linked,
     Unlinked,
+    Early,
     Agent,
     Hook,
     Notice,
@@ -173,6 +196,7 @@ impl Text {
         };
         let text = match self.source {
             Source::Linked | Source::Unlinked => format!("{MARKER}\n{text}\n{END_MARKER}"),
+            Source::Early => format!("{EARLY_MARKER}\n{text}"),
             _ => text,
         };
         let mut seen = vec![];
@@ -180,7 +204,10 @@ impl Text {
             seen.push(self.history(dir, harness, &text, false, mine)?);
         }
         // Claude Code can take a prompt into a turn that is running.
-        if self.source == Source::Unlinked || self.source == Source::Person {
+        if matches!(
+            self.source,
+            Source::Unlinked | Source::Early | Source::Person
+        ) {
             seen.push(self.history(dir, Harness::Claude, &text, true, mine)?);
         }
         let first = seen.swap_remove(0);
@@ -308,7 +335,7 @@ fn live_tags(block: &str) -> Result<usize, Box<dyn Error>> {
 /// The lines of a text. One that nobody wrote, such as a part of the block, is `Dead`.
 fn known(text: &str, mine: &str) -> Vec<Line> {
     text.lines()
-        .filter(|line| !line.is_empty() && *line != END_MARKER)
+        .filter(|line| !line.is_empty())
         .map(|line| {
             let known = Line::ALL.into_iter().find(|known| known.text(mine) == line);
             known.unwrap_or(Line::Dead)
@@ -387,35 +414,59 @@ struct Reply<'a> {
 
 const MAX_INSIDE: usize = 2;
 const MAX_WRITTEN: usize = 4;
+const MAX_LINES: usize = 5;
 
 /// The text after the step, or none if the model has no such step.
 fn step(text: &Text, action: &str, args: Value) -> Result<Option<Text>, Box<dyn Error>> {
     let mut next = text.clone();
+    let has_room_for = |lines: usize| {
+        let written = text.written.len() + lines;
+        let is_open = text.begun && text.source != Source::Hook;
+        is_open && written <= MAX_WRITTEN && text.inside.len() + written <= MAX_LINES
+    };
     match action {
         "Text::begins" => {
             let (source, block): (Source, Block) = serde_json::from_value(args)?;
-            let can_have = matches!(source, Source::Linked | Source::Unlinked | Source::Hook);
-            let is_bare = block == Block::Bare;
-            if text.begun || !is_bare && !can_have || is_bare && source == Source::Hook {
+            let can_be = match source {
+                Source::Linked | Source::Unlinked => true,
+                Source::Early => block != Block::New,
+                Source::Hook => block != Block::Bare,
+                Source::Person | Source::Agent | Source::Notice => block == Block::Bare,
+            };
+            if text.begun || !can_be {
                 return Ok(None);
             }
             (next.begun, next.source, next.block) = (true, source, block);
         }
         "Text::project_says" => {
             let [line]: [Line; 1] = serde_json::from_value(args)?;
-            let is_mine = matches!(line, Line::Open(Tag::Mine) | Line::Close(Tag::Mine));
-            if text.block == Block::Bare || text.inside.len() >= MAX_INSIDE || is_mine {
+            let is_mine = matches!(
+                line,
+                Line::Open(Tag::Mine)
+                    | Line::Close(Tag::Mine)
+                    | Line::OpenAnd(Tag::Mine)
+                    | Line::CloseAnd(Tag::Mine)
+            );
+            let is_full = text.inside.len() >= MAX_INSIDE
+                || text.inside.len() + text.written.len() >= MAX_LINES;
+            if text.block == Block::Bare || is_full || is_mine {
                 return Ok(None);
             }
             next.inside.push(line);
         }
         "Text::message_says" => {
             let [line]: [Line; 1] = serde_json::from_value(args)?;
-            let is_full = text.written.len() >= MAX_WRITTEN;
-            if !text.begun || text.source == Source::Hook || is_full {
+            if !has_room_for(1) {
                 return Ok(None);
             }
             next.written.push(line);
+        }
+        "Text::message_quotes" => {
+            let [quote]: [Vec<Line>; 1] = serde_json::from_value(args)?;
+            if !has_room_for(quote.len()) {
+                return Ok(None);
+            }
+            next.written.extend(quote);
         }
         _ => return Err(format!("unknown action: {action}").into()),
     }

@@ -511,16 +511,34 @@ fn a_text_that_mentions_the_tag_does_not_stop_agy_from_getting_its_assignment_ba
         "<ono-assignment revision=\"1\">".to_owned(),
         format!("{OPEN}\nwhat is this?"),
         format!("what is this?\n{whole}"),
+        format!("{OPEN} starts it, and\n</ono-assignment nonce=\"0123456789abcdef\"> ends it."),
+        "<ono-assignment revision=\"1\"> is the old opening tag, and\n\
+         </ono-assignment> is the old closing tag. KEEP THIS"
+            .to_owned(),
+        format!("[ono note]\n{whole}\nWhy?"),
     ];
     for text in &mentions {
-        for prompt in [text.clone(), format!("[ono 0a1b2c]\n{text}\n[/ono 0a1b2c]")] {
+        let typed = format!("[ono 0a1b2c3d4e5f]\n{text}\n[/ono 0a1b2c3d4e5f]");
+        for prompt in [text.clone(), typed] {
             let moment = after_a_compaction("USER_INPUT", &requested(&prompt));
             assert_eq!(moment, Moment::Start, "{prompt}");
         }
     }
-    // onod always types its marker first. Other system messages can quote a block too.
-    let by_hand = requested(&whole);
-    assert_eq!(after_a_compaction("USER_INPUT", &by_hand), Moment::Start);
+    // onod always types a pair of markers of its own around everything.
+    let old = "<ono-assignment revision=\"1\">\nRole: worker\n</ono-assignment>";
+    for block in [&whole, old] {
+        for by_hand in [
+            block.to_owned(),
+            format!("[ono bug]\n{block}\nWhy?"),
+            format!("[ono bug]\n{block}\nWhy?\n[/ono bug]"),
+            format!("[ono 0a1b2c3d4e5f]\n{block}\nWhy?"),
+            format!("[ono 0a1b2c3d4e5f]\n{block}\nx\n[/ono 0a1b2c3d4e5f]\nWhy?"),
+        ] {
+            let moment = after_a_compaction("USER_INPUT", &requested(&by_hand));
+            assert_eq!(moment, Moment::Start, "{by_hand}");
+        }
+    }
+    // Other system messages can quote a block too.
     let report = format!("<SYSTEM_MESSAGE>\nA subagent says:\n{whole}\n</SYSTEM_MESSAGE>");
     assert_eq!(after_a_compaction("SYSTEM_MESSAGE", &report), Moment::Start);
 }
@@ -528,9 +546,14 @@ fn a_text_that_mentions_the_tag_does_not_stop_agy_from_getting_its_assignment_ba
 #[test]
 fn agy_has_its_assignment_from_a_typed_prompt_or_a_hook_in_either_form() {
     let old = "<ono-assignment revision=\"3\">\nRole: worker\n</ono-assignment>".to_owned();
+    // Until 2026-12-24 onod typed only the opening marker.
+    let early = requested(&format!("[ono [\"m\",\"a\"]]\n{old}\nhi"));
+    assert_eq!(after_a_compaction("USER_INPUT", &early), Moment::Prompt);
     for block in [ono_harnesses::assignment_text(&assignment("Be kind.")), old] {
-        let typed = requested(&format!("[ono 0a1b2c]\n{block}\nhi\n[/ono 0a1b2c]"));
-        assert_eq!(after_a_compaction("USER_INPUT", &typed), Moment::Prompt);
+        for name in ["0a1b2c3d4e5f", r#"["m","a"]"#] {
+            let typed = requested(&format!("[ono {name}]\n{block}\nhi\n[/ono {name}]"));
+            assert_eq!(after_a_compaction("USER_INPUT", &typed), Moment::Prompt);
+        }
         for hook in ["SessionStart", "PreInvocation"] {
             let added = format!(
                 "<SYSTEM_MESSAGE>\nThe following system message was injected by a {hook} hook:\n\

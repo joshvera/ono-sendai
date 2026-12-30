@@ -2,7 +2,7 @@
 use crate::{
     Approval, Conversation, Decision, GateInputs, HarnessAdapter, LaunchRequest, Moment,
     Observation, StatusState, TurnInputs,
-    context::{assignment_text, is_assignment, is_typed_with_assignment},
+    context::{assignment_text, behind_block, is_typed_with_assignment},
     event::{Assignment, Harness, Lifecycle},
     failure::{self, Report},
     hook::{self, HarnessError, Hook},
@@ -177,14 +177,20 @@ impl Step {
     fn has_assignment(&self) -> bool {
         let content = self.content.as_deref().unwrap_or_default();
         match self.kind.as_str() {
-            "USER_INPUT" => {
-                let prompt = content.strip_prefix("<USER_REQUEST>\n").unwrap_or(content);
-                is_typed_with_assignment(prompt)
-            }
-            "SYSTEM_MESSAGE" => added_by_hook(content).is_some_and(is_assignment),
+            "USER_INPUT" => is_typed_with_assignment(requested(content)),
+            "SYSTEM_MESSAGE" => added_by_hook(content).and_then(behind_block).is_some(),
             _ => false,
         }
     }
+}
+
+/// `agy` puts the prompt into a tag, and what it adds itself behind that.
+pub(crate) fn requested(text: &str) -> &str {
+    let inner = || {
+        let rest = text.strip_prefix("<USER_REQUEST>\n")?;
+        Some(rest.rsplit_once("\n</USER_REQUEST>")?.0)
+    };
+    inner().unwrap_or(text)
 }
 
 /// What a hook added, without the lines that `agy` 1.6.3 writes ahead of it.

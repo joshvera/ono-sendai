@@ -917,12 +917,17 @@ restart, `ono-worker` sends the assignments of the host's sessions before any de
 - **It is a block with a nonce**: `<ono-assignment nonce="…" revision="…">` up to a closing tag with the same nonce, which is made
   anew for each block. The project's name and instructions are in it, so the `<` of each `ono-assignment` tag in them becomes `(`, in any case and spacing.
   The message comes after the block as it was written, and the block says that any other such tag is quoted text.
-  [`specs/assignment-block.spock`](../../specs/assignment-block.spock) checks this and the next two rules, and its drive test replays them against the real code.
-- **`agents_history` leaves out the block only where `onod` typed it**: one whole block at the start of a prompt, or right after `onod`'s marker line.
-  An answer is shown as it is, and so is a block that is not closed. `agy` counts as having its assignment only if a whole block is in that place, or
-  is what a hook added.
-- **What a nonce does not stop:** a message can bring a forged block with a nonce of its own, and only that sentence tells the agent that it is a quote.
-  If a prompt that was typed without a block begins with a whole forged one, no reader can tell it from a real one: history hides it, and `agy` counts as having its assignment until the next revision or start.
+  [`specs/assignment-block.spock`](../../specs/assignment-block.spock) checks this and the next three rules, and its drive test replays them against the real code.
+- **What a reader takes for the block:** each of its two tags is all of its line, and no other closing `ono-assignment` tag is between them, since `onod` escapes those.
+  A line that begins with a tag and goes on with words is a quote.
+- **Where a reader looks for it:** only at the start of what `onod` typed, between its two marker lines, `[ono 7f3a9c12b4e0]` and `[/ono 7f3a9c12b4e0]`, with nothing ahead of the first or behind the second.
+  If `onod` has the prompt on record, those are the two lines of that delivery, and they come off once. If not, they have to look like a pair of `onod`'s: twelve hex digits, or both ids as before 0.1.0.
+  Until 2026-12-24 `onod` typed only a first line, with both ids. Behind such a line a block without a nonce needs no second one.
+- **Anything else is shown as it is.** `agents_history` never takes anything out of an answer, or out of a prompt without the markers. `agy` counts as having its assignment
+  only if a block is in that place, or is what a hook added.
+- **What a nonce does not stop:** a message can bring a forged block with a nonce of its own, and only the sentence in the real block tells the agent that it is a quote.
+  Two texts look the same as a real one to every reader: a prompt that `onod` typed without a block, whose message begins with a whole forged one, and a person's copy of a whole typed prompt, markers included and nothing around it.
+  History hides the block in them, and `agy` counts as having its assignment until the next revision or start.
 - **Going back to an `onod` from before the nonce** loses nothing, but its `agents_history` does not know the new form and shows the whole block ahead of
   each message that was typed with one. Blocks without a nonce, from an older `onod`, are read as before.
 - **Compaction and clearing count as a start**, because they can remove the text while the revision
