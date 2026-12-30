@@ -55,8 +55,8 @@ export const specs = find("specs/**/*.spock");
 // These take minutes each. All others together take about three.
 const largeSpecs = ["specs/delivery.spock", "specs/ono-otp.spock", "specs/pr-bundles.spock", "specs/role-timer.spock", "specs/waiting-prompts.spock"];
 
-// Takes so long that nothing else fits beside it under the job's time limit.
-const aloneDrives = ["crates/onod/drive/agy-start.spock"];
+// Each takes so long that nothing else fits beside it under the job's time limit.
+const aloneDrives = ["crates/onod/drive/agy-start.spock", "crates/onod/drive/report-status.spock"];
 
 const RUST_DRIVE_SHARDS = 3;
 const SLOW_SPEC_DRIVE_SHARDS = 2;
