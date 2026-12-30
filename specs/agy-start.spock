@@ -1,22 +1,26 @@
 // RFD 0001, section 2: what `onod` makes of an `idle` while `agy` starts.
 //
 // `agy` says `working` while it loads, `idle` once it has taken its launch prompt, and `working` again when it sends that prompt to
-// the conversation that it has created meanwhile. `onod` read the `idle` in between as the end of a turn that a person had
-// interrupted, and opened the gate. The measurements are in docs/research/2026-12-29-agy-startup-idle.md.
+// the conversation, a new or a resumed one. `onod` read the `idle` in between as the end of a turn that a person had interrupted, and
+// opened the gate. The measurements are in docs/research/2026-12-29-agy-startup-idle.md.
 //
-// The rule. `onod` remembers how it opened an `agy` tab, on disk, until the start is over (`start`):
+// The rule. `onod` keeps on disk how far the start of an `agy` tab has come, until it is over (`start`):
 //
-// - With a prompt (`Prompted`): while the last report is an `idle`, nothing is told of it. The first `working` after an `idle` ends the
-//   start, and so do `done` and `error`, which end the turn also if it was never seen to begin. Until then the gate is shut and a
-//   stop is refused, since `agy` ignores Esc.
-// - Without one (`Bare`): if the first report is `working`, that is only the loading and opens no turn. The first `idle` is true.
+// - `Prompted`: it has a launch prompt, and the stray `idle` is still to come. Nothing is told of that `idle`, but it makes the start
+//   `Sending`. A question or a lost status does not undo that.
+// - `Sending`: the next `working` ends the start. Nothing is told of another `idle` before it.
+// - `Bare`: it has no launch prompt. So there is no turn before the first `idle`, which is true and ends the start.
+// - `done` and `error` end every start, and a turn with it, also if nobody saw that turn begin.
+// - Until the start is over the gate is shut and a stop is refused, since `agy` ignores Esc.
 // - An exit reports no end of a turn. It says `stranded` if the launch prompt was not done.
-// - A deadline ends a start in which `agy` says nothing more. It is set anew with each report, and after a gap or a restart. Before it
-//   counts, `onod` reads the tab. If the last report is an `idle`, the launch prompt is lost, and its turn ends as `unknown`. If it is
-//   `working`, only the start is over: `onod` had missed the `idle`. While `agy` asks a person there is no deadline.
+// - A deadline ends a start with a prompt in which `agy` says nothing more. Each report sets it anew, and so does the read after a gap
+//   or a restart. When it comes, `onod` reads the tab first. If that brings a report, only that report's own deadline counts.
+//   Otherwise, if the start is `Sending`, the launch prompt is lost, and its turn ends as `unknown`. If it is `Prompted`, only the
+//   start is over: `onod` had missed the `idle`. While `agy` asks a person there is no deadline.
 // - From then on, and for every other harness, the table is as it was.
 //
-// So the hold is nothing that has to be stored or cancelled: it is `Prompted` with an `idle` as the last report. No hook is needed.
+// A report that a read finds after a gap changes `start` as a live one does. What it means follows from `start` alone: no hook is
+// needed, and no look at the report before it.
 //
 // Taken for granted: while it loads or creates the conversation, `agy` is never silent for as long as the deadline
 // (`a_start_outlasts_the_deadline` is what happens otherwise).
@@ -29,14 +33,12 @@ const PROMPTED: Bool;
 const ESCAPES: Int;
 const ASKS: Int;
 const GAPS: Int;
-// Prompts that wait in ono-worker for the gate.
+// At most so many prompts wait in ono-worker for the gate.
 const QUEUE: Int;
 // Prompts that a person types in the tab.
 const TYPES: Int;
 // Rex takes the status away.
 const REMOVALS: Int;
-// Of two reports in one millisecond onod drops the second: here a `working` right after the `idle`.
-const DROPS: Int;
 const DEADLINE_OUTLASTS_A_START: Bool;
 
 type TakesFor =
@@ -44,6 +46,11 @@ type TakesFor =
     | AllPrompted
     // As before the fix.
     | AllOver
+
+type Shuts =
+    | Always
+    | OnlyInATurn
+    | OnlyWithoutOne
 
 type AtExit =
     | Strands
@@ -53,10 +60,11 @@ type AtExit =
 
 // The rules.
 const TAKES_FOR: TakesFor;
-const SHUTS_THE_GATE: Bool;
-const HOLDS_WITHOUT_A_TURN: Bool;
+const SHUTS_THE_GATE: Shuts;
 const WORKING_ENDS_THE_START: Bool;
+const A_QUESTION_KEEPS_IT_SENDING: Bool;
 const ENDS_AN_UNSEEN_TURN: Bool;
+const BARE_HAS_NO_TURN: Bool;
 const BLOCK_CANCELS: Bool;
 const REMOVAL_KEEPS_THE_START: Bool;
 const AT_EXIT: AtExit;
@@ -64,6 +72,7 @@ const REFUSES_A_STOP: Bool;
 const HAS_A_DEADLINE: Bool;
 const DEADLINE_TELLS: Bool;
 const READS_REX_FIRST: Bool;
+const YIELDS_TO_A_REPORT: Bool;
 const EACH_REPORT_SETS_IT: Bool;
 const SETS_IT_AFTER_A_GAP: Bool;
 const REMEMBERS_THE_START: Bool;
@@ -94,6 +103,7 @@ type Says =
 
 type Start =
     | Prompted
+    | Sending
     | Bare
     | Over
 
@@ -114,7 +124,6 @@ struct Tab {
     queue: 0..=QUEUE,
     types: 0..=TYPES,
     removals: 0..=REMOVALS,
-    drops: 0..=DROPS,
     // onod.
     connected: Bool,
     // While it is not: whether there is a report that it has not handled.
@@ -137,10 +146,8 @@ struct Tab {
     early: Bool,
     // The launch prompt, and nobody has been told.
     lost: Bool,
-    // A person typed the next prompt before onod told of that, or of an Esc that it held since `blurred`.
+    // A person typed the next prompt before onod told of that, or of an Esc that it held after a gap.
     typed_over: Bool,
-    // onod did not get to see the `idle` before the second `working`.
-    blurred: Bool,
     typed_into_a_start: Bool,
     // An Esc for a stop went to an agy that ignores it. A turn gets only one.
     wasted: Bool,
@@ -150,6 +157,7 @@ struct Tab {
 
 impl Tab {
     action init() -> Tab {
+        let queue = one_of(0..=QUEUE);
         Tab {
             agent: Loads,
             record: Nothing,
@@ -157,10 +165,9 @@ impl Tab {
             escapes: 0,
             asks: 0,
             gaps: 0,
-            queue: QUEUE,
+            queue,
             types: 0,
             removals: 0,
-            drops: 0,
             connected: true,
             news: false,
             view: Nothing,
@@ -184,7 +191,6 @@ impl Tab {
             early: false,
             lost: false,
             typed_over: false,
-            blurred: false,
             typed_into_a_start: false,
             wasted: false,
             cut_by_exit: false,
@@ -201,17 +207,6 @@ impl Tab {
             reports: if self.connected { self.reports.push(status) } else { [] },
             news: !self.connected,
             early: true,
-        }
-    }
-
-    // Rex has it, and onod takes it for the report that it knows already.
-    fn says_at_once(self, status: Says) -> Tab {
-        Tab {
-            ..self,
-            record: status,
-            drops: self.drops + 1,
-            early: true,
-            blurred: true,
         }
     }
 
@@ -252,7 +247,7 @@ impl Tab {
         }.says(Blocked)
     }
 
-    // Whether it says `idle` after the second question is not known.
+    // Nobody has seen the second question. Whether it would say `idle` after that is not known.
     action is_answered(self) -> Tab {
         require self.agent == AsksFirst || self.agent == AsksThen;
         let says_idle = one_of({true, false});
@@ -270,7 +265,6 @@ impl Tab {
             Tab {
                 ..self,
                 agent: Works,
-                blurred: true,
             }.says(Working)
         }
     }
@@ -283,19 +277,7 @@ impl Tab {
         }.says(Working)
     }
 
-    // In the same millisecond as the `idle` before it.
-    action sends_the_prompt_at_once(self) -> Tab {
-        require self.agent == Creates
-        && self.drops < DROPS
-        && self.connected
-        && self.record == Idle;
-        Tab {
-            ..self,
-            agent: Works,
-        }.says_at_once(Working)
-    }
-
-    // Seen once: no conversation, and no word about it.
+    // Seen twice: an error on the screen, and the status stays `idle`.
     action loses_the_prompt(self) -> Tab {
         require self.agent == Creates && self.record == Idle && self.escapes < ESCAPES;
         Tab {
@@ -326,7 +308,7 @@ impl Tab {
             agent: Works,
             types: self.types + 1,
             begun: self.begun + 1,
-            typed_over: self.typed_over || self.lost || self.blurred && self.cut > self.told_cut,
+            typed_over: self.typed_over || self.lost || self.gaps > 0 && self.cut > self.told_cut,
             lost: false,
         }.says(Working)
     }
@@ -341,11 +323,11 @@ impl Tab {
         }.says(how)
     }
 
-    // It says something again after this, or the tab stays `starting` as it always did.
+    // Only these two, when another program has the foreground. In a turn that is as it was.
     action rex_takes_the_status_away(self) -> Tab {
         require self.removals < REMOVALS
-        && self.record != Nothing
-        && (self.agent == Loads || self.agent == Creates);
+        && (self.record == Working || self.record == Blocked)
+        && self.agent != Works;
         Tab {
             ..self,
             removals: self.removals + 1,
@@ -368,8 +350,12 @@ impl Tab {
         self.view == Idle || self.view == Done || self.view == Failed
     }
 
+    fn has_a_prompt(self) -> Bool {
+        self.start == Prompted || self.start == Sending
+    }
+
     fn is_held(self) -> Bool {
-        self.start == Prompted && self.view == Idle
+        self.start == Sending && self.view == Idle
     }
 
     // What `checked_read` finds out.
@@ -378,18 +364,21 @@ impl Tab {
     }
 
     fn refreshed(self) -> Tab {
-        let starts = self.start == Prompted
-        && SHUTS_THE_GATE
-        && (HOLDS_WITHOUT_A_TURN || self.turn != Closed);
+        let shut = match SHUTS_THE_GATE {
+            Always => true,
+            OnlyInATurn => self.turn != Closed,
+            OnlyWithoutOne => self.turn == Closed,
+        };
         Tab {
             ..self,
-            gate: self.connected && self.is_at_rest() && !self.typed && !starts,
+            gate:
+                self.connected && self.is_at_rest() && !self.typed && !(self.start != Over && shut),
         }
     }
 
     // Only an `idle` or a `working` sets one. Anew, or only if none is set.
     fn sets_the_deadline(self, anew: Bool) -> Tab {
-        let waits = self.start == Prompted && (self.view == Idle || self.view == Working);
+        let waits = self.has_a_prompt() && (self.view == Idle || self.view == Working);
         if waits && self.due && !anew {
             self
         } else {
@@ -419,36 +408,24 @@ impl Tab {
         }
     }
 
-    // How a report changes `start`. It is the same for one that a read finds after a gap.
+    // How a report changes `start`, live or found by a read.
     fn starts_on(self, status: Says) -> Start {
-        match self.start {
-            Over => Over,
-            Bare => match status {
-                Nothing => Bare,
-                Blocked => Bare,
-                Working => if self.view == Nothing { Bare } else { Over },
-                _ => Over,
+        match status {
+            Nothing => if REMOVAL_KEEPS_THE_START { self.start } else { Over },
+            Idle => if self.has_a_prompt() { Sending } else { Over },
+            Working => if self.start == Sending && WORKING_ENDS_THE_START {
+                Over
+            } else {
+                self.start
             },
-            Prompted => match status {
-                Done => Over,
-                Failed => Over,
-                Exited => Over,
-                Nothing => if REMOVAL_KEEPS_THE_START { Prompted } else { Over },
-                Working => if self.view == Idle && WORKING_ENDS_THE_START {
-                    Over
-                } else {
-                    Prompted
-                },
-                _ => Prompted,
+            Blocked => if self.start == Sending && !A_QUESTION_KEEPS_IT_SENDING {
+                Prompted
+            } else {
+                self.start
             },
-        }
-    }
-
-    // Nothing is told of it. A start without a prompt has no turn, also if a read found a question.
-    fn sees_the_idle_of_a_start(self) -> Tab {
-        Tab {
-            ..self,
-            turn: if self.start == Prompted { self.turn } else { Closed },
+            Done => Over,
+            Failed => Over,
+            Exited => Over,
         }
     }
 
@@ -461,13 +438,7 @@ impl Tab {
         };
         let seen = match status {
             Nothing => if self.turn != Closed { now.tells_a_cut() } else { now },
-            Idle => if self.start != Over {
-                now.sees_the_idle_of_a_start()
-            } else if self.turn != Closed {
-                now.tells_a_cut()
-            } else {
-                now
-            },
+            Idle => if self.start == Over && self.turn != Closed { now.tells_a_cut() } else { now },
             Working => {
                 let runs = Tab {
                     ..now,
@@ -476,8 +447,8 @@ impl Tab {
                 if now.start == Bare || self.turn == Open { runs } else { runs.begins_a_turn() }
             },
             Blocked => if self.is_held() && !BLOCK_CANCELS { now.tells_a_cut() } else { now },
-            Done => now.sees_the_end(self.start == Prompted && ENDS_AN_UNSEEN_TURN),
-            Failed => now.sees_the_end(self.start == Prompted && ENDS_AN_UNSEEN_TURN),
+            Done => now.sees_the_end(self.start != Over && ENDS_AN_UNSEEN_TURN),
+            Failed => now.sees_the_end(self.start != Over && ENDS_AN_UNSEEN_TURN),
             Exited => now.sees_the_exit(self),
         };
         seen.sets_the_deadline(EACH_REPORT_SETS_IT).refreshed()
@@ -502,7 +473,7 @@ impl Tab {
         Tab {
             ..over,
             turn: Closed,
-            stranded: over.turn != Closed || before.start == Prompted && AT_EXIT == Strands,
+            stranded: over.turn != Closed || before.has_a_prompt() && AT_EXIT == Strands,
         }
     }
 
@@ -515,19 +486,40 @@ impl Tab {
         }.sees(status)
     }
 
+    fn hears_the_rest(self) -> Tab {
+        if self.reports.len() == 0 {
+            self
+        } else {
+            let status = self.reports.head();
+            Tab {
+                ..self,
+                reports: self.reports.tail(),
+            }.sees(status).hears_the_rest()
+        }
+    }
+
+    // It reads the tab first, and a report that this brings has a deadline of its own. Without an answer it comes again later.
     action the_deadline_comes(self) -> Tab {
         require HAS_A_DEADLINE && self.connected && self.due;
-        require !READS_REX_FIRST || self.is_caught_up();
         // One that was set before agy's last word can come at any time.
         require !DEADLINE_OUTLASTS_A_START
         || self.early
         || self.agent != Loads && self.agent != Creates;
+        let read = if READS_REX_FIRST { self.hears_the_rest() } else { self };
+        if READS_REX_FIRST && YIELDS_TO_A_REPORT && self.reports.len() > 0 {
+            read
+        } else {
+            read.gives_up_the_start()
+        }
+    }
+
+    fn gives_up_the_start(self) -> Tab {
         let over = Tab {
             ..self,
             start: Over,
             due: false,
         };
-        if self.view == Idle && (self.turn != Closed || DEADLINE_TELLS) {
+        if self.start == Sending && (self.turn != Closed || DEADLINE_TELLS) {
             over.tells_a_cut().refreshed()
         } else {
             over.refreshed()
@@ -545,7 +537,6 @@ impl Tab {
             news: self.reports.len() > 0,
             reports: [],
             gate: false,
-            blurred: true,
             due: self.due && !restarts,
             start: if restarts && !REMEMBERS_THE_START { Over } else { self.start },
         }
@@ -575,16 +566,24 @@ impl Tab {
             typed: false,
         };
         match status {
-            Nothing => if self.view == Nothing { now } else { now.tells_a_cut() },
-            Idle => if self.start == Bare || self.start == Prompted && HOLDS_WHAT_A_READ_FINDS {
-                now.sees_the_idle_of_a_start()
+            Nothing => if self.view == Nothing || now.start == Bare {
+                now
+            } else {
+                now.tells_a_cut()
+            },
+            Idle => if self.start == Bare || self.has_a_prompt() && HOLDS_WHAT_A_READ_FINDS {
+                now
             } else {
                 now.tells_a_cut()
             },
             Working => if now.start == Bare { now } else { now.begins_a_turn() },
-            Blocked => Tab {
-                ..now,
-                turn: Untold,
+            Blocked => if now.start == Bare && BARE_HAS_NO_TURN {
+                now
+            } else {
+                Tab {
+                    ..now,
+                    turn: Untold,
+                }
             },
             Done => now.sees_the_end(true),
             Failed => now.sees_the_end(true),
@@ -622,7 +621,7 @@ impl Tab {
     // One that agy heeds is `person_escapes`.
     action onod_stops_in_vain(self) -> Tab {
         require self.is_caught_up() && self.turn == Open && self.view == Working;
-        require self.agent != Works && !(self.start == Prompted && REFUSES_A_STOP);
+        require self.agent != Works && !(self.start != Over && REFUSES_A_STOP);
         Tab {
             ..self,
             wasted: true,
@@ -642,7 +641,6 @@ impl Tab {
         any {
             self.says_that_it_loads(),
             self.agent_goes_on(),
-            self.sends_the_prompt_at_once(),
             self.asks_a_person(),
             self.loses_the_prompt(),
             self.person_escapes(),
@@ -679,7 +677,7 @@ impl Tab {
 
     // Nothing but a lost launch prompt waits for the deadline.
     fn an_end_is_told_at_once(self) -> Bool {
-        !self.blurred
+        self.gaps == 0
         && self.removals == 0
         && !self.typed_over
         && self.is_caught_up()
@@ -689,7 +687,7 @@ impl Tab {
     }
 
     fn is_settled(self) -> Bool {
-        self.agent == Rests && self.is_caught_up() && self.start != Prompted
+        self.agent == Rests && self.is_caught_up() && self.start == Over
     }
 
     fn no_end_is_lost(self) -> Bool {
@@ -704,10 +702,14 @@ impl Tab {
     fn the_first_end_is_never_lost(self) -> Bool {
         PROMPTED
         && self.removals == 0
-        && self.queue == QUEUE
-        && self.types == 0
+        && self.begun == 1
         && self.is_settled()
         ==> self.told_cut == self.cut && self.told_finished == self.finished
+    }
+
+    // Also if the turn began in a gap, before onod had seen the first `idle`.
+    fn the_end_of_a_start_is_told(self) -> Bool {
+        self.view == Done || self.view == Failed ==> self.told_finished > 0
     }
 
     fn an_exit_during_a_turn_is_stranded(self) -> Bool {
@@ -723,7 +725,7 @@ impl Tab {
     }
 
     fn a_start_ends() -> Temporal {
-        leads_to(fn(t: Tab) { t.start == Prompted }, fn(t: Tab) { t.start != Prompted })
+        leads_to(fn(t: Tab) { t.start != Over }, fn(t: Tab) { t.start == Over })
     }
 
     fn no_turn_stays_open() -> Temporal {
@@ -760,6 +762,10 @@ impl Tab {
         )
     }
 
+    fn every_turn_is_known(self) -> Bool {
+        self.agent == Works && self.is_caught_up() ==> self.turn != Closed
+    }
+
     // Witnesses.
     fn no_idle_is_held(self) -> Bool {
         !self.is_held()
@@ -783,13 +789,13 @@ model agy_start {
     const QUEUE = 2;
     const TYPES = 1;
     const REMOVALS = 1;
-    const DROPS = 1;
     const DEADLINE_OUTLASTS_A_START = true;
     const TAKES_FOR = AsOpened;
-    const SHUTS_THE_GATE = true;
-    const HOLDS_WITHOUT_A_TURN = true;
+    const SHUTS_THE_GATE = Always;
     const WORKING_ENDS_THE_START = true;
+    const A_QUESTION_KEEPS_IT_SENDING = true;
     const ENDS_AN_UNSEEN_TURN = true;
+    const BARE_HAS_NO_TURN = true;
     const BLOCK_CANCELS = true;
     const REMOVAL_KEEPS_THE_START = true;
     const AT_EXIT = Strands;
@@ -797,6 +803,7 @@ model agy_start {
     const HAS_A_DEADLINE = true;
     const DEADLINE_TELLS = true;
     const READS_REX_FIRST = true;
+    const YIELDS_TO_A_REPORT = true;
     const EACH_REPORT_SETS_IT = true;
     const SETS_IT_AFTER_A_GAP = true;
     const REMEMBERS_THE_START = true;
@@ -811,6 +818,7 @@ model agy_start {
         Tab::an_end_is_told_at_once,
         Tab::no_end_is_lost,
         Tab::the_first_end_is_never_lost,
+        Tab::the_end_of_a_start_is_told,
         Tab::an_exit_during_a_turn_is_stranded,
         Tab::a_start_without_a_prompt_is_not_held,
     ];
@@ -860,17 +868,19 @@ model a_start_without_a_prompt_has_a_turn {
 
 // ─── The rule about an `idle` ───
 
+// `agy` said `idle` first.
 model an_idle_without_a_turn_opens_the_gate {
     ..agy_start;
-    const HOLDS_WITHOUT_A_TURN = false;
+    const SHUTS_THE_GATE = OnlyInATurn;
     invariants = [Tab::nothing_is_typed_into_a_start];
     properties = [];
     expect = invariant(Tab::nothing_is_typed_into_a_start);
 }
 
+// `agy` said `working` first.
 model the_gate_opens_during_the_hold {
     ..agy_start;
-    const SHUTS_THE_GATE = false;
+    const SHUTS_THE_GATE = OnlyWithoutOne;
     invariants = [Tab::nothing_is_typed_into_a_start];
     properties = [];
     expect = invariant(Tab::nothing_is_typed_into_a_start);
@@ -920,13 +930,31 @@ model a_working_does_not_end_the_start {
     expect = invariant(Tab::an_end_is_told_at_once);
 }
 
-// onod dropped the `working` that came in the same millisecond as the `idle`.
-model an_end_without_a_working_is_dropped {
+// onod had seen the `idle`, and takes the `working` after the question for loading.
+model a_question_forgets_the_idle {
     ..agy_start;
-    const ENDS_AN_UNSEEN_TURN = false;
-    invariants = [Tab::no_end_is_lost];
+    const A_QUESTION_KEEPS_IT_SENDING = false;
+    invariants = [Tab::an_end_is_told_at_once];
     properties = [];
-    expect = invariant(Tab::no_end_is_lost);
+    expect = invariant(Tab::an_end_is_told_at_once);
+}
+
+// A person began the turn in a gap that hid the first `idle`, and onod hears the end live.
+model an_end_without_a_working_is_dropped {
+    ..a_start_without_a_prompt;
+    const ENDS_AN_UNSEEN_TURN = false;
+    invariants = [Tab::the_end_of_a_start_is_told];
+    properties = [];
+    expect = invariant(Tab::the_end_of_a_start_is_told);
+}
+
+// A read found it. The first `idle` would leave a turn that nobody ends.
+model a_question_while_loading_has_a_turn {
+    ..a_start_without_a_prompt;
+    const BARE_HAS_NO_TURN = false;
+    invariants = [];
+    properties = [Tab::no_turn_stays_open];
+    expect = property(Tab::no_turn_stays_open);
 }
 
 model an_exit_applies_the_hold {
@@ -995,6 +1023,16 @@ model a_deadline_overtakes_a_report {
     expect = invariant(Tab::no_end_is_made_up);
 }
 
+// Its own read brought the stray `idle`, a moment old.
+model a_deadline_overtakes_its_own_read {
+    ..agy_start;
+    const GAPS = 0;
+    const YIELDS_TO_A_REPORT = false;
+    invariants = [Tab::no_end_is_made_up];
+    properties = [];
+    expect = invariant(Tab::no_end_is_made_up);
+}
+
 model a_deadline_is_that_of_an_earlier_report {
     ..agy_start;
     const EACH_REPORT_SETS_IT = false;
@@ -1058,12 +1096,21 @@ model a_lost_prompt_is_typed_over {
     expect = invariant(Tab::no_lost_prompt_is_typed_over);
 }
 
-// onod did not see the `idle` before the second `working`. So an Esc is told at the deadline, as `unknown`.
+// A gap hid the stray `idle`. So an Esc is told at the deadline, as `unknown`.
 model an_escape_is_held {
     ..agy_start;
     invariants = [Tab::no_escape_is_held];
     properties = [];
     expect = invariant(Tab::no_escape_is_held);
+}
+
+// A gap hid the first `idle` of a start without a prompt, and a person began a turn. onod takes that for loading until `done`,
+// `error` or the next `idle`. An Esc goes untold, and an exit is not `stranded`.
+model a_turn_from_a_gap_is_not_known {
+    ..a_start_without_a_prompt;
+    invariants = [Tab::every_turn_is_known];
+    properties = [];
+    expect = invariant(Tab::every_turn_is_known);
 }
 
 // ─── Witnesses ───
