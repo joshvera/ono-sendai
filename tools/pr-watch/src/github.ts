@@ -26,6 +26,8 @@ export type Checks = {
  * not be read, in words for the person who runs this.
  */
 export type Required = { total: number; missing: number } | { unreadable: string };
+/** What it takes to ask that. It stays while GitHub's limit stands in the way. */
+export type Question = { base: string; reported: ReadonlySet<string> };
 /** Comments and reviews, by who wrote them. */
 export type Activity = { trusted: number; outsiders: number; /** Stands for all of them. */ digest: string };
 
@@ -33,7 +35,7 @@ type Common = { number: number; headSha: string; createdAt: number };
 export type OpenPr = Common & {
   state: "OPEN"; checks: Checks; mergeable: Mergeable; reviewState: ReviewState; activity: Activity;
   /** Null if that was not asked: the repository does not wait for it, or the checks do not pass. */
-  required: Required | null;
+  required: Required | Question | null;
 };
 export type EndedPr = Common & { state: "MERGED" | "CLOSED" };
 export type Pr = OpenPr | EndedPr;
@@ -47,22 +49,29 @@ const RATE_LIMIT = /\bAPI rate limit (?:already )?exceeded|\bsecondary rate limi
 /** Whether a call failed because GitHub was asked too much. Every other trouble, also another 403, is no reason to ask less. */
 export const isRateLimit = (error: unknown): boolean => error instanceof Error && RATE_LIMIT.test(error.message);
 
+/** GitHub counts the calls of an hour for each. `gh pr` uses GraphQL, and `gh api` REST, which is called core here. */
+export const APIS = ["core", "graphql"] as const;
+export type Api = (typeof APIS)[number];
+
 /** The hour that GitHub counts by. */
 const LONGEST_RESET_MS = 60 * 60_000;
+/** How far the clock here may be ahead of GitHub's. */
+const MOST_AHEAD_MS = 60_000;
 
 /**
- * When the calls of the hour that are used up come back, in ms since 1970. Null if none are used up, or if that cannot be read. To ask costs
- * no call. After a limit on too many calls at once, GitHub says how long to wait only in the header Retry-After, which `gh` does not print.
+ * When the calls of the hour come back that are used up for this API, in ms since 1970. Null if they are not used up, or if that cannot be
+ * read. To ask costs no call. After a limit on too many calls at once, GitHub says how long to wait only in the header Retry-After, which `gh`
+ * does not print.
  */
-export async function readReset(run: Gh, now: number): Promise<number | null> {
+export async function readReset(run: Gh, api: Api, now: number): Promise<number | null> {
   try {
     const resources = fields(fields(json(await run(["api", "rate_limit"]), "rate_limit"), "rate_limit").resources, "resources");
-    const resets = (["core", "graphql"] as const).flatMap(name => {
-      const { remaining, reset } = fields(resources[name], name);
-      return integer(0)(remaining, `${name}.remaining`) > 0 ? [] : [integer(0)(reset, `${name}.reset`) * 1_000];
-    });
-    const last = Math.max(0, ...resets);
-    return last > now ? Math.min(last, now + LONGEST_RESET_MS) : null;
+    const { remaining, reset } = fields(resources[api], api);
+    if (integer(0)(remaining, `${api}.remaining`) > 0) return null;
+    const end = integer(0)(reset, `${api}.reset`) * 1_000;
+    // If they are used up after the end, the clock here is ahead, and it is over soon.
+    const until = end > now ? end : end + MOST_AHEAD_MS;
+    return until > now ? Math.min(until, now + LONGEST_RESET_MS) : null;
   } catch {
     return null;
   }
@@ -179,23 +188,17 @@ const ended: Parse<EndedPr | null> = (value, at) => {
 
 type Query = { repo: string; trustedActors: ReadonlySet<string>; now: number; passWhenRequired: boolean };
 
-/** An open pull request, and what is needed to ask what its base requires. */
-type Found = { pr: OpenPr; base: string; reported: ReadonlySet<string> };
-
-const open = ({ trustedActors, now, passWhenRequired }: Query): Parse<Found> => (value, at) => {
+const open = ({ trustedActors, now, passWhenRequired }: Query): Parse<OpenPr> => (value, at) => {
   const one = fields(value, at);
-  const checks = latestChecks(one.statusCheckRollup ?? [], `${at}.statusCheckRollup`);
+  const all = latestChecks(one.statusCheckRollup ?? [], `${at}.statusCheckRollup`);
+  const checks = summarize(all, now);
   return {
-    base: passWhenRequired ? text(one.baseRefName, `${at}.baseRefName`) : "",
-    reported: new Set(checks.map(check => check.context)),
-    pr: {
-      ...common(one, at), state: "OPEN",
-      checks: summarize(checks, now),
-      mergeable: oneOf(...MERGEABLE)(one.mergeable, `${at}.mergeable`),
-      reviewState: oneOf(...REVIEW_STATES)(one.reviewDecision || "NONE", `${at}.reviewDecision`),
-      activity: summarizeActivity(one.comments, one.reviews, at, trustedActors),
-      required: null,
-    },
+    ...common(one, at), state: "OPEN", checks,
+    mergeable: oneOf(...MERGEABLE)(one.mergeable, `${at}.mergeable`),
+    reviewState: oneOf(...REVIEW_STATES)(one.reviewDecision || "NONE", `${at}.reviewDecision`),
+    activity: summarizeActivity(one.comments, one.reviews, at, trustedActors),
+    required: passWhenRequired && checks.state === "pass"
+      ? { base: text(one.baseRefName, `${at}.baseRefName`), reported: new Set(all.map(check => check.context)) } : null,
   };
 };
 
@@ -232,17 +235,18 @@ async function readRequired(run: Gh, repo: string, branch: string): Promise<Read
   }
 }
 
-/** Says of each that passes so far what its base branch still waits for. */
-async function askRequired(run: Gh, repo: string, found: readonly Found[]): Promise<void> {
+/** Answers the question of each: what its base branch still waits for. Throws only if GitHub's limit stands in the way. The rest stays open. */
+export async function askRequired(run: Gh, repo: string, prs: readonly OpenPr[]): Promise<void> {
   const bases = new Map<string, ReadonlySet<string> | { unreadable: string }>();
-  for (const { pr, base, reported } of found) {
-    if (pr.checks.state !== "pass") continue;
+  for (const pr of prs) {
+    if (pr.required === null || !("base" in pr.required)) continue;
+    const { base, reported } = pr.required;
     let required = bases.get(base);
     if (required === undefined) {
       try {
         required = await readRequired(run, repo, base);
       } catch (error) {
-        // That says nothing about this branch. The whole look has to wait.
+        // That says nothing about this branch.
         if (isRateLimit(error)) throw error;
         required = { unreadable: error instanceof Error ? error.message : "something was thrown that is no error" };
       }
@@ -253,22 +257,19 @@ async function askRequired(run: Gh, repo: string, found: readonly Found[]): Prom
   }
 }
 
-/** All open pull requests, those that ended lately, and each in `wasOpen`, however long ago it ended. */
+/** All open pull requests, those that ended lately, and each in `wasOpen`, however long ago it ended. See `askRequired` for what is left open. */
 export async function readPrs(run: Gh, query: Query, wasOpen: readonly number[]): Promise<Pr[]> {
   const ask = async (args: string[], keys: string[]) =>
     json(await run([...args, "--repo", query.repo, "--json", keys.join(",")]), `${query.repo}: the answer of gh`);
   // The base is asked for only where it is used.
   const keys = query.passWhenRequired ? [...OPEN, "baseRefName"] : OPEN;
   const listed = list(fields)(await ask(["pr", "list", "--state", "open", "--limit", String(MOST_OPEN)], keys), "open");
-  const answers: Found[] = [];
+  const opened: OpenPr[] = [];
   for (const [index, one] of listed.entries()) {
-    const found = open(query)(one, `open[${index}]`);
-    const { number } = found.pr;
+    const pr = open(query)(one, `open[${index}]`);
     const isCut = [one.statusCheckRollup, one.comments, one.reviews].some(part => Array.isArray(part) && part.length >= LONGEST_LIST);
-    answers.push(isCut ? open(query)(await ask(["pr", "view", String(number)], keys), `pr ${number}`) : found);
+    opened.push(isCut ? open(query)(await ask(["pr", "view", String(pr.number)], keys), `pr ${pr.number}`) : pr);
   }
-  if (query.passWhenRequired) await askRequired(run, query.repo, answers);
-  const opened = answers.map(({ pr }) => pr);
   // "closed" has the merged ones too, newest first. So whatever was opened and merged since the last poll is among them.
   const over = list(ended)(await ask(["pr", "list", "--state", "closed", "--limit", String(RECENTLY_ENDED)], COMMON), "closed");
   const found = new Map<number, Pr>(opened.map(pr => [pr.number, pr]));

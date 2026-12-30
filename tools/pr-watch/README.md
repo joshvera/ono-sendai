@@ -98,7 +98,8 @@ This only makes a failure come later, together with others. None is dropped, how
 - A rerun that fails in other checks than before is told when it has settled, also if fewer fail. Only a set that was told already is not.
 - **No failure waits longer than half an hour.** Some checks never end, such as one that waits for an approval. What has failed by then is told
   as it is, and what fails after that waits as long again.
-- A push, a merge or a close ends the wait. What had not been told about the old commit by then is not told any more.
+- A push, a merge or a close ends the wait. What had not been told about the old commit by then is not told any more. If the pull request is
+  opened again on the same commit, what is still untold waits from then on.
 - While `checks-fail` is muted, nothing waits. All of it is written down as it comes, so none of it is told later.
 
 [The rules](../../specs/pr-watch.spock) are replayed against this code.
@@ -122,7 +123,8 @@ later than that, for example a job that waits for all the others. With `"passWhe
 `checks-pass-after` also wait until every check that the base branch requires has reported and passed, or was
 skipped, for that head. Branch protection and rulesets both count, and read access to the repository is enough to see
 them. Checks that are not required still have to end, and none may fail: the key only ever makes a pass come later.
-Failures, conflicts, activity and merges do not wait. A base branch that requires nothing passes as before, and so
+Failures, conflicts, activity and merges do not wait, also while GitHub's [limit](#when-github-has-been-asked-too-much)
+stands in the way of asking. A base branch that requires nothing passes as before, and so
 does a pass that was told before the requirement or the key was there.
 
 A pass is not held back without a word, unless you mute that word. Half an hour after the last check of a head ended:
@@ -134,7 +136,8 @@ A pass is not held back without a word, unless you mute that word. Half an hour 
 
 Neither is a pass, and neither uses it up: once the required checks are in and can be read, the pass is still told. After
 a failure of other checks on the same head, each is news again. If the first look of all cannot read what is required, what passed
-before it is told later, when it can be read: rather late than never.
+before it is told later, when it can be read: rather late than never. A limit is no such trouble: while it lasts, the pass waits and
+neither of the two is told, because that says nothing about the branch and ends by itself.
 
 Without any check that passed there is no pass to hold back. If none has reported, or all were skipped, and the required
 check never starts, nothing is told, with or without the key.
@@ -268,9 +271,13 @@ because starting over would lose what happened meanwhile without a word.
 pr-watch, your agents and you share GitHub's limits. When a look at pull requests or at the default branch is refused because of one, the news comes later, but
 none is lost, because nothing is written down about a look that failed. The refusal is printed with the time of the next try. Host-watch and a message that is owed go on.
 
-- **The calls of the hour are used up**: nothing is read until the hour ends. `gh api rate_limit` says when that is, and costs nothing.
-- **Too many calls at once**: nothing is read for 5 minutes, and what was refused waits 10 minutes, then 20, then 40 each time, until it is
-  answered. The others are read in between, so one that is always refused does not stop them, and their answers do not shorten its wait.
+- **The calls of the hour are used up**: GitHub counts them for GraphQL and for REST, and only what needs the one that is used up waits until its
+  hour ends. Pull requests and the default branch are read over GraphQL. Over REST there is only [what a base branch requires](#passing-only-with-the-required-checks),
+  so without REST calls just the passes wait for that. `gh api rate_limit` says when the hour ends, and costs nothing. If it is just over by your
+  clock, but not by GitHub's, the next look tries again, or the one after it.
+- **Too many calls at once**: nothing is read for 5 minutes, because some of these limits are for both. What was refused waits 10 minutes, then
+  20, then 40 each time, until it is answered. After each pause, the others are read first, and then what was refused the longest ago. So
+  however many are always refused, they do not stop the others, whose answers do not shorten their waits either.
 
 GitHub also says how long to wait, in the header `Retry-After`. **pr-watch does not know it**: `gh pr list` does not show the headers of an answer.
 So it can ask again before that time is over, but at most once in 5 minutes.

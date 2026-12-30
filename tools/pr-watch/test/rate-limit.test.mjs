@@ -8,10 +8,13 @@ import { gh } from "../src/github.ts";
 import { MINUTE, REPO } from "./support/hub.mjs";
 import { setup } from "./support/watch.mjs";
 
-// What gh 2.103.2 printed on stderr, against a server that gave these answers. The one with status 429 also had `Retry-After: 600`.
+// What gh 2.103.2 printed on stderr, against a server that gave these answers. The one with status 429 also had `Retry-After: 600`. The two
+// that say nothing of a secondary rate limit are written down as it words the others.
 const LIMITS = {
   "too many at once, status 429, GraphQL": "HTTP 429: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (https://api.github.com/graphql)",
   "too many at once, status 403, REST": "gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)",
+  "too many at once, status 429 and nothing else, GraphQL": "HTTP 429: Too Many Requests (https://api.github.com/graphql)",
+  "too many at once, by its older name, REST": "gh: You have triggered an abuse detection mechanism. Please wait a few minutes before you try again. (HTTP 403)",
   "the hour is used up, REST": "gh: API rate limit exceeded for user ID 1. (HTTP 403)",
   "the hour is used up, status 403, GraphQL": "HTTP 403: API rate limit exceeded for user ID 1. (https://api.github.com/graphql)",
   "the hour is used up, status 200, GraphQL": "GraphQL: API rate limit already exceeded for user ID 1.",
@@ -23,19 +26,19 @@ const OTHERS = {
   "no network": "error connecting to api.github.com",
 };
 const SECONDARY = `gh failed (1): ${LIMITS["too many at once, status 403, REST"]}`;
+const USED_UP = { core: `gh failed (1): ${LIMITS["the hour is used up, REST"]}`, graphql: `gh failed (1): ${LIMITS["the hour is used up, status 200, GraphQL"]}` };
+const OTHER = "example/other";
 /** What GH_DEBUG=api puts before each error, in short. */
 const EXCHANGE = "* Request to https://api.github.com/graphql\n< HTTP/2.0 404 Not Found\n< X-Ratelimit-Limit: 5000\n< X-Ratelimit-Remaining: 4000\n< X-Ratelimit-Reset: 4102444800";
 
 const isList = args => args[0] === "pr" && args[1] === "list" && args.includes("open");
 const isBranch = args => args[1] === "graphql";
+/** Asks for the rules of a branch. */
+const isRest = args => args[0] === "api" && args[1].startsWith("repos/");
 
-/** Past its baseline, with one open pull request. */
-async function watching(options) {
+function starting(options) {
   const it = setup(options);
   it.hub.land(1);
-  await it.poll();
-  it.hub.open(7);
-  assert.deepEqual(await it.poll(), []);
   /** Looks each minute, and returns in which of them something was asked that `of` is true for. */
   it.minutes = async (count, of) => {
     const asked = [];
@@ -46,6 +49,15 @@ async function watching(options) {
     }
     return asked;
   };
+  return it;
+}
+
+/** Past its baseline, with one open pull request. */
+async function watching(options) {
+  const it = starting(options);
+  await it.poll();
+  it.hub.open(7);
+  assert.deepEqual(await it.poll(), []);
   return it;
 }
 
@@ -143,42 +155,192 @@ test("while everything is refused, there is at most one try in five minutes", as
   assert.ok(asked.filter(minute => minute > 240).length <= 6 * 6, "six reads, each every 40 minutes in the last four hours");
 });
 
-test("a used-up hour stops everything until GitHub says that it ends, and what happened meanwhile is told", async () => {
-  for (const bucket of ["core", "graphql"]) {
-    const it = await watching({ defaultBranch: true });
-    const reset = (it.hub.now + 18 * MINUTE) / 1_000;
-    Object.assign(it.hub, bucket === "core" ? { remaining: 0, reset } : { graphqlRemaining: 0, graphqlReset: reset });
-    it.hub.refuse = args => args[1] !== "rate_limit" && it.hub.now < reset * 1_000 ? `gh failed (1): ${LIMITS["the hour is used up, REST"]}` : null;
+test("while the GraphQL calls of the hour are used up nothing is read, and what happened meanwhile is told when GitHub says that it ends", async () => {
+  const it = await watching({ defaultBranch: true });
+  const reset = (it.hub.now + 18 * MINUTE) / 1_000;
+  Object.assign(it.hub, { graphqlRemaining: 0, graphqlReset: reset });
+  it.hub.refuse = args => args[1] !== "rate_limit" && it.hub.now < reset * 1_000 ? USED_UP.graphql : null;
+  await it.poll();
+  it.hub.checks(7, { a: "SUCCESS" });
+  assert.deepEqual(await it.minutes(16, () => true), []);
+  assert.deepEqual(await it.poll(), ["7 checks-pass"]);
+  assert.equal(it.fine, true);
+});
+
+/** Uses up the REST calls for so many minutes from the next look on. GraphQL has some left. */
+function useUpRest(it, minutes) {
+  const end = it.hub.now + (minutes + 1) * MINUTE;
+  Object.assign(it.hub, { remaining: 0, reset: end / 1_000, graphqlRemaining: 4_900 });
+  it.hub.refuse = args => isRest(args) && it.hub.now < end ? USED_UP.core : null;
+}
+
+test("while the REST calls of the hour are used up, only a pass waits that needs them: other pull requests and repositories go on", async () => {
+  const it = await watching({ passWhenRequired: REPO, defaultBranch: OTHER, others: { [OTHER]: "p2" } });
+  const told = () => it.log.splice(0).filter(({ result }) => result === "delivered").map(({ notice }) => notice.replace(/^pr-watch:|:[0-9a-f]{7}|-[0-9a-f]{8}$/g, ""));
+  it.hub.require("main", { rules: ["a"] });
+  it.hub.open(8);
+  await it.poll();
+  told();
+  useUpRest(it, 55);
+  it.hub.checks(7, { a: "SUCCESS" });
+  it.hub.checks(8, { a: "FAILURE" });
+  it.hub.land(2);
+  it.hub.commitChecks(2, { a: "FAILURE" });
+  await it.poll();
+  const own = REPO.replace("/", ":"), other = OTHER.replace("/", ":");
+  assert.deepEqual(told().sort(), [`${other}:7:checks-pass`, `${other}:8:checks-fail`, `${other}:default:checks-fail`, `${own}:8:checks-fail`].sort());
+  assert.equal(it.fine, false, "the pass is still owed");
+  it.hub.change(8, { state: "MERGED" });
+  await it.poll();
+  assert.deepEqual(told().sort(), [`${other}:8:merged`, `${own}:8:merged`].sort());
+  assert.deepEqual(await it.minutes(53, isRest), [], "nothing is asked over REST");
+  assert.deepEqual(told(), [], "nor is the wait told as trouble with the branch, though the checks ended long ago");
+  await it.poll();
+  assert.deepEqual(told(), [`${own}:7:checks-pass`]);
+  assert.equal(it.fine, true);
+});
+
+test("a base branch that was read before the limit is reached counts, and only the pass that needs the other one waits", async () => {
+  const it = await watching({ passWhenRequired: true });
+  it.hub.open(8, { baseRefName: "next" });
+  await it.poll();
+  for (const number of [7, 8]) it.hub.checks(number, { a: "SUCCESS" });
+  it.hub.refuse = args => isRest(args) && args[1].includes("next") ? SECONDARY : null;
+  assert.deepEqual(await it.poll(), ["7 checks-pass"]);
+  it.hub.refuse = () => null;
+  assert.deepEqual(await it.minutes(9, isRest), []);
+  assert.deepEqual(await it.poll(), ["8 checks-pass"]);
+});
+
+test("that the hour of one API is used up is no reason for a longer wait after another limit of the other one", async () => {
+  const it = await watching({ others: { [OTHER]: "p1" } });
+  Object.assign(it.hub, { remaining: 0, reset: (it.hub.now + 56 * MINUTE) / 1_000, graphqlRemaining: 4_900 });
+  let isLimited = true;
+  it.hub.refuse = args => isLimited && isList(args) && args.includes(REPO) ? SECONDARY : null;
+  await it.poll();
+  isLimited = false;
+  it.hub.checks(7, { a: "FAILURE" });
+  const asked = { [REPO]: [], [OTHER]: [] };
+  for (let n = 1; n <= 10; n++) {
+    it.hub.calls = [];
     await it.poll();
-    it.hub.checks(7, { a: "SUCCESS" });
-    assert.deepEqual(await it.minutes(16, () => true), [], bucket);
-    assert.deepEqual(await it.poll(), ["7 checks-pass"], bucket);
-    assert.equal(it.fine, true);
+    for (const repo of [REPO, OTHER]) if (it.hub.calls.some(args => isList(args) && args.includes(repo))) asked[repo].push(n);
   }
+  assert.deepEqual(asked, { [REPO]: [10], [OTHER]: [5, 6, 7, 8, 9, 10] });
+});
+
+test("a limit without an end does not shorten the hour of the other API", async () => {
+  const it = await watching({ passWhenRequired: true });
+  useUpRest(it, 30);
+  const { refuse } = it.hub;
+  it.hub.checks(7, { a: "SUCCESS" });
+  await it.poll();
+  it.hub.refuse = args => isList(args) ? SECONDARY : refuse(args);
+  await it.poll();
+  it.hub.refuse = refuse;
+  assert.deepEqual(await it.minutes(29, isRest), [29]);
 });
 
 test("an end that cannot be right is not waited for", async () => {
   // Over by now, more than an hour away, and none.
   for (const [reset, minutes] of [[-60, 10], [100 * 60, 60], [null, 10]]) {
     const it = await watching();
-    it.hub.remaining = 0;
-    it.hub.reset = reset === null ? null : it.hub.now / 1_000 + 60 + reset;
+    it.hub.graphqlRemaining = 0;
+    it.hub.graphqlReset = reset === null ? null : it.hub.now / 1_000 + 60 + reset;
     it.hub.refuse = args => isList(args) ? SECONDARY : null;
     await it.poll();
     assert.deepEqual(await it.minutes(minutes, isList), [minutes], String(reset));
   }
 });
 
-test("a limit while it is asked what a base requires is not taken for a base that cannot be read", async () => {
+test("an hour that is just over by the clock here, but not by GitHub's, holds up only one look", async () => {
+  for (const seconds of [0, 1, 59]) {
+    const it = await watching({ others: { [OTHER]: "p1" } });
+    it.hub.graphqlRemaining = 0;
+    it.hub.graphqlReset = it.hub.now / 1_000 + 60 - seconds;
+    it.hub.refuse = args => isList(args) ? USED_UP.graphql : null;
+    it.hub.calls = [];
+    await it.poll();
+    assert.equal(it.hub.calls.filter(isList).length, 1, "nothing else is asked in that look");
+    Object.assign(it.hub, { graphqlRemaining: 5_000, graphqlReset: null, refuse: () => null });
+    it.hub.checks(7, { a: "FAILURE" });
+    assert.equal((await it.poll()).length, 2, `${seconds} s ahead: a minute later, in each repository`);
+  }
+});
+
+test("a clock that is further ahead does not have GitHub asked each minute", async () => {
+  const it = await watching();
+  it.hub.graphqlRemaining = 0;
+  it.hub.graphqlReset = it.hub.now / 1_000 + 59;
+  it.hub.refuse = args => isList(args) ? USED_UP.graphql : null;
+  await it.poll();
+  assert.deepEqual(await it.minutes(35, isList), [1, 11, 31]);
+});
+
+/** The minutes from one to the next, and those until the first one. */
+const gaps = minutes => minutes.map((minute, n) => minute - (minutes[n - 1] ?? 0));
+const crowd = Array.from({ length: 9 }, (_, n) => `example/${n + 1}`);
+
+test("however many reads are refused again and again, one that is not has its turn after each pause, and they have theirs", async () => {
+  const it = await watching({ others: Object.fromEntries(crowd.map(name => [name, "p1"])) });
+  // The first nine of ten. In a fixed order, eight are enough to use up every turn.
+  const last = crowd.at(-1);
+  it.hub.refuse = args => isList(args) && !args.includes(last) ? SECONDARY : null;
+  const asked = new Map([REPO, ...crowd].map(name => [name, []]));
+  for (let n = 1; n <= 480; n++) {
+    it.hub.calls = [];
+    await it.poll();
+    for (const [name, minutes] of asked) if (it.hub.calls.some(args => isList(args) && args.includes(name))) minutes.push(n);
+  }
+  const [first, ...others] = gaps(asked.get(last));
+  assert.ok(first <= 9 * 5 + 1, `${first}: until each of the nine was refused once`);
+  assert.ok(others.length > 80 && others.every(gap => gap === 5), others.join());
+  for (const [name, minutes] of asked) assert.ok(minutes.length > 0 && Math.max(...gaps([...minutes, 480])) <= 50, `${name}: ${minutes}`);
+});
+
+test("however many repositories cannot ask what is required, one that can has its pass told, and all have their failures told", async () => {
+  const it = await watching({ passWhenRequired: true, others: Object.fromEntries(crowd.map(name => [name, "p1"])) });
+  const last = crowd.at(-1);
+  it.hub.checks(7, { a: "SUCCESS" });
+  it.hub.refuse = args => isRest(args) && !args[1].startsWith(`repos/${last}/`) ? SECONDARY : null;
+  const heard = async minutes => {
+    it.log.length = 0;
+    for (let n = 0; n < minutes; n++) await it.poll();
+    return it.log.filter(({ result }) => result === "delivered").map(({ repo, event }) => `${repo} ${event.replace(/-[0-9a-f]{8}$/, "")}`);
+  };
+  assert.deepEqual(await heard(60), [`${last} checks-pass`]);
+  await heard(180);
+  it.hub.open(8);
+  it.hub.checks(8, { a: "FAILURE" });
+  assert.deepEqual((await heard(50)).sort(), [REPO, ...crowd].map(name => `${name} checks-fail`).sort());
+});
+
+test("a limit while it is asked what a base requires is not taken for a base that cannot be read, and the rest is told", async () => {
   const it = await watching({ passWhenRequired: true });
   it.hub.require("main", { rules: ["required"] });
   it.hub.checks(7, { a: "SUCCESS" });
+  it.hub.comment(7, "joshvera");
   it.hub.now += 40 * MINUTE;
   it.hub.branchError = SECONDARY;
-  assert.deepEqual(await it.poll(), [], "no checks-unverified");
+  assert.match((await it.poll()).join(), /^7 activity-[0-9a-f]{8}$/, "no checks-unverified");
   it.hub.branchError = null;
-  assert.deepEqual(await it.minutes(9, () => true), []);
+  assert.deepEqual(await it.minutes(4, () => true), [], "such a limit can be for both APIs");
+  assert.deepEqual(await it.minutes(5, isList), [1, 2, 3, 4, 5]);
   assert.deepEqual(await it.poll(), ["7 checks-missing"]);
+  assert.equal(it.log.some(({ event }) => event.startsWith("checks-unverified")), false);
+});
+
+test("a limit at the first look of all does not put off the baseline, and what passed before it is told once it can be asked", async () => {
+  const it = starting({ passWhenRequired: true });
+  it.hub.open(7);
+  it.hub.checks(7, { a: "SUCCESS" });
+  useUpRest(it, 20);
+  assert.deepEqual(await it.poll(), []);
+  it.hub.open(8);
+  it.hub.checks(8, { a: "FAILURE" });
+  assert.match((await it.poll()).join(), /^8 checks-fail-[0-9a-f]{8}$/);
+  assert.deepEqual(await it.minutes(18, isRest), []);
+  assert.deepEqual(await it.poll(), ["7 checks-pass"]);
 });
 
 test("while GitHub is not asked, host-watch and a message that is owed go on", async () => {
@@ -208,4 +370,15 @@ test("a limit is printed once for each time that it is reached, with when it goe
   assert.equal(it.said.length, 1);
   await it.poll();
   assert.equal(it.said.length, 2);
+});
+
+test("a used-up hour is printed once, with which API it is and when it ends", async () => {
+  const it = await watching({ passWhenRequired: true });
+  it.hub.checks(7, { a: "SUCCESS" });
+  useUpRest(it, 20);
+  it.said.length = 0;
+  await it.poll();
+  const end = new Date(it.hub.now + 20 * MINUTE).toISOString();
+  await it.minutes(19, () => true);
+  assert.deepEqual(it.said, [`${REPO} required checks: GitHub's REST calls of this hour are used up. What needs them is not read before ${end}`]);
 });

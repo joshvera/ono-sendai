@@ -143,6 +143,26 @@ test("a push ends the wait, and the clock of the old head does not count for the
   assert.deepEqual(await it.poll(), failed("b", "c"));
 });
 
+test("the checks have settled 30 seconds after the last one ended, and no sooner", async () => {
+  for (const [seconds, told] of [[10, []], [29, []], [30, failed("a", "b")]]) {
+    const it = await watching();
+    assert.deepEqual(await it.see({ a: F, b: null }), failed("a"));
+    // The look is a minute later.
+    assert.deepEqual(await it.see({ a: F, b: F }, (seconds - 60) * SECOND), told, `${seconds} s after it ended`);
+  }
+});
+
+test("a close ends the wait, and once it is open again, what was not told waits as long as anything else", async () => {
+  const it = await watching();
+  assert.deepEqual(await it.see({ a: F, z: null }), failed("a"));
+  assert.deepEqual(await it.see({ a: F, b: F, z: null }), []);
+  it.hub.change(7, { state: "CLOSED" });
+  assert.deepEqual(await it.polls(40), ["7 closed"]);
+  it.hub.change(7, { state: "OPEN" });
+  assert.deepEqual(await it.polls(30), []);
+  assert.deepEqual(await it.poll(), failed("a", "b"));
+});
+
 test("failures that were muted do not use up those that come after, and what waited while muted is not told later", async () => {
   const it = await watching({ mute: ["checks-fail"] });
   assert.deepEqual(await it.see({ a: F, b: null, c: null }), []);

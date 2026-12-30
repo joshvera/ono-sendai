@@ -1,22 +1,28 @@
 // When pr-watch asks GitHub again after GitHub has said that it asks too much.
 //
-// GitHub has two limits. The calls of an hour can be used up. Then `gh api rate_limit` says when the hour ends, and nothing is asked until
-// then. Or there were too many at once, or too costly ones. GitHub says how long to wait in a header, but `gh pr list` does not pass that on,
-// so pr-watch has to choose: nothing is asked for five minutes, and what was refused waits ten, then twenty, then forty, until it is answered.
+// GitHub has two limits. The calls of an hour can be used up. It counts them for each of its two APIs, and `gh api rate_limit` says when the
+// hour of each ends. Then nothing is asked of that API until then, and the other one goes on. Or there were too many at once, or too costly
+// ones. Some of those limits are for both APIs. GitHub says how long to wait in a header, but `gh pr list` does not pass that on, so pr-watch
+// has to choose: nothing is asked for five minutes, and what was refused waits ten, then twenty, then forty, until it is answered.
 //
 // It can be that only one read is refused, the most costly one, while the others are answered. So each has a wait of its own, which an answer
-// to another one does not shorten. And it is longer than the pause of all, so that the others get their turn between two tries of that one.
+// to another one does not shorten. After a pause, those that were not refused go first, and then the one that was refused the longest ago. So
+// however many are refused, they cannot use up every turn between two pauses.
 //
-// There are three reads, always in the same order: the default branch and the pull requests of one repository, and the pull requests of
-// another one. The unit of time is five minutes. `look` is one poll of pr-watch, at once after the last one or a unit later. What it does with
-// the answers is in pr-watch.spock. A read that is refused changes nothing that is written down.
+// The clock here can be ahead of GitHub's. Then the hour is over by the one and not by the other, and the calls are still used up. That is
+// asked again soon, and is no reason to wait like after too many at once.
 //
-// `pause`, `times` and `wait` are what pr-watch keeps in mind, and nobody can see that. Everything else can be seen from outside.
+// The reads, in their order: the default branch, the pull requests of one repository, what the base branch of those requires, and the pull
+// requests of other repositories. Only what is required is asked over REST, and only once the pull requests are known. The unit of time is
+// five minutes. `look` is one poll of pr-watch, at once after the last one or a unit later. What it does with the answers is in
+// pr-watch.spock. A read that is refused changes nothing that is written down.
+//
+// `pause`, `times`, `wait` and `line` are what pr-watch keeps in mind, and nobody can see that. Everything else can be seen from outside.
 //
 // History, only to state properties: `closed`, `row`, `left` and `idle` are what whoever watches the calls would count: how long nothing may
-// be asked, how often in a row each read was refused, how long it has to wait for that, and for how long it was not asked. `hammered`,
-// `too_soon` and `withheld` say that a call came while nothing may be asked, that one came before its wait was over, and that one was left
-// out without a reason.
+// be asked of each API, how often in a row each read was refused, how long it has to wait for that, and for how long it was not asked.
+// `hammered`, `too_soon` and `withheld` say that a call came while nothing may be asked, that one came before its wait was over, and that one
+// was left out without a reason.
 //
 // The tests at the end replay the same models against the real code: tools/pr-watch/drive/rate-limit.mjs.
 
@@ -24,18 +30,32 @@
 const HOUR: Int;
 // For how long a read can be left out before that counts as never.
 const LONG: Int;
+// What is read, what of that is refused at the start, and whether that changes.
+const READS: Set<Read>;
+const REFUSED: Set<Read>;
+const ANSWERS_CHANGE: Bool;
 // What pr-watch does.
 const STOPS_ALL: Bool;
 const WAITS_FOR_THE_HOUR: Bool;
+const AN_HOUR_IS_OF_ONE_API: Bool;
+const ASKS_FOR_THE_RIGHT_HOUR: Bool;
+const KNOWS_THAT_CLOCKS_DIFFER: Bool;
 const WAIT_GROWS: Bool;
 const WAIT_IS_BOUNDED: Bool;
 const OWN_WAIT_IS_LONGER: Bool;
+const REFUSED_GO_LAST: Bool;
 const EACH_HAS_ITS_OWN: Bool;
 const OTHER_ERRORS_ARE_NO_LIMIT: Bool;
+
+type Api =
+    | Rest
+    | GraphQl
 
 type Read =
     | Branch
     | Pulls
+    | Required
+    | Repo(1..=7)
     | Others
 
 type Answer =
@@ -46,17 +66,19 @@ type Answer =
     | Broken
 
 struct World {
-    // GitHub.
+    // GitHub. `late` has the APIs whose hour is over by the clock here, but not by GitHub's.
     answers: Map<Read, Answer>,
-    used_up: 0..=HOUR,
-    // pr-watch.
-    pause: Int,
+    used_up: Map<Api, 0..=HOUR>,
+    late: Set<Api>,
+    // pr-watch. `line` has what was refused and not answered since, the longest ago first.
+    pause: Map<Api, Int>,
     times: Map<Read, Int>,
     wait: Map<Read, Int>,
+    line: Seq<Read>,
     // What the last look asked.
     asked: Set<Read>,
     // History.
-    closed: Int,
+    closed: Map<Api, Int>,
     row: Map<Read, 0..=3>,
     left: Map<Read, 0..=8>,
     idle: Map<Read, 0..=LONG>,
@@ -65,8 +87,22 @@ struct World {
     withheld: Bool,
 }
 
+fn api(r: Read) -> Api {
+    if r == Required { Rest } else { GraphQl }
+}
+
 fn less(n: Int) -> Int {
     if n > 0 { n - 1 } else { 0 }
+}
+
+fn without(line: Seq<Read>, r: Read) -> Seq<Read> {
+    if line.len() == 0 {
+        line
+    } else if line.head() == r {
+        line.tail()
+    } else {
+        [line.head()] ++ without(line.tail(), r)
+    }
 }
 
 // The wait after so many refusals in a row, in units.
@@ -87,16 +123,18 @@ fn wait_after(times: Int) -> Int {
 impl World {
     action init() -> World {
         World {
-            answers: { r -> Fine for r: Read },
-            used_up: 0,
-            pause: 0,
-            times: { r -> 0 for r: Read },
-            wait: { r -> 0 for r: Read },
+            answers: {r -> if r in REFUSED { Refused } else { Fine } for r in READS},
+            used_up: {a -> 0 for a: Api},
+            late: {},
+            pause: {a -> 0 for a: Api},
+            times: {r -> 0 for r in READS},
+            wait: {r -> 0 for r in READS},
+            line: [],
             asked: {},
-            closed: 0,
-            row: { r -> 0 for r: Read },
-            left: { r -> 0 for r: Read },
-            idle: { r -> 0 for r: Read },
+            closed: {a -> 0 for a: Api},
+            row: {r -> 0 for r in READS},
+            left: {r -> 0 for r in READS},
+            idle: {r -> 0 for r in READS - {Required}},
             hammered: false,
             too_soon: false,
             withheld: false,
@@ -106,40 +144,109 @@ impl World {
     // ─── What changes ──────────────────────────────────────────────────────
 
     action answer(self, r: Read, a: Answer) -> World {
+        require ANSWERS_CHANGE && r in READS;
         require a != self.answers[r];
-        Self { ..self, answers: self.answers.update(r, a), asked: {} }
+        Self {
+            ..self,
+            answers: self.answers.update(r, a),
+            asked: {},
+        }
     }
 
     // Agents and people use the same calls.
-    action use_up(self, units: Int) -> World {
-        require units in 1..=HOUR && self.used_up == 0;
-        Self { ..self, used_up: units, asked: {} }
+    action use_up(self, a: Api, units: Int) -> World {
+        require units in 1..=HOUR && !self.is_used_up(a);
+        Self {
+            ..self,
+            used_up: self.used_up.update(a, units),
+            asked: {},
+        }
+    }
+
+    // They were used up, and by the clock here that is over.
+    action lag(self, a: Api) -> World {
+        require HOUR > 0 && !self.is_used_up(a);
+        Self {
+            ..self,
+            late: self.late | {a},
+            asked: {},
+        }
     }
 
     // ─── What pr-watch does ────────────────────────────────────────────────
 
+    fn is_used_up(self, a: Api) -> Bool {
+        self.used_up[a] > 0 || a in self.late
+    }
+
     fn is_limit(self, r: Read) -> Bool {
-        self.used_up > 0 || self.answers[r] == Refused || (self.answers[r] == Broken && !OTHER_ERRORS_ARE_NO_LIMIT)
+        self.is_used_up(api(r))
+        || self.answers[r] == Refused
+        || (self.answers[r] == Broken && !OTHER_ERRORS_ARE_NO_LIMIT)
+    }
+
+    // For how long the calls of the hour are used up, as far as pr-watch makes that out. With 0 they are not.
+    fn hour_for(self, r: Read) -> Int {
+        let hours = if ASKS_FOR_THE_RIGHT_HOUR {
+            {self.used_up[api(r)]}
+        } else {
+            {self.used_up[a] for a: Api}
+        };
+        if !WAITS_FOR_THE_HOUR {
+            0
+        } else if hours.max() == 0 && api(r) in self.late && KNOWS_THAT_CLOCKS_DIFFER {
+            1
+        } else {
+            hours.max()
+        }
     }
 
     fn hears(self, r: Read) -> World {
-        if self.used_up > 0 && WAITS_FOR_THE_HOUR {
-            Self { ..self, pause: self.used_up }
-        } else if self.is_limit(r) {
-            let most = if WAIT_IS_BOUNDED { 3 } else { 4 };
-            let times = if !WAIT_GROWS { 1 } else if self.times[r] < most { self.times[r] + 1 } else { most };
+        let hour = self.hour_for(r);
+        if self.is_limit(r) && hour > 0 {
             Self {
                 ..self,
-                pause: if STOPS_ALL { 1 } else { 0 },
+                pause:
+                    {
+                        a -> if a == api(r) || !AN_HOUR_IS_OF_ONE_API {
+                            hour
+                        } else {
+                            self.pause[a]
+                        } for a: Api
+                    },
+            }
+        } else if self.is_limit(r) {
+            let most = if WAIT_IS_BOUNDED { 3 } else { 4 };
+            let times = if !WAIT_GROWS {
+                1
+            } else if self.times[r] < most {
+                self.times[r] + 1
+            } else {
+                most
+            };
+            Self {
+                ..self,
+                // The hour of the other API can last longer.
+                pause:
+                    if STOPS_ALL { {a -> {self.pause[a], 1}.max() for a: Api} } else { self.pause },
                 times: self.times.update(r, times),
                 wait: self.wait.update(r, if OWN_WAIT_IS_LONGER { wait_after(times) } else { 1 }),
+                line: without(self.line, r).push(r),
             }
         } else if self.answers[r] == Broken {
             self
         } else if EACH_HAS_ITS_OWN {
-            Self { ..self, times: self.times.update(r, 0) }
+            Self {
+                ..self,
+                times: self.times.update(r, 0),
+                line: without(self.line, r),
+            }
         } else {
-            Self { ..self, times: { one -> 0 for one: Read } }
+            Self {
+                ..self,
+                times: {one -> 0 for one in READS},
+                line: without(self.line, r),
+            }
         }
     }
 
@@ -149,53 +256,121 @@ impl World {
         let seen = Self {
             ..self,
             asked: self.asked | {r},
-            idle: self.idle.update(r, 0),
-            hammered: self.hammered || self.closed > 0,
+            idle: if r == Required { self.idle } else { self.idle.update(r, 0) },
+            hammered: self.hammered || self.closed[api(r)] > 0,
             too_soon: self.too_soon || self.left[r] > 0,
         };
-        if self.used_up > 0 {
-            Self { ..seen, closed: self.used_up }
+        if self.used_up[api(r)] > 0 {
+            Self {
+                ..seen,
+                closed: self.closed.update(api(r), self.used_up[api(r)]),
+            }
+        } else if api(r) in self.late {
+            Self {
+                ..seen,
+                closed: self.closed.update(api(r), 1),
+            }
         } else if self.answers[r] == Refused {
-            Self { ..seen, closed: 1, row: self.row.update(r, row), left: self.left.update(r, wait_after(row)) }
+            Self {
+                ..seen,
+                closed: {a -> {self.closed[a], 1}.max() for a: Api},
+                row: self.row.update(r, row),
+                left: self.left.update(r, wait_after(row)),
+            }
         } else if self.answers[r] == Broken {
             seen
         } else {
-            Self { ..seen, row: self.row.update(r, 0) }
+            Self {
+                ..seen,
+                row: self.row.update(r, 0),
+            }
         }
     }
 
     fn comes_to(self, r: Read) -> World {
-        if self.pause == 0 && self.wait[r] == 0 {
+        if self.pause[api(r)] == 0 && self.wait[r] == 0 {
             self.counts(r).hears(r)
         } else {
-            Self { ..self, withheld: self.withheld || (self.closed == 0 && self.left[r] == 0) }
+            Self {
+                ..self,
+                withheld: self.withheld || (self.closed[api(r)] == 0 && self.left[r] == 0),
+            }
+        }
+    }
+
+    // What is required is asked about the pull requests that this look has found.
+    fn comes_to_required(self) -> World {
+        let has_found = Pulls in self.asked
+        && self.answers[Pulls] == Fine
+        && !self.is_used_up(GraphQl);
+        if Required in READS && has_found { self.comes_to(Required) } else { self }
+    }
+
+    // 0 for what was not refused.
+    fn place_of(self, r: Read) -> Int {
+        let places = {
+            i + 1 for i in 0..self.line.len() if self.line[i] == r
+            || (r == Pulls && self.line[i] == Required)
+        };
+        if REFUSED_GO_LAST && places != {} { places.max() } else { 0 }
+    }
+
+    fn takes_turns(self, left: Set<Read>) -> World {
+        if left == {} {
+            self
+        } else {
+            let first = choose r in left {
+                all other in left {
+                    self.place_of(r) <= self.place_of(other)
+                }
+            };
+            let done = self.comes_to(first);
+            (if first == Pulls { done.comes_to_required() } else { done }).takes_turns(
+                left - {first}
+            )
         }
     }
 
     fn waits(self) -> World {
         Self {
             ..self,
-            used_up: less(self.used_up),
-            pause: less(self.pause),
-            wait: { r -> less(self.wait[r]) for r: Read },
-            closed: less(self.closed),
-            left: { r -> less(self.left[r]) for r: Read },
-            idle: { r -> if self.idle[r] < LONG { self.idle[r] + 1 } else { LONG } for r: Read },
+            used_up: {a -> less(self.used_up[a]) for a: Api},
+            late: {},
+            pause: {a -> less(self.pause[a]) for a: Api},
+            wait: {r -> less(self.wait[r]) for r in READS},
+            closed: {a -> less(self.closed[a]) for a: Api},
+            left: {r -> less(self.left[r]) for r in READS},
+            idle:
+                {
+                    r -> if self.idle[r] < LONG {
+                        self.idle[r] + 1
+                    } else {
+                        LONG
+                    } for r in READS - {Required}
+                },
         }
     }
 
     action look(self, later: Bool) -> World {
         let now = if later { self.waits() } else { self };
-        Self { ..now, asked: {} }.comes_to(Branch).comes_to(Pulls).comes_to(Others)
+        Self {
+            ..now,
+            asked: {},
+        }.takes_turns(READS - {Required})
     }
 
     action next(self) -> World {
         any {
-            any r: Read, a: Answer {
+            any r: Read,
+            a: Answer {
                 self.answer(r, a)
             },
-            any units in 1..=HOUR {
-                self.use_up(units)
+            any a: Api,
+            units in 1..=HOUR {
+                self.use_up(a, units)
+            },
+            any a: Api {
+                self.lag(a)
             },
             any later: Bool {
                 self.look(later)
@@ -205,7 +380,7 @@ impl World {
 
     // ─── What has to hold ──────────────────────────────────────────────────
 
-    // After GitHub has refused a call, there is none until the hour ends, or for five minutes if it does not say when.
+    // After GitHub has refused a call, there is none to that API until its hour ends, or to either for five minutes if it does not say when.
     fn nothing_is_asked_while_paused(self) -> Bool {
         !self.hammered
     }
@@ -215,14 +390,16 @@ impl World {
         !self.too_soon
     }
 
-    // Any other trouble holds up nothing, as before.
+    // Any other trouble holds up nothing, as before. Nor does the hour of the other API, or one that is as good as over.
     fn nothing_waits_without_a_reason(self) -> Bool {
         !self.withheld
     }
 
-    // However often some are refused, all get their turn, those too.
+    // However many are refused, and however often, all get their turn, those too.
     fn no_read_is_left_out_for_ever(self) -> Bool {
-        all r: Read { self.idle[r] < LONG }
+        all r in READS - {Required} {
+            self.idle[r] < LONG
+        }
     }
 }
 
@@ -230,11 +407,18 @@ impl World {
 model refusals {
     const HOUR = 0;
     const LONG = 12;
+    const READS = {Branch, Pulls, Others};
+    const REFUSED = {};
+    const ANSWERS_CHANGE = true;
     const STOPS_ALL = true;
     const WAITS_FOR_THE_HOUR = true;
+    const AN_HOUR_IS_OF_ONE_API = true;
+    const ASKS_FOR_THE_RIGHT_HOUR = true;
+    const KNOWS_THAT_CLOCKS_DIFFER = true;
     const WAIT_GROWS = true;
     const WAIT_IS_BOUNDED = true;
     const OWN_WAIT_IS_LONGER = true;
+    const REFUSED_GO_LAST = true;
     const EACH_HAS_ITS_OWN = true;
     const OTHER_ERRORS_ARE_NO_LIMIT = true;
     init = World::init;
@@ -248,16 +432,31 @@ model refusals {
     deadlock = false;
 }
 
-// The calls of the hour are used up too. If that happened again right after each hour, the first read would use up the turn of the others, so
-// nothing is said about that here.
-model hours {
+// The same with a read over REST.
+model both_apis {
     ..refusals;
+    const READS = {Pulls, Required, Others};
+}
+
+// The calls of the hour are used up too, those of either API. If that happened again right after each hour, the first read would use up the
+// turn of the others, so nothing is said about that here.
+model hours {
+    ..both_apis;
     const HOUR = 3;
     invariants = [
         World::nothing_is_asked_while_paused,
         World::each_read_backs_off,
         World::nothing_waits_without_a_reason,
     ];
+}
+
+// Eight reads are always refused. That is as many as there are pauses in the longest wait, so in a fixed order they would use up all turns.
+model crowd {
+    ..refusals;
+    const LONG = 20;
+    const READS = {Pulls, Repo(1), Repo(2), Repo(3), Repo(4), Repo(5), Repo(6), Repo(7), Others};
+    const REFUSED = {Pulls, Repo(1), Repo(2), Repo(3), Repo(4), Repo(5), Repo(6), Repo(7)};
+    const ANSWERS_CHANGE = false;
 }
 
 // Controls. Each one has to fail.
@@ -289,11 +488,39 @@ model starts_over_with_any_answer {
     expect = invariant(World::each_read_backs_off);
 }
 
-model lets_no_other_go_first {
+model waits_no_longer_than_the_others {
     ..refusals;
     const OWN_WAIT_IS_LONGER = false;
+    invariants = [World::each_read_backs_off];
+    expect = invariant(World::each_read_backs_off);
+}
+
+model keeps_to_one_order {
+    ..crowd;
+    const REFUSED_GO_LAST = false;
     invariants = [World::no_read_is_left_out_for_ever];
     expect = invariant(World::no_read_is_left_out_for_ever);
+}
+
+model stops_both_for_one_hour {
+    ..hours;
+    const AN_HOUR_IS_OF_ONE_API = false;
+    invariants = [World::nothing_waits_without_a_reason];
+    expect = invariant(World::nothing_waits_without_a_reason);
+}
+
+model asks_for_the_wrong_hour {
+    ..hours;
+    const ASKS_FOR_THE_RIGHT_HOUR = false;
+    invariants = [World::nothing_waits_without_a_reason];
+    expect = invariant(World::nothing_waits_without_a_reason);
+}
+
+model trusts_its_own_clock {
+    ..hours;
+    const KNOWS_THAT_CLOCKS_DIFFER = false;
+    invariants = [World::nothing_waits_without_a_reason];
+    expect = invariant(World::nothing_waits_without_a_reason);
 }
 
 model waits_longer_and_longer {
@@ -325,10 +552,25 @@ test refusals_drive {
     expect = ok;
 }
 
+test both_apis_drive {
+    ..refusals_drive;
+    model = both_apis;
+    args = ["both_apis"];
+}
+
 test hours_drive {
     ..refusals_drive;
     model = hours;
     args = ["hours"];
+}
+
+// It has nothing to choose but when to look, and needs time until all eight wait for the longest.
+test crowd_drive {
+    ..refusals_drive;
+    model = crowd;
+    args = ["crowd"];
+    seeds = 32;
+    steps = 200;
 }
 
 // Copies of the code with one rule broken: tools/pr-watch/drive/mutations.mjs.
@@ -337,6 +579,12 @@ test asks_the_others_at_once {
     args = ["refusals", "asks_the_others_at_once"];
     seeds = 2048;
     expect = diverges;
+}
+
+test stops_only_one_api {
+    ..asks_the_others_at_once;
+    model = both_apis;
+    args = ["both_apis", "stops_only_one_api"];
 }
 
 test asks_before_the_hour_ends {
@@ -355,17 +603,53 @@ test starts_over_with_any_answer {
     args = ["refusals", "starts_over_with_any_answer"];
 }
 
-test lets_no_other_go_first {
+test waits_no_longer_than_the_others {
     ..asks_the_others_at_once;
-    args = ["refusals", "lets_no_other_go_first"];
+    args = ["refusals", "waits_no_longer_than_the_others"];
 }
 
-test waits_longer_and_longer {
+test keeps_to_one_order {
+    ..crowd_drive;
+    args = ["crowd", "keeps_to_one_order"];
+    expect = diverges;
+}
+
+test stops_both_for_one_hour {
     ..asks_the_others_at_once;
-    args = ["refusals", "waits_longer_and_longer"];
+    model = hours;
+    args = ["hours", "stops_both_for_one_hour"];
+}
+
+test cuts_the_other_hour_short {
+    ..asks_the_others_at_once;
+    model = hours;
+    args = ["hours", "cuts_the_other_hour_short"];
+}
+
+test asks_for_the_wrong_hour {
+    ..asks_the_others_at_once;
+    model = hours;
+    args = ["hours", "asks_for_the_wrong_hour"];
+}
+
+test trusts_its_own_clock {
+    ..asks_the_others_at_once;
+    model = hours;
+    args = ["hours", "trusts_its_own_clock"];
+}
+
+// Here they are refused often enough in a row.
+test waits_longer_and_longer {
+    ..keeps_to_one_order;
+    args = ["crowd", "waits_longer_and_longer"];
 }
 
 test takes_any_error_for_a_limit {
     ..asks_the_others_at_once;
     args = ["refusals", "takes_any_error_for_a_limit"];
+}
+
+test knows_one_name_of_the_limit {
+    ..asks_the_others_at_once;
+    args = ["refusals", "knows_one_name_of_the_limit"];
 }

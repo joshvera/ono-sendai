@@ -152,6 +152,8 @@ function resultOf({ checks, required }: OpenPr, announced: readonly string[]): {
       if (announced.includes(event)) return null;
       const pass = { kind, event, facts: `checks passed (${checks.passed}/${checks.passed} passed).` } as const;
       if (required === null) return pass;
+      // It could not be asked yet. That ends by itself, so nothing is said about it.
+      if ("base" in required) return null;
       if ("unreadable" in required) {
         if (!checks.isLongOver) return null;
         const facts = "what its base branch requires could not be read, so a required check may be missing. " +
