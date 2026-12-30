@@ -29,11 +29,46 @@ const files = {
   prompt: "crates/ono/src/settle/prompt.rs",
   // The status table that onod asks about turns and the gate.
   report: "crates/onod/src/restarted.rs",
+  saying: "crates/onod/src/report.rs",
+  reported: "crates/onod/src/delivery/report.rs",
+  reporting: "crates/onod/src/engine/reporting.rs",
+  outgoing: "crates/onod/src/worker/outgoing.rs",
   table: "crates/ono-harnesses/src/status.rs",
   kinds: "crates/ono-harnesses/src/lib.rs",
 };
 // [module, unique expression, replacement]
 const rules = {
+  // What an agent reports of its turn, from RFD 0013. The last eight, and `a_blocked_turn_takes_no_report`, are not in its table: rules that it only states.
+  any_process_in_the_tab_reports: ["saying", "caller::started_by(caller, roots)", "caller::session_of(caller, roots)"],
+  a_report_goes_by_the_pid_alone: ["caller", "|(_, root)| **root == a.process", "|(_, root)| root.pid == a.process.pid"],
+  one_process_may_be_in_between: ["caller", "chain.get(1).and_then(tab_of)", "chain.iter().skip(1).take(2).find_map(tab_of)"],
+  a_marked_subagent_reports: ["saying", "if marks.contains(&Mark::ParentConversation) {", "if false {"],
+  agys_main_agent_is_turned_away: ["saying", "if marks.contains(&Mark::ParentConversation) {", "if !marks.is_empty() {"],
+  codex_reports: ["saying", "Harness::Claude | Harness::Agy => {}\n        other @ (Harness::Codex | Harness::Pi)", "Harness::Claude | Harness::Agy | Harness::Codex => {}\n        other @ Harness::Pi"],
+  a_report_needs_no_new_read: ["reported", "match self.checked_read(id, tab, clock, deadline)? {", "match main(&self.session(id)?.records).cloned().ok_or(Unread::NoStatus) {"],
+  a_report_needs_no_rex: ["reported", "Err(why) => return Ok(Err(Refused::Unread(why))),", "Err(why) => match main(&self.session(id)?.records) { Some(known) => known.status.clone(), None => return Ok(Err(Refused::Unread(why))) },"],
+  a_report_takes_the_last_turn: ["reported", "return Ok(Err(Refused::NoTurn));", `
+            let last = s.events.iter().rev().find_map(|e| match &e.event { Lifecycle::TurnEnded { turn, .. } => Some(turn.clone()), _ => None });
+            let Some(turn) = last else { return Ok(Err(Refused::NoTurn)) };
+            let summary = summary.as_str().to_owned();
+            self.update(id, |s| s.emit(Lifecycle::Reported { turn, state, summary }))?;
+            return Ok(Ok(()));`],
+  a_blocked_turn_takes_no_report: ["reported", "matches!(status, Status::Working | Status::Blocked { .. })", "matches!(status, Status::Working)"],
+  a_report_at_rest_counts: ["reported", "matches!(status, Status::Working | Status::Blocked { .. })", "true"],
+  a_report_ignores_doubt: ["reported", "if s.may_work_for_another() {", "if false {"],
+  any_doubt_refuses_a_report: ["reported", "if s.may_work_for_another() {", "if s.went_on || s.doubt.is_some() {"],
+  a_conversation_elsewhere_reports: ["saying", "if session.goes_on_elsewhere() || session.copy().is_some() {", "if false {"],
+  nobody_looks_whether_the_caller_waits: ["reported", "if !waits() {", "if false {"],
+  the_caller_is_looked_for_before_the_read: ["reported", "let deadline = clock.awake_ms().saturating_add(READ_MS);", "let waited = waits(); let waits = || waited; let deadline = clock.awake_ms().saturating_add(READ_MS);"],
+  done_leaves_the_rest_owed: ["reported", "open.owes_rest = state != ReportState::Done;", "open.owes_rest |= state != ReportState::Done;"],
+  a_rest_is_owed_for_good: ["input", "t.owes_rest = false;", ""],
+  trouble_makes_no_rest_news: ["mod", "!self.rest_told || self.owes_rest", "!self.rest_told"],
+  reports_have_no_limit: ["reported", "if open.reports >= MOST {", "if false {"],
+  a_restart_forgets_the_count: ["mod", "#[serde(default)]\n    reports: u8", "#[serde(skip)]\n    reports: u8"],
+  a_restart_forgets_the_owed_rest: ["mod", "#[serde(default)]\n    owes_rest: bool", "#[serde(skip)]\n    owes_rest: bool"],
+  an_unadopted_agent_reports: ["saying", "if !session.is_managed() {", "if false {"],
+  an_old_worker_is_not_noticed: ["reporting", "if self.has_connection() && !self.questions.takes_reports {", "if false {"],
+  an_old_worker_hears_the_report: ["outgoing", 'Lifecycle::Reported { .. } if !self.tells_reports => Some("onod/reported"),', ""],
   // The effect of a late or lost Rex answer.
   close_breaks_the_link: ["engine", 'self.note(&format!("no answer closing {session}: {e}"));', "self.disconnect(&e)?;"],
   no_answer_means_failure: ["engine", "Err(CloseError::Unanswered(e)) => {", "Err(CloseError::Unanswered(e)) => { return Ok(Some(report(&request, &session, HostResult::Failed { reason: e.to_string() })));"],
@@ -379,6 +414,10 @@ if (isOfOno) {
 } else if (["rex_answers", "close_answers", "key_breaks"].includes(model)) {
   copy("crates/onod/examples/rex_answers.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/rex_peer.rs");
+} else if (["binding", "turns", "served", "owed"].includes(model)) {
+  copy("crates/onod/examples/report_status.rs", "crates/onod/examples/" + example + ".rs");
+  copy("crates/onod/tests/common/machine.rs");
+  copy("crates/onod/tests/common/rex_server.rs");
 } else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing", "orchestrator_autocompact", "ws_backpressure"].includes(model) ? model : model === "launch_policy" ? "orchestrator_autocompact" : ["agy_start", "agy_waits", "agy_answers_late", "agy_asks", "a_start_without_a_prompt", "another_harness"].includes(model) ? "agy_start" : model === "beside_shells" ? "resting" : ["heard", "shared", "shared_same"].includes(model) ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");

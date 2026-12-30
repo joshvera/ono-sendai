@@ -1,6 +1,6 @@
 # RFD 0013: a worker says how its turn went
 
-- Status: Specified. Nothing is built
+- Status: `onod` and `ono mcp` take reports (lane 3). No harness starts `ono mcp` yet (lane 6)
 - Date: 2026-12-29, revised 2026-12-30 after a review
 - Model: [`specs/report-status.spock`](../../specs/report-status.spock)
 - Measurements: [2026-12-29-report-status-probes.md](../research/2026-12-29-report-status-probes.md)

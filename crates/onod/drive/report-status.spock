@@ -1,0 +1,967 @@
+// `report_status` (RFD 0013) in the real code, in four parts. The design is in specs/report-status.spock: `Binding` for the first three, and
+// `Telling` for what a second rest says.
+//
+// `binding`: whose report it is and of which turn. Real processes call over real connections. Rex, the clock and the harness are simulated.
+// `turns`: the same for the turn alone, with more of what makes it unclear.
+// `served`: the call through the whole daemon, for some of the callers, with a Rex server and an ono-worker that the driver plays.
+// `owed`: the rest that trouble makes news again, and how many reports a turn may have.
+
+type State = | Finished | Stuck | Broken
+
+type Harness = | Claude | Agy | Codex | Pi
+
+// Each has an `ono mcp` of its own, but a subagent uses that of its agent.
+type Caller =
+    | TheAgent
+    // The harness marks its calls, if it is `agy`.
+    | ItsSubagent
+    // From the agent's shell.
+    | ItsScript
+    // Another agent, in the agent's shell or in its place.
+    | NestedInShell
+    | NestedInPlace
+    // A process of Claude Code's daemon, in no tab.
+    | TheDaemons
+    // The agent of another tab, which is Claude Code at work in its first turn.
+    | TheOther
+    // The agent of a tab whose own process is a shell around it.
+    | BehindAWrapper
+
+type Answer =
+    | Silence
+    | Taken
+    | NoTab
+    | Nested
+    | ForLater
+    | Subagent
+    | NotAdopted
+    | InBackground
+    | OldWorker
+    | Unread
+    | NoTurn
+    | Unclear
+    | TooMany
+    // Only onod's own log says so.
+    | HungUp
+
+// ─── binding ─────────────────────────────────────────────────────────────────
+
+type Began =
+    | Opened
+    // A person started it, and somebody has put it under ono, or nobody has.
+    | Adopted
+    | Found
+
+type Says = | Idle | Rests | Works | Blocked
+
+// As in drive/resting.spock.
+type Doubt = | Nothing | Known | Any
+
+type Place = | InTheTab | InADaemon | Copied
+
+type End =
+    | Lives
+    | HasEnded
+    // The agent has gone, and a later process has its number. onod has not noticed.
+    | IsAnother
+
+// While onod reads the tab.
+type Meanwhile =
+    | Quiet
+    | HangsUp
+    | RexIsSilent
+
+type Of = | Mine | Theirs
+
+struct Logged {
+    of: Of,
+    turn: Int,
+    state: State,
+}
+
+struct Binding {
+    harness: Option<Harness>,
+    began: Began,
+    end: End,
+    place: Place,
+    // What onod has heard from Rex, and what it has not.
+    view: Says,
+    coming: Seq<Says>,
+    doubt: Doubt,
+    went_on: Bool,
+    is_due: Bool,
+    // The open one or 0, and how many there were.
+    turn: Int,
+    turns: Int,
+    call: Option<Caller>,
+    said: State,
+    waits: Bool,
+    // What the last step did.
+    answer: Answer,
+    by: Option<Caller>,
+    logged: Option<Logged>,
+}
+
+impl Binding {
+    fn at_first() -> Binding {
+        Binding {
+            harness: None, began: Opened, end: Lives, place: InTheTab, view: Idle, coming: [], doubt: Nothing, went_on: false, is_due: false,
+            turn: 0, turns: 0, call: None, said: Finished, waits: false, answer: Silence, by: None, logged: None,
+        }
+    }
+
+    fn at_work(harness: Harness, began: Began) -> Binding {
+        Binding { ..Binding::at_first(), harness: Some(harness), began: began, view: Works, turn: 1, turns: 1 }
+    }
+
+    action init() -> Binding {
+        Binding::at_first()
+    }
+
+    // With an agent in its first turn. Another one can, once that has gone.
+    action opens(self, harness: Harness, began: Began) -> Binding {
+        require self.harness == None || self.end != Lives && self.call == None;
+        Binding::at_work(harness, began)
+    }
+
+    fn after(self) -> Binding {
+        Self { ..self, answer: Silence, by: None, logged: None }
+    }
+
+    fn is_open(self) -> Bool {
+        self.harness != None && self.end != HasEnded
+    }
+
+    fn last(self) -> Says {
+        match self.coming.len() {
+            0 => self.view,
+            1 => self.coming.head(),
+            _ => self.coming.tail().head(),
+        }
+    }
+
+    // ─── Rex and hooks ───────────────────────────────────────────────────────
+
+    fn begins(self) -> Binding {
+        Self { ..self, turn: self.turns + 1, turns: self.turns + 1, went_on: false }
+    }
+
+    fn hears_one(self) -> Binding {
+        let says = self.coming.head();
+        let now = Self { ..self, coming: self.coming.tail(), view: says, doubt: if self.doubt == Known { Nothing } else { self.doubt } };
+        match says {
+            Idle => Self { ..now, turn: 0, went_on: if self.turn != 0 { false } else { self.went_on } },
+            Blocked => now,
+            Rests => if self.turn == 0 { now.begins() } else { Self { ..now, went_on: false } },
+            Works => {
+                let new = if self.turn == 0 { now.begins() } else {
+                    if self.view == Rests { Self { ..now, went_on: self.doubt == Nothing } } else { now }
+                };
+                // The hook that says why has five seconds.
+                if self.view == Rests && (new.went_on || new.doubt == Any) { Self { ..new, is_due: true } } else { new }
+            },
+        }
+    }
+
+    fn hears(self) -> Binding {
+        if self.coming == [] { self } else { self.hears_one().hears() }
+    }
+
+    // Only Claude Code's rest is told, and it is at rest only after work.
+    action rex_says(self, says: Says, is_handled: Bool) -> Binding {
+        require self.is_open() && self.coming.len() < 2;
+        require match says {
+            Idle => self.last() != Idle,
+            Works => self.last() != Works,
+            Rests => self.last() == Works && self.harness == Some(Claude),
+            Blocked => self.last() == Works,
+        };
+        let now = Self { ..self.after(), coming: self.coming.push(says) };
+        if is_handled { now.hears() } else { now }
+    }
+
+    action onod_hears(self) -> Binding {
+        require self.is_open() && self.coming != [];
+        self.after().hears()
+    }
+
+    // The agent gives itself one when a job has ended. Any other prompt ends a turn that rests or has gone on.
+    action prompt_comes(self, by_itself: Bool, is_read: Bool) -> Binding {
+        require self.is_open() && self.harness == Some(Claude) && self.last() != Blocked;
+        let now = if is_read { self.after().hears() } else { self.after() };
+        if is_read && now.turn == 0 && now.view != Rests { now } else {
+            let is_over = now.turn != 0 && !by_itself && (now.view == Rests || now.went_on);
+            let doubted = Self { ..now, went_on: false, doubt: if is_read { Known } else { Any }, is_due: true };
+            if is_over {
+                let over = Self { ..doubted, turn: 0 };
+                if now.view == Works { over.begins() } else { over }
+            } else { doubted }
+        }
+    }
+
+    // Five seconds.
+    action time_passes(self) -> Binding {
+        require self.is_open();
+        let now = Self { ..self.after(), is_due: false };
+        if !self.is_due { now } else {
+            if self.doubt == Any || self.view == Rests && self.doubt == Known {
+                let read = now.hears();
+                if read.is_due { read } else { Self { ..read, went_on: false, doubt: Nothing } }
+            } else {
+                Self { ..now, went_on: false }
+            }
+        }
+    }
+
+    action conversation_moves(self, to: Place) -> Binding {
+        require self.is_open() && self.harness == Some(Claude) && self.place != to;
+        Self { ..self.after(), place: to }
+    }
+
+    action agent_goes(self, end: End) -> Binding {
+        require self.harness != None && self.end == Lives && end != Lives;
+        // What is on its way is told to nobody then.
+        let now = Self { ..self.after(), end: end };
+        if end == HasEnded { Self { ..now, turn: 0, coming: [] } } else { now }
+    }
+
+    // ─── The call ────────────────────────────────────────────────────────────
+
+    action calls(self, by: Caller, said: State) -> Binding {
+        require self.harness != None && self.call == None;
+        // What the others say makes no difference.
+        require by == TheAgent || by == ItsSubagent || said == Finished;
+        self.called(by, said)
+    }
+
+    fn called(self, by: Caller, said: State) -> Binding {
+        Self { ..self.after(), call: Some(by), said: said, waits: true }
+    }
+
+    action caller_hangs_up(self) -> Binding {
+        require self.call != None && self.waits;
+        Self { ..self.after(), waits: false }
+    }
+
+    // Nothing that is asked here takes any time.
+    fn turned_away(self, by: Caller) -> Option<Answer> {
+        match by {
+            TheDaemons => Some(NoTab),
+            BehindAWrapper => Some(Nested),
+            TheOther => None,
+            ItsScript => if self.end == IsAnother { Some(NoTab) } else { Some(Nested) },
+            NestedInShell => if self.end == IsAnother { Some(NoTab) } else { Some(Nested) },
+            NestedInPlace => if self.end == IsAnother { Some(NoTab) } else { Some(Nested) },
+            _ => if self.end != Lives { Some(NoTab) } else {
+                if self.harness == Some(Codex) || self.harness == Some(Pi) { Some(ForLater) } else {
+                    if by == ItsSubagent && self.harness == Some(Agy) { Some(Subagent) } else {
+                        if self.began == Found { Some(NotAdopted) } else {
+                            if self.place != InTheTab { Some(InBackground) } else { None }
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    action onod_answers(self, meanwhile: Meanwhile) -> Binding {
+        require let Some(by) = self.call;
+        require meanwhile != HangsUp || self.waits;
+        self.answered(by, meanwhile)
+    }
+
+    // onod reads the tab, handles all that the answer includes, looks whether the caller still waits, and decides.
+    fn answered(self, by: Caller, meanwhile: Meanwhile) -> Binding {
+        let s = Self { ..self.after(), call: None, waits: false, by: Some(by) };
+        let has_gone = !self.waits || meanwhile == HangsUp;
+        match self.turned_away(by) {
+            Some(why) => Self { ..s, answer: why },
+            None => {
+                if meanwhile == RexIsSilent { Self { ..s, answer: Unread } } else {
+                    if by == TheOther {
+                        if has_gone { Self { ..s, answer: HungUp } } else {
+                            Self { ..s, answer: Taken, logged: Some(Logged { of: Theirs, turn: 1, state: self.said }) }
+                        }
+                    } else {
+                        let now = s.hears();
+                        if now.turn == 0 || (now.view != Works && now.view != Blocked) { Self { ..now, answer: NoTurn } } else {
+                            if now.went_on || now.doubt == Any { Self { ..now, answer: Unclear } } else {
+                                if has_gone { Self { ..now, answer: HungUp } } else {
+                                    Self { ..now, answer: Taken, logged: Some(Logged { of: Mine, turn: now.turn, state: self.said }) }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    // The agent or its subagent, with nothing in between. Most of the callers above are turned away.
+    action reports(self, by: Caller, said: State) -> Binding {
+        require self.harness != None && self.call == None && (by == TheAgent || by == ItsSubagent);
+        self.called(by, said).answered(by, Quiet)
+    }
+
+    // Only what decides whose a report is, so that a drive gets to all of it. `goes_on` has the rest.
+    action next(self) -> Binding {
+        any {
+            any harness: Harness, began: Began { self.opens(harness, began) },
+            any says: Says { self.rex_says(says, true) },
+            any to: Place { self.conversation_moves(to) },
+            any end: End { self.agent_goes(end) },
+            any by: Caller, said: State { self.calls(by, said) },
+            self.onod_answers(Quiet),
+            any by: Caller, said: State { self.reports(by, said) },
+        }
+    }
+
+    fn a_report_is_its_agents(self) -> Bool {
+        match self.logged {
+            None => true,
+            Some(logged) => match logged.of {
+                Theirs => self.by == Some(TheOther),
+                Mine => self.by == Some(TheAgent) || self.by == Some(ItsSubagent) && self.harness == Some(Claude),
+            },
+        }
+    }
+
+    fn a_report_is_of_the_open_turn(self) -> Bool {
+        match self.logged {
+            None => true,
+            Some(logged) => logged.of == Theirs || logged.turn == self.turn && self.turn != 0,
+        }
+    }
+}
+
+// Most callers in most states are turned away, so the binding of turns gets a model of its own, in which Claude Code's agent calls.
+impl Binding {
+    action begin_claude() -> Binding {
+        Binding::at_work(Claude, Opened)
+    }
+
+    action goes_on(self) -> Binding {
+        any {
+            any says: Says, is_handled: Bool { self.rex_says(says, is_handled) },
+            self.onod_hears(),
+            any by_itself: Bool, is_read: Bool { self.prompt_comes(by_itself, is_read) },
+            self.time_passes(),
+            any said: State { self.calls(TheAgent, said) },
+            self.caller_hangs_up(),
+            any meanwhile: Meanwhile { self.onod_answers(meanwhile) },
+        }
+    }
+}
+
+model binding {
+    init = Binding::init;
+    next = Binding::next;
+    invariants = [Binding::a_report_is_its_agents, Binding::a_report_is_of_the_open_turn];
+    deadlock = false;
+}
+
+model turns {
+    ..binding;
+    init = Binding::begin_claude;
+    next = Binding::goes_on;
+}
+
+// ─── served ──────────────────────────────────────────────────────────────────
+
+type Worker =
+    | Nobody
+    // Its `hello` does not name reports.
+    | Old
+    | New
+
+struct Served {
+    harness: Option<Harness>,
+    worker: Worker,
+    has_rex: Bool,
+    works: Bool,
+    // Reports in the log. The worker acknowledges none.
+    taken: Int,
+    // What the worker has heard on this connection: reports, and events without meaning in their place.
+    told: Int,
+    stood_in: Int,
+    answer: Answer,
+}
+
+impl Served {
+    action init() -> Served {
+        Served { harness: None, worker: Nobody, has_rex: true, works: false, taken: 0, told: 0, stood_in: 0, answer: Silence }
+    }
+
+    // In its first turn.
+    action opens(self, harness: Harness, worker: Worker) -> Served {
+        require self.harness == None && (harness == Claude || harness == Agy);
+        Self { ..self, harness: Some(harness), worker: worker, works: true }
+    }
+
+    action turn_starts(self) -> Served {
+        require self.harness != None && self.has_rex && !self.works;
+        Self { ..self, works: true, answer: Silence }
+    }
+
+    action turn_ends(self) -> Served {
+        require self.harness != None && self.has_rex && self.works;
+        Self { ..self, works: false, answer: Silence }
+    }
+
+    // It does not come back, and nothing is taken after that. So not before something was.
+    action rex_goes(self) -> Served {
+        require self.has_rex && self.taken > 0;
+        Self { ..self, has_rex: false, answer: Silence }
+    }
+
+    // With another worker. That hears all that nobody has acknowledged, and an old one hears of no report.
+    action onod_starts_again(self, worker: Worker) -> Served {
+        require self.harness != None && self.has_rex;
+        Self {
+            ..self, worker: worker, told: if worker == New { self.taken } else { 0 }, stood_in: if worker == Old { self.taken } else { 0 },
+            answer: Silence,
+        }
+    }
+
+    fn turned_away(self, by: Caller) -> Option<Answer> {
+        if by == TheDaemons { Some(NoTab) } else {
+            if by == ItsScript { Some(Nested) } else {
+                if by == ItsSubagent && self.harness == Some(Agy) { Some(Subagent) } else {
+                    if self.worker == Old { Some(OldWorker) } else {
+                        if !self.has_rex { Some(Unread) } else { if !self.works { Some(NoTurn) } else { None } }
+                    }
+                }
+            }
+        }
+    }
+
+    action calls(self, by: Caller) -> Served {
+        require self.harness != None && (by == ItsSubagent || by == ItsScript || by == TheDaemons);
+        self.called(by)
+    }
+
+    action reports(self, said: State) -> Served {
+        require self.harness != None;
+        self.called(TheAgent)
+    }
+
+    fn called(self, by: Caller) -> Served {
+        match self.turned_away(by) {
+            Some(why) => Self { ..self, answer: why },
+            None => Self { ..self, taken: self.taken + 1, told: if self.worker == New { self.told + 1 } else { self.told }, answer: Taken },
+        }
+    }
+
+    // Rex holds back its answer until the caller has gone.
+    action calls_and_hangs_up(self) -> Served {
+        require self.harness != None && self.turned_away(TheAgent) == None;
+        Self { ..self, answer: HungUp }
+    }
+
+    action next(self) -> Served {
+        any {
+            any harness: Harness, worker: Worker { self.opens(harness, worker) },
+            self.turn_starts(), self.turn_ends(), self.rex_goes(),
+            any worker: Worker { self.onod_starts_again(worker) },
+            any by: Caller { self.calls(by) },
+            any said: State { self.reports(said) },
+            self.calls_and_hangs_up(),
+        }
+    }
+}
+
+model served { init = Served::init; next = Served::next; deadlock = false; }
+
+// ─── owed ────────────────────────────────────────────────────────────────────
+
+// `agy` says only in its hooks that it rests, and Rex goes on to say that it works.
+struct Resting {
+    harness: Option<Harness>,
+    is_at_rest: Bool,
+    is_told: Bool,
+    owes: Bool,
+    // Five minutes each, until a rest is told.
+    left: 0..=2,
+    // Reports of this turn in the log.
+    count: Int,
+    // How often its rest was told.
+    rests: Int,
+    answer: Answer,
+}
+
+impl Resting {
+    action init() -> Resting {
+        Resting { harness: None, is_at_rest: false, is_told: false, owes: false, left: 0, count: 0, rests: 0, answer: Silence }
+    }
+
+    // In its first turn.
+    action opens(self, harness: Harness) -> Resting {
+        require self.harness == None && (harness == Claude || harness == Agy);
+        Self { ..self, harness: Some(harness) }
+    }
+
+    fn tells(self) -> Bool {
+        !self.is_told || self.owes
+    }
+
+    action next_turn(self) -> Resting {
+        require self.harness != None;
+        Self { ..self, is_at_rest: false, is_told: false, owes: false, left: 0, count: 0, rests: 0, answer: Silence }
+    }
+
+    // For ten minutes, or until something else happens.
+    action comes_to_rest(self, is_long: Bool) -> Resting {
+        require self.harness != None && !self.is_at_rest;
+        let now = Self { ..self, is_at_rest: true, left: if self.tells() { 2 } else { 0 }, answer: Silence };
+        if is_long { now.waited().waited() } else { now }
+    }
+
+    // And reports, or does not.
+    action goes_on(self, reports: Bool, said: State) -> Resting {
+        require self.is_at_rest && (reports || said == Finished);
+        let now = Self { ..self, is_at_rest: false, left: 0, answer: Silence };
+        if reports { now.reported(said, false) } else { now }
+    }
+
+    // One, or nineteen in a row. `turns` has those that come at rest.
+    action reports(self, said: State, often: Bool) -> Resting {
+        require self.harness != None && !self.is_at_rest && (!often || said == Finished);
+        self.reported(said, often)
+    }
+
+    fn reported(self, said: State, often: Bool) -> Resting {
+        let count = self.count + (if often { 19 } else { 1 });
+        if self.count >= 20 { Self { ..self, answer: TooMany } } else {
+            Self { ..self, owes: said != Finished, count: if count > 20 { 20 } else { count }, answer: if count > 20 { TooMany } else { Taken } }
+        }
+    }
+
+    fn waited(self) -> Resting {
+        match self.left {
+            0 => Self { ..self, answer: Silence },
+            2 => Self { ..self, left: 1, answer: Silence },
+            _ => Self { ..self, left: 0, is_told: true, owes: false, rests: self.rests + 1, answer: Silence },
+        }
+    }
+
+    action five_minutes_pass(self) -> Resting {
+        require self.harness != None;
+        self.waited()
+    }
+
+    // Only Rex can say again that the agent rests.
+    action onod_starts_again(self) -> Resting {
+        require self.harness != None;
+        let left = if self.is_at_rest && self.harness == Some(Claude) && self.tells() { 2 } else { 0 };
+        Self { ..self, left: left, answer: Silence }
+    }
+
+    action next(self) -> Resting {
+        any {
+            any harness: Harness { self.opens(harness) },
+            self.next_turn(), self.five_minutes_pass(), self.onod_starts_again(),
+            any is_long: Bool { self.comes_to_rest(is_long) },
+            any reports: Bool, said: State { self.goes_on(reports, said) },
+            any said: State, often: Bool { self.reports(said, often) },
+        }
+    }
+}
+
+model owed { init = Resting::init; next = Resting::next; deadlock = false; }
+
+// onod shows no doubt of its own, and no alarm. Only what follows from them is compared.
+test binding_drive {
+    model = binding;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "report_status", "--", "binding"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 96;
+    steps = 24;
+    expect = ok;
+}
+
+test turns_drive {
+    model = turns;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "report_status", "--", "turns"];
+    coverage = partial;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 24;
+    expect = ok;
+}
+
+test served_drive {
+    model = served;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "report_status", "--", "served"];
+    coverage = strict;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 16;
+    expect = ok;
+}
+
+test owed_drive {
+    model = owed;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "report_status", "--", "owed"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 32;
+    expect = ok;
+}
+
+test any_process_in_the_tab_reports {
+    model = binding;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["binding", "any_process_in_the_tab_reports"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 96;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_report_goes_by_the_pid_alone {
+    model = binding;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["binding", "a_report_goes_by_the_pid_alone"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 96;
+    steps = 24;
+    expect = diverges;
+}
+
+test one_process_may_be_in_between {
+    model = binding;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["binding", "one_process_may_be_in_between"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 96;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_marked_subagent_reports {
+    model = binding;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["binding", "a_marked_subagent_reports"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 96;
+    steps = 24;
+    expect = diverges;
+}
+
+test agys_main_agent_is_turned_away {
+    model = binding;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["binding", "agys_main_agent_is_turned_away"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 96;
+    steps = 24;
+    expect = diverges;
+}
+
+test codex_reports {
+    model = binding;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["binding", "codex_reports"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 96;
+    steps = 24;
+    expect = diverges;
+}
+
+test an_unadopted_agent_reports {
+    model = binding;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["binding", "an_unadopted_agent_reports"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 96;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_conversation_elsewhere_reports {
+    model = binding;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["binding", "a_conversation_elsewhere_reports"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 96;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_report_needs_no_new_read {
+    model = turns;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["turns", "a_report_needs_no_new_read"];
+    coverage = partial;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_report_needs_no_rex {
+    model = turns;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["turns", "a_report_needs_no_rex"];
+    coverage = partial;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_report_takes_the_last_turn {
+    model = turns;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["turns", "a_report_takes_the_last_turn"];
+    coverage = partial;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_report_at_rest_counts {
+    model = turns;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["turns", "a_report_at_rest_counts"];
+    coverage = partial;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_blocked_turn_takes_no_report {
+    model = turns;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["turns", "a_blocked_turn_takes_no_report"];
+    coverage = partial;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_report_ignores_doubt {
+    model = turns;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["turns", "a_report_ignores_doubt"];
+    coverage = partial;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 24;
+    expect = diverges;
+}
+
+test any_doubt_refuses_a_report {
+    model = turns;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["turns", "any_doubt_refuses_a_report"];
+    coverage = partial;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 24;
+    expect = diverges;
+}
+
+test nobody_looks_whether_the_caller_waits {
+    model = turns;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["turns", "nobody_looks_whether_the_caller_waits"];
+    coverage = partial;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 24;
+    expect = diverges;
+}
+
+test the_caller_is_looked_for_before_the_read {
+    model = turns;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["turns", "the_caller_is_looked_for_before_the_read"];
+    coverage = partial;
+    disabled_every = 4;
+    seeds = 128;
+    steps = 24;
+    expect = diverges;
+}
+
+test an_old_worker_is_not_noticed {
+    model = served;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["served", "an_old_worker_is_not_noticed"];
+    coverage = strict;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 16;
+    expect = diverges;
+}
+
+test an_old_worker_hears_the_report {
+    model = served;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["served", "an_old_worker_hears_the_report"];
+    coverage = strict;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 16;
+    expect = diverges;
+}
+
+test done_leaves_the_rest_owed {
+    model = owed;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["owed", "done_leaves_the_rest_owed"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 32;
+    expect = diverges;
+}
+
+test a_rest_is_owed_for_good {
+    model = owed;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["owed", "a_rest_is_owed_for_good"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 32;
+    expect = diverges;
+}
+
+test trouble_makes_no_rest_news {
+    model = owed;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["owed", "trouble_makes_no_rest_news"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 32;
+    expect = diverges;
+}
+
+test reports_have_no_limit {
+    model = owed;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["owed", "reports_have_no_limit"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 32;
+    expect = diverges;
+}
+
+test a_restart_forgets_the_count {
+    model = owed;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["owed", "a_restart_forgets_the_count"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 32;
+    expect = diverges;
+}
+
+test a_restart_forgets_the_owed_rest {
+    model = owed;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["owed", "a_restart_forgets_the_owed_rest"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 32;
+    expect = diverges;
+}

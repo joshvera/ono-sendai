@@ -37,6 +37,8 @@ pub struct Machine {
     // First, so that the daemon ends before its files do.
     pub daemon: Option<Daemon>,
     pub worker: TcpListener,
+    /// Where nobody answers, unless a test puts a server there.
+    pub rex: PathBuf,
     pub dir: Directory,
     /// The host's own directory, where its transcripts can be.
     host: Option<Directory>,
@@ -61,6 +63,7 @@ impl Machine {
             host,
             daemon: None,
             worker: TcpListener::bind("127.0.0.1:0").unwrap(),
+            rex: dir.0.join("no-rex.sock"),
             dir,
         }
     }
@@ -84,7 +87,7 @@ impl Machine {
     pub fn start(&mut self) {
         let settings = Settings {
             state: self.state(),
-            rex: self.dir.0.join("no-rex.sock"),
+            rex: self.rex.clone(),
             placeholder: vec!["unused".into()],
             approvals: Approvals::at(
                 self.dir.0.join("approval.json"),
