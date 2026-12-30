@@ -280,6 +280,36 @@ const rules = {
   non_orchestrator_leaks_env: ["agy", "None => command.env_remove(\"AGY_CLI_AUTO_COMPACT_OVERRIDE\"),", "None => command,"],
   // WebSocket backpressure in say_with.
   say_ignores_blocked: ["connection", "        if send(Some(text))? {\n            return Ok(true);\n        }", "        let _ = send(Some(text))?;"],
+  // The start of an `agy` tab.
+  an_idle_ends_the_turn_at_once: ["table", "(_, Some(Status::Idle)) | (Start::Bare, _) => return ControlFlow::Break(None),", "(Start::Bare, _) => return ControlFlow::Break(None),"],
+  an_idle_without_a_turn_opens_the_gate: ["table", "&& state.start.is_none()", "&& (state.start.is_none() || matches!(state.turn, Turn::Closed))"],
+  the_gate_opens_during_the_hold: ["table", "&& state.start.is_none()", "&& (state.start.is_none() || !matches!(state.turn, Turn::Closed))"],
+  a_starting_tab_is_typed_into: ["mod", "if self.start.is_some() {", "if false {"],
+  a_working_does_not_end_the_start: ["table", "(Start::Sending, Some(Status::Working)) => None,", "(Start::Sending, Some(Status::Working)) => Some(start),"],
+  a_question_forgets_the_idle: ["table", "        _ => Some(start),\n    };", "        (Start::Sending, Some(Status::Blocked { .. })) => Some(Start::Prompted),\n        _ => Some(start),\n    };"],
+  an_end_without_a_working_is_dropped: ["table", "(_, Some(Status::Done)) => Outcome::Completed,", "(_, Some(Status::Done)) if !matches!(state.turn, Turn::Closed) => Outcome::Completed,"],
+  a_block_applies_the_hold: ["table", "(_, Some(Status::Done)) => Outcome::Completed,", "(_, Some(Status::Done)) => Outcome::Completed,\n        (Start::Sending, Some(Status::Blocked { .. })) if !matches!(state.turn, Turn::Closed) => Outcome::Interrupted,"],
+  a_removal_ends_the_start: ["status", "self.start = next.start;", "self.start = next.start.filter(|_| main(&self.records).is_some());"],
+  an_exit_applies_the_hold: ["table", "(state, vec![ended])", "let cut = Lifecycle::TurnEnded { turn: \"cut\".into(), outcome: Outcome::Interrupted, subagents: crate::event::Subagents::Unknown, asked: false, cause: None };\n    (state, if was_prompted { vec![cut, ended] } else { vec![ended] })"],
+  an_exit_forgets_the_launch_prompt: ["table", "!was_read(state.tab) || was_prompted;", "!was_read(state.tab);"],
+  a_stop_is_spent_on_the_start: ["input", "            || s.start.is_some()\n", "\n"],
+  a_start_has_no_deadline: ["status", "self.start_due = Some(clock.awake_ms().saturating_add(START_MS));", "self.start_due = None;"],
+  a_lost_prompt_is_not_told: ["table", "state.start.take() == Some(Start::Sending);", "state.start.take() == Some(Start::Sending) && !matches!(state.turn, Turn::Closed);"],
+  a_lost_prompt_was_interrupted: ["table", "is_lost.then(|| end_turn(&mut state, Outcome::Unknown, inputs))", "is_lost.then(|| end_turn(&mut state, Outcome::Interrupted, inputs))"],
+  a_deadline_does_not_look: ["input", "let read = self.checked_read(id, tab, clock, now.saturating_add(READ_MS))?;\n        let s = self.session(id)?;\n        if s.closing || s.ended || s.start_due", "let read = Ok::<(), Unread>(());\n        let s = self.session(id)?;\n        if s.closing || s.ended || s.start_due"],
+  a_deadline_needs_no_answer: ["input", "if read.is_err() {\n            let later", "if false {\n            let later"],
+  a_deadline_overtakes_its_own_read: ["input", " || s.start_due != Some(due)", ""],
+  a_deadline_asks_again_after_a_removal: ["input", "s.start_due != Some(due)", "(s.start_due != Some(due) && !matches!(read, Err(Unread::NoStatus)))"],
+  a_deadline_is_that_of_an_earlier_report: ["status", "} else if is_read_anew || now != before {", "} else if is_read_anew || self.start_due.is_none() {"],
+  any_record_moves_the_deadline: ["status", "} else if is_read_anew || now != before {", "} else if true {"],
+  a_deadline_from_before_a_gap_counts: ["status", "} else if is_read_anew || now != before {", "} else if is_read_anew && self.start_due.is_none() || now != before {"],
+  a_gap_leaves_no_deadline: ["status", "if !waits {", "if !waits || is_read_anew {"],
+  a_restart_forgets_the_start: ["mod", "#[serde(default)]\n    start: Option<Start>,", "#[serde(skip)]\n    start: Option<Start>,"],
+  an_idle_from_a_gap_is_not_held: ["table", "= starting(state, now.as_ref(), &inputs) {", "= if now == Some(Status::Idle) { ControlFlow::Continue(()) } else { starting(state, now.as_ref(), &inputs) } {"],
+  a_start_without_a_prompt_is_held: ["kinds", "None => Self::Bare,", "None => Self::Prompted,"],
+  a_start_without_a_prompt_has_a_turn: ["table", "(_, Some(Status::Idle)) | (Start::Bare, _) => return ControlFlow::Break(None),", "(_, Some(Status::Idle)) => return ControlFlow::Break(None),"],
+  a_question_while_loading_has_a_turn: ["table", "(_, Some(Status::Idle)) | (Start::Bare, _) => return ControlFlow::Break(None),", "(_, Some(Status::Idle)) => return ControlFlow::Break(None),\n        (Start::Bare, now) if !matches!(now, Some(Status::Blocked { .. })) => return ControlFlow::Break(None),"],
+  other_harnesses_are_held: ["kinds", "(harness == Harness::Agy).then_some(start)", "Some(start)"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
@@ -349,7 +379,7 @@ if (isOfOno) {
 } else if (["rex_answers", "close_answers", "key_breaks"].includes(model)) {
   copy("crates/onod/examples/rex_answers.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/rex_peer.rs");
-} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing", "orchestrator_autocompact", "ws_backpressure"].includes(model) ? model : model === "launch_policy" ? "orchestrator_autocompact" : model === "beside_shells" ? "resting" : ["heard", "shared", "shared_same"].includes(model) ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing", "orchestrator_autocompact", "ws_backpressure"].includes(model) ? model : model === "launch_policy" ? "orchestrator_autocompact" : ["agy_start", "agy_waits", "agy_answers_late", "agy_asks", "a_start_without_a_prompt", "another_harness"].includes(model) ? "agy_start" : model === "beside_shells" ? "resting" : ["heard", "shared", "shared_same"].includes(model) ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",

@@ -21,7 +21,7 @@ use crate::{
 };
 use ono_harnesses::{
     Agy, Claude, Codex, HarnessAdapter, HarnessError, Hook, LaunchRequest, Moment,
-    ORCHESTRATOR_AUTOCOMPACT_TOKENS, Pi, event::*, trust::TrustedWorkspace,
+    ORCHESTRATOR_AUTOCOMPACT_TOKENS, Pi, Start, event::*, trust::TrustedWorkspace,
 };
 use ono_rex::{
     Change, CloseError, Launch, MuxDriver, OpenError, OpenedAs, Program, RexDriver, TabId,
@@ -722,7 +722,7 @@ impl Engine {
             effort_only: false,
         };
         self.log
-            .place(&id, harness, &self.boot, place, Names::default())?;
+            .place(&id, harness, &self.boot, place, Names::default(), None)?;
         self.tabs.insert(block.to_owned(), id.clone());
         self.roots.insert(id.clone(), agent);
         self.watch_label(&id);
@@ -1392,6 +1392,7 @@ impl Engine {
                             resumed_from: open.resumed_from.clone(),
                             label: open.label.clone(),
                             effort_only: open.effort.is_some() && open.model.is_none(),
+                            start: Start::for_launch(open.harness, open.prompt.as_deref()),
                         };
                         self.opens.start(request, session, plan)?;
                         self.answer_trust(open);
@@ -1520,6 +1521,7 @@ impl Engine {
             label,
             opened_as,
             effort_only,
+            start,
             ..
         } = plan.clone();
         let place = Place {
@@ -1531,7 +1533,8 @@ impl Engine {
             effort_only,
         };
         let names = Names::opened(label, opened_as == OpenedAs::Split);
-        self.log.place(session, harness, &self.boot, place, names)?;
+        self.log
+            .place(session, harness, &self.boot, place, names, start)?;
         self.note_bad(session, false)?;
         if let Some((label, taken)) = self.early_names.remove(session) {
             self.name(session, label, taken)?;
@@ -2204,7 +2207,7 @@ mod labels;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::support::Server;
+    use crate::{link::support::Server, restarted::Successor};
     use ono_rex::{Change, Exit, RecordId, Report, Status, TabRead};
     use std::time::Instant;
 
@@ -2860,6 +2863,46 @@ mod tests {
             until(&mut engine, "the end", |e| {
                 e.log.session("s").is_err() || e.log.session("s").unwrap().ended()
             });
+        }
+    }
+
+    /// Its launch prompt is not on disk, only whether there was one. A successor of `ono
+    /// restart` is up when that is over.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn the_start_of_an_agy_tab_follows_from_what_it_was_opened_with() {
+        let starting = Some(BusyState::Starting);
+        for (prompt, status, restarted, expected) in [
+            (Some("Go on."), "idle", false, starting),
+            (Some("Go on."), "idle", true, starting),
+            (None, "working", false, starting),
+            (None, "idle", false, None),
+        ] {
+            let what = format!("{prompt:?}, {status}, restarted: {restarted}");
+            let (mut engine, server, state) = connected();
+            reporting(&state, status, "while :; do sleep 1; done");
+            let Action::Open(mut open) = sleeper(&state) else {
+                panic!("no open");
+            };
+            open.harness = Harness::Agy;
+            open.prompt = prompt.map(str::to_owned);
+            let open = command("s", "r", Action::Open(open));
+            if restarted {
+                unanswered(&mut engine, &open);
+                drop(engine);
+                engine = Engine::open(settings(&state, &server.socket)).unwrap();
+            } else {
+                let finished = work(&mut engine, &open).run();
+                engine.complete(finished).unwrap();
+            }
+            until(&mut engine, "the report", |e| {
+                let session = e.log.session("s");
+                session.is_ok_and(|s| !s.records().is_empty() && !s.closing())
+            });
+            let session = engine.log.session("s").unwrap();
+            assert_eq!(session.waiting_for(), expected, "{what}");
+            let up = expected.map_or(Successor::Up, Successor::Waits);
+            assert_eq!(engine.successor("s"), up, "{what}");
         }
     }
 
@@ -3801,7 +3844,14 @@ mod tests {
         };
         engine
             .log
-            .place("s_old", Harness::Claude, "boot", place, Names::default())
+            .place(
+                "s_old",
+                Harness::Claude,
+                "boot",
+                place,
+                Names::default(),
+                None,
+            )
             .unwrap();
         engine
             .log

@@ -781,6 +781,57 @@ fn pi_tells_only_of_its_last_attempt() {
     }
 }
 
+/// The kinds of all events, with the outcomes of turns.
+fn told(rig: &Rig, id: &str) -> Vec<String> {
+    let events = rig.events(id).into_iter();
+    let words = events.map(|e| match e.event {
+        Lifecycle::Ready => "ready".to_owned(),
+        Lifecycle::Working => "working".to_owned(),
+        Lifecycle::TurnEnded { outcome, .. } => format!("{outcome:?}").to_lowercase(),
+        other => format!("{other:?}"),
+    });
+    words.collect()
+}
+
+/// `agy` says `idle` once between taking its launch prompt and sending it. Nobody may hear of
+/// a turn that was interrupted, and what waits for the tab is typed after the first turn.
+#[test]
+#[ignore = "needs rex, node and the harness"]
+fn agy_works_on_its_launch_prompt_before_a_delivery() {
+    let rig = Rig::start(Harness::Agy);
+    let id = rig.ono_ok(&["open", "--harness", "agy", "Prompt one."]);
+    rig.deliver(&mail(&id, "a", "Delivery one."));
+    rig.turns(&id, 2);
+    let turn = ["working", "completed", "ready"];
+    assert_eq!(told(&rig, &id), [turn, turn].concat());
+    assert!(rig.in_request_of("Delivery one.", "Prompt one.") > 0);
+}
+
+#[test]
+#[ignore = "needs rex, node and the harness"]
+fn agy_has_no_turn_before_its_first_prompt() {
+    let rig = Rig::start(Harness::Agy);
+    let id = rig.open();
+    rig.until_ready(&id);
+    // It has said all that it says by itself, also after its deadline would have come.
+    std::thread::sleep(Duration::from_secs(16));
+    assert_eq!(told(&rig, &id), ["ready"]);
+}
+
+#[test]
+#[ignore = "needs rex, node and the harness"]
+fn agy_resumes_with_a_launch_prompt_in_one_turn() {
+    let rig = Rig::start(Harness::Agy);
+    let old = rig.ono_ok(&["open", "--harness", "agy", "Prompt one."]);
+    rig.turns(&old, 1);
+    rig.signal(&old, "-HUP");
+    end(&rig, &old);
+    let id = rig.ono_ok(&["open", "--resume", &old, "Prompt two."]);
+    rig.turns(&id, 1);
+    assert_eq!(told(&rig, &id), ["working", "completed", "ready"]);
+    assert!(rig.in_request_of("Prompt two.", "Prompt one.") > 0);
+}
+
 macro_rules! for_each_harness {
     ($($scenario:ident)*) => {$(
         mod $scenario {

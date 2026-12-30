@@ -80,7 +80,7 @@ fn seed_ended_session(
         by_hand: None,
         effort_only: false,
     };
-    log.place(id, harness, "boot", place, Names::default())?;
+    log.place(id, harness, "boot", place, Names::default(), None)?;
     log.assign(id, assignment(role))?;
     log.converse(
         id,

@@ -335,7 +335,7 @@ impl<'a> Driver<'a> {
             ..self.s().place().unwrap().clone()
         };
         let log = &mut self.host.log;
-        log.place(id, Harness::Claude, "boot", place, Names::default())
+        log.place(id, Harness::Claude, "boot", place, Names::default(), None)
             .unwrap();
     }
     fn other_reports(&mut self, status: Status) {

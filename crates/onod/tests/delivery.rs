@@ -1017,7 +1017,7 @@ fn codex_with_an_effort_and_no_model_to_go_on_with_is_not_closed() {
         by_hand: None,
         effort_only: true,
     };
-    log.place("s", Harness::Codex, "boot", place, Names::default())
+    log.place("s", Harness::Codex, "boot", place, Names::default(), None)
         .unwrap();
     let transcript = dir.0.join("rollout.jsonl");
     std::fs::write(

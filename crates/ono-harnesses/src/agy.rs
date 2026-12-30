@@ -257,7 +257,7 @@ impl HarnessAdapter for Agy {
         launch::chooses_own_id(&request)?;
         Ok(self
             .command(&request)?
-            .option("--prompt-interactive", prompt(&request))
+            .option("--prompt-interactive", prompt(request.prompt))
             .finish())
     }
 
@@ -270,7 +270,7 @@ impl HarnessAdapter for Agy {
         let launch = self
             .command(&request)?
             .option("--conversation", Some(id))
-            .option("--prompt-interactive", prompt(&request))
+            .option("--prompt-interactive", prompt(request.prompt))
             .finish();
         // If the tab never opens, the mark only adds the assignment once more.
         self.mark_resumed(id);
@@ -377,7 +377,8 @@ impl HarnessAdapter for Agy {
     }
 }
 
-/// The flag takes the next argument whatever it looks like.
-fn prompt<'a>(request: &LaunchRequest<'a>) -> Option<&'a str> {
-    request.prompt.filter(|prompt| !prompt.trim().is_empty())
+/// What `agy` gets as its launch prompt. A blank one is none. The flag takes the next
+/// argument whatever it looks like.
+pub(crate) fn prompt(asked: Option<&str>) -> Option<&str> {
+    asked.filter(|prompt| !prompt.trim().is_empty())
 }

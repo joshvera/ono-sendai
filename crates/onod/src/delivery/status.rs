@@ -1,7 +1,7 @@
 use super::{input::REST_MS, *};
 use ono_harnesses::{
-    self as harness, Agy, Claude, Codex, GateInputs, HarnessAdapter, Pi, StatusState, TabState,
-    TurnInputs, sets_hold, takes_back_ready,
+    self as harness, Agy, Claude, Codex, GateInputs, HarnessAdapter, Pi, Start, StatusState,
+    TabState, TurnInputs, sets_hold, takes_back_ready,
 };
 use ono_rex::ExitReason;
 
@@ -12,6 +12,9 @@ const MOVE_MS: u64 = 10_000;
 /// How often to read a tab that may be moving, and any other missing one.
 const POLL_MS: u64 = 1_000;
 const RETRY_MS: u64 = 5_000;
+/// How long `agy` may say nothing more while it starts. Measured: up to 2.2 s from its stray
+/// `idle` to the send, and up to 6.2 s of loading.
+const START_MS: u64 = 15_000;
 /// How many events there are for `ono watch` of an agent that nobody has adopted. They
 /// are never sent.
 const RECENT: usize = 64;
@@ -283,6 +286,8 @@ impl Session {
         self.abandon(Abandoned::Ended);
         self.stop_looking();
         self.turn = None;
+        self.start = None;
+        self.start_due = None;
         self.unexplained = None;
         self.native = None;
         self.slot = Slot::Free;
@@ -390,6 +395,7 @@ impl Session {
             gate_open: self.gate,
             went_on: self.went_on,
             doubt: self.doubt,
+            start: self.start,
         }
     }
     /// The table decides turns, blocks and exits. Here follows what they mean for
@@ -402,6 +408,8 @@ impl Session {
     ) -> io::Result<()> {
         let gap = matches!(observation, Observation::Reconnected(_)) || !self.read_since_connect;
         let is_prompted = matches!(observation, Observation::Prompted { .. });
+        let is_read_anew = matches!(observation, Observation::Reconnected(_));
+        let main_before = main(&self.records).cloned();
         let rested = self.rests();
         let reserved = self.next_event_id()?;
         let subagents = match &self.turn {
@@ -446,6 +454,8 @@ impl Session {
         }
         if !events.iter().any(|e| matches!(e, Lifecycle::Ended { .. })) {
             self.records = next.records;
+            self.start = next.start;
+            self.await_start(is_read_anew, main_before.as_ref(), clock);
         }
         self.see_turn(gap);
 
@@ -555,6 +565,19 @@ impl Session {
         self.freeing.worked = self.is_held() || self.has_entered();
         self.refused = false;
         self.dismiss_attempts = 0;
+    }
+    /// Each `idle` and `working` of a start with a launch prompt gives `agy` the whole time
+    /// again, and so does a read after a gap: what it finds can have just happened. There is
+    /// no deadline while `agy` asks a person, or after Rex has taken its status away.
+    fn await_start(&mut self, is_read_anew: bool, before: Option<&Report>, clock: &impl Clock) {
+        let now = main(&self.records);
+        let waits = self.start.is_some_and(Start::has_a_prompt)
+            && now.is_some_and(|r| matches!(r.status, Status::Idle | Status::Working));
+        if !waits {
+            self.start_due = None;
+        } else if is_read_anew || now != before {
+            self.start_due = Some(clock.awake_ms().saturating_add(START_MS));
+        }
     }
     /// An agent that has come to rest is reported as such after a while. Its `Stop` hook
     /// says when that began, unless it was lost or onod has started again since.

@@ -221,7 +221,7 @@ impl Peer {
                 by_hand: None,
                 effort_only: false,
             };
-            log.place(name, Harness::Codex, "boot", place, Names::default())
+            log.place(name, Harness::Codex, "boot", place, Names::default(), None)
                 .unwrap();
         }
         drop(log);

@@ -1,8 +1,8 @@
 //! The status table of RFD 0001, section 2, driven through the adapters.
 use ono_harnesses::event::{EndReason, ExitEvidence, Harness, Lifecycle, Outcome, Subagents};
 use ono_harnesses::{
-    Agy, Claude, Codex, Doubt, GateInputs, HarnessAdapter, Observation, Pi, StatusState, TabState,
-    Turn, TurnInputs, sets_hold,
+    Agy, Claude, Codex, Doubt, GateInputs, HarnessAdapter, Observation, Pi, Start, StatusState,
+    TabState, Turn, TurnInputs, sets_hold,
 };
 use ono_rex::{Change, RecordId, Records, Removal, Report, Status};
 use serde::Deserialize;
@@ -42,6 +42,7 @@ impl Session {
                 gate_open: false,
                 went_on: false,
                 doubt: None,
+                start: None,
             },
             gate: free(),
             subagents: Subagents::Count(0),
@@ -920,6 +921,103 @@ fn pis_recorded_statuses_give_the_expected_events() {
         "ready working completed ready working interrupted ready working errored ready \
          working completed ready"
     );
+}
+
+fn starting(start: Start) -> Session {
+    let mut session = Session::new(ALL[2]);
+    session.state.start = Some(start);
+    session
+}
+
+#[test]
+fn only_agy_has_a_start_and_a_blank_prompt_is_none() {
+    for (harness, _) in NO_HOLD.into_iter().chain([ALL[0]]) {
+        let is_agy = harness == Harness::Agy;
+        for (prompt, expected) in [
+            (Some("Go on."), Start::Prompted),
+            (Some(" \n"), Start::Bare),
+            (None, Start::Bare),
+        ] {
+            let start = Start::for_launch(harness, prompt);
+            assert_eq!(start, is_agy.then_some(expected), "{harness:?} {prompt:?}");
+        }
+    }
+}
+
+#[test]
+fn each_report_moves_the_start_on_whether_it_comes_live_or_a_read_finds_it() {
+    use Start::{Bare, Prompted, Sending};
+    let working = || vec![Lifecycle::Working];
+    let asks = || vec![is_blocked("permission", None)];
+    let over = |outcome| vec![turn_ended("e1", outcome), Lifecycle::Ready];
+    let cases = [
+        (Prompted, Status::Idle, Some(Sending), vec![]),
+        (Prompted, Status::Working, Some(Prompted), working()),
+        (Prompted, blocked("permission"), Some(Prompted), asks()),
+        (Prompted, Status::Done, None, over(Outcome::Completed)),
+        (Prompted, Status::Error, None, over(Outcome::Errored)),
+        (Sending, Status::Idle, Some(Sending), vec![]),
+        (Sending, Status::Working, None, working()),
+        (Sending, blocked("permission"), Some(Sending), asks()),
+        (Sending, Status::Done, None, over(Outcome::Completed)),
+        (Sending, Status::Error, None, over(Outcome::Errored)),
+        (Bare, Status::Idle, None, vec![Lifecycle::Ready]),
+        (Bare, Status::Working, Some(Bare), vec![]),
+        (Bare, blocked("permission"), Some(Bare), asks()),
+        (Bare, Status::Done, None, over(Outcome::Completed)),
+        (Bare, Status::Error, None, over(Outcome::Errored)),
+    ];
+    for (start, status, next, events) in cases {
+        let what = format!("{start:?} {status:?}");
+        let mut live = starting(start);
+        assert_eq!(live.main(status.clone(), 1), events, "{what}");
+        assert_eq!(live.state.start, next, "{what}");
+        let mut found = starting(start);
+        assert_eq!(found.read_main(status, 1), events, "{what}");
+        assert_eq!(found.state.start, next, "{what}");
+        if start == Bare && next.is_some() {
+            assert_eq!(live.state.turn, Turn::Closed, "{what}");
+            assert_eq!(found.state.turn, Turn::Closed, "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_status_that_is_taken_away_leaves_the_start_as_it_was() {
+    for (start, turn_ends) in [(Start::Prompted, true), (Start::Bare, false)] {
+        for live in [true, false] {
+            let mut session = starting(start);
+            session.main(Status::Working, 1);
+            let events = if live {
+                session.remove(RecordId::Main, Removal::ByRex)
+            } else {
+                session.read(&[])
+            };
+            let unknown = turn_ended("e1", Outcome::Unknown);
+            let expected = Vec::from_iter(turn_ends.then_some(unknown));
+            assert_eq!(events, expected, "{start:?}, live: {live}");
+            assert_eq!(session.state.start, Some(start));
+        }
+    }
+}
+
+#[test]
+fn an_overdue_start_tells_of_a_prompt_only_if_agy_was_about_to_send_it() {
+    let mut session = starting(Start::Prompted);
+    session.main(Status::Working, 1);
+    assert_eq!(session.see(Observation::StartOverdue), []);
+    assert_eq!(session.state.start, None);
+    assert_eq!(
+        session.main(Status::Idle, 2),
+        [turn_ended("e1", Outcome::Interrupted), Lifecycle::Ready]
+    );
+    let mut session = starting(Start::Prompted);
+    session.main(Status::Idle, 1);
+    assert_eq!(
+        session.see(Observation::StartOverdue),
+        [turn_ended("e2", Outcome::Unknown), Lifecycle::Ready]
+    );
+    assert_eq!(session.state.start, None);
 }
 
 /// Claude Code in its first turn, which is over but for a shell.

@@ -133,7 +133,7 @@ impl Driver {
                 by_hand: None,
                 effort_only: false,
             };
-            log.place(name, Harness::Pi, "boot", place, Names::default())?;
+            log.place(name, Harness::Pi, "boot", place, Names::default(), None)?;
             log.reconcile(name, "boot", &mut One(&mut rex, name), &time)?;
         }
         Ok(Self {

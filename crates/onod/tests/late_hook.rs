@@ -326,7 +326,7 @@ fn a_late_prompt_whose_marker_two_tabs_were_sent_counts_for_neither() {
         ..host.s().place().unwrap().clone()
     };
     host.log
-        .place("t", Harness::Codex, "boot", place, Names::default())
+        .place("t", Harness::Codex, "boot", place, Names::default(), None)
         .unwrap();
     host.log.adopt("t", Names::adopted(None, None)).unwrap();
     host.tab.home = 1;

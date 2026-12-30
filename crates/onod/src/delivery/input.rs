@@ -11,6 +11,8 @@ pub(super) const HOOK_MS: u64 = 5000;
 /// How long the second Enter waits for a check that tells whether it may be pressed.
 const PATIENCE_MS: u64 = 10_000;
 const CHECK_AGAIN_MS: u64 = 250;
+/// When to ask again whether a start is over, after Rex has not answered.
+const START_AGAIN_MS: u64 = 5_000;
 /// How long an agent rests before its orchestrator hears of it. A guess.
 pub(super) const REST_MS: u64 = 600_000;
 /// Claude Code reports `idle` first and puts the text back after that: measured up to
@@ -653,6 +655,24 @@ impl Log {
             s.observe(Observation::Checked, clock)
         })
     }
+    /// `agy` has said nothing more of its start for so long that this is over. A report on its
+    /// way would show in the read. It has a deadline of its own then, or needs none.
+    fn settle_start(&mut self, id: &str, tab: &mut impl Tab, clock: &impl Clock) -> io::Result<()> {
+        let now = clock.awake_ms();
+        let Some(due) = self.session(id)?.start_due.filter(|due| now >= *due) else {
+            return Ok(());
+        };
+        let read = self.checked_read(id, tab, clock, now.saturating_add(READ_MS))?;
+        let s = self.session(id)?;
+        if s.closing || s.ended || s.start_due != Some(due) {
+            return Ok(());
+        }
+        if read.is_err() {
+            let later = clock.awake_ms().saturating_add(START_AGAIN_MS);
+            return self.remember(id, |s| s.start_due = Some(later));
+        }
+        self.update(id, |s| s.observe(Observation::StartOverdue, clock))
+    }
 
     pub fn tick(
         &mut self,
@@ -676,6 +696,11 @@ impl Log {
         }
         self.search_cause(id, clock)?;
         self.settle_doubt(id, tab, clock)?;
+        let s = self.session(id)?;
+        if s.closing || s.ended {
+            return Ok(());
+        }
+        self.settle_start(id, tab, clock)?;
         let s = self.session(id)?;
         if s.closing || s.ended {
             return Ok(());
@@ -894,6 +919,8 @@ impl Log {
         } else if blocked(&s.records) || s.approval {
             Some(StopResult::Blocked)
         } else if s.may_work_for_another()
+            // `agy` ignores Esc then, and a turn gets only one.
+            || s.start.is_some()
             || !matches!(
                 read,
                 Ok(Report {

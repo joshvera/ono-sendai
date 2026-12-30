@@ -1,7 +1,7 @@
 # `agy` says `idle` while it starts
 
 Measured on 2026-12-29 and 30 with `agy` 1.6.5 and 1.6.6, Rex 1.1.0-preview.4 and macOS: 89 starts in tabs of Rex sessions made for this, with the real service, the installed hooks and Gemini Helium (Low). 75 of them had a launch prompt, 26 of those for a resumed conversation.
-Up to five ran at a time. Times are Rex's own `updated_at`, and for hooks the moment at which a second hook, in the folder of the test, began to run. The model of the fix is [`specs/agy-start.spock`](../../specs/agy-start.spock). It is not built yet.
+Up to five ran at a time. Times are Rex's own `updated_at`, and for hooks the moment at which a second hook, in the folder of the test, began to run. The model of the fix is [`specs/agy-start.spock`](../../specs/agy-start.spock), and RFD 0001, section 2, has its rules ("While `agy` starts").
 
 ## What went wrong
 
@@ -75,7 +75,7 @@ After an Esc `agy` often says `idle` once more within 0.6 s, with a new `updated
 
 The events follow from the reports and the status table, and the counts in `onod`'s files agree (above).
 
-## The proposed fix
+## The fix
 
 `onod` keeps on disk how far the start of an `agy` tab has come, until it is over. With a launch prompt it is `prompted`, and `sending` once the stray `idle` was there. Without one it is `bare`.
 

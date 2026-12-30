@@ -504,7 +504,7 @@ impl Shared {
             ..host.s().place().cloned().ok_or(io::ErrorKind::NotFound)?
         };
         host.log
-            .place("t", Harness::Codex, "boot", place, Names::default())?;
+            .place("t", Harness::Codex, "boot", place, Names::default(), None)?;
         host.log.adopt("t", Names::adopted(None, None))?;
         host.tab.home = 1;
         host.tab.composer.clear();

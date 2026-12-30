@@ -5,7 +5,7 @@ use crate::{
     delivery::{Note, Place, Session},
     names::Names,
 };
-use ono_harnesses::event::*;
+use ono_harnesses::{Start, event::*};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -81,7 +81,8 @@ impl Log {
         }
         self.publish(Session::new(id, harness, boot))
     }
-    /// The first commit of a session whose tab has just opened.
+    /// The first commit of a session whose tab has just opened. `start` is what onod has to
+    /// wait for there (`Start::for_launch`).
     pub fn place(
         &mut self,
         id: &str,
@@ -89,11 +90,12 @@ impl Log {
         boot: &str,
         place: Place,
         names: Names,
+        start: Option<Start>,
     ) -> io::Result<()> {
         if self.sessions.contains_key(id) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        self.publish(Session::new(id, harness, boot).placed(place, names))
+        self.publish(Session::new(id, harness, boot).placed(place, names, start))
     }
     /// Keep the session until it has ended and the worker has all its events.
     pub fn erase(&mut self, id: &str) -> io::Result<()> {

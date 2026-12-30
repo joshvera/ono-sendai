@@ -4,7 +4,10 @@
 //! They outlive their session. The worker repeats an `erase` when the session has
 //! ended, which can be after onod has already forgotten it.
 use crate::log::{Log, replace};
-use ono_harnesses::event::{Harness, HostResult};
+use ono_harnesses::{
+    Start,
+    event::{Harness, HostResult},
+};
 use ono_rex::OpenedAs;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -34,6 +37,9 @@ pub struct Plan {
     /// An effort and no model were asked for. See `Place::effort_only`.
     #[serde(default)]
     pub effort_only: bool,
+    /// Whether `agy` was given a launch prompt, which is not kept itself.
+    #[serde(default)]
+    pub start: Option<Start>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +147,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_open_from_before_starts_were_kept_can_still_be_read() {
+        let plan = Plan {
+            harness: Harness::Agy,
+            cwd: "/".into(),
+            config_dir: "/".into(),
+            resumed_from: None,
+            label: None,
+            key: "key".into(),
+            opened_as: OpenedAs::Tab,
+            sent_ms: 1,
+            instance: "rex".into(),
+            effort_only: false,
+            start: Some(Start::Prompted),
+        };
+        let mut stored = serde_json::to_value(&plan).unwrap();
+        let read = |stored: &serde_json::Value| serde_json::from_value::<Plan>(stored.clone());
+        assert_eq!(read(&stored).unwrap(), plan);
+        stored.as_object_mut().unwrap().remove("start").unwrap();
+        let start = None;
+        assert_eq!(read(&stored).unwrap(), Plan { start, ..plan });
+    }
+
+    #[test]
     fn an_interrupted_open_has_an_answer_only_if_its_session_was_stored() {
         let state = std::env::temp_dir().join(format!("onod-requests-{}", std::process::id()));
         let sessions = state.join("sessions");
@@ -158,6 +187,7 @@ mod tests {
             sent_ms: 1,
             instance: "rex".into(),
             effort_only: false,
+            start: None,
         };
         requests.start("stored", "s", plan.clone()).unwrap();
         requests.start("lost", "t", plan.clone()).unwrap();

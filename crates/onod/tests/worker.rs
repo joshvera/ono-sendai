@@ -379,7 +379,7 @@ fn a_late_prompt_and_a_refusal_are_told_on_every_connection_until_they_are_over(
     let place = host.s().place().unwrap().clone();
     let names = Names::opened(None, false);
     host.log
-        .place("t", Harness::Claude, "boot", place, names)
+        .place("t", Harness::Claude, "boot", place, names, None)
         .unwrap();
     let mut other = Rex {
         records: host.tab.records.clone(),
@@ -429,7 +429,7 @@ fn an_older_worker_hears_no_report_that_it_does_not_know() {
     let place = host.s().place().unwrap().clone();
     let names = Names::opened(None, false);
     host.log
-        .place("t", Harness::Claude, "boot", place, names)
+        .place("t", Harness::Claude, "boot", place, names, None)
         .unwrap();
     let mut other = Rex {
         records: host.tab.records.clone(),

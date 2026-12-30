@@ -1,10 +1,11 @@
 //! The status table from RFD 0001, section 2, as a pure function.
 use crate::{
-    Doubt, GateInputs, Observation, StatusState, TabState, Turn, TurnInputs,
+    Doubt, GateInputs, Observation, Start, StatusState, TabState, Turn, TurnInputs,
     event::{EndReason, ExitEvidence, Harness, Lifecycle, Outcome},
     has_stopped, rests,
 };
 use ono_rex::{Change, RecordId, Records, Removal, Report, Status};
+use std::ops::ControlFlow;
 
 pub(crate) fn transition(
     harness: Harness,
@@ -41,6 +42,12 @@ pub(crate) fn transition(
             state.doubt = None;
             state.went_on = false;
             vec![]
+        }
+        Observation::StartOverdue => {
+            let is_lost = state.start.take() == Some(Start::Sending);
+            // Also if `agy` had said `idle` first, and nobody was told of a turn.
+            let end = is_lost.then(|| end_turn(&mut state, Outcome::Unknown, inputs));
+            Vec::from_iter(end)
         }
         Observation::Prompted { by_itself, is_read } => {
             // Also if that rest was in doubt: a prompt during a turn is queued.
@@ -162,6 +169,37 @@ pub fn sets_hold(harness: Harness, state: &StatusState, events: &[Lifecycle]) ->
             .is_some_and(|report| report.status == Status::Idle)
 }
 
+/// What the start of an `agy` tab makes of what its main record says now, whether that was
+/// reported or a read has found it. It follows from the start alone, without a look at the
+/// report before or at a hook. `Continue` leaves it to the tables below.
+fn starting(
+    state: &mut StatusState,
+    now: Option<&Status>,
+    inputs: &TurnInputs,
+) -> ControlFlow<Option<Lifecycle>> {
+    let Some(start) = state.start else {
+        return ControlFlow::Continue(());
+    };
+    state.start = match (start, now) {
+        (_, Some(Status::Done | Status::Error)) | (Start::Bare, Some(Status::Idle)) => None,
+        (_, Some(Status::Idle)) => Some(Start::Sending),
+        // It sends its prompt. From here on every `idle` is true.
+        (Start::Sending, Some(Status::Working)) => None,
+        // It loads, it asks a person, or Rex has taken its status away.
+        _ => Some(start),
+    };
+    let ended = match (start, now) {
+        // Also if nobody saw that turn begin.
+        (_, Some(Status::Done)) => Outcome::Completed,
+        (_, Some(Status::Error)) => Outcome::Errored,
+        // With a prompt it is the stray one. Without one there was no turn that it could end,
+        // whatever it said while it loaded.
+        (_, Some(Status::Idle)) | (Start::Bare, _) => return ControlFlow::Break(None),
+        _ => return ControlFlow::Continue(()),
+    };
+    ControlFlow::Break(Some(end_turn(state, ended, inputs.clone())))
+}
+
 /// A report on the main record, with nothing missed since the one before. If that one
 /// said that the agent rests, `rest` is whether it counted.
 fn reported(
@@ -172,6 +210,9 @@ fn reported(
 ) -> Option<Lifecycle> {
     if status.is_rest() {
         state.went_on = false;
+    }
+    if let ControlFlow::Break(event) = starting(state, Some(status), &inputs) {
+        return event;
     }
     match (status, &state.turn) {
         (Status::Working | Status::Resting | Status::RestingBeside { .. }, Turn::Closed) => {
@@ -231,8 +272,12 @@ fn after_gap(
     {
         return None;
     }
+    let now = now.map(|report| report.status.clone());
     state.went_on = false;
-    match now.map(|report| &report.status) {
+    if let ControlFlow::Break(event) = starting(state, now.as_ref(), &inputs) {
+        return event;
+    }
+    match now {
         Some(Status::Working | Status::Resting | Status::RestingBeside { .. }) => {
             state.turn = Turn::PossiblyOpen {
                 id: inputs.fresh_id,
@@ -309,10 +354,13 @@ fn end(
     reason: EndReason,
     evidence: Option<ExitEvidence>,
 ) -> (StatusState, Vec<Lifecycle>) {
-    // Without a read since the last gap, a turn may have started unseen.
-    let stranded = !matches!(state.turn, Turn::Closed) || !was_read(state.tab);
+    // Without a read since the last gap, a turn may have started unseen. And a launch prompt
+    // that was not done is cut off, whether or not a turn has begun for it.
+    let was_prompted = state.start.is_some_and(Start::has_a_prompt);
+    let stranded = !matches!(state.turn, Turn::Closed) || !was_read(state.tab) || was_prompted;
     state.records.clear();
     state.turn = Turn::Closed;
+    state.start = None;
     state.gate_open = false;
     let ended = Lifecycle::Ended {
         reason,
@@ -348,6 +396,7 @@ fn gate_opens(state: &StatusState, gate: &GateInputs) -> bool {
         .get(&RecordId::Main)
         .is_some_and(|report| matches!(report.status, Status::Idle | Status::Done | Status::Error));
     state.tab == TabState::Open
+        && state.start.is_none()
         && (is_over || rests(&state.records, state.doubt))
         && blocks(&state.records).next().is_none()
         && !gate.approval_pending

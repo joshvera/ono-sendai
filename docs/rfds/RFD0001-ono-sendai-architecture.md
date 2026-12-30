@@ -120,7 +120,7 @@ need review" question at startup under the id `startup/hooks`. Two things are de
 - **The turn follows only the main record.** Another record never starts or ends a turn.
 - **The gate decides whether `onod` may type.** It is open only when the main record is `idle`, `done`
   or `error`, or says that only jobs of a finished turn still run ("A turn that rests beside its jobs", below), no record is `blocked`, no approval is waiting, the tab's delivery state is `free`
-  ("Writing a prompt", below) and it has no hold ("Text that comes back").
+  ("Writing a prompt", below), it has no hold ("Text that comes back") and it is no `agy` that still starts ("While `agy` starts").
   `ready` is sent each time the gate opens. `blocked { on: kind, record }` is sent each time a record
   becomes blocked, and `unblocked { record }` when it stops being blocked.
 
@@ -158,6 +158,8 @@ A removed main record closes the gate until the main record returns. A removal w
 `child_exited` is ignored, since the exit follows. Claude Code, Codex and Pi also remove it with the reason
 `clear` just before most clean exits. In a turn, that gives `turn_ended { unknown }` before `ended`.
 
+The first reports of an `agy` tab that `onod` opened mean something else ("While `agy` starts").
+
 - `onod` is the only writer of the event log and assigns the ids and sequence numbers. It sends from
   the log and removes an entry when `ono-worker` acknowledges it. The log holds events only. Prompts
   never wait on the host.
@@ -165,7 +167,7 @@ A removed main record closes the gate until the main record returns. A removal w
   `ended`.
 
 **When `onod` starts, it asks Rex.** Next to the log, `onod` keeps a **last state** for each session:
-its records with their times, whether a turn is open or possibly open, and the gate. It is written with
+its records with their times, whether a turn is open or possibly open, how far the start of an `agy` tab has come, and the gate. It is written with
 every report and removal, in the same transaction as any event, and stays after the event is
 acknowledged.
 
@@ -626,7 +628,7 @@ It answers with what it knows, and a repeated request gets the same answer until
 | `already_over` | That turn has ended |
 | `lost` | `onod` lost sight of that turn in a gap, before any Esc for it. It may still run under a new id. Nothing was pressed. |
 | `blocked` | The agent is asking something. Esc would answer it, so a person has to. Nothing was pressed. |
-| `unavailable` | Rex did not answer, its events did not catch up, the agent rests, or it is not clear yet whose work runs. Nothing was pressed, and a later request may try again. |
+| `unavailable` | Rex did not answer, its events did not catch up, the agent rests, `agy` still starts, or it is not clear yet whose work runs. Nothing was pressed, and a later request may try again. |
 
 **Only the turn's own ending shows that it stopped.** `turn_ended` may just as well say `completed`, if the turn was
 faster. If it is still open ten seconds later, `ono-web` shows that the stop did not work, and nothing is
@@ -715,7 +717,7 @@ The tags prove nothing about who pasted: only both markers of an attempt that `o
 
 ### Readiness
 
-**The first `idle` is the ready signal, for all four agents.** Text typed before it is lost: 12 of 12
+**The first `idle` is the ready signal, for all four agents**, except for an `agy` with a launch prompt (below). Text typed before it is lost: 12 of 12
 attempts right after launch. Prompts typed after it arrived.
 
 Launching with the prompt is still better, because nothing has to be pasted at startup:
@@ -730,6 +732,32 @@ Launching with the prompt is still better, because nothing has to be pasted at s
 **A question at startup is `blocked`, so a person hears about it.** Claude Code, `agy` and Pi report
 their folder-trust question that way, and Codex its hook review. Until the first `idle`, every delivery
 is `Busy`.
+
+#### While `agy` starts
+
+**With a launch prompt, the first `idle` of `agy` is not the ready signal.** `agy` says `idle` once in each start, between taking that prompt and sending it
+([measurements](../research/2026-12-29-agy-startup-idle.md)). By the tables above that would be an interrupted turn, and the gate would open while `agy` starts.
+So `onod` keeps on disk how far the start has come, for each `agy` tab that it opened: `prompted`, then `sending` once that `idle` was there, or `bare` without a launch prompt. A blank one is none. Once the start is over, none of that is kept. An agent that a person started has no such state, since `onod` does not know what it was given.
+
+| Start | Main record | What `onod` makes of it |
+|---|---|---|
+| `prompted` | `idle` | nothing is told. The start is `sending` |
+| | `working` | as in the tables, and the start goes on |
+| `sending` | `working` | the start is over. The turn goes on, or begins if none is open |
+| | `idle` | nothing |
+| both | `blocked`, or removed | as in the tables, and the start goes on |
+| | nothing more for 15 s after `idle` | `turn_ended { unknown }` and `ready`: the launch prompt is lost |
+| | nothing more for 15 s after `working` | the start is over, and nothing is told |
+| `bare` | `idle` | the start is over, and `ready` |
+| | `working`, `blocked`, or removed | no turn begins or ends, and the start goes on |
+| all | `done` or `error` | the start is over. The turn ends as `completed` or `errored`, also if nobody saw it begin |
+
+- **Meanwhile** the gate is shut, a delivery gets `Busy { starting }`, and a stop is `unavailable`. `agy` ignores Esc then, and a turn gets only one.
+- **An exit** gives `ended`, stranded if there was a launch prompt. No end of a turn is made up.
+- **The 15 seconds** are on the awake clock. Each `idle` and `working` of the main record sets them anew, and so does the read after a gap or a restart. When they are over, `onod` reads the tab first. If that brings another status, the start is not over because of them. Without an answer from Rex it asks again after 5 seconds. There is no deadline while `agy` asks a person.
+- **A read after a gap** changes the start as a live report does.
+
+A start that takes longer is reported as if it were over, and a launch prompt that `agy` lost and a person types again within 15 seconds is one turn with it. The note has the other limits.
 
 Launch arguments are visible to other processes of the same user and Rex saves them with the tab, so
 prompts must not carry secrets. That is already true of transcripts.
@@ -1522,6 +1550,11 @@ and an agent that replaces `onod` or takes its token, which section 6 does not s
 
 Three are witnesses. It takes for granted that the `working` of a prompt and its hook come within five seconds of each other, and both before an `onod` that starts again has read the tab; that the hook of a kept prompt comes after the one of the prompt that runs; that nobody types within five seconds of a hook that was lost; and that no notice of Claude Code's own is refused. Of the hooks, only those of Claude Code's own prompts get lost in it.
 `crates/onod/drive/resting.spock` and `packages/ono-otp/drive/resting.spock` replay the halves of `onod` and `ono-otp` against the shipped code. What Claude Code does is tested with the real one in `crates/ono/tests/resting.rs`, on macOS.
+
+### What the models check about a start
+
+[`specs/agy-start.spock`](../../specs/agy-start.spock) has one `agy` tab that loads, takes its launch prompt, says its stray `idle` and sends, with questions, Esc, Ctrl+C, lost prompts, removed statuses, exits, gaps and restarts of `onod` at any point. `agy_start` is searched in full (274,353 states), and so are `a_start_without_a_prompt` (46,447) and `another_harness` (87,148): nothing is typed into a start, no turn is said to have ended that did not, no stop is spent on a start, and no start lasts for ever. The other 33 each drop a rule or show a limit that stays. [The note](../research/2026-12-29-agy-startup-idle.md) has both.
+`crates/onod/drive/agy-start.spock` replays the rules against the shipped code, with a launch prompt, without one and for another harness. Twenty-nine mutants each break one of them. What `agy` does is tested with the real one in `crates/ono/tests/live.rs`, on macOS.
 
 ## 8. How others draw these lines
 

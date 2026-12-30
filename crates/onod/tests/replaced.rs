@@ -148,7 +148,7 @@ fn a_marker_that_two_sessions_were_given_names_neither() {
         ..h.s().place().unwrap().clone()
     };
     h.log
-        .place("t", Harness::Codex, "boot", place, Names::default())
+        .place("t", Harness::Codex, "boot", place, Names::default(), None)
         .unwrap();
     h.tab.stamp += 1;
     let report = h.tab.records[&RecordId::Main].clone();

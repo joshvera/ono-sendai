@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-use ono_harnesses::{Screen, event::*};
+use ono_harnesses::{Screen, Start, event::*};
 use ono_rex::*;
 use onod::{
     delivery::{Clock, Place, Search, Session, Slot, Tab},
@@ -126,6 +126,8 @@ pub struct Rex {
     pub seq: u64,
     pub processed: u64,
     pub timeout: bool,
+    /// How many times onod has asked for the tab.
+    pub reads: u32,
     pub missing: bool,
     pub lost: bool,
     pub pastes: Vec<String>,
@@ -163,6 +165,7 @@ impl Search for Rex {
 }
 impl Tab for Rex {
     fn read(&mut self, _: u64) -> Option<TabRead> {
+        self.reads += 1;
         if self.timeout {
             None
         } else if self.missing {
@@ -333,8 +336,15 @@ impl Host {
     pub fn new(h: Harness) -> Self {
         Self::with_agent(h, None)
     }
+    /// Its tab has just been opened with this launch prompt.
+    pub fn launched(h: Harness, prompt: Option<&str>) -> Self {
+        Self::placed(h, None, Start::for_launch(h, prompt))
+    }
     /// `by_hand` is the agent, if a person started it.
     pub fn with_agent(h: Harness, by_hand: Option<ProcessIdentity>) -> Self {
+        Self::placed(h, by_hand, None)
+    }
+    fn placed(h: Harness, by_hand: Option<ProcessIdentity>, start: Option<Start>) -> Self {
         let dir = Directory::create();
         let mut log = Log::open(&dir.0).unwrap();
         let place = Place {
@@ -345,7 +355,8 @@ impl Host {
             by_hand,
             effort_only: false,
         };
-        log.place("s", h, "boot", place, Names::default()).unwrap();
+        log.place("s", h, "boot", place, Names::default(), start)
+            .unwrap();
         Self {
             dir,
             log,

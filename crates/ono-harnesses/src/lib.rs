@@ -27,6 +27,7 @@ pub use status::{is_same, open_blocks, sets_hold, takes_back_ready};
 
 use crate::event::{Assignment, Effort, Harness, Lifecycle, Subagents};
 use ono_rex::{Change, Launch, RecordId, Records, Status};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// The harness that reports its status to Rex under this name.
@@ -128,9 +129,41 @@ pub struct StatusState {
     /// prompt hook has said why.
     pub went_on: bool,
     pub doubt: Option<Doubt>,
+    /// None once the start is over, and for a harness that has none to wait for.
+    pub start: Option<Start>,
     /// Start in Closing with no read when recovering a session.
     pub tab: TabState,
     pub gate_open: bool,
+}
+
+/// How far the start of an `agy` tab has come. `agy` says `idle` once between taking its
+/// launch prompt and sending it, and that is not the end of a turn. Until the start is over
+/// the gate is shut (specs/agy-start.spock).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Start {
+    /// It has a launch prompt, and that `idle` is still to come.
+    Prompted,
+    /// That `idle` was there. The next `working` sends the prompt, and ends the start.
+    Sending,
+    /// It has no launch prompt. So the first `idle` is true, and there is no turn before it.
+    Bare,
+}
+
+impl Start {
+    /// The start of a tab that is opened with this launch prompt. The other harnesses say
+    /// `idle` only when they are.
+    pub fn for_launch(harness: Harness, prompt: Option<&str>) -> Option<Self> {
+        let start = match agy::prompt(prompt) {
+            Some(_) => Self::Prompted,
+            None => Self::Bare,
+        };
+        (harness == Harness::Agy).then_some(start)
+    }
+
+    pub fn has_a_prompt(self) -> bool {
+        matches!(self, Self::Prompted | Self::Sending)
+    }
 }
 
 /// Which reports that Claude Code rests prove nothing, because a prompt has come since.
@@ -239,6 +272,9 @@ pub enum Observation {
     },
     /// A good read long enough after the hook that the turn would have shown.
     Checked,
+    /// `agy` has said nothing more for so long that its start is over, and a good read has
+    /// brought nothing new. If it was about to send its launch prompt, that is lost.
+    StartOverdue,
     GateChanged,
 }
 
@@ -286,6 +322,7 @@ pub trait HarnessAdapter {
     /// A turn that rests beside its jobs stays open with the gate open too. It ends
     /// with a prompt from outside, which gets a turn of its own, and not when the agent
     /// goes on by itself.
+    /// While the start of an `agy` tab lasts, an idle ends no turn and the gate is shut.
     /// After Ended, onod stops feeding this session (including a trailing BlockClosed).
     fn transition(
         previous: StatusState,

@@ -20,7 +20,7 @@ use crate::{
     names::{Label, Names},
     process::ProcessIdentity,
 };
-use ono_harnesses::{Doubt, Moment, Observation, event::*, has_stopped, rests};
+use ono_harnesses::{Doubt, Moment, Observation, Start, event::*, has_stopped, rests};
 use ono_harnesses::{Screen, Typed};
 use ono_rex::{
     Change, RecordId, Records, Removal, Report, Reporter, Reporters, Status, TabId, TabRead,
@@ -309,6 +309,14 @@ pub struct Session {
     #[serde(default, with = "status::record_ids")]
     displaced: BTreeSet<RecordId>,
     turn: Option<Turn>,
+    /// How far the start of an `agy` tab has come, until it is over. A file from before this
+    /// was kept has none, and neither has an agent that a person started.
+    #[serde(default)]
+    start: Option<Start>,
+    /// When that start is over if `agy` says nothing more, on the awake clock. Only `observe`
+    /// and `settle_start` set it. The read after a restart does so anew.
+    #[serde(skip)]
+    start_due: Option<u64>,
     /// The harness's own ID of a prompt whose turn has not begun.
     #[serde(skip)]
     native: Option<String>,
@@ -455,6 +463,8 @@ impl Session {
             records: Records::new(),
             displaced: BTreeSet::new(),
             turn: None,
+            start: None,
+            start_due: None,
             native: None,
             unexplained: None,
             owed: BTreeMap::new(),
@@ -537,12 +547,13 @@ impl Session {
     pub fn out_of_sight(&self) -> bool {
         !self.displaced.is_empty()
     }
-    pub(crate) fn placed(mut self, place: Place, names: Names) -> Self {
+    pub(crate) fn placed(mut self, place: Place, names: Names, start: Option<Start>) -> Self {
         if place.by_hand.is_some() {
             self.adoption = Adoption::Found;
         }
         self.place = Some(place);
         self.names = names;
+        self.start = start;
         self
     }
     /// Whether the worker has it: onod opened it, or somebody adopted it. Nothing of any
@@ -893,6 +904,9 @@ impl Session {
     fn program_busy(&self) -> Option<BusyState> {
         if self.is_blocked() {
             return Some(BusyState::Blocked);
+        }
+        if self.start.is_some() {
+            return Some(BusyState::Starting);
         }
         match main(&self.records).map(|r| &r.status) {
             None => Some(BusyState::Starting),
