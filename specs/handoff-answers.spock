@@ -10,6 +10,8 @@
 //   lived at the second also lived at the first, if the second was asked for after the first was there. Then the span is that of
 //   the first. The role can have moved since.
 // - `Look`: one answer about a content, which can change at any time, or about an action that has begun, which stays so.
+// - `Weighing`: all that the product has seen of one action, which can be several looks. "Started" has the span of the look that was
+//   answered first among those that say so. A look that does not count proves nothing, but it can still speak against another.
 //
 // All times are by the clock of the process that asks, in whole milliseconds, and two things in the same one can have come in
 // either order. So an answer counts only if it was asked for in a later millisecond than the one in which the reader began, and
@@ -20,11 +22,12 @@
 //
 // Steps: time goes on. The role moves, sessions end, the content changes, the action begins. Each question is asked once, read
 // once and answered once, or left out, or fails. The reader begins at any time, so it can find answers from before. Then it
-// concludes.
+// concludes. In `Weighing`, the product can also shut the action out, be wrong, and give the two times of a look the wrong way round.
 //
-// What a caller sees is `found`. `was` and `since` are what was the case, and no step looks at them.
+// What a caller sees is `found`. `was`, `since` and `begun_at` are what was the case, and no step looks at them.
 //
-// Taken for granted: that clock never goes back, and what the product says of its own look has times by the same clock.
+// Taken for granted: that clock never goes back, and what the product says of its own look has times by the same clock. What the
+// product says of an action is wrong only beside right evidence for the opposite, as in specs/handoff-recovery.spock.
 
 const END: Int;
 const CHANGES: Int;
@@ -39,6 +42,9 @@ const A_FAILED_LOOK_IS_UNKNOWN: Bool;
 const KNOWS_WHAT_CAN_CHANGE: Bool;
 const SAYS_NOTHING_OF_EARLIER_MOMENTS: Bool;
 const SAYS_NOTHING_OF_THE_MOMENT_ITSELF: Bool;
+const REFUSES_A_TURNED_SPAN: Bool;
+const HEEDS_AN_OLD_LOOK_AGAINST_IT: Bool;
+const TAKES_THE_SPAN_OF_WHAT_SAYS_SO: Bool;
 
 type Time = 0..=END;
 
@@ -47,9 +53,11 @@ struct Span {
     answered: Time,
 }
 
-// Whether what was asked for then can only have been seen after the reader began.
-fn counts(asked: Time, began: Time) -> Bool {
-    asked > began || asked == began && !THE_SAME_MOMENT_IS_NOT_LATER || !ASKS_ANEW
+// Whether what was asked for then can only have been seen after the reader began. An answer from before its question is none: its
+// times are wrong, and nobody knows how.
+fn counts(span: Span, began: Time) -> Bool {
+    (span.asked > began || span.asked == began && !THE_SAME_MOMENT_IS_NOT_LATER || !ASKS_ANEW)
+    && (span.asked <= span.answered || !REFUSES_A_TURNED_SPAN)
 }
 
 // ─── Who has the role ────────────────────────────────────────────────────────
@@ -250,14 +258,19 @@ impl Holder {
         }
     }
 
+    // Unknown, or nobody. Without an answer that counts, the span is that moment at which the reader began.
+    fn nobody(span: Span) -> Named {
+        Named { who: None, span }
+    }
+
     action conclude(self) -> Holder {
         require let Some(began) = self.began;
         require self.found == None;
-        let nobody = Named { who: None, span: Span { asked: began, answered: self.clock } };
+        let unread = Holder::nobody(Span { asked: began, answered: began });
         let found = match self.project {
-            None => nobody,
+            None => unread,
             Some(call) => match call.answered {
-                None => nobody,
+                None => unread,
                 Some(answered) => {
                     let span = Span { asked: call.asked, answered };
                     let named = if ASKS_WHO_HAS_THE_ROLE {
@@ -268,26 +281,28 @@ impl Holder {
                     } else {
                         Some(A)
                     };
-                    match named {
-                        None => nobody,
-                        Some(s) => if !counts(call.asked, began) {
-                            nobody
-                        } else if !LOOKS_AT_THE_HOLDER {
-                            Named { who: Some(s), span }
-                        } else {
-                            match self.lived(s, span) {
-                                None => nobody,
-                                Some(later) => Named {
-                                    who: Some(s),
-                                    span:
-                                        if TAKES_THE_SPAN_OF_THE_FIRST {
-                                            span
-                                        } else {
-                                            Span { asked: later, answered: later }
-                                        },
-                                },
-                            }
-                        },
+                    if !counts(span, began) {
+                        unread
+                    } else {
+                        match named {
+                            None => Holder::nobody(span),
+                            Some(s) => if !LOOKS_AT_THE_HOLDER {
+                                Named { who: Some(s), span }
+                            } else {
+                                match self.lived(s, span) {
+                                    None => Holder::nobody(span),
+                                    Some(later) => Named {
+                                        who: Some(s),
+                                        span:
+                                            if TAKES_THE_SPAN_OF_THE_FIRST {
+                                                span
+                                            } else {
+                                                Span { asked: later, answered: later }
+                                            },
+                                    },
+                                }
+                            },
+                        }
                     }
                 },
             },
@@ -400,6 +415,8 @@ struct Look {
     began: Option<Time>,
     call: Option<Call>,
     found: Option<Observed>,
+    // What `as_of` answers for each moment, once there is something to ask it of.
+    said: Map<Time, Option<Fact>>,
     was: Map<Time, Set<Case>>,
     since: Set<Case>,
 }
@@ -416,6 +433,7 @@ impl Look {
                 began: None,
                 call: None,
                 found: None,
+                said: {t -> None for t: Time},
                 was: {t -> if t == 0 { {now} } else { {} } for t: Time},
                 since: {},
             }
@@ -518,7 +536,7 @@ impl Look {
             None => unknown,
             Some(call) => match call.answered {
                 None => unknown,
-                Some(answered) => if counts(call.asked, began) {
+                Some(answered) => if counts(Span { asked: call.asked, answered }, began) {
                     Observed {
                         fact:
                             match call.seen {
@@ -541,6 +559,7 @@ impl Look {
         Self {
             ..self,
             found: Some(found),
+            said: {t -> Look::as_of(found, t) for t: Time},
         }
     }
 
@@ -616,7 +635,7 @@ impl Look {
     fn what_is_said_of_a_moment_was_so(self) -> Bool {
         match self.found {
             Some(f) => all moment in 0..=self.clock {
-                match Look::as_of(f, moment) {
+                match self.said[moment] {
                     Some(fact) => all case in self.was[moment] {
                         Look::is_so(fact, case)
                     },
@@ -640,10 +659,295 @@ impl Look {
     fn nothing_is_known_of_a_later_moment(self) -> Bool {
         match self.found {
             Some(f) => all moment in 0..=self.clock {
-                Look::as_of(f, moment) == None
+                self.said[moment] == None
             },
             None => true,
         }
+    }
+}
+
+// ─── Several looks at one action ─────────────────────────────────────────────
+
+type Word =
+// Something that is bound to this very attempt.
+    | Begun
+    // It never ran, and never can.
+    | Never
+    // A receipt that can be about something else.
+    | InPart
+    | NoWord
+
+// As the product gives it.
+struct Evidence {
+    word: Word,
+    span: Span,
+    is_right: Bool,
+}
+
+type Which =
+    | First
+    | Second
+    | Third
+
+struct Asked {
+    at: Time,
+    evidence: Option<Evidence>,
+}
+
+type Weighed =
+    | Started
+    | NotStarted
+    | Unclear
+
+struct Weighing {
+    clock: Time,
+    begun_at: Option<Time>,
+    // It can never begin.
+    shut_out: Bool,
+    began: Option<Time>,
+    looks: Map<Which, Option<Asked>>,
+    found: Option<Weighed>,
+    span: Span,
+}
+
+impl Weighing {
+    action init() -> Weighing {
+        Weighing {
+            clock: 0,
+            begun_at: None,
+            shut_out: false,
+            began: None,
+            looks: {n -> None for n: Which},
+            found: None,
+            span: Span { asked: 0, answered: 0 },
+        }
+    }
+
+    // Also after the reader has concluded, so that `as_of` is asked about later moments as well.
+    action time_goes_on(self) -> Weighing {
+        require self.clock < END;
+        Self {
+            ..self,
+            clock: self.clock + 1,
+        }
+    }
+
+    // Whenever nothing prevents it, so also long after the product has said something of it.
+    action it_begins(self) -> Weighing {
+        require self.begun_at == None && !self.shut_out;
+        Self {
+            ..self,
+            begun_at: Some(self.clock),
+        }
+    }
+
+    action the_product_shuts_it_out(self) -> Weighing {
+        require self.begun_at == None && !self.shut_out;
+        Self {
+            ..self,
+            shut_out: true,
+        }
+    }
+
+    action reader_begins(self) -> Weighing {
+        require self.began == None;
+        Self {
+            ..self,
+            began: Some(self.clock),
+        }
+    }
+
+    // Before the reader begins, that is an answer from memory.
+    action the_product_looks(self, n: Which) -> Weighing {
+        require self.looks[n] == None
+        && self.found == None
+        && (n == Third ==> self.looks[Second] != None)
+        && (n == Second ==> self.looks[First] != None);
+        Self {
+            ..self,
+            looks: self.looks.update(n, Some(Asked { at: self.clock, evidence: None })),
+        }
+    }
+
+    // What it saw was so when it answered. What was so before that is so then as well, or it says nothing of it.
+    action the_product_answers(self, n: Which, word: Word, is_turned: Bool) -> Weighing {
+        require let Some(look) = self.looks[n];
+        require look.evidence == None && self.found == None;
+        let span = if is_turned {
+            Span { asked: self.clock, answered: look.at }
+        } else {
+            Span { asked: look.at, answered: self.clock }
+        };
+        let is_right = match word {
+            Begun => self.begun_at != None,
+            Never => self.shut_out,
+            InPart => true,
+            NoWord => true,
+        };
+        Self {
+            ..self,
+            looks:
+                self.looks.update(
+                    n,
+                    Some(Asked {
+                        ..look,
+                        evidence: Some(Evidence { word, span, is_right }),
+                    })
+                ),
+        }
+    }
+
+    fn all_evidence(self) -> Set<Evidence> {
+        {
+            e for n: Which,
+            e in match self.looks[n] {
+                Some(look) => match look.evidence {
+                    Some(e) => ({e}),
+                    None => ({}),
+                },
+                None => ({}),
+            }
+        }
+    }
+
+    // `ActionFact` of `assess`. "Begun" and "in part" speak for it.
+    action conclude(self) -> Weighing {
+        require let Some(began) = self.began;
+        require self.found == None;
+        let all_of_it = self.all_evidence();
+        require all e in all_of_it {
+            e.is_right
+            || exists other in all_of_it {
+                other.is_right && other.word == (if e.word == Begun { Never } else { Begun })
+            }
+        };
+        let new = {e for e in all_of_it if counts(e.span, began)};
+        let heeded = if HEEDS_AN_OLD_LOOK_AGAINST_IT { all_of_it } else { new };
+        let is_contradictory = exists e in heeded {
+            e.word == Never
+        }
+        && exists e in heeded {
+            e.word in {Begun, InPart}
+        };
+        let says = fn(word: Word) { {e for e in new if e.word == word} };
+        let found = if is_contradictory {
+            Unclear
+        } else if says(Begun) != {} {
+            Started
+        } else if says(Never) != {} {
+            NotStarted
+        } else {
+            Unclear
+        };
+        let behind_it = match found {
+            Unclear => ({}),
+            Started => if TAKES_THE_SPAN_OF_WHAT_SAYS_SO { says(Begun) } else { new },
+            NotStarted => if TAKES_THE_SPAN_OF_WHAT_SAYS_SO { says(Never) } else { new },
+        };
+        Self {
+            ..self,
+            found: Some(found),
+            span:
+                if behind_it == {} {
+                    Span { asked: began, answered: began }
+                } else {
+                    let earliest = {e.span.answered for e in behind_it}.min();
+                    Span {
+                        asked:
+                            {e.span.asked for e in behind_it if e.span.answered == earliest}.max(),
+                        answered: earliest,
+                    }
+                },
+        }
+    }
+
+    action next(self) -> Weighing {
+        any {
+            self.time_goes_on(),
+            self.it_begins(),
+            self.the_product_shuts_it_out(),
+            self.reader_begins(),
+            any n: Which {
+                self.the_product_looks(n),
+                any word: Word,
+                is_turned: Bool {
+                    self.the_product_answers(n, word, is_turned)
+                },
+            },
+            self.conclude(),
+        }
+    }
+
+    // Only for the drive: the product says twice or more that it has begun, each time to a reader who asked for it. Most walks through
+    // everything have no more than one look that counts.
+    action driven_twice(self) -> Weighing {
+        any {
+            self.time_goes_on(),
+            self.it_begins(),
+            self.reader_begins(),
+            any n: Which {
+                self.the_product_looks_for_the_reader(n),
+                self.the_product_answers(n, Begun, false),
+            },
+            self.conclude_with_two(),
+        }
+    }
+
+    action the_product_looks_for_the_reader(self, n: Which) -> Weighing {
+        require self.began != None && self.begun_at != None;
+        self.the_product_looks(n)
+    }
+
+    action conclude_with_two(self) -> Weighing {
+        require {e for e in self.all_evidence() if e.word == Begun}.len() > 1;
+        self.conclude()
+    }
+
+    fn not_started_never_begins(self) -> Bool {
+        self.found == Some(NotStarted) ==> self.begun_at == None
+    }
+
+    fn started_had_begun_in_that_span(self) -> Bool {
+        self.found == Some(Started)
+        ==> match self.begun_at {
+            Some(t) => t <= self.span.answered && self.span.asked <= self.span.answered,
+            None => false,
+        }
+    }
+
+    // During all of that millisecond.
+    fn what_is_said_of_a_moment_was_so(self) -> Bool {
+        self.found == Some(Started)
+        ==> all moment in 0..=self.clock {
+            self.span.answered < moment
+            ==> match self.begun_at {
+                Some(t) => t < moment,
+                None => false,
+            }
+        }
+    }
+
+    // Witnesses.
+    fn no_later_look_says_the_same(self) -> Bool {
+        !(
+            self.found == Some(Started)
+            && exists e in self.all_evidence() {
+                e.word == Begun && e.span.asked > self.span.answered
+            }
+        )
+    }
+
+    fn only_new_looks_speak_against_it(self) -> Bool {
+        !(
+            self.found == Some(Unclear)
+            && exists e in self.all_evidence() {
+                e.word == Never && self.began != None && e.span.asked > self.span.answered
+            }
+            && exists e in self.all_evidence() {
+                e.word == Begun && e.span.answered < self.span.asked
+            }
+            && self.begun_at != None
+        )
     }
 }
 
@@ -660,6 +964,9 @@ model who_has_the_role {
     const KNOWS_WHAT_CAN_CHANGE = true;
     const SAYS_NOTHING_OF_EARLIER_MOMENTS = true;
     const SAYS_NOTHING_OF_THE_MOMENT_ITSELF = true;
+    const REFUSES_A_TURNED_SPAN = true;
+    const HEEDS_AN_OLD_LOOK_AGAINST_IT = true;
+    const TAKES_THE_SPAN_OF_WHAT_SAYS_SO = true;
     init = Holder::init;
     next = Holder::next;
     invariants = [
@@ -678,6 +985,24 @@ model one_look {
         Look::it_was_so_since_the_reader_began,
         Look::what_is_said_of_a_moment_was_so,
     ];
+}
+
+model several_looks {
+    ..who_has_the_role;
+    const END = 3;
+    init = Weighing::init;
+    next = Weighing::next;
+    invariants = [
+        Weighing::not_started_never_begins,
+        Weighing::started_had_begun_in_that_span,
+        Weighing::what_is_said_of_a_moment_was_so,
+    ];
+}
+
+// Only for the drive.
+model driven_two_proofs {
+    ..several_looks;
+    next = Weighing::driven_twice;
 }
 
 // Controls. In each one a rule is off, and what it protects has to fail.
@@ -760,7 +1085,41 @@ model takes_an_answer_for_all_of_its_millisecond {
     expect = invariant(Look::what_is_said_of_a_moment_was_so);
 }
 
+model takes_a_span_the_wrong_way_round {
+    ..several_looks;
+    const REFUSES_A_TURNED_SPAN = false;
+    invariants = [Weighing::what_is_said_of_a_moment_was_so];
+    expect = invariant(Weighing::what_is_said_of_a_moment_was_so);
+}
+
+// The product saw it begin before the record was read, and says by now that it never can.
+model forgets_an_old_look_that_speaks_against_it {
+    ..several_looks;
+    const HEEDS_AN_OLD_LOOK_AGAINST_IT = false;
+    invariants = [Weighing::not_started_never_begins];
+    expect = invariant(Weighing::not_started_never_begins);
+}
+
+model takes_the_time_of_a_look_that_says_nothing {
+    ..several_looks;
+    const TAKES_THE_SPAN_OF_WHAT_SAYS_SO = false;
+    invariants = [Weighing::what_is_said_of_a_moment_was_so];
+    expect = invariant(Weighing::what_is_said_of_a_moment_was_so);
+}
+
 // Witnesses.
+model a_later_look_can_say_the_same {
+    ..several_looks;
+    invariants = [Weighing::no_later_look_says_the_same];
+    expect = invariant(Weighing::no_later_look_says_the_same);
+}
+
+model an_old_look_can_speak_against_a_new_one {
+    ..several_looks;
+    invariants = [Weighing::only_new_looks_speak_against_it];
+    expect = invariant(Weighing::only_new_looks_speak_against_it);
+}
+
 model a_holder_can_be_found {
     ..who_has_the_role;
     invariants = [Holder::no_holder_is_found];
@@ -789,4 +1148,141 @@ model a_later_moment_can_be_known {
     ..one_look;
     invariants = [Look::nothing_is_known_of_a_later_moment];
     expect = invariant(Look::nothing_is_known_of_a_later_moment);
+}
+
+// ─── The code ────────────────────────────────────────────────────────────────
+
+// The clock, the calls and what is so are the driver's: crates/ono-handoff/examples/handoff_facts.rs. What is found, and what is
+// said of each moment, is what `assess` and `as_of` answer. The bounds are no rules of the code, so nothing is asked to be refused.
+test holder_drive {
+    model = who_has_the_role;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "ono-handoff",
+        "--example",
+        "handoff_facts",
+        "--",
+        "holder"
+    ];
+    seeds = 3000;
+    steps = 24;
+    coverage = partial;
+    disabled_every = 0;
+    expect = ok;
+}
+
+test look_drive {
+    ..holder_drive;
+    model = one_look;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "ono-handoff",
+        "--example",
+        "handoff_facts",
+        "--",
+        "look"
+    ];
+}
+
+test two_proofs_drive {
+    ..looks_drive;
+    model = driven_two_proofs;
+}
+
+test looks_drive {
+    ..holder_drive;
+    model = several_looks;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "ono-handoff",
+        "--example",
+        "handoff_facts",
+        "--",
+        "weighing"
+    ];
+}
+
+// Each of these has one fault in the code: crates/ono-handoff/drive/mutant.mjs.
+test looks_at_the_holder_too_early_drive {
+    ..holder_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["looks_at_the_holder_too_early", "handoff_facts", "holder"];
+    expect = diverges;
+}
+
+test takes_the_span_of_the_second_answer_drive {
+    ..holder_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["takes_the_span_of_the_second_answer", "handoff_facts", "holder"];
+    expect = diverges;
+}
+
+test takes_an_answer_from_before_drive {
+    ..look_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["takes_an_answer_from_before", "handoff_facts", "look"];
+    expect = diverges;
+}
+
+test takes_the_same_moment_for_later_drive {
+    ..look_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["takes_the_same_moment_for_later", "handoff_facts", "look"];
+    expect = diverges;
+}
+
+test says_it_of_the_moment_itself_drive {
+    ..look_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["says_it_of_the_moment_itself", "handoff_facts", "look"];
+    expect = diverges;
+}
+
+test says_it_of_what_can_change_drive {
+    ..look_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["says_it_of_what_can_change", "handoff_facts", "look"];
+    expect = diverges;
+}
+
+test takes_a_span_the_wrong_way_round_drive {
+    ..looks_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["takes_a_span_the_wrong_way_round", "handoff_facts", "weighing"];
+    expect = diverges;
+}
+
+test forgets_an_old_look_that_speaks_against_it_drive {
+    ..looks_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["forgets_an_old_look_that_speaks_against_it", "handoff_facts", "weighing"];
+    expect = diverges;
+}
+
+test takes_the_time_of_another_look_drive {
+    ..two_proofs_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["takes_the_time_of_another_look", "handoff_facts", "weighing"];
+    expect = diverges;
 }

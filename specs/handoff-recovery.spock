@@ -27,7 +27,8 @@
 //
 // Taken for granted:
 // - ono answers as it was probed. An ended session never lives again: one that is woken is another one.
-// - A host that somebody vouches for remembers what it has typed, and ignores what came over a connection that was replaced.
+// - A host that somebody vouches for remembers what it has typed, and ignores what came over a connection that was replaced. In
+//   `recovery_with_a_wrong_word` it may not, or the product's proof may be wrong.
 // - A turn is linked only by the agent's own hook with the text of S.
 // - An attempt that ono gave up on without a word from the host, a day after it was sent, is not still on its way.
 // - The product's evidence is right, unless it has evidence for the opposite as well. Then either can be the wrong one.
@@ -40,6 +41,8 @@
 const MOVES: Int;
 // Times that a person decides about S.
 const DECISIONS: Int;
+// Whoever vouches for a host, or the product with its proof, can be mistaken.
+const A_WORD_CAN_BE_WRONG: Bool;
 // Each is a rule of `assess`. A control turns one off.
 const READS_THE_ERROR_CODE: Bool;
 const AN_UNKNOWN_END_IS_UNKNOWN: Bool;
@@ -54,6 +57,7 @@ const A_PROOF_NEEDS_IT_CLOSED: Bool;
 const HOLDS_WHAT_IS_UNKNOWN: Bool;
 const HOLDS_A_CONTRADICTION: Bool;
 const HOLDS_A_REFUSAL_WITH_A_RECEIPT: Bool;
+const HOLDS_A_REFUSAL_WITH_A_PROOF: Bool;
 const HOLDS_WITHOUT_A_HOLDER: Bool;
 const A_MATCH_IN_PART_IS_NO_PROOF: Bool;
 const HEEDS_WHAT_SPEAKS_AGAINST_IT: Bool;
@@ -139,7 +143,8 @@ struct Found {
 
 // Whether the product can come to have this. What is wrong is only there beside what is right.
 fn can_be_had(e: Evidence, ran: Bool, shut_out: Bool) -> Bool {
-    (e.never ==> shut_out || ran && e.proof) && (e.proof ==> ran || shut_out && e.never)
+    (e.never ==> shut_out || ran && e.proof)
+    && (e.proof ==> ran || shut_out && e.never || A_WORD_CAN_BE_WRONG)
 }
 
 fn is_contradictory(e: Evidence) -> Bool {
@@ -205,7 +210,7 @@ impl Handoff {
         is_at_once: Bool,
         forgets: Bool,
         voucher: Voucher {
-            require voucher == ThisHost ==> !forgets;
+            require voucher == ThisHost ==> !forgets || A_WORD_CAN_BE_WRONG;
             // It makes no other difference.
             require !is_at_once ==> !forgets && voucher == NoHost;
             Handoff {
@@ -462,12 +467,13 @@ impl Handoff {
         }
     }
 
-    // What was sent to the role goes on waiting for its next holder.
+    // What was sent to the role goes on waiting for its next holder. ono names A no more, whatever the role was.
     action requested_session_is_erased(self) -> Handoff {
         require !(A in self.live) && !self.erased && self.found == None;
         Self {
             ..self,
             erased: true,
+            holder: if self.holder == Some(A) { None } else { self.holder },
         }
     }
 
@@ -557,6 +563,7 @@ impl Handoff {
         || !HOLDS_WHAT_IS_UNKNOWN;
         is_settled
         && !(is_contradictory(e) && HOLDS_A_CONTRADICTION)
+        && !(prompt == Refused && work == Started && HOLDS_A_REFUSAL_WITH_A_PROOF)
         && (self.is_closed(prompt) || work == Started && !A_PROOF_NEEDS_IT_CLOSED)
     }
 
@@ -578,6 +585,18 @@ impl Handoff {
 
     action next(self) -> Handoff {
         any {
+            self.something_happens_to_the_prompt(),
+            self.cancel(),
+            self.somebody_moves_or_ends(),
+            self.requested_session_is_erased(),
+            self.product_shuts_it_out(),
+            self.somebody_asks(),
+            self.somebody_assesses(),
+        }
+    }
+
+    action something_happens_to_the_prompt(self) -> Handoff {
+        any {
             self.send(),
             self.deliver(),
             any s: Session {
@@ -588,25 +607,165 @@ impl Handoff {
                 self.agent_takes(s),
                 self.ono_hears_of_it(s),
                 self.ono_gives_up(s),
-                self.session_ends(s),
-                self.role_moves(Some(s)),
             },
-            self.role_moves(None),
             self.turn_is_linked(),
             any is_known: Bool {
                 self.turn_ends(is_known)
             },
-            self.cancel(),
             self.person_resends_or_releases(),
             self.person_says_that_it_was_read(),
+        }
+    }
+
+    action somebody_moves_or_ends(self) -> Handoff {
+        any {
+            any s: Session { self.session_ends(s), self.role_moves(Some(s)), },
+            self.role_moves(None),
+        }
+    }
+
+    action somebody_asks(self) -> Handoff {
+        any { self.ask_who_has_the_role(), self.ask_about_the_prompt(), }
+    }
+
+    action somebody_assesses(self) -> Handoff {
+        any never: Bool,
+        proof: Bool,
+        in_part: Bool {
+            self.assess(never, proof, in_part)
+        }
+    }
+
+    // What the code is driven through. A prompt that is to go in at once does so when it is sent, so nothing comes between that and
+    // the first `deliver`.
+    fn is_on_its_way_at_once(self) -> Bool {
+        self.is_at_once && self.status == Queued && self.attempts == {s -> NoAttempt for s: Session}
+    }
+
+    action driven_at_once(self) -> Handoff {
+        require self.is_on_its_way_at_once();
+        self.deliver()
+    }
+
+    action driven_anywhere(self) -> Handoff {
+        any { self.driven_at_once(), self.anything_but_that(), }
+    }
+
+    action anything_but_that(self) -> Handoff {
+        require !self.is_on_its_way_at_once();
+        self.next()
+    }
+
+    // Most walks through everything ask before anything has happened. These ask when there is something to be told, and then assess
+    // with both answers.
+    action driven_to_an_end(self) -> Handoff {
+        any { self.driven_at_once(), self.on_to_an_end(), }
+    }
+
+    action on_to_an_end(self) -> Handoff {
+        require !self.is_on_its_way_at_once();
+        any {
+            self.something_happens_to_the_prompt(),
+            self.somebody_moves_or_ends_later(),
+            self.product_shuts_it_out(),
+            self.somebody_asks_about_an_end(
+                {Busy, Unconfirmed, NotLinked, Linked, Ended, EndedUnknown,}
+            ),
+        }
+    }
+
+    action somebody_moves_or_ends_later(self) -> Handoff {
+        require !(self.status in {Unsent, Queued});
+        self.somebody_moves_or_ends()
+    }
+
+    action somebody_asks_about_an_end(self, ends: Set<Status>) -> Handoff {
+        require self.status in ends;
+        any { self.somebody_asks(), self.somebody_assesses_both(), }
+    }
+
+    action somebody_assesses_both(self) -> Handoff {
+        require self.reply != Unread && self.who != None;
+        self.somebody_assesses()
+    }
+
+    // The machine refused it, and the product may have a proof that it was begun.
+    action driven_to_a_refused_one(self) -> Handoff {
+        any { self.driven_at_once(), self.on_to_a_refused_one(), }
+    }
+
+    action on_to_a_refused_one(self) -> Handoff {
+        require !self.is_on_its_way_at_once();
+        any {
+            self.send(),
+            self.deliver(),
+            any s: Session {
+                self.the_machine_types(s),
+                any has_a_copy: Bool {
+                    self.the_machine_refuses(s, has_a_copy)
+                },
+                self.agent_takes(s),
+            },
+            self.product_shuts_it_out(),
+            self.somebody_asks_about_an_end({Busy}),
+        }
+    }
+
+    // A was erased, after it had the prompt or while that waits for the next holder of the role.
+    action driven_to_one_that_is_not_found(self) -> Handoff {
+        any { self.driven_at_once(), self.on_to_one_that_is_not_found(), }
+    }
+
+    action on_to_one_that_is_not_found(self) -> Handoff {
+        require !self.is_on_its_way_at_once();
+        any {
+            self.something_happens_to_the_prompt(),
+            self.somebody_moves_or_ends_after_that(),
             self.requested_session_is_erased(),
             self.product_shuts_it_out(),
-            self.ask_who_has_the_role(),
-            self.ask_about_the_prompt(),
-            any never: Bool,
-            proof: Bool,
-            in_part: Bool {
-                self.assess(never, proof, in_part)
+            self.somebody_asks_after_the_erasure(),
+        }
+    }
+
+    action somebody_moves_or_ends_after_that(self) -> Handoff {
+        require self.status != Unsent;
+        any { self.role_moves(Some(B)), self.session_ends(A), }
+    }
+
+    action somebody_asks_after_the_erasure(self) -> Handoff {
+        require self.erased;
+        any { self.somebody_asks(), self.somebody_assesses_both(), }
+    }
+
+    // Both histories of a cancelled prompt: it was never typed, or an agent has it.
+    action driven_to_a_cancelled_one(self) -> Handoff {
+        any { self.driven_at_once(), self.on_to_a_cancelled_one(), }
+    }
+
+    action on_to_a_cancelled_one(self) -> Handoff {
+        require !self.is_on_its_way_at_once();
+        any {
+            self.send(),
+            self.deliver(),
+            any s: Session {
+                self.the_machine_types(s),
+                self.agent_takes(s),
+                self.ono_gives_up(s),
+                self.it_moves_on_from(s),
+            },
+            self.person_resends_or_releases(),
+            self.cancel(),
+            self.product_shuts_it_out(),
+            self.somebody_asks_about_an_end({Cancelled}),
+        }
+    }
+
+    action it_moves_on_from(self, s: Session) -> Handoff {
+        require self.status in {Unconfirmed, Cancelled} && self.holder == Some(s);
+        any {
+            self.session_ends(s),
+            any to: Session {
+                self.role_moves(Some(to))
             },
         }
     }
@@ -709,6 +868,19 @@ impl Handoff {
         )
     }
 
+    // "It was never typed" and "it was begun" cannot both be so. One of the two that said it is mistaken, and nobody here can tell
+    // which.
+    fn a_refusal_and_a_proof_that_go_on_are_both_so(self) -> Bool {
+        self.found_all(
+            fn(f: Found) {
+                f.prompt == Refused
+                && f.work == Started
+                && !f.held
+                ==> self.taken_by == {} && self.ran
+            }
+        )
+    }
+
     fn an_item_without_a_holder_is_held(self) -> Bool {
         self.found_all(fn(f: Found) { !(self.who in {Some(Is(A)), Some(Is(B))}) ==> f.held })
     }
@@ -799,6 +971,20 @@ impl Handoff {
 
     fn nothing_is_ever_refused(self) -> Bool {
         self.found_all(fn(f: Found) { !(f.prompt == Refused && !f.held) })
+    }
+
+    // The host that somebody vouched for has forgotten what it typed.
+    fn no_refused_one_was_begun(self) -> Bool {
+        self.found_all(fn(f: Found) { !(f.prompt == Refused && f.work == Started && self.ran) })
+    }
+
+    // Or the proof is about something else.
+    fn no_refused_one_has_a_wrong_proof(self) -> Bool {
+        self.found_all(
+            fn(f: Found) {
+                !(f.prompt == Refused && f.work == Started && self.taken_by == {})
+            }
+        )
     }
 
     // It was given to A, and after the role had moved to B again.
@@ -980,6 +1166,7 @@ impl Direct {
 model recovery {
     const MOVES = 2;
     const DECISIONS = 2;
+    const A_WORD_CAN_BE_WRONG = false;
     const READS_THE_ERROR_CODE = true;
     const AN_UNKNOWN_END_IS_UNKNOWN = true;
     const NOT_FOUND_IS_UNKNOWN = true;
@@ -992,6 +1179,7 @@ model recovery {
     const HOLDS_WHAT_IS_UNKNOWN = true;
     const HOLDS_A_CONTRADICTION = true;
     const HOLDS_A_REFUSAL_WITH_A_RECEIPT = true;
+    const HOLDS_A_REFUSAL_WITH_A_PROOF = true;
     const HOLDS_WITHOUT_A_HOLDER = true;
     const A_MATCH_IN_PART_IS_NO_PROOF = true;
     const HEEDS_WHAT_SPEAKS_AGAINST_IT = true;
@@ -1018,6 +1206,27 @@ model recovery {
     deadlock = false;
 }
 
+// Somebody vouched for a host that forgets, or the product's proof is wrong. Each alone goes unnoticed, and is taken for granted
+// above. Together with a right word for the opposite, it shows.
+model recovery_with_a_wrong_word {
+    ..recovery;
+    const MOVES = 1;
+    const DECISIONS = 1;
+    const A_WORD_CAN_BE_WRONG = true;
+    invariants = [
+        Handoff::a_refusal_and_a_proof_that_go_on_are_both_so,
+        Handoff::not_started_never_runs,
+        Handoff::the_work_is_done_once,
+        Handoff::taken_was_taken,
+        Handoff::an_open_delivery_holds_the_item,
+        Handoff::what_is_unknown_holds_the_item,
+        Handoff::cancelled_settles_nothing,
+        Handoff::a_contradiction_holds_the_item,
+        Handoff::a_match_in_part_holds_the_item,
+        Handoff::an_item_without_a_holder_is_held,
+    ];
+}
+
 // Starts by `agents_create`, and by the product itself.
 model recovery_without_a_prompt {
     ..recovery;
@@ -1030,6 +1239,32 @@ model recovery_without_a_prompt {
         Direct::what_is_unknown_holds_the_item,
         Direct::a_contradiction_holds_the_item,
     ];
+}
+
+// Only for the drives.
+model driven_recovery {
+    ..recovery;
+    next = Handoff::driven_anywhere;
+}
+
+model driven_recovery_to_an_end {
+    ..recovery;
+    next = Handoff::driven_to_an_end;
+}
+
+model driven_recovery_of_a_cancelled_one {
+    ..recovery;
+    next = Handoff::driven_to_a_cancelled_one;
+}
+
+model driven_recovery_with_a_wrong_word {
+    ..recovery_with_a_wrong_word;
+    next = Handoff::driven_to_a_refused_one;
+}
+
+model driven_recovery_of_one_that_is_not_found {
+    ..recovery;
+    next = Handoff::driven_to_one_that_is_not_found;
 }
 
 // Controls. In each one a rule is off, and what it protects has to fail. The first of them look at what happens, and not at what
@@ -1173,6 +1408,14 @@ model lets_go_what_is_not_linked {
     expect = invariant(Handoff::what_is_clear_is_not_typed_any_more);
 }
 
+// ono says that S was never typed, the product that it was begun, and both cannot be so.
+model lets_a_refusal_with_a_proof_go {
+    ..recovery_with_a_wrong_word;
+    const HOLDS_A_REFUSAL_WITH_A_PROOF = false;
+    invariants = [Handoff::a_refusal_and_a_proof_that_go_on_are_both_so];
+    expect = invariant(Handoff::a_refusal_and_a_proof_that_go_on_are_both_so);
+}
+
 // The next ones are rules, and no more: each fails only what says the same.
 model lets_go_what_is_unknown {
     ..recovery;
@@ -1299,6 +1542,18 @@ model a_prompt_can_be_refused {
     expect = invariant(Handoff::nothing_is_ever_refused);
 }
 
+model a_vouched_host_can_have_forgotten {
+    ..recovery_with_a_wrong_word;
+    invariants = [Handoff::no_refused_one_was_begun];
+    expect = invariant(Handoff::no_refused_one_was_begun);
+}
+
+model a_proof_beside_a_refusal_can_be_wrong {
+    ..recovery_with_a_wrong_word;
+    invariants = [Handoff::no_refused_one_has_a_wrong_proof];
+    expect = invariant(Handoff::no_refused_one_has_a_wrong_proof);
+}
+
 model two_sessions_can_take_it {
     ..recovery;
     invariants = [Handoff::only_one_session_takes_it];
@@ -1352,4 +1607,153 @@ model a_create_can_stay_held {
     ..recovery_without_a_prompt;
     invariants = [Direct::no_create_stays_held];
     expect = invariant(Direct::no_create_stays_held);
+}
+
+// ─── The code ────────────────────────────────────────────────────────────────
+
+// The replies are those of the shipped ono, which goes through each history: crates/ono-handoff/drive/recovery.mjs. The machine, the
+// agents, the people and the product are the driver's. What it concludes is what `assess` answers.
+test recovery_drive {
+    model = driven_recovery;
+    mode = drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/recovery.mjs";
+    seeds = 200;
+    steps = 40;
+    coverage = partial;
+    disabled_every = 0;
+    expect = ok;
+}
+
+test end_drive {
+    ..recovery_drive;
+    model = driven_recovery_to_an_end;
+    seeds = 1000;
+}
+
+test cancelled_drive {
+    ..recovery_drive;
+    model = driven_recovery_of_a_cancelled_one;
+    seeds = 500;
+}
+
+test refused_drive {
+    ..recovery_drive;
+    model = driven_recovery_with_a_wrong_word;
+    args = ["a_word_can_be_wrong"];
+    seeds = 1000;
+}
+
+test not_found_drive {
+    ..recovery_drive;
+    model = driven_recovery_of_one_that_is_not_found;
+    seeds = 500;
+}
+
+test direct_drive {
+    ..recovery_drive;
+    model = recovery_without_a_prompt;
+    runtime = exec;
+    entry = "cargo";
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "ono-handoff",
+        "--example",
+        "handoff_facts",
+        "--",
+        "direct"
+    ];
+    steps = 4;
+}
+
+// Each of these has one fault in the code: crates/ono-handoff/drive/mutant.mjs.
+test takes_cancelled_for_not_started_drive {
+    ..cancelled_drive;
+    args = ["takes_cancelled_for_not_started"];
+    expect = diverges;
+}
+
+test lets_a_cancelled_one_go_drive {
+    ..cancelled_drive;
+    args = ["lets_a_cancelled_one_go"];
+    expect = diverges;
+}
+
+test ignores_what_speaks_against_it_drive {
+    ..cancelled_drive;
+    args = ["ignores_what_speaks_against_it"];
+    expect = diverges;
+}
+
+test ignores_the_error_code_drive {
+    ..end_drive;
+    args = ["ignores_the_error_code"];
+    expect = diverges;
+}
+
+test takes_an_unknown_end_for_taken_drive {
+    ..end_drive;
+    args = ["takes_an_unknown_end_for_taken"];
+    expect = diverges;
+}
+
+test trusts_every_host_drive {
+    ..end_drive;
+    args = ["trusts_every_host"];
+    expect = diverges;
+}
+
+test names_a_holder_that_has_ended_drive {
+    ..end_drive;
+    args = ["names_a_holder_that_has_ended"];
+    expect = diverges;
+}
+
+test a_proof_is_enough_drive {
+    ..end_drive;
+    args = ["a_proof_is_enough"];
+    expect = diverges;
+}
+
+test lets_a_refusal_with_a_receipt_go_drive {
+    ..end_drive;
+    args = ["lets_a_refusal_with_a_receipt_go"];
+    expect = diverges;
+}
+
+test lets_a_refusal_with_a_proof_go_drive {
+    ..refused_drive;
+    args = ["a_word_can_be_wrong", "lets_a_refusal_with_a_proof_go"];
+    expect = diverges;
+}
+
+test lets_go_what_is_not_found_drive {
+    ..not_found_drive;
+    args = ["lets_go_what_is_not_found"];
+    expect = diverges;
+}
+
+test goes_on_without_a_holder_drive {
+    ..end_drive;
+    args = ["goes_on_without_a_holder"];
+    expect = diverges;
+}
+
+test lets_a_create_go_that_was_shut_out_drive {
+    ..direct_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["lets_a_create_go_that_was_shut_out", "handoff_facts", "direct"];
+    expect = diverges;
+}
+
+test takes_a_match_in_part_for_a_start_drive {
+    ..direct_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["takes_a_match_in_part_for_a_start", "handoff_facts", "direct"];
+    expect = diverges;
 }

@@ -782,6 +782,158 @@ impl Shelf {
 
     action next(self) -> Shelf {
         any {
+            self.all_but_the_power(),
+            any one: 0..=REVISIONS,
+            two: 0..=REVISIONS,
+            leaves_a_lock: Bool {
+                self.power_fails(one, two, leaves_a_lock)
+            },
+        }
+    }
+
+    // What the code is driven through. Here an item is broken, and there it is an object behind its first revision. So the power
+    // does not take all of a broken one: the next writer would find that object again.
+    action driven(self) -> Shelf {
+        any {
+            self.all_but_the_power(),
+            any one: 0..=REVISIONS,
+            two: 0..=REVISIONS,
+            leaves_a_lock: Bool {
+                self.power_fails_and_leaves_what_is_broken(one, two, leaves_a_lock)
+            },
+        }
+    }
+
+    action power_fails_and_leaves_what_is_broken(
+        self,
+        one: 0..=REVISIONS,
+        two: 0..=REVISIONS,
+        leaves_a_lock: Bool
+    ) -> Shelf {
+        require (One in self.broken ==> one > 0) && (Two in self.broken ==> two > 0);
+        self.power_fails(one, two, leaves_a_lock)
+    }
+
+    // Most walks through everything are over before anybody is told anything. In this one each writer goes on to its end, both ask
+    // before one of them looks, and a git can outlive its writer or be killed.
+    action driven_race(self) -> Shelf {
+        any {
+            self.writers_ask_together(),
+            any w: Writer {
+                self.writer_looks_after_all_have_asked(w),
+                self.writer_writes_the_commit(w),
+                self.writer_dies_beside_its_git(w),
+            },
+            any g in self.gits {
+                self.git_moves_the_ref(g),
+                any leaves_a_lock: Bool {
+                    self.git_is_killed(g, leaves_a_lock)
+                },
+            },
+            any i: Item {
+                self.a_person_removes_the_lock(i)
+            },
+        }
+    }
+
+    action writers_ask_together(self) -> Shelf {
+        require self.gits == {}
+        && all w: Writer {
+            self.steps[w] == Rests
+        };
+        self.writer_asks_for_something_new()
+    }
+
+    // Under an ID that no revision has.
+    action writer_asks_for_something_new(self) -> Shelf {
+        any w: Writer,
+        i: Item,
+        operation: Operation,
+        text in TEXTS,
+        edit in EDITS {
+            require all n in 0..self.refs[i].len() {
+                self.refs[i][n].operation != operation
+            };
+            self.writer_asks(w, i, operation, text, edit)
+        }
+    }
+
+    action writer_looks_after_all_have_asked(self, w: Writer) -> Shelf {
+        require (
+            all v: Writer {
+                self.requests[v] != None
+            }
+        )
+        || (
+            exists v: Writer {
+                self.steps[v] != Rests
+            }
+        )
+        || self.refs[One].len() == REVISIONS;
+        self.writer_looks(w)
+    }
+
+    action writer_dies_beside_its_git(self, w: Writer) -> Shelf {
+        require exists g in self.gits {
+            self.requests[w] == Some(g.request)
+        };
+        self.writer_dies(w)
+    }
+
+    // Here somebody has a receipt first. Then the power takes a revision back, and maybe a writer goes on from what is left. Nobody
+    // looks for trouble before there is any.
+    action driven_loss(self) -> Shelf {
+        any { self.somebody_publishes_and_reads(), self.the_power_fails_after_a_receipt(), }
+    }
+
+    // The same with an object that is damaged. It is apart from the loss: a broken item is held whatever else is so, and that would
+    // hide the rest.
+    action driven_damage(self) -> Shelf {
+        any { self.somebody_publishes_and_reads(), self.somebody_damages_after_a_receipt(), }
+    }
+
+    action somebody_publishes_and_reads(self) -> Shelf {
+        any {
+            self.writer_asks_for_something_new(),
+            any w: Writer { self.writer_looks(w), self.writer_writes_the_commit(w), },
+            any g in self.gits {
+                self.git_moves_the_ref(g)
+            },
+            self.somebody_reads_or_lists_after_that(),
+        }
+    }
+
+    action the_power_fails_after_a_receipt(self) -> Shelf {
+        require self.known[One] != {} && self.gits == {};
+        any one: 0..=REVISIONS {
+            self.power_fails_and_leaves_what_is_broken(one, self.refs[Two].len(), false)
+        }
+    }
+
+    action somebody_damages_after_a_receipt(self) -> Shelf {
+        require self.known[One] != {} && self.gits == {};
+        self.somebody_damages(One)
+    }
+
+    action somebody_reads_or_lists_after_that(self) -> Shelf {
+        require self.known[One] != {};
+        any {
+            any a in self.wakes(One),
+            b in self.wakes(One) {
+                self.somebody_reads(One, a, b)
+            },
+            any has_wakes: Bool,
+            is_old: Bool {
+                self.somebody_lists(has_wakes, is_old)
+            },
+            any work: Work {
+                self.the_product_says(One, work)
+            },
+        }
+    }
+
+    action all_but_the_power(self) -> Shelf {
+        any {
             any w: Writer {
                 any i: Item,
                 operation: Operation,
@@ -810,11 +962,6 @@ impl Shelf {
                 },
                 self.a_person_removes_the_lock(i),
                 self.somebody_damages(i),
-            },
-            any one: 0..=REVISIONS,
-            two: 0..=REVISIONS,
-            leaves_a_lock: Bool {
-                self.power_fails(one, two, leaves_a_lock)
             },
             any has_wakes: Bool,
             is_old: Bool {
@@ -1192,6 +1339,41 @@ model pending_of_two {
     const BOTH_ITEMS = true;
 }
 
+// These only for the drives.
+model driven_trouble {
+    ..trouble;
+    next = Shelf::driven;
+}
+
+model driven_readers {
+    ..pending;
+    next = Shelf::driven;
+}
+
+model driven_race {
+    ..store;
+    const TEXTS = {This, That};
+    const LOCKS = 1;
+    next = Shelf::driven_race;
+}
+
+model driven_starts {
+    ..later_starts;
+    next = Shelf::driven_race;
+}
+
+model driven_loss {
+    ..pending;
+    const REVISIONS = 3;
+    type Operation = {o1, o2, o3, o4};
+    next = Shelf::driven_loss;
+}
+
+model driven_damage {
+    ..driven_loss;
+    next = Shelf::driven_damage;
+}
+
 // Controls. In each one a rule is off, and what it protects has to fail.
 model git_replaces_what_is_there {
     ..store;
@@ -1437,4 +1619,241 @@ model starts_can_be_added_later {
     ..later_starts;
     invariants = [Shelf::no_start_is_added_later];
     expect = invariant(Shelf::no_start_is_added_later);
+}
+
+// ─── The code ────────────────────────────────────────────────────────────────
+
+// Each writer is a process of its own on a real repository, and each git is held until the model says how it goes on: see
+// crates/ono-handoff/examples/handoff_store.rs. The bounds of a model are no rules of the code, so nothing is asked to be refused.
+test writers_drive {
+    model = contents;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "ono-handoff", "--example", "handoff_store", "--"];
+    seeds = 6;
+    steps = 40;
+    coverage = partial;
+    disabled_every = 0;
+    expect = ok;
+}
+
+test race_drive {
+    ..writers_drive;
+    model = driven_race;
+    seeds = 16;
+}
+
+test starts_drive {
+    ..writers_drive;
+    model = driven_starts;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "ono-handoff",
+        "--example",
+        "handoff_store",
+        "--",
+        "one"
+    ];
+    seeds = 16;
+}
+
+test trouble_drive {
+    ..writers_drive;
+    model = driven_trouble;
+}
+
+test two_items_drive {
+    ..writers_drive;
+    model = two_items;
+}
+
+test readers_drive {
+    ..writers_drive;
+    model = driven_readers;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "ono-handoff",
+        "--example",
+        "handoff_store",
+        "--",
+        "readers"
+    ];
+}
+
+test readers_of_two_drive {
+    ..readers_drive;
+    model = pending_of_two;
+}
+
+test loss_drive {
+    ..readers_drive;
+    model = driven_loss;
+    seeds = 16;
+}
+
+test damage_drive {
+    ..loss_drive;
+    model = driven_damage;
+}
+
+// Each of these has one fault in the code: crates/ono-handoff/drive/mutant.mjs. To make a walk shorter, all its processes would have to
+// run again each time.
+test git_replaces_what_is_there_drive {
+    ..race_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["git_replaces_what_is_there", "handoff_store"];
+    shrink = false;
+    expect = diverges;
+}
+
+test does_not_say_that_it_is_stale_drive {
+    ..race_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["does_not_say_that_it_is_stale", "handoff_store"];
+    shrink = false;
+    expect = diverges;
+}
+
+test does_not_look_for_the_operation_drive {
+    ..race_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["does_not_look_for_the_operation", "handoff_store"];
+    shrink = false;
+    expect = diverges;
+}
+
+test any_contents_get_the_receipt_drive {
+    ..race_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["any_contents_get_the_receipt", "handoff_store"];
+    shrink = false;
+    expect = diverges;
+}
+
+test believes_its_git_drive {
+    ..race_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["believes_its_git", "handoff_store"];
+    shrink = false;
+    expect = diverges;
+}
+
+test a_start_can_be_left_out_drive {
+    ..starts_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["a_start_can_be_left_out", "handoff_store", "one"];
+    shrink = false;
+    expect = diverges;
+}
+
+test a_start_can_be_rewritten_drive {
+    ..starts_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["a_start_can_be_rewritten", "handoff_store", "one"];
+    shrink = false;
+    expect = diverges;
+}
+
+test a_start_can_be_moved_drive {
+    ..starts_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["a_start_can_be_moved", "handoff_store", "one"];
+    shrink = false;
+    expect = diverges;
+}
+
+test a_start_can_come_late_drive {
+    ..starts_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["a_start_can_come_late", "handoff_store", "one"];
+    shrink = false;
+    expect = diverges;
+}
+
+test one_name_for_two_items_drive {
+    ..two_items_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["one_name_for_two_items", "handoff_store"];
+    shrink = false;
+    expect = diverges;
+}
+
+test does_not_heed_the_wake_drive {
+    ..loss_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["does_not_heed_the_wake", "handoff_store", "readers"];
+    shrink = false;
+    expect = diverges;
+}
+
+test does_not_notice_another_history_drive {
+    ..loss_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["does_not_notice_another_history", "handoff_store", "readers"];
+    shrink = false;
+    expect = diverges;
+}
+
+test does_not_look_at_what_is_behind_drive {
+    ..damage_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["does_not_look_at_what_is_behind", "handoff_store", "readers"];
+    shrink = false;
+    expect = diverges;
+}
+
+test the_view_leaves_out_what_is_broken_drive {
+    ..damage_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["the_view_leaves_out_what_is_broken", "handoff_store", "readers"];
+    shrink = false;
+    expect = diverges;
+}
+
+test unknown_work_is_not_pending_drive {
+    ..loss_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["unknown_work_is_not_pending", "handoff_store", "readers"];
+    shrink = false;
+    expect = diverges;
+}
+
+test an_old_word_counts_drive {
+    ..loss_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["an_old_word_counts", "handoff_store", "readers"];
+    shrink = false;
+    expect = diverges;
+}
+
+test the_view_knows_no_wakes_drive {
+    ..loss_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["the_view_knows_no_wakes", "handoff_store", "readers"];
+    shrink = false;
+    expect = diverges;
 }

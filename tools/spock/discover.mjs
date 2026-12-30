@@ -13,6 +13,9 @@ const rustDrives = find("crates/*/drive/*.spock");
 const slowSpecDrives = [
   "specs/adoption-and-rename.spock",
   "specs/assignment-block.spock",
+  "specs/handoff-answers.spock",
+  "specs/handoff-recovery.spock",
+  "specs/handoff-store.spock",
   "specs/heavy-guard.spock",
   "specs/heavy-queue.spock",
   "specs/heavy-switch.spock",
@@ -29,6 +32,9 @@ export const drives = [
   "specs/assignment-block.spock",
   "specs/custom-worker-roles.spock",
   "specs/failure-causes.spock",
+  "specs/handoff-answers.spock",
+  "specs/handoff-recovery.spock",
+  "specs/handoff-store.spock",
   "specs/heavy-guard.spock",
   "specs/heavy-queue.spock",
   "specs/heavy-switch.spock",
@@ -53,13 +59,13 @@ export const drives = [
 
 export const specs = find("specs/**/*.spock");
 // These take minutes each. All others together take about three.
-const largeSpecs = ["specs/delivery.spock", "specs/ono-otp.spock", "specs/pr-bundles.spock", "specs/role-timer.spock", "specs/waiting-prompts.spock"];
+const largeSpecs = ["specs/delivery.spock", "specs/handoff-answers.spock", "specs/handoff-recovery.spock", "specs/handoff-store.spock", "specs/ono-otp.spock", "specs/pr-bundles.spock", "specs/role-timer.spock", "specs/waiting-prompts.spock"];
 
 // Each takes so long that nothing else fits beside it under the job's time limit.
 const aloneDrives = ["crates/onod/drive/agy-start.spock", "crates/onod/drive/report-status.spock"];
 
 const RUST_DRIVE_SHARDS = 3;
-const SLOW_SPEC_DRIVE_SHARDS = 2;
+const SLOW_SPEC_DRIVE_SHARDS = 3;
 
 /** Split `files` into at most `count` balanced shards using round-robin. */
 function groupShards(files, prefix, count) {
