@@ -186,11 +186,13 @@ impl Step {
 
 /// `agy` puts the prompt into a tag, and what it adds itself behind that.
 pub(crate) fn requested(text: &str) -> &str {
-    let inner = || {
-        let rest = text.strip_prefix("<USER_REQUEST>\n")?;
-        Some(rest.rsplit_once("\n</USER_REQUEST>")?.0)
-    };
-    inner().unwrap_or(text)
+    split_request(text).map_or(text, |(request, _)| request)
+}
+
+/// The prompt, and what `agy` added behind it.
+pub(crate) fn split_request(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix("<USER_REQUEST>\n")?;
+    rest.rsplit_once("\n</USER_REQUEST>")
 }
 
 /// What a hook added, without the lines that `agy` 1.6.3 writes ahead of it.

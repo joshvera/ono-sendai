@@ -142,11 +142,18 @@ fn is_hex(text: &str, length: usize) -> bool {
 
 /// A prompt with its markers, but without the block that onod typed ahead of the message.
 /// The block is the project's and not the message's.
-pub(crate) fn without_assignment(mut prompt: String) -> String {
-    if let Some(block) = typed_block(&prompt) {
+pub(crate) fn without_assignment(prompt: String) -> String {
+    split_assignment(prompt).1
+}
+
+/// The block that onod typed ahead of the message, and the prompt without it.
+pub(crate) fn split_assignment(mut prompt: String) -> (Option<String>, String) {
+    let block = typed_block(&prompt).map(|block| {
+        let text = prompt[block.clone()].to_owned();
         prompt.replace_range(block, "");
-    }
-    prompt
+        text
+    });
+    (block, prompt)
 }
 
 /// Whether onod typed the assignment into this prompt. A message that mentions the tag

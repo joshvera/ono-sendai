@@ -102,19 +102,19 @@ pub(super) fn names(harness: Harness, line: &str) -> Option<String> {
     id.map(str::to_owned)
 }
 
-fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
+pub(super) fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
     value.get(name)?.as_str()
 }
 fn owned(value: &Value, name: &str) -> Option<String> {
     text(value, name).map(str::to_owned)
 }
-fn is(value: &Value, name: &str) -> bool {
+pub(super) fn is(value: &Value, name: &str) -> bool {
     value.get(name).and_then(Value::as_bool) == Some(true)
 }
-fn blocks(content: &Value) -> &[Value] {
+pub(super) fn blocks(content: &Value) -> &[Value] {
     content.as_array().map_or(&[], Vec::as_slice)
 }
-fn is_text(block: &Value) -> bool {
+pub(super) fn is_text(block: &Value) -> bool {
     matches!(
         text(block, "type"),
         Some("text" | "Text" | "input_text" | "output_text")
@@ -210,7 +210,7 @@ fn claude_results(content: &Value) -> Vec<(String, ToolStatus)> {
 }
 
 /// Without the tag that Claude Code puts around a longer paste, if it is around all of it.
-fn unpasted(text: &str) -> &str {
+pub(super) fn unpasted(text: &str) -> &str {
     let inner = || {
         let rest = text.trim().strip_prefix("<pasted_content id=\"")?;
         let (id, rest) = rest.split_once("\">\n")?;
@@ -264,7 +264,7 @@ fn codex(line: &Value, conversation: &str) -> Record {
     }
 }
 
-fn codex_status(item: &Value) -> Status {
+pub(super) fn codex_status(item: &Value) -> Status {
     let failed = item.get("exit_code").and_then(Value::as_i64);
     Status::Known(match text(item, "status") {
         Some("completed") => result(failed.is_some_and(|code| code != 0)),
