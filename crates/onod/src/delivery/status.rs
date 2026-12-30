@@ -184,6 +184,9 @@ impl Session {
                 self.sent = Some(id.clone());
             }
             turn.id = id.clone();
+            // The worker hears of none of the reports before.
+            turn.owes_rest = false;
+            turn.reports = 0;
             let (published, rests) = (turn.published, turn.rest_told);
             self.turn = Some(turn);
             if published {

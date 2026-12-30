@@ -5,7 +5,12 @@ mod common;
 use common::*;
 use ono_harnesses::{Moment, event::*};
 use ono_rex::*;
-use onod::{delivery::Adoption, names::Names, process::ProcessIdentity};
+use onod::{
+    delivery::Adoption,
+    names::Names,
+    process::ProcessIdentity,
+    report::{MOST, Refused, Summary},
+};
 
 const AGENT: Reporter = Some(4711);
 
@@ -145,6 +150,41 @@ fn a_resting_turn_is_told_as_resting_under_its_new_id_and_once() {
     h.log.hook("s", stop, None, &mut h.tab, &h.time).unwrap();
     h.tick(600_000);
     assert_eq!(events(&h), told);
+}
+
+/// It hears of none of them, so they neither make a rest news nor count.
+#[test]
+fn the_reports_before_the_line_are_nothing_to_the_next_account() {
+    fn hook(h: &mut Host, moment: Moment) {
+        h.log.hook("s", moment, None, &mut h.tab, &h.time).unwrap();
+    }
+    fn says(h: &mut Host) -> Result<(), Refused> {
+        let summary = Summary::new("No write access to the bucket.").unwrap();
+        let (tab, time) = (&mut h.tab, &h.time);
+        h.log
+            .report("s", ReportState::Blocked, &summary, tab, time, || true)
+            .unwrap()
+    }
+    let mut h = by_hand(Harness::Claude, &[Status::Idle, Status::Working]);
+    adopt(&mut h);
+    let stop = Moment::Stopped { background: true };
+    hook(&mut h, stop.clone());
+    h.tick(600_000);
+    hook(&mut h, Moment::AgentPrompt);
+    for _ in 0..MOST {
+        assert_eq!(says(&mut h), Ok(()));
+    }
+    assert_eq!(says(&mut h), Err(Refused::TooMany));
+
+    h.log.let_go("s").unwrap();
+    adopt(&mut h);
+    let told = [Lifecycle::Working, Lifecycle::Resting { turn: turn(&h) }];
+    assert_eq!(events(&h), told);
+    hook(&mut h, stop);
+    h.tick(600_000);
+    assert_eq!(events(&h), told);
+    hook(&mut h, Moment::AgentPrompt);
+    assert_eq!(says(&mut h), Ok(()));
 }
 
 #[test]

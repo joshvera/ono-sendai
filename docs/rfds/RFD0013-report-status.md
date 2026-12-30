@@ -102,7 +102,7 @@ The worker cannot end its turn while it waits for the answer, unless somebody st
 - **A harness cancels a call that it abandons.** Not measured. If one does not, a call of a stopped turn can be credited to the next. Lane 0 measures it. If it fails for a harness, that harness is refused too until there is another way.
 - **Rex is less than a whole turn behind.** In the probes its record said `working` when the call came. `onod`'s own view was not measured.
 
-**At most 20 reports in a turn are taken**, and then the call fails. Each one that is taken counts, also with the same words. The count is kept with the turn on file, so a restart does not begin it anew. This is a guard against loops, and no number was measured.
+**At most 20 reports in a turn are taken**, and then the call fails. Each one that is taken counts, also with the same words. The count is kept with the turn on file, so a restart does not begin it anew. Another account that adopts the agent has heard of none of them, and begins with none. This is a guard against loops, and no number was measured.
 
 **If `ono mcp` gets no answer within five seconds**, it says that it does not know whether the report was taken, and that calling again does no harm.
 
