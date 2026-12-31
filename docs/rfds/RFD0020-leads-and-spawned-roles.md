@@ -72,9 +72,11 @@ type Project = {
   };
 };
 type Spawn = { lead: string; text: string; max: number; harness?: Harness; model?: string; effort?: Effort };
-type Session = { /* ... */ lead?: string; spawn?: string };   // whom it belongs to, and its template
+type Session = { /* ... */ belongs?: { project: string; lead: string; spawn?: string } };   // whom it belongs to, and its template
 type Target = { session: string } | { orchestratorOf: string } | { leadOf: string; lead: string };
 ```
+
+**`belongs` counts only while the session is in that project and the project has that lead.** An older `ono-worker` can move a session, also one that has ended, and leaves `belongs` as it was. Without the project in it, the session would belong to a lead of the same name in another project. Below, `lead` and `spawn` of a session mean what counts.
 
 **A project without `team` works as today**, in all that follows.
 
@@ -101,7 +103,7 @@ type Target = { session: string } | { orchestratorOf: string } | { leadOf: strin
 
 **To name another lead** moves the project's duties and no team. It is refused if that lead is vacant while the present one is held, since the project would lose its orchestrator, and if the new holder's texts would not fit. A prompt to the orchestrator is stored as one for its lead, so it stays with that lead. What waits for `{ orchestratorOf }`, such as signals, goes to the new one, apart from what is about itself, and what waits for a lead stays with that lead. From then on the former orchestrator is a lead of whose trouble the new one hears.
 
-**A lead's finished turns wake nobody.** The orchestrator hears of each other lead's `blocked`, `failed` and `silent` alone. **No supervision is stored for that. It follows from the team**, so it is right at once when a lead is handed over or another one becomes the orchestrator's. Only who was told of a silence is kept, with the silence and by role. So a role hears of it once, also if the lead is replaced, another one becomes the orchestrator's, or the team is removed. The trouble goes by who was given the lead, also while the project is archived, so that none is lost there. It cannot be turned off with `agents_unsupervise`. That is new for lasting custom roles, which are supervised for everything today. The orchestrator itself reports to nobody, as today.
+**A lead's finished turns wake nobody.** The orchestrator hears of each other lead's `blocked`, `failed` and `silent` alone. **No supervision is stored for that. It follows from the team**, so it is right at once when a lead is handed over or another one becomes the orchestrator's. Only who was told of a silence is kept, with the silence and by role. **For that, the orchestrator and the lead that the project names are one role**, kept under the lead's name while there is a team. The same goes for prompts that are stuck or wait. Otherwise one session would hear of the same thing twice when an agent without a lead is given to the orchestrator's own. So a role hears of it once, also if the lead is replaced, another one becomes the orchestrator's, or the team is removed. The trouble goes by who was given the lead, also while the project is archived, so that none is lost there. It cannot be turned off with `agents_unsupervise`. That is new for lasting custom roles, which are supervised for everything today. The orchestrator itself reports to nobody, as today.
 
 **Whoever loses a lead's role** and stays in the project is a worker that belongs to no lead. It is told what is for workers then, which can be longer, so a handover is also refused if that would not fit (`checkFormer` does this for the orchestrator today).
 
@@ -128,7 +130,7 @@ ono cannot see which agent calls `agents_create`. It goes by what the call names
 
 **What the agent keeps.** `agents_wake`, `ono restart` and a park (RFD 0014) pass `lead` and `spawn` on. To move the session to another project removes both, and its supervision for the lead. If its template is gone when it is woken, it keeps its lead alone. If the lead is gone too, it belongs to none.
 
-**When a supervisor's session ends**, what it supervised moves to the worker's lead. If the worker belongs to none, it moves to the orchestrator of the supervisor's own project, as today. If the worker holds a lead itself, it just goes, since the orchestrator hears of that worker's trouble anyway. Its waiting signals go the same way.
+**When a supervisor's session ends**, what it supervised moves to the worker's lead. If the worker belongs to none, it moves to the orchestrator of the supervisor's own project, as today. A supervisor in no project leaves it as it is, as today too. If the worker holds a lead itself, it just goes, since the orchestrator hears of that worker's trouble anyway. Its waiting signals go the same way.
 
 ### A lead that is vacant
 
@@ -264,7 +266,7 @@ It is refused in an archived project, as `projects_role` is, and with the names 
 - one session would have two leads, or
 - an agent is supervised by the sessions of two leads. `agents_unsupervise` settles that first.
 
-**A custom role that becomes a lead later** follows points 2, 3 and 5, but takes no agent from another lead: that one stays where it is, and the supervision stays one for the session. A lead that becomes a plain custom role again is a lead that is removed and a custom role that is added, so it has to be given up first.
+**A custom role that becomes a lead later** follows points 2, 3 and 5, but takes no agent from another lead: that one stays where it is, and the supervision stays one for the session. A lead that becomes a plain custom role again is a lead that is removed and a custom role that is added, so it has to be given up first. Its last holder stays.
 
 ### What a change does to running agents
 
@@ -345,9 +347,9 @@ Until step 4 the team is set with the MCP tool `projects_team_set`.
   - **How it knows.** With each step the new code keeps `asLeft`: who holds each lead, and a digest of the project's roles, holders and last holders, of its three instruction texts, of which sessions belong to it and have not ended, and of their supervisions. An older one leaves that as it was. When the state is loaded, the two are compared. If they agree, nothing that matters here has changed and the team stays, so an ordinary start changes nothing. The digest names the version of its rule, and is compared by that rule and before any other step of the upgrade. Otherwise a new version that counts differently would remove every team.
   - **What it does.** The same as the removal above, with `Project.orchestrator` as the one that counts. It can refuse nothing, so prompts for a vacant lead go to the shelf, where those for a session that has ended go today, for 7 days.
   - Who held a lead by `asLeft` gets the default supervision too, if it is still in the project, is not the orchestrator and nobody supervises it. The older code took the role away and gave it none.
-  - A supervision for a lead is dropped if its worker is not in the project any more, and so are the worker's `lead` and `spawn`. If the orchestrator then supervises a worker twice, the two become one that hears whatever either heard.
+  - A supervision for a lead is dropped if its worker is not in the project any more, and so is the worker's `belongs`. One for the orchestrator is left as the older code left it. If the orchestrator then supervises a worker twice, the two become one that hears whatever either heard.
   - It is written to the log, with the team as it was, so that it can be applied again.
-- **No prompt for a lead is typed a second time by that, also if the team stays.** The older code finds nobody for such a target, takes that for a handover and puts a prompt that was typed back into the mailbox. The digest does not see it, since mail is not in it. So a prompt for a lead carries the session of the lead's present holder, as long as that one has an attempt at it or an open question about it, and otherwise none. That follows from the state after each step, so it is right after a handover too. When the state is loaded, one that still carries it and has no attempt becomes unconfirmed at that session, and a person decides. If that session has ended, it goes to the shelf. This goes before the rule that prompts for the orchestrator's lead become the orchestrator's. If somebody decided while the older code ran, they are asked once more.
+- **No prompt for a lead is typed a second time by that, also if the team stays.** The older code finds nobody for such a target, takes that for a handover and puts a prompt that was typed back into the mailbox. The digest does not see it, since mail is not in it. So a prompt for a lead carries the attempt at the lead's present holder, as long as that one is out or a person is asked about it, and otherwise none. It is the whole attempt with its key and not the session alone, since `onod` frees a tab only for the key that it knows. That follows from the state after each step, so it is right after a handover too. When the state is loaded, one that still carries it and has no attempt becomes unconfirmed at that session, and a person decides. If that session has ended, it goes to the shelf. Whoever asks for the submission sees that too. If the team goes, such a prompt becomes one for that session, so `resend` types it there and not for a new orchestrator. This goes before the rule that prompts for the orchestrator's lead become the orchestrator's. If somebody decided while the older code ran, or `onod` reported late that the prompt was taken, they are asked once more.
 - **A limit:** if the orchestrator is vacant during such a rollback, a restart by the older code gives back its lead alone. The upgrade then leaves the project without an orchestrator and says so in the log. It gives nobody that role on a guess.
 
 ## 9. Open
