@@ -27,6 +27,19 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tungstenite::{Error, Message};
+
+/// Retry only interrupted WebSocket reads. WouldBlock must return to the poll loop.
+pub fn read_message(
+    mut read: impl FnMut() -> tungstenite::Result<Message>,
+) -> tungstenite::Result<Message> {
+    loop {
+        match read() {
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
 
 const FIRST_WAIT: Duration = Duration::from_millis(500);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
@@ -183,6 +196,27 @@ fn drain(mut woken: &UnixStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_reads_preserve_the_next_message_or_error() {
+        use io::ErrorKind::{ConnectionReset, Interrupted, WouldBlock};
+        let interrupted = || Err(Error::Io(Interrupted.into()));
+        let mut replies = [
+            interrupted(),
+            interrupted(),
+            Ok(Message::text("hello")),
+            interrupted(),
+            Err(Error::Io(WouldBlock.into())),
+            interrupted(),
+            Err(Error::Io(ConnectionReset.into())),
+        ]
+        .into_iter();
+        let mut next = || read_message(|| replies.next().unwrap());
+        assert_eq!(next().unwrap(), Message::text("hello"));
+        for kind in [WouldBlock, ConnectionReset] {
+            assert!(matches!(next(), Err(Error::Io(e)) if e.kind() == kind));
+        }
+    }
 
     #[test]
     fn the_wait_doubles_up_to_a_limit_and_starts_over_after_a_good_connection() {

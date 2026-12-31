@@ -12,6 +12,7 @@ use onod::{
     delivery::{Conversation, Part, Sighting, Source},
     names::Names,
     process::ProcessIdentity,
+    worker::read_message,
 };
 use serde_json::{Value, json};
 use std::{
@@ -436,7 +437,7 @@ struct Reader(WebSocket<TcpStream>);
 impl Reader {
     fn hear(&mut self) -> HistoryReply {
         loop {
-            match self.0.read().unwrap() {
+            match read_message(|| self.0.read()).unwrap() {
                 Message::Text(text) if text.as_str() == "ping" => {
                     self.0.send(Message::text("pong")).unwrap();
                 }
@@ -810,7 +811,10 @@ fn only_those_may_read_whom_the_person_lets() {
         assert_eq!(reader.hear(), swapped);
         // A file that cannot be read allows nothing.
         fs::write(machine.state().join("config.json"), "{").unwrap();
-        assert!(matches!(reader.0.read(), Ok(Message::Close(_))));
+        assert!(matches!(
+            read_message(|| reader.0.read()),
+            Ok(Message::Close(_))
+        ));
     }
 }
 
@@ -842,7 +846,10 @@ fn a_config_that_says_nothing_of_transcripts_lets_both_read() {
     }
     // Without the file nobody knows whether the person had said no.
     fs::remove_file(config).unwrap();
-    assert!(matches!(reader.0.read(), Ok(Message::Close(_))));
+    assert!(matches!(
+        read_message(|| reader.0.read()),
+        Ok(Message::Close(_))
+    ));
 }
 
 /// So the worker can tell that from a machine that is away.
@@ -960,7 +967,7 @@ fn the_first_connection_goes_on_whatever_happens_to_the_second() {
         };
         let answer = serde_json::to_value(answer).unwrap();
         loop {
-            let text = control.read().unwrap();
+            let text = read_message(|| control.read()).unwrap();
             let heard: Value = serde_json::from_str(text.to_text().unwrap()).unwrap();
             if heard == answer {
                 return;

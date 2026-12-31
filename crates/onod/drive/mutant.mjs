@@ -24,6 +24,7 @@ const files = {
   deciding: "crates/onod/src/engine/deciding.rs",
   daemon: "crates/onod/src/daemon.rs",
   connection: "crates/onod/src/worker/connection.rs",
+  worker: "crates/onod/src/worker/mod.rs",
   engine: "crates/onod/src/engine.rs",
   link: "crates/onod/src/link.rs",
   agy: "crates/ono-harnesses/src/agy.rs",
@@ -547,7 +548,8 @@ const rules = {
   wire_beats_early: ["engine", "let role = self.early.get(id).map(|a| a.role).or(open.role);", "let role = open.role.or_else(|| self.early.get(id).map(|a| a.role));"],
   orchestrator_guard_removed: ["engine", "(role == Some(Role::Orchestrator)).then_some(ORCHESTRATOR_AUTOCOMPACT_TOKENS);", "Some(ORCHESTRATOR_AUTOCOMPACT_TOKENS);"],
   non_orchestrator_leaks_env: ["agy", "None => command.env_remove(\"AGY_CLI_AUTO_COMPACT_OVERRIDE\"),", "None => command,"],
-  // WebSocket backpressure in say_with.
+  // WebSocket reads and backpressure.
+  drops_on_interrupt: ["worker", "Err(Error::Io(e)) if e.kind() == io::ErrorKind::Interrupted => continue,", ""],
   say_ignores_blocked: ["connection", "        if send(Some(text))? {\n            return Ok(true);\n        }", "        let _ = send(Some(text))?;"],
   // The start of an `agy` tab.
   an_idle_ends_the_turn_at_once: ["table", "(_, Some(Status::Idle)) | (Start::Bare, _) => return ControlFlow::Break(None),", "(Start::Bare, _) => return ControlFlow::Break(None),"],
