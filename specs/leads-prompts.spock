@@ -180,7 +180,7 @@ impl Prompts {
     action the_alarm_comes(self, s: Session) -> Prompts {
         require HAS_ALERTS && self.is_stuck_in(s);
         require let Some(r) = self.responsible(s);
-        require !self.is_told(s, r) && !(!TOLD_FOLLOWS_THE_HOLDER && self.told != {});
+        require !self.is_told(s, r) && (TOLD_FOLLOWS_THE_HOLDER || !(exists (_, t) in self.told { t == r }));
         Prompts { ..self, told: self.told | {(s, r)}, alerts: self.alerts | {(s, r)} }
     }
 
