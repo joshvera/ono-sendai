@@ -4,6 +4,7 @@ export const parkingRules = {
   the_clock_runs_while_the_setting_is_off: ["parking", "if (parkAt !== undefined)", "if (draft.next.projects.get(session.assignment.projectId)?.parkWhenDone && parkAt !== undefined)"],
   only_alarms_and_answers_look: ["parking", "if (busy.has(host)) continue;", "if (busy.has(host) || draft.next.refusals !== draft.before.refusals || draft.next.hosts !== draft.before.hosts || draft.next.projects !== draft.before.projects) continue;"],
   all_close_at_once: ["parking", "if (busy.has(host)) continue;", ""],
+  the_first_worker_skips_the_queue: ["parking", "parkAt < (due.get(host)?.parkAt ?? Infinity)", "!due.has(host)"],
   an_alarm_spins: ["parking", "&& parkAt > now", ""],
   a_refusal_keeps_its_place: ["parking", ", parkAt: draft.now + RETRY", ""],
   a_refusal_is_final: ["parking", "draft.now + RETRY", "Infinity"],

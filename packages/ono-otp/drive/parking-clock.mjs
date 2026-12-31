@@ -38,6 +38,9 @@ export function make(seed) {
       return true;
     },
     snapshot() {
+      // Compare overdue deadlines by rank. Absolute OTP deadlines are never rounded or reordered.
+      const overdue = [...new Set(ids.map(id => a.state.sessions.get(id).parkAt).filter(at => at < a.clock))]
+        .sort((l, r) => r - l);
       // The runtime keeps an earlier alarm until it fires. Only then is the next alarm fully observable.
       return {
         ...(scheduled && { alarm: a.alarmAt === Infinity ? "None" : { Some: (a.alarmAt - a.clock) / tick } }),
@@ -46,7 +49,7 @@ export function make(seed) {
         free: map(s => !a.state.refusals.has(s.id)),
         tab: map(s => s.compute === "parked" ? "IsClosed" : s.compute === "parking" ? "IsClosing" : "IsOpen"),
         clock: map(s => s.parkAt === undefined ? "Stopped" : s.parkAt === Infinity ? "GivenUp"
-          : { Runs: Math.max(-3, (s.parkAt - a.clock) / tick) }),
+          : { Runs: s.parkAt < a.clock ? -1 - overdue.indexOf(s.parkAt) : (s.parkAt - a.clock) / tick }),
       };
     },
   };

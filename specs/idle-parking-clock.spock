@@ -20,13 +20,15 @@ const STARTS_OVER_AFTER_A_REFUSAL: Bool;
 const TRIES_AGAIN: Bool;
 const LEAVES_A_REFUSED_TAB_ALONE: Bool;
 const ONE_AT_A_TIME: Bool;
+const OLDEST_FIRST: Bool;
 const NO_ALARM_FOR_THE_PAST: Bool;
 
 type Worker = 0..WORKERS;
 
 type Time = 0..=3;
 
-// Below 0 it is overdue.
+// Positive values count ticks. Below zero only the order matters. At most three distinct
+// overdue deadlines, newest at -1. Equal deadlines keep their tie however long we wait.
 type Left = -3..=3;
 
 type Clock =
@@ -57,10 +59,6 @@ fn older(time: Time) -> Time {
     if time == 3 { 3 } else { time + 1 }
 }
 
-fn less(left: Left) -> Left {
-    if left == -3 { -3 } else { left - 1 }
-}
-
 struct Host {
     tab: Map<Worker, Place>,
     refusal: Map<Worker, Refusal>,
@@ -79,6 +77,7 @@ struct Host {
     early: Bool,
     hasty: Bool,
     cold: Bool,
+    skipped: Bool,
 }
 
 impl Host {
@@ -99,6 +98,7 @@ impl Host {
             early: false,
             hasty: false,
             cold: false,
+            skipped: false,
         }
     }
 
@@ -149,10 +149,31 @@ impl Host {
         }
     }
 
+    // Compact after a deadline disappears (ticks = 0), or as time passes (ticks = 1).
+    // Clamping elapsed time would turn different old deadlines into ties.
+    fn remaining(self, left: Left, ticks: Int) -> Left {
+        if left >= ticks {
+            left - ticks
+        } else {
+            let newer = {self.left(w) for w: Worker if left <= self.left(w) && self.left(w) < ticks};
+            0 - newer.len()
+        }
+    }
+
+    fn clocks(self, ticks: Int) -> Map<Worker, Clock> {
+        {
+            w -> match self.clock[w] {
+                Runs(left) => Runs(self.remaining(left, ticks)),
+                other => other,
+            } for w: Worker
+        }
+    }
+
     fn with_clocks(self) -> Host {
+        let now = Self { ..self, clock: {w -> self.clock_of(w) for w: Worker} };
         Self {
-            ..self,
-            clock: {w -> self.clock_of(w) for w: Worker},
+            ..now,
+            clock: now.clocks(0),
         }
     }
 
@@ -169,12 +190,11 @@ impl Host {
             self
         } else {
             let longest = {self.left(w) for w in self.due()}.min();
-            let next = choose w in self.due() {
-                self.left(w) == longest
-            };
+            let next = {w for w in self.due() if !OLDEST_FIRST || self.left(w) == longest}.min();
             Self {
                 ..self,
                 tab: self.tab.update(next, IsClosing),
+                skipped: self.skipped || self.left(next) > longest,
                 early: self.early || self.seen[next] < DELAY,
                 hasty: self.hasty || self.was_just_refused(next),
             }
@@ -208,13 +228,7 @@ impl Host {
         require self.alarm != Some(0);
         Self {
             ..self,
-            clock:
-                {
-                    w -> match self.clock[w] {
-                        Runs(left) => Runs(less(left)),
-                        other => other,
-                    } for w: Worker
-                },
+            clock: self.clocks(1),
             alarm:
                 match self.alarm {
                     Some(t) => Some(t - 1),
@@ -359,6 +373,10 @@ impl Host {
         self.closing().len() <= 1
     }
 
+    fn the_oldest_goes_first(self) -> Bool {
+        !self.skipped
+    }
+
     // Nobody is asked to close a tab that has not been free for the whole delay, without a break. So whoever has read the result has that
     // long to send something.
     fn each_had_its_time(self) -> Bool {
@@ -410,11 +428,13 @@ model three_finished_workers {
     const TRIES_AGAIN = true;
     const LEAVES_A_REFUSED_TAB_ALONE = true;
     const ONE_AT_A_TIME = true;
+    const OLDEST_FIRST = true;
     const NO_ALARM_FOR_THE_PAST = true;
     init = Host::init;
     next = Host::next;
     invariants = [
         Host::one_tab_closes_at_a_time,
+        Host::the_oldest_goes_first,
         Host::each_had_its_time,
         Host::a_refused_tab_is_left_alone,
         Host::nobody_is_overlooked,
@@ -477,6 +497,12 @@ model all_close_at_once {
     expect = invariant(Host::one_tab_closes_at_a_time);
 }
 
+model the_first_worker_skips_the_queue {
+    ..three_finished_workers;
+    const OLDEST_FIRST = false;
+    expect = invariant(Host::the_oldest_goes_first);
+}
+
 model an_alarm_spins {
     ..three_finished_workers;
     const NO_ALARM_FOR_THE_PAST = false;
@@ -520,8 +546,8 @@ test parking_clock {
     runtime = node;
     entry = "packages/ono-otp/drive/parking-driver.mjs";
     args = ["clock"];
-    seeds = 108;
-    steps = 32;
+    seeds = 432;
+    steps = 64;
     coverage = partial;
     expect = ok;
 }
@@ -553,6 +579,12 @@ test only_alarms_and_answers_look {
 test all_close_at_once {
     ..parking_clock;
     args = ["clock", "all_close_at_once"];
+    expect = diverges;
+}
+
+test the_first_worker_skips_the_queue {
+    ..parking_clock;
+    args = ["clock", "the_first_worker_skips_the_queue"];
     expect = diverges;
 }
 
