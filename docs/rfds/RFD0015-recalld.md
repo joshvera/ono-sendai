@@ -1,6 +1,6 @@
 # RFD 0015: `recalld`, a memory of past sessions on the machine
 
-- Status: Draft. Section 6 (wordings, hits of one session) and section 14 (a reranker) were changed after the reranker's test. A review of that asked for corrections, and they are made and not yet checked. The readers and the redactor of step 1 are written. Their review found that a session can be in several files at once and that `agy` names no folder, and sections 2 to 7 now answer that. Not reviewed again. Section 12 (projects and roles) was rewritten on 2026-12-31 after the user decided idea 8, and is accepted
+- Status: Draft. Section 6 (wordings, hits of one session) and section 14 (a reranker) were changed after the reranker's test. A review of that asked for corrections, and they are made and not yet checked. The readers and the redactor of step 1 are written. Their review found that a session can be in several files at once and that `agy` names no folder, and sections 2 to 7 answer that. The review of step 2 asked for changes on 2026-12-31, two of them because a secret could stay in the record and because `forget` left something behind. They are made in sections 1 to 5, 7, 8, 10 and 11, and not reviewed again. Section 12 (projects and roles) was rewritten on 2026-12-31 after the user decided idea 8, and is accepted
 - Date: 2026-12-30
 - Issue: [#103](https://github.com/joshvera/ono-sendai/issues/103)
 - Models: [`specs/recalld.spock`](../../specs/recalld.spock)
@@ -47,7 +47,7 @@ agent ── MCP over stdio ── recalld mcp ── Unix socket ── recalld
 | **`recalld install`** | Sets up the LaunchAgent, and with step 3 adds one MCP server to each harness: with `claude mcp add` and `codex mcp add`, and for `agy` and Pi in their JSON files. `mcp.rs` in `ono-harnesses` knows where these are, but only reads. `recalld uninstall` takes both back and leaves the record |
 | **If the daemon is not there** | Whoever needs it asks launchd to start it and waits up to 5 s. Then it is an error that says so, and never "nothing found" |
 
-**One thread does all the writing, one job after the other.** A job is: copy at most one part (section 2), index at most one part, redact one session, or forget one session with its subagents. Nothing else is written while a job runs, so no job has to ask what another did meanwhile. What a search waits for goes ahead of everything else, and the first import comes last. Searches read on threads of their own.
+**One thread does all the writing, one job after the other.** A job is: copy at most one part (section 2), index at most one part, redact one session, or forget one session with its subagents. Nothing else is written while a job runs, so no job has to ask what another did meanwhile. Reading a session's files is no job, since it writes nothing. The same thread does it, at most 4 MiB at a time, and jobs that somebody waits for run in between. What a search waits for goes ahead of everything else, and the first import comes last. Searches read on threads of their own.
 
 - **Why stdio and not HTTP.** All four harnesses can start a stdio server. It needs no port and no token, and the harness says more about the caller (section 6).
 - **`ono-harnesses` depends on `ono-rex`**, so `recalld` is built with it, though it never talks to Rex. If `recalld` moves out of this repository, the readers become a crate of their own first.
@@ -62,22 +62,23 @@ agent ── MCP over stdio ── recalld mcp ── Unix socket ── recalld
   lock, recalld.sock
 ```
 
-Both databases are in WAL mode with `synchronous=FULL`, `fullfsync=ON` and `secure_delete=ON` from the first day. If `index.db` is there and `record.db` is not, or if `record.db` is damaged, `recalld` does not start and says so. It never begins a new record in place of a lost one, since the tombstones would be lost with it.
+Both databases are in WAL mode with `synchronous=FULL`, `fullfsync=ON` and `secure_delete=ON` from the first day. SQLite keeps only the first of these in the file, so each connection that writes sets the others again, and `foreign_keys=ON`. `user_version` is the version of the schema. `recalld` does not open a `record.db` with a newer one, and says so. If `index.db` is there and `record.db` is not, or if `record.db` is damaged, `recalld` does not start and says so. It never begins a new record in place of a lost one, since the tombstones would be lost with it.
 
 ```sql
 -- record.db
-session  (id, name UNIQUE, harness, parent, folder, repository, branch, started)
-source   (id, session, name, path, size, mtime, lines, bytes, hash, UNIQUE (session, name))
-part     (source, first, lines, rules, sha256, data, PRIMARY KEY (source, first))
+session  (id, name UNIQUE, harness, parent, folder, repository, branch, started, more_secrets)
+source   (id, session REFERENCES session ON DELETE CASCADE, name, path, size, mtime, lines, bytes, hash,
+          unknown, UNIQUE (session, name))
+part     (source REFERENCES source ON DELETE CASCADE, first, lines, rules, data, PRIMARY KEY (source, first))
 forgotten(hash PRIMARY KEY)
 ```
 
 | | |
 |---|---|
-| **`session`** | `name` is the harness and its ID, such as `claude-4f1c…`. **A subagent is a session of its own**, whose `parent` is the name of the session that began it. In Claude Code it is `claude-<session>.<agent's ID>`. What the first lines do not say, such as the folder, is filled in when a later line does. `folder`, `repository` and `branch` can stay unknown, see below. `started` is the earliest of its files |
+| **`session`** | `name` is the harness and its ID, such as `claude-4f1c…`. **A subagent is a session of its own**, whose `parent` is the name of the session that began it. In Claude Code it is `claude-<session>.<agent's ID>`. The readers give the harness's own IDs, and `recalld` puts the harness ahead of both, also before it looks for a tombstone. What the first lines do not say, such as the folder, is filled in when a later line does. `folder`, `repository` and `branch` can stay unknown, see below. `started` is the earliest of its files. `more_secrets` says that the session has named more secrets than are looked for (section 3), for `status` |
 | **`repository`** | Git's common directory of the folder, looked up when the folder is first known. If the folder is gone, that of the nearest directory above it that is still there. Else none |
-| **`source`** | What was read of one file. The first transcript of a session is named `0`, and each further one has the next number: a second file, or one that was written anew. The numbers say in which order `recalld` saw them, and nothing else. A long result is named by its file. `lines`, `bytes` and `hash` (SHA-256) are of all that was read of it, unpacked and before redaction |
-| **`part`** | Whole lines, as JSONL in zstd level 3, at most 4 MiB unpacked or 5,000 lines, or one longer line. `rules` is the version of the redactor |
+| **`source`** | What was read of one file. The first transcript of a session is named `0`, and each further one has the next number: a second file, or one that was written anew. The numbers say in which order `recalld` saw them, and nothing else. A long result is named by its file. `lines`, `bytes` and `hash` (SHA-256) are of all that was read of it, unpacked and before redaction. `path`, `size` and `mtime` are of the file as it was found last. `unknown` counts its lines that no reader understands |
+| **`part`** | Whole lines, as JSONL in zstd level 3, at most 4 MiB unpacked or 5,000 lines, or one longer line. `rules` is the version of the redactor. The frame has zstd's own checksum, of the redacted lines, so damage is noticed. There is no other hash of a part: one of the original lines would help to guess what was taken out |
 | **`forgotten`** | SHA-256 of a session's name (section 7) |
 
 **New lines, the position and the hash are one transaction**, which checks that the position is still where the pass began. So a crash leaves either all of it or nothing, and no start has to repair or compare anything. New lines are added to the last part, which is written again with them until it is full. If the disk is full, the transaction fails, nothing is lost that was stored, and `status` says so.
@@ -88,15 +89,18 @@ forgotten(hash PRIMARY KEY)
 |---|---|
 | is no JSON | as text, redacted. It yields no events |
 | is longer than 16 MiB | as `{"recalld":{"gap":"too long","bytes":…}}`, so that the next line has the right number |
+| is not UTF-8 | as `{"recalld":{"gap":"not UTF-8","bytes":…}}`. There were 3 such lines among 1.08 million |
 | is not finished (no line feed yet) | when it is finished |
 
 ### When a file is copied
 
-**Every 5 minutes, before each search, and at the start.** `recalld` looks at the size and time of every transcript (about 90 ms for 8,158 files) and copies what is new, the newest file first. A file whose size and time are those in `source` is not opened. It waits for no limit of a harness, since that is a setting (30 days in Claude Code), and since Codex can compress a file or write it anew after 7 days.
+**Every 5 minutes, before each search, and at the start.** `recalld` looks at the size and time of every transcript (about 90 ms for 8,158 files) and copies what is new, the session with the newest file first. In which order the files of one session come does not matter (section 3). A file whose path, size and time are those in `source` is not opened. It waits for no limit of a harness, since that is a setting (30 days in Claude Code), and since Codex can compress a file or write it anew after 7 days.
 
 **No file is kept open between two passes.** Whoever deletes a transcript wants it gone.
 
 **What can still be lost:** lines that were in the file for less than 5 minutes when a person deleted it, and all that a harness deleted while `recalld` did not run for weeks. What **was** copied stays after a person deletes the harness's file. Only `recalld forget` removes it, and `recalld install` says so.
+
+**Files that are not in `source`** are remembered in memory, with path, size and time, and what was found: one that waits for its parent, one of a forgotten session, or a second copy. Each is looked at once more after a start, and again when its size or time changes.
 
 ### Which source a file goes on with
 
@@ -109,7 +113,11 @@ A path and an offset do not name a line for good (measurements: Codex compresses
 - **One is the same:** it goes on with that one, or with the longest if there are several. `x.jsonl` and `x.jsonl.zst` are one file in this sense, also in another directory, since the session is named in the file. If both are there, the unpacked one is read.
 - **None is the same:** a new source begins at line 1. The others stay, and their lines can still be opened. If a search finds the same text in two of them, it shows the one with the higher number.
 
-So nobody has to know why there is another file, and names of files mean nothing. If a file is there twice, as a copy in another directory (not seen so far), at worst each gets a source of its own, once. An earlier draft compared a file only with the last source of its session. Then each of two files would have been taken for a new version of the other, and every pass would have stored both once more.
+**The source then gets the file's path, size and time, also if there was no new line.** Codex compresses a file, or moves it to `archived_sessions`, without a new line, and else every pass would unpack and compare all of these again.
+
+**If two files are there that go on with the same source** (a copy in another directory, not seen so far), the one with more lines is read. If they are the same, it is the one that `source` has already. The other one is remembered in memory as a second copy, so the path does not go back and forth. If they differ later, one of them no longer begins with the source's lines, and gets a source of its own, once.
+
+So nobody has to know why there is another file, and names of files mean nothing. An earlier draft compared a file only with the last source of its session. Then each of two files would have been taken for a new version of the other, and every pass would have stored both once more.
 
 For `agy`, only `transcript_full.jsonl` is read, or `transcript.jsonl` if there is no full one. The `chunks` are copies of it.
 
@@ -125,7 +133,9 @@ The scope of a search needs the folder, and not every transcript has it. **No tr
 4. If the session itself calls `recalld`, the folder that its harness works in.
 
 - **The first three are step 2**, though only a search needs them. The record outlives the harness's files, and later there may be nobody left to ask. The fourth comes with `recalld mcp`. A folder that was found once stays.
-- **`agy`'s database** is opened read-only and without following a link, when a pass copies something of a session of `agy` that has no folder yet, for one query by the conversation's ID. Its format is `agy`'s own affair and can change. If the query fails, the other three are left, and `status` says so.
+- **A folder that is learned late goes to the subagents too**, and to theirs, as far as they have none, in the same transaction. In a session's first turn `agy` may not have written its database yet.
+- **`agy`'s database** is `conversation_summaries.db` in the directory that has `brain`, by default `~/.gemini/antigravity-cli`. It is asked when a pass copies something of a session of `agy` that has no folder yet: `SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?`. That is a list in JSON (in all 1,489 rows on the measured Mac). Its format is `agy`'s own affair and can change. If the query fails, the other three are left, `status` says so, and the next pass that copies something of the session asks again.
+- **How it is opened:** by its path below the resolved directory (section 8), with `SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW` and 200 ms to wait for a lock. It is in WAL mode. Tried with SQLite 3.54 on a database made for it: a link in any part of the path is refused, and so is a `-wal` that is a link. Rows that are only in the log are found, also while another process writes. `immutable=1` does not find those. But if `agy` has ended and taken its log away, a read-only open fails, since SQLite may not make a new one. **So `immutable=1` is used if there is no `-wal`, and only then.** Nothing is ever written to `agy`'s directory. The one exception is a mark in `-shm`, by which a reader holds its place in the log, as every reader of such a database does.
 - **A session without a folder is only in the scope `all`.** `beyond` counts what is found there, so an answer does not hide it, and `status` says how many there are.
 
 ### Claude Code's long results
@@ -136,7 +146,7 @@ A result that is too long for the transcript is in a file beside it, `projects/<
 
 - **Copied are regular files whose name matches `[A-Za-z0-9_-]+\.txt`** (5,087 of the 5,109). The others are pictures, PDFs and a few other files, and are left out.
 - **Once, as soon as a file is 5 seconds old.** None of the 5,109 was changed later than 0.3 s after it was created. A later change would not be seen. A search in these 5 seconds finds only the beginning, which the transcript has.
-- **As lines of plain text**, split at line feeds, in parts like any other source. What is not UTF-8 or is longer than 16 MiB (one file each) is stored as one line that says so.
+- **As lines of plain text**, split at line feeds, in parts like any other source. The file is finished, so its last line is stored also if no line feed follows. Whether one did is not kept. What is not UTF-8 or is longer than 16 MiB (one file each) is stored as one line, with the same text as such a line of a transcript.
 - **Also if the transcript is gone** (5 of 305 directories). The session then has only its name. A tombstone counts here as everywhere.
 - **It belongs to the main session.** It is redacted with that session's secrets, and `forget` and `redact` treat it like the transcript.
 
@@ -170,12 +180,33 @@ impl Secrets {
 }
 ```
 
-- **First gather, then redact.** A pass that finds new lines gathers the secrets of all of them and of new long results, and then redacts them with everything that the session has named. So a secret that is named in a result is taken out of the transcript too, and the other way round.
-- **After a restart the secrets are gathered again** when the session has something new: from the beginning of each of its transcripts, of which the one with new lines is read then anyway to compare it, and from the long results that are still there. If a session has nothing new, its secrets are not needed, since nothing of it is redacted.
+- **First gather, then redact.** The next part says how.
 - **`redact_line`** goes through the strings of the line, field names too, and gives each to the rules together with the name of its field: in `{"password": "horse battery"}` the string itself shows nothing. The strings of a list have the list's name. Only the finding is written anew. All other bytes stay, and the line stays valid JSON. A line that is no JSON is taken for a text.
 - **`redact_text`** takes the whole text, since a private key goes over many lines. It leaves the line feeds of what it takes out, so no line gets another number, now or when `redact` runs later.
 
-**What is missed:** a secret that nothing marks. A number, as in `{"password": 12345678}`, and a value whose name is itself a value, as in `{"name": "password", "value": "…"}`. The same secret written in another way, such as `\u0026` for `&` inside of quoted JSON. One that stands in a line that was copied before the line that names it. One that is named in a session and repeated in its subagent, since each has its own secrets. And after a restart, one that only a long result named whose file is gone by then.
+**What is missed:** a secret that nothing marks. A number, as in `{"password": 12345678}`, and a value whose name is itself a value, as in `{"name": "password", "value": "…"}`. The same secret written in another way, such as `\u0026` for `&` inside of quoted JSON. One that is named in a session and repeated in its subagent, or the other way round, since each has its own secrets. A long result of a subagent belongs to the main session (section 2), so what only the subagent's transcript names stays in it. And in lines that come after a restart, a secret that only a file named which is gone by then: in the record its value was taken out.
+
+### Before new lines are stored
+
+A secret can be named after it was there: in a later line, in a later part, in a long result that comes 5 seconds later, in another file of the session, or by better rules. Once the line that names it is stored, its value is nowhere in the record any more, and no later run could find the copies. So:
+
+> **Before anything new of a session is stored, all that is stored of it is clean, by the rules in force and by every name that is known by now.**
+
+When a pass finds something new in a session, it does this:
+
+1. **Gather.** First from what is in the record already: the lines of each of its transcripts up to where they were read, and its long results. All from the harness's files, as far as they are there. While `recalld` runs it has these secrets in memory, so only a restart costs this. Then from all that is new: the new lines of all its files, and its new long results.
+2. **Clean what is stored, if it has to be:** if the second half named a secret that the first did not, or if the session has a part with older `rules`. This is the job of `recalld redact` (section 7) for this one session, with the secrets of step 1 and those that its stored lines name.
+3. **Store the new lines**, one part for each job, redacted with all of that, and only up to where step 1 has read. Lines that came meanwhile wait for the next pass.
+
+- **So the order does not matter**, neither of files nor of parts nor of long results. If it is broken off, also between two parts, the next pass reads the files from the beginning, and finds the names again together with the lines that are not stored yet.
+- **If a job of a session fails**, as on a full disk, its secrets are dropped from memory, and the next pass begins with step 1 as after a restart. Else it would know the name already, take the stored lines for clean, and store the line that names it.
+- **All parts of a session have the same `rules`** when a line is added, so a part never has lines of two versions.
+- **The log is emptied after it** (section 7). If a search is running, a later pass tries again. Nobody was told that anything is done.
+- **It needs one thing more from `Secrets`:** `gather_line` and `gather_text` say whether there was a new one.
+
+**How often this matters**, counted in 2,185 transcripts of the measured Mac with 1.08 million lines, as if each line were stored as soon as it was written: 548 lines name a new secret, in 173 of the files, and at most 53 in one. **715 lines, in 46 files, have a secret that is named only later.** Without this rule they would keep it. Long results and sessions in several files were not counted.
+
+**What it costs:** a line that names something new makes `recalld` read the session's record once, at about 40 MB/s, so 465 MB take about 12 s. Mostly nothing is found, and then nothing is written and the index stays as it is. A search that waits for this session says `complete: false` after 2 seconds.
 
 ### The rules that step 1 changed
 
@@ -242,7 +273,8 @@ A secret of 1 MiB or more would take too much space in that table. Each of those
 
 ```sql
 -- index.db. Its user_version is that of this schema and of the readers
-passage (id, session, source, line, piece, kind, time, tool, abandoned)
+passage (id, session, source, line, number, piece, kind, time, tool, abandoned)
+        -- number: Codex's own number of the line, else null
 words   USING fts5(text, content='', tokenize='porter unicode61')
         -- and once: INSERT INTO words(words, rank) VALUES('secure-delete', 1)
 indexed (source PRIMARY KEY, lines, began, number)
@@ -276,7 +308,7 @@ The passages of up to one part, and `indexed`, are one transaction. The writer i
 `abandoned` says that a person once went back to before this line. It can still be found, and the hit says so.
 
 - **In one file** a reader says it with `Rewound`. That is about lines that are in the index already.
-- **In Codex the later file says it.** Codex numbers the lines of a session through all its files, and a second file begins with the number that the person went back to: if the first one ends at 100 and the second begins with 93, then 93 to 100 of the first are given up. So **a line is given up if a file of the same session that began later begins with its number or a smaller one.** This is looked at from both sides, since the newest file is copied first: new lines look at the files that are in the index, and the first line of a file looks at the lines that are. Which file began later is said by the time of the first line, and not by the source's number.
+- **In Codex the later file says it.** Codex numbers the lines of a session through all its files, and a second file begins with the number that the person went back to: if the first one ends at 100 and the second begins with 93, then 93 to 100 of the first are given up. So **a line is given up if a file of the same session that began later begins with its number or a smaller one.** This is looked at from both sides, since the newest file is copied first: new lines look at the files that are in the index, and the first line of a file looks at the lines that are. Which file began later is said by the time of the first line, and not by the source's number. If two have the same time, or one has none, neither counts as later, and nothing is marked. **The number is kept for each passage**, and not worked out from the place in the source: a second file does not begin at 1, and a file that was written anew can lack lines.
 - **The mark stays.** In Pi a person can go back to a branch that they had left. Its lines are still marked then. To take the mark back, the readers would have to keep the whole tree, for a word in a hit that hides nothing. None of the 5 sessions of Pi on the measured Mac has a branch.
 
 ### A search catches up first
@@ -337,7 +369,7 @@ So whoever wants to know the parent asks the reader, and does not look for a fie
 
 **A call to an MCP server** comes out the same for each harness: `tool` is `mcp__<server>__<tool>`, `input` its arguments as JSON, and `text` its result. In Codex that is the `McpToolCall` item, which is there also if a script made the call, and in `agy` it is unwrapped from `call_mcp_tool`.
 
-`recalld status` counts the lines that no reader understands, so that a harness's new format is noticed.
+`recalld status` counts the lines that no reader understands, so that a harness's new format is noticed. **From step 2 on each line that is copied goes through the reader**, which also says the folder and the branch when they come late. Its events are thrown away until step 3, but for the count of lines with `Unknown`, which is stored with them (`source.unknown`). It is the count of the reader that copied them.
 
 ## 6. Tools
 
@@ -398,11 +430,18 @@ This also happens at each start, in case the last run ended before it.
 
 ### `recalld forget <session>`
 
-It shows what would go and asks: the session, its subagents, and where the harness's own files are. **It is always the whole family.** Given a subagent, it names the session at the top, whose long results may be the subagent's.
+It shows what would go and asks: the session, its subagents, and where the harness's own files are. **It is always the whole family**, since the long results of the session at the top may be a subagent's.
 
-1. **Tombstones** for the session and for each of its subagents that the record knows, in one transaction. From now on nothing of them is copied or indexed.
+| Given | It does |
+|---|---|
+| A session at the top | as below |
+| A subagent | nothing. It names the session at the top, and the command for it. The top is the last name that one finds by going from parent to parent, also if that one is not in the record itself. So an orphan can be forgotten too, by the name of its parent |
+| A session that is not in the record | It says so, and asks. Then it does the same: the tombstone keeps it from being copied, and its subagents in the record go. Else the next pass would copy a session that the person wanted gone a minute after it began |
+| Something that is not the name of a harness, a hyphen and an ID (`[A-Za-z0-9._-]+`) | an error |
+
+1. **Out of the memory, and tombstones.** In memory `recalld` drops what it has of the family: the secrets, which files it has read and up to where, and lines that were read and are not stored. In one transaction the session gets a tombstone, and so does each of its subagents in the record, **with their subagents, down to the last**. From now on nothing of them is copied or indexed. Since no file of them is known any more, the next pass looks at each as at a new one, and comes to its tombstone.
 2. **Out of the index**, with the text from the record.
-3. **Out of the record**: `part`, `source` and `session`.
+3. **Out of the record**: the rows of the whole family in `session`, and with them all of `source` and `part`, **in one transaction**. If `session` went first and `recalld` ended then, no start would find the rest.
 4. **Empty the logs**, and say that it is done.
 
 If `recalld` ends in between, the next start sees sessions in the record that have a tombstone, and goes on at step 2 before it answers anybody.
@@ -423,15 +462,15 @@ Runs the rules of this version over every session with a part whose `rules` are 
 
 1. **Gather** the secrets from all its stored lines and long results, and redact them in memory. If nothing changes, only `rules` is updated.
 2. **Take the whole session out of the index**, with the old text.
-3. **Store all its changed parts in one transaction**, with the new `rules`. The number of lines stays the same.
+3. **Store all its changed parts in one transaction, and in the same one give all its other parts the new `rules`.** Else `status` would go on to name the session, and each further run would do all of it again. The number of lines stays the same. The text of a long result is put together from its parts first, since a private key can go over the end of one.
 4. Index it again, like anything that is in the record and not in the index.
 
 After the last session it empties the logs, also if there was nothing to change, and says how many lines changed. If it is broken off, a person runs it again, and it goes on with the sessions that are left.
 
 - **Why a session at once and not each part.** If a part with the name of a secret were stored first, and `recalld` ended then, nobody would know the secret any more, and its copies in other parts would stay. The model found this.
-- **What it cannot find:** copies of a secret whose named line was redacted already by older rules, since its value is nowhere. And lines of a subagent, as in section 3.
+- **What it cannot find:** copies of a secret whose named line was redacted already by older rules, since its value is nowhere in the record. The run before a copy finds it if the harness's file is still there. And lines of a subagent, as in section 3.
 - **What it costs.** It reads everything twice, so about an hour of one core for 50 GB unpacked. While it works on a session nothing else is written, and searches say `complete: false` after 2 seconds. The largest transcript on the measured Mac has 465 MB, which is about half a minute for the redactor. To take a session out of an index of tens of gigabytes was not measured.
-- **`status` says** how many sessions have older rules. Nothing runs by itself.
+- **`status` says** how many sessions have older rules. **By itself it runs only for a session that has something new**, before that is stored (section 3). After an update these are the sessions that are still in use, one after the other. All others wait for the person.
 
 ## 8. Files and trust
 
@@ -439,7 +478,7 @@ After the last session it empties the logs, also if there was nothing to change,
 
 - **`recalld`'s own directory** is made with mode `0700`, and its databases with `0600`. At each start, before it opens anything in it, it checks with `lstat` that the directory is no link, belongs to its user, and gives **no right at all** to others (`mode & 0o077 == 0`). Else it does not start and says why. This also covers the socket, the logs and the lock, whatever their own mode is in the first moment.
 - **The socket** is `0600`, and `recalld` checks with the kernel that the other side has the same user, as `onod` does.
-- **The harnesses' files.** The directory of each harness is resolved once at the start, links included, since a person may keep it elsewhere (on the measured Mac `~/.claude` is a link). Below it no link is followed: each file is opened by its resolved path with `O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC`, and read only if `fstat` says that it is a regular file. The first flag refuses a link in any part of the path, and the second keeps a FIFO from blocking (both tried). Not `fs::canonicalize` for each file, as in `codex.rs`, since that follows links.
+- **The harnesses' files** are in `~/.claude/projects`, `~/.codex/sessions` and `~/.codex/archived_sessions`, `~/.gemini/antigravity-cli/brain`, and `~/.pi/agent/sessions`. Each of these is resolved once at the start, links included, since a person may keep it elsewhere (on the measured Mac `~/.claude` is a link). Below it no link is followed: each file is opened by its resolved path with `O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC`, and read only if `fstat` says that it is a regular file. The first flag refuses a link in any part of the path, and the second keeps a FIFO from blocking (both tried). Not `fs::canonicalize` for each file, as in `codex.rs`, since that follows links.
 - **No path comes from outside.** Paths are found by listing directories. A call can name an address, and a transcript can name nothing.
 - **Any program of the same user can read the record**, as it can read the transcripts. Keeping them for good makes that worse: a secret that the redactor missed no longer goes away after 30 days. FileVault, `redact` and `forget` are what there is against it. `hash` in `source` is of the original lines, so whoever has the record could check a guess at a short password with it.
 - **Nothing leaves the machine.** `recalld` opens no network connection.
@@ -474,16 +513,16 @@ Each of these was in an earlier draft. Without it there is less to build, and le
 
 ## 10. What the model checks
 
-[`specs/recalld.spock`](../../specs/recalld.spock) has 66 expectations. Spock checks 10 models in full and finds 56 expected counterexamples.
+[`specs/recalld.spock`](../../specs/recalld.spock) has 76 expectations.
 
 | Model | States | Checks |
 |---|--:|---|
 | `store` | 8,216 | One transcript in one file: the harness writes, deletes, compresses and rewrites it, while `recalld` copies, indexes, crashes, fills its index again line by line, and forgets |
 | `files` | 197,128 | A session in up to three files that are all there, after rewinds as in Codex. One of them can be written anew. They are copied and indexed in any order |
-| `cleans` | 784 | A secret that one line names and another repeats: new rules, `redact`, `forget`, a new index, restarts, a search that is still running or lets go between two wordings, and what a deletion leaves in the logs |
+| `cleans` | 2,130 | A secret that one line names and another repeats, copied in any order, also after the file that names it is gone: new rules, `redact`, a job that fails, `forget`, a new index, restarts, a search that is still running or lets go between two wordings, and what a deletion leaves in the logs |
 | `session` | 2,816,296 | Step 1: what a session has named as secret, in up to three lines and long results, with restarts and a limit. A drive replays it against `Secrets`, and against 15 copies with one fault each |
 | `echoes` | 128 | Repeats after adjacent logins, ports, escaped headers and a full set of build keys. Assignment boundaries survive. A drive reads back the redacted strings and catches six faults |
-| `family` | 178 | A session, its subagent and the subagent's own. Files come and go, and the first is forgotten |
+| `family` | 256 | A session, its subagent and the subagent's own. Files come and go, and the first is forgotten |
 | `reads` | 85,931 | Two searches while files grow, in their scope and beyond it |
 | `two_readers` | 1,753,018 | Two daemons at once, which the lock prevents |
 | `roles` | 553,739 | Step 4: two tabs, two projects, several roles at once, `/clear`, moves, handovers, quoted blocks and a subagent |
@@ -503,17 +542,22 @@ Each rule was left out once, and the model then fails:
 | The same (`redact`) | after a crash the secret stays in the index, and `redact` says that it is done |
 | One writer | a copy, or `redact`, brings the forgotten session back. A line with the secret is indexed again during `redact` |
 | `redact` stores a session at once | after a crash the secret's copies stay |
+| `redact` gives the new `rules` to all parts | a session stays among those with older rules |
 | Secrets are gathered again after a restart | the secret is stored |
+| What is stored is cleaned before new lines are stored | a secret that was there before its name stays: in a line by the same rules (another file or part, or a long result), and in one by older rules |
+| After a job that failed the secrets are gathered again | the same |
+| `forget` empties the memory | the next pass goes on where it was and copies the session again. And its secrets are still in memory |
+| `forget` takes a session out of the record at once | after a crash its lines are left, and no start finds them |
 | "Done" waits until the logs are empty | the text is still in a file, or a running search returns it. For `forget` and for `redact` |
 | A search runs until its answer, over all its wordings | `forget` says that it is done, and then the answer has the forgotten text |
-| Each known subagent gets a tombstone | a subagent of a subagent comes back |
+| Each known subagent gets a tombstone, and so does each of theirs | a subagent comes back, or a subagent of a subagent |
 | A new file looks at its parent's tombstone | a subagent comes back |
 | The parent is looked at first | the same |
 | A search waits for a pass that began after it | it misses lines of its own turn, and does not say so |
 | An answer says that it is behind, and so does the count beyond the scope | the same, and a zero that is not true |
 | The transaction checks where the pass began (matters only with two daemons, which the lock prevents) | a line is indexed twice |
 
-Seven more rules are about `roles` (section 12). Ten models show that the interesting cases happen, such as a session that is forgotten while its index is half full. `store` was also checked once with 4 lines (18,261 states) and once with 2 rewrites (27,703).
+Seven more rules are about `roles` (section 12). Fourteen models show that the interesting cases happen, such as a session that is forgotten while its index is half full. `store` was also checked once with 4 lines (18,261 states) and once with 2 rewrites (27,703).
 
 **Not modeled:** the redactor's rules but for those of `session` and `echoes`, parsing, ranking, a full disk, copies in other sessions, and the bytes that SQLite leaves behind. These need tests. The models take a job's transactions for whole, and allow the losses that section 2 names. The models of vectors in the last draft (`ed60157`) are gone with them. Step 6 needs them again.
 
@@ -523,7 +567,7 @@ By the project's rule each step lands with its drive, in `crates/recalld/drive/`
 
 ### Step 1: redactor and readers, in `ono-harnesses`
 
-- `Secrets`, `RULES` and the rules of section 3, after `fix/redactor-gaps` is on `main`. `agents_history` goes on with the same rules.
+- `Secrets`, `RULES` and the rules of section 3. `agents_history` goes on with the same rules.
 - `Event`, `About` and the full reader for all four harnesses (section 5).
 - **Done when:** each row of the redactor's table is a test, and so are the times. A line that was redacted is still valid JSON, with all other bytes as they were. The readers have run over all transcripts of a real machine, and it is known how many lines they do not understand.
 
@@ -532,16 +576,21 @@ By the project's rule each step lands with its drive, in `crates/recalld/drive/`
 **It comes before search, since each day without it loses transcripts.**
 
 - `crates/recalld` with the daemon, `install` (LaunchAgent), `status`, `forget` and `redact`. Sections 1, 2, 7 and 8 without the index.
-- **Done when** drives for `store` and `files` (without their index), `cleans` and `family` pass, and these tests:
+- It needs both halves of step 1 on `main`: the readers, and `Secrets` with `RULES`.
+- **Done when** drives for `store`, `files` and `cleans` (all without their index) and `family` pass, and the tests below. There is no search yet, so in the drive of `cleans` a second connection holds a read transaction open on `record.db`. That is what keeps SQLite from emptying the log.
   - `kill -9` during a copy, a `forget` and a `redact`, and a disk that is full
   - no byte of a forgotten session or a redacted secret in any file of the directory, also when a reader held the log back
   - a secret named in a long result and repeated in the transcript, the other way round, and both again after a restart
+  - a secret that is there before its name: in an earlier part, in a newer file of the same session, and in a part by older rules. Each also with `kill -9` and with a full disk between the cleaning and the copy
+  - `forget` of a session that is still being written, of one that was never copied, of a subagent, and of an orphan. After it `recalld` has no secret of the family in memory
+  - after a `redact` that changes one part of three, all three have the new `rules`
   - a long result that is a link, a FIFO, not UTF-8 or too long, and a transcript that names `/etc/passwd` as its long result
   - a directory with mode `0750`, with another owner, and as a link. A harness's directory that is a link
   - a Codex file that is compressed or written anew while it is read, and a file that a person deletes during a pass
+  - a Codex file that is compressed or moved without a new line is unpacked once, and not again in the next pass. The same for a second copy in another directory
   - a Codex session in three files that are all there, copied from the newest on, before and after a restart and with one of them compressed: each line is in the record once
   - an `agy` subagent whose parent was forgotten, first seen when it had only the line of a start hook
-  - the folder of an `agy` session, from each of the places of section 2, and with a database that is locked, damaged or of another format
+  - the folder of an `agy` session, from its database and from its parent, also if the parent's comes later. With a database that is locked, damaged, of another format, a link, or without its log
 
 ### Step 3: search
 

@@ -6,8 +6,9 @@
 //           copies it into the record, indexes the record, crashes, makes its index again, and forgets.
 // `Files`:  one session in several files that are all there, as Codex leaves them after a rewind. Which source each goes on
 //           with, and which lines were given up.
-// `Cleans`: one session with a secret that is named in one line and repeated in another. New rules, `recalld redact`, the
-//           index made again, forgetting, searches that are still running, and what a deletion leaves in the files.
+// `Cleans`: one session with a secret that is named in one line and repeated in another, copied in any order. New rules,
+//           `recalld redact`, the index made again, forgetting, searches that are still running, what a deletion leaves in
+//           the files, and what is still in memory.
 // `Session`: what the redactor keeps of one session, and which text it takes out because of it. A drive test at the end
 //           replays it against `Secrets` in `ono-harnesses`. `Cleans` takes that for granted.
 // `Family`: a session, its subagent, and the subagent's own. The person forgets the first.
@@ -32,6 +33,7 @@ const POSITION_IS_STORED_WITH_THE_LINES: Bool;
 const REBUILDS_IN_PLACE: Bool;
 const LEAVES_THE_INDEX_FIRST: Bool;
 const ONE_WRITER: Bool;
+const FORGET_EMPTIES_THE_MEMORY: Bool;
 
 type Line = 1..=LINES;
 
@@ -343,7 +345,8 @@ impl Store {
         Self {
             ..self,
             forgetting: Asked,
-            known: false,
+            // Or the next pass goes on where it was, and never comes to the tombstone.
+            known: self.known && !FORGET_EMPTIES_THE_MEMORY,
         }
     }
 
@@ -517,11 +520,16 @@ model store {
     const REBUILDS_IN_PLACE = true;
     const LEAVES_THE_INDEX_FIRST = true;
     const ONE_WRITER = true;
+    const FORGET_EMPTIES_THE_MEMORY = true;
     const FILES = 3;
     const COMPARES_WITH_EACH_SOURCE = true;
     const LOOKS_BACK_AND_AHEAD = true;
     const GATHERS_FROM_THE_BEGINNING = true;
+    const CLEANS_WHAT_IS_STORED_FIRST = true;
+    const A_FAILED_JOB_EMPTIES_THE_MEMORY = true;
     const REDACTS_A_SESSION_AT_ONCE = true;
+    const ALL_PARTS_GET_THE_NEW_RULES = true;
+    const REMOVES_A_SESSION_AT_ONCE = true;
     const WAITS_UNTIL_THE_LOG_IS_EMPTY = true;
     const A_SEARCH_RUNS_UNTIL_ITS_ANSWER = true;
     const PIECES = 3;
@@ -540,6 +548,7 @@ model store {
     const RECOGNIZES_BLOCKS = true;
     const RESERVES_ROOM = true;
     const TOMBSTONE_FOR_EACH_SUBAGENT = true;
+    const LOOKS_FOR_THEIR_SUBAGENTS_TOO = true;
     const LOOKS_AT_THE_PARENTS_TOMBSTONE = true;
     const READS_THE_PARENT_FIRST = true;
     const SEARCHES = 2;
@@ -611,6 +620,14 @@ model the_record_is_emptied_before_the_index {
 model a_copy_ends_after_forgetting {
     ..store;
     const ONE_WRITER = false;
+    invariants = [Store::what_is_forgotten_stays_forgotten];
+    expect = invariant(Store::what_is_forgotten_stays_forgotten);
+}
+
+// The second review of step 2: the file is still known by its inode, and the session is copied again.
+model a_pass_goes_on_from_memory_after_forgetting {
+    ..store;
+    const FORGET_EMPTIES_THE_MEMORY = false;
     invariants = [Store::what_is_forgotten_stays_forgotten];
     expect = invariant(Store::what_is_forgotten_stays_forgotten);
 }
@@ -768,7 +785,9 @@ impl Files {
         }
     }
 
-    // `s` is of a file that was begun later, and that begins with this line's number or a smaller one.
+    // `s` is of a file that was begun later, and that begins with this line's number or a smaller one. The number is Codex's
+    // own, which the index keeps for each passage. The place in the source is another one, as soon as there is a second file
+    // or a line was left out.
     fn gives_up(self, s: Source, line: Numbered) -> Bool {
         let first = self.record[s].head();
         first.file > line.file && first.number <= line.number
@@ -928,11 +947,15 @@ model a_file_can_be_given_up_whole {
 // ─── A secret, and what is left of it ────────────────────────────────────────
 
 const GATHERS_FROM_THE_BEGINNING: Bool;
+const CLEANS_WHAT_IS_STORED_FIRST: Bool;
+const A_FAILED_JOB_EMPTIES_THE_MEMORY: Bool;
 const REDACTS_A_SESSION_AT_ONCE: Bool;
+const ALL_PARTS_GET_THE_NEW_RULES: Bool;
+const REMOVES_A_SESSION_AT_ONCE: Bool;
 const WAITS_UNTIL_THE_LOG_IS_EMPTY: Bool;
 const A_SEARCH_RUNS_UNTIL_ITS_ANSWER: Bool;
 
-// Two lines, also of two files, or a line and a long result beside the transcript.
+// Two lines, also of two files or in two parts, or a line and a long result beside the transcript. Either can be copied first.
 type Spot =
     | NamesIt
     // Nothing marks it there. It is known only from the other one.
@@ -956,13 +979,15 @@ struct Rewritten {
     // Those that were stored when it began.
     spots: Set<Spot>,
     knows_the_secret: Bool,
+    // It is the first half of a copy, and nobody is told that it is done.
+    is_for_a_copy: Bool,
 }
 
 type Job =
     | Rests
     // The first of the two databases is done.
     | Halfway(Rewritten)
-    | Rewrote
+    | Rewrote(Rewritten)
 
 struct Cleans {
     up: Bool,
@@ -970,6 +995,10 @@ struct Cleans {
     is_newer: Bool,
     // In memory: the secrets that this session has named so far.
     knows: Bool,
+    // The harness's files. One can be gone by the time that `recalld` starts again.
+    files: Set<Spot>,
+    // Its row in `session`. A start looks there for what has a tombstone and is not gone yet.
+    has_row: Bool,
     record: Map<Spot, Option<Text>>,
     by_newer: Map<Spot, Bool>,
     index: Map<Spot, Option<Text>>,
@@ -980,8 +1009,11 @@ struct Cleans {
     search: Option<Snapshot>,
     // It has let go of the databases between two of its wordings, and keeps what it has found.
     is_between: Bool,
+    // It was said when the line that names the secret was in the record.
     said_clean: Bool,
     said_forgotten: Bool,
+    // The secret was forgotten at a restart, and the file that named it was gone. The design admits that.
+    is_cut_off: Bool,
 }
 
 impl Cleans {
@@ -990,6 +1022,8 @@ impl Cleans {
             up: true,
             is_newer: false,
             knows: false,
+            files: {NamesIt, RepeatsIt},
+            has_row: false,
             record: {s -> None for s: Spot},
             by_newer: {s -> false for s: Spot},
             index: {s -> None for s: Spot},
@@ -1000,6 +1034,7 @@ impl Cleans {
             is_between: false,
             said_clean: false,
             said_forgotten: false,
+            is_cut_off: false,
         }
     }
 
@@ -1026,17 +1061,86 @@ impl Cleans {
         self.traces | secret | session
     }
 
+    action file_goes_away(self) -> Cleans {
+        require NamesIt in self.files;
+        Self {
+            ..self,
+            files: self.files - {NamesIt},
+        }
+    }
+
+    // What a pass knows once it has read this one. To read new lines it reads the files from their beginning, and compares
+    // them. The secrets come with that, as far as the files are still there.
+    fn knows_with(self, s: Spot) -> Bool {
+        let was_read = self.record[NamesIt] != None && NamesIt in self.files;
+        self.is_newer && (self.knows || s == NamesIt || was_read && GATHERS_FROM_THE_BEGINNING)
+    }
+
+    fn stored(self) -> Set<Spot> {
+        {s for s: Spot if self.record[s] != None}
+    }
+
+    // Something is stored by older rules, or this one names a secret that nothing had named when the others were stored.
+    fn has_to_clean_before(self, s: Spot) -> Bool {
+        let has_older = exists t in self.stored() {
+            !self.by_newer[t]
+        };
+        self.is_newer
+        && self.stored() != {}
+        && (has_older || self.knows_with(s) && !self.knows && s == NamesIt)
+    }
+
     action copies(self, s: Spot) -> Cleans {
-        require self.is_free() && !self.has_tombstone && self.record[s] == None;
-        require s == NamesIt || self.record[NamesIt] != None;
-        // To read new lines it reads the file from its beginning, and compares it. The secrets come with that.
-        let knows = self.knows || s == NamesIt || GATHERS_FROM_THE_BEGINNING;
-        let text = if self.is_newer && knows { Redacted } else { WithSecret };
+        require self.is_free() && !self.has_tombstone && self.record[s] == None && s in self.files;
+        require !CLEANS_WHAT_IS_STORED_FIRST || !self.has_to_clean_before(s);
+        let knows = self.knows_with(s);
         Self {
             ..self,
             knows,
-            record: self.record.update(s, Some(text)),
+            has_row: true,
+            record: self.record.update(s, Some(if knows { Redacted } else { WithSecret })),
             by_newer: self.by_newer.update(s, self.is_newer),
+            is_cut_off:
+                self.is_cut_off
+                || !knows && self.record[NamesIt] == Some(Redacted) && !(NamesIt in self.files),
+        }
+    }
+
+    // The same job as `recalld redact`, for this session alone. The new line is stored after it, so if `recalld` ends in
+    // between, the next pass finds the line again, and the name in it.
+    action copy_cleans_first(self, s: Spot) -> Cleans {
+        require CLEANS_WHAT_IS_STORED_FIRST;
+        require self.up && self.job == Rests && !self.has_tombstone;
+        require self.record[s] == None && s in self.files && self.has_to_clean_before(s);
+        let knows = self.knows_with(s) || self.record[NamesIt] == Some(WithSecret);
+        Cleans {
+            ..self,
+            knows,
+        }.rewrites(Rewritten {
+            spots: self.stored(),
+            knows_the_secret: knows,
+            is_for_a_copy: true,
+        })
+    }
+
+    // A full disk, say. The new line is not stored. If the memory still had its name, the next pass would take the others for
+    // clean, and store it.
+    action a_job_fails(self) -> Cleans {
+        require let Halfway(new) = self.job;
+        Cleans {
+            ..self,
+            job: Rests,
+            knows: self.knows && !A_FAILED_JOB_EMPTIES_THE_MEMORY,
+        }
+    }
+
+    // The log is emptied when nobody reads. The copy does not wait for that.
+    action copy_goes_on(self) -> Cleans {
+        require let Rewrote(new) = self.job;
+        require new.is_for_a_copy;
+        Cleans {
+            ..self.with_an_empty_log(),
+            job: Rests,
         }
     }
 
@@ -1103,23 +1207,29 @@ impl Cleans {
                         Some(WithSecret)
                     } for s: Spot
                 },
-            by_newer: {s -> self.by_newer[s] || s in spots for s: Spot},
+            // Also of a part in which nothing changes. Else `status` would go on to name the session, and each `redact` would
+            // do all of it again.
+            by_newer:
+                {
+                    s -> self.by_newer[s]
+                    || s in spots
+                    && (
+                        ALL_PARTS_GET_THE_NEW_RULES
+                        || new.knows_the_secret && self.record[s] == Some(WithSecret)
+                    ) for s: Spot
+                },
             traces: self.traces_of(self.record),
         }
     }
 
-    // Also if every line is by these rules already: an earlier run may have ended before the log was empty.
-    action redact_begins(self) -> Cleans {
-        require self.up && self.job == Rests && self.is_newer && !self.has_tombstone;
-        let spots = {s for s: Spot if self.record[s] != None && !self.by_newer[s]};
-        // In a line that is redacted already nobody can read it any more.
-        let new = Rewritten { spots, knows_the_secret: self.record[NamesIt] == Some(WithSecret), };
-        let now = if spots == {} {
+    // Its first transaction.
+    fn rewrites(self, new: Rewritten) -> Cleans {
+        let now = if new.spots == {} {
             self
         } else if LEAVES_THE_INDEX_FIRST {
             self.out_of_the_index()
         } else {
-            self.into_the_record(new, spots)
+            self.into_the_record(new, new.spots)
         };
         Cleans {
             ..now,
@@ -1127,22 +1237,31 @@ impl Cleans {
         }
     }
 
+    // Also if every line is by these rules already: an earlier run may have ended before the log was empty.
+    action redact_begins(self) -> Cleans {
+        require self.up && self.job == Rests && self.is_newer && !self.has_tombstone;
+        let spots = {s for s in self.stored() if !self.by_newer[s]};
+        // In a line that is redacted already nobody can read it any more.
+        let knows = self.record[NamesIt] == Some(WithSecret);
+        self.rewrites(Rewritten { spots, knows_the_secret: knows, is_for_a_copy: false, })
+    }
+
     action redact_goes_on(self) -> Cleans {
         require let Halfway(new) = self.job;
         if new.spots == {} {
             Cleans {
                 ..self,
-                job: Rewrote,
+                job: Rewrote(new),
             }
         } else if !LEAVES_THE_INDEX_FIRST {
             Cleans {
                 ..self.out_of_the_index(),
-                job: Rewrote,
+                job: Rewrote(new),
             }
         } else if REDACTS_A_SESSION_AT_ONCE || !(NamesIt in new.spots) {
             Cleans {
                 ..self.into_the_record(new, new.spots),
-                job: Rewrote,
+                job: Rewrote(new),
             }
         } else {
             // One part, and then the next.
@@ -1170,12 +1289,13 @@ impl Cleans {
     }
 
     action redact_says_so(self) -> Cleans {
-        require self.up && self.job == Rewrote;
+        require let Rewrote(new) = self.job;
+        require !new.is_for_a_copy;
         require self.nobody_reads() || !WAITS_UNTIL_THE_LOG_IS_EMPTY;
         Cleans {
             ..self.with_an_empty_log(),
             job: Rests,
-            said_clean: true,
+            said_clean: self.record[NamesIt] != None,
         }
     }
 
@@ -1186,20 +1306,29 @@ impl Cleans {
         Self {
             ..self,
             has_tombstone: true,
+            knows: self.knows && !FORGET_EMPTIES_THE_MEMORY,
         }
     }
 
     // Again after a crash, as often as it takes. The tombstone keeps the writer from everything else.
     action forget_goes_on(self) -> Cleans {
         require self.up && self.has_tombstone && !self.said_forgotten;
+        // This is how a start finds it.
+        require self.has_row;
         if !Cleans::is_empty(self.index) {
             self.out_of_the_index()
-        } else {
-            require !Cleans::is_empty(self.record);
+        } else if REMOVES_A_SESSION_AT_ONCE {
             Cleans {
                 ..self,
+                has_row: false,
                 record: {s -> None for s: Spot},
                 traces: self.traces_of(self.record),
+            }
+        } else {
+            // The row, and in another transaction what belongs to it.
+            Cleans {
+                ..self,
+                has_row: false,
             }
         }
     }
@@ -1249,7 +1378,10 @@ impl Cleans {
 
     action next(self) -> Cleans {
         any {
-            any s: Spot { self.copies(s), self.indexes(s), },
+            any s: Spot { self.copies(s), self.copy_cleans_first(s), self.indexes(s), },
+            self.copy_goes_on(),
+            self.a_job_fails(),
+            self.file_goes_away(),
             self.rebuilds(),
             self.ends(),
             any is_newer: Bool { self.starts(is_newer), },
@@ -1271,14 +1403,39 @@ impl Cleans {
 
     // ─── Properties ──────────────────────────────────────────────────────────
 
-    fn no_secret_that_the_rules_know_is_stored(self) -> Bool {
-        all s: Spot {
-            self.by_newer[s] ==> self.record[s] != Some(WithSecret)
+    // As soon as the line that names it is stored by the new rules, nobody can learn the secret from the record any more. So
+    // by then it has to be out of all other lines: of those that the same rules have stored,
+    fn what_is_named_is_in_no_other_line(self) -> Bool {
+        self.record[NamesIt] == Some(Redacted)
+        && self.by_newer[RepeatsIt]
+        && !self.is_cut_off
+        ==> self.record[RepeatsIt] != Some(WithSecret)
+    }
+
+    // and of those from before.
+    fn what_is_named_is_in_no_older_line(self) -> Bool {
+        self.record[NamesIt] == Some(Redacted)
+        && !self.by_newer[RepeatsIt]
+        ==> self.record[RepeatsIt] != Some(WithSecret)
+    }
+
+    fn after_redact_no_part_has_older_rules(self) -> Bool {
+        match self.job {
+            Rewrote(new) => all s in self.stored() {
+                self.by_newer[s]
+            },
+            _ => true,
         }
+    }
+
+    // Or the next start does not find what is left of a forgotten session.
+    fn no_line_is_without_its_session(self) -> Bool {
+        self.has_row || Cleans::is_empty(self.record)
     }
 
     fn what_is_said_to_be_clean_is_clean(self) -> Bool {
         self.said_clean
+        && !self.is_cut_off
         ==> !Cleans::has(self.record, WithSecret)
         && !Cleans::has(self.index, WithSecret)
         && !(OfTheSecret in self.traces)
@@ -1290,6 +1447,7 @@ impl Cleans {
         ==> Cleans::is_empty(self.record)
         && Cleans::is_empty(self.index)
         && self.traces == {}
+        && !self.knows
         && self.no_search_has(false)
     }
 
@@ -1312,6 +1470,22 @@ impl Cleans {
             && self.by_newer[RepeatsIt]
         )
     }
+
+    // Witness: a line was stored and indexed with the secret, and is cleaned since a new one names it.
+    fn no_line_is_cleaned_for_a_copy(self) -> Bool {
+        match self.job {
+            Rewrote(new) => !(
+                new.is_for_a_copy && self.record[NamesIt] == None && OfTheSecret in self.traces
+                && self.record[RepeatsIt] == Some(Redacted)
+            ),
+            _ => true,
+        }
+    }
+
+    // Witness: what the design admits.
+    fn no_name_is_ever_cut_off(self) -> Bool {
+        !self.is_cut_off
+    }
 }
 
 model cleans {
@@ -1319,7 +1493,10 @@ model cleans {
     init = Cleans::init;
     next = Cleans::next;
     invariants = [
-        Cleans::no_secret_that_the_rules_know_is_stored,
+        Cleans::what_is_named_is_in_no_other_line,
+        Cleans::what_is_named_is_in_no_older_line,
+        Cleans::after_redact_no_part_has_older_rules,
+        Cleans::no_line_is_without_its_session,
         Cleans::what_is_said_to_be_clean_is_clean,
         Cleans::what_is_said_to_be_forgotten_is_gone,
     ];
@@ -1330,7 +1507,53 @@ model cleans {
 model a_restart_forgets_the_secrets {
     ..cleans;
     const GATHERS_FROM_THE_BEGINNING = false;
-    expect = invariant(Cleans::no_secret_that_the_rules_know_is_stored);
+    invariants = [Cleans::what_is_named_is_in_no_other_line];
+    expect = invariant(Cleans::what_is_named_is_in_no_other_line);
+}
+
+// The second review of step 2: the newest of several files first, one part after the other, or a long result that comes 5
+// seconds later.
+model a_line_names_what_is_stored_already {
+    ..cleans;
+    const CLEANS_WHAT_IS_STORED_FIRST = false;
+    invariants = [Cleans::what_is_named_is_in_no_other_line];
+    expect = invariant(Cleans::what_is_named_is_in_no_other_line);
+}
+
+// The same review: new lines come after an update and before `recalld redact`.
+model new_lines_come_before_redact {
+    ..cleans;
+    const CLEANS_WHAT_IS_STORED_FIRST = false;
+    invariants = [Cleans::what_is_named_is_in_no_older_line];
+    expect = invariant(Cleans::what_is_named_is_in_no_older_line);
+}
+
+model a_name_is_remembered_after_a_failed_job {
+    ..cleans;
+    const A_FAILED_JOB_EMPTIES_THE_MEMORY = false;
+    invariants = [Cleans::what_is_named_is_in_no_other_line];
+    expect = invariant(Cleans::what_is_named_is_in_no_other_line);
+}
+
+model only_changed_parts_get_the_new_rules {
+    ..cleans;
+    const ALL_PARTS_GET_THE_NEW_RULES = false;
+    invariants = [Cleans::after_redact_no_part_has_older_rules];
+    expect = invariant(Cleans::after_redact_no_part_has_older_rules);
+}
+
+model a_session_is_removed_in_two_transactions {
+    ..cleans;
+    const REMOVES_A_SESSION_AT_ONCE = false;
+    invariants = [Cleans::no_line_is_without_its_session];
+    expect = invariant(Cleans::no_line_is_without_its_session);
+}
+
+model a_forgotten_secret_stays_in_memory {
+    ..cleans;
+    const FORGET_EMPTIES_THE_MEMORY = false;
+    invariants = [Cleans::what_is_said_to_be_forgotten_is_gone];
+    expect = invariant(Cleans::what_is_said_to_be_forgotten_is_gone);
 }
 
 model redact_goes_part_by_part {
@@ -1395,6 +1618,18 @@ model a_session_can_be_forgotten_after_half_a_redaction {
     expect = invariant(Cleans::nothing_is_forgotten_after_half_a_redaction);
 }
 
+model a_line_can_be_cleaned_for_a_copy {
+    ..cleans;
+    invariants = [Cleans::no_line_is_cleaned_for_a_copy];
+    expect = invariant(Cleans::no_line_is_cleaned_for_a_copy);
+}
+
+model a_name_can_be_cut_off {
+    ..cleans;
+    invariants = [Cleans::no_name_is_ever_cut_off];
+    expect = invariant(Cleans::no_name_is_ever_cut_off);
+}
+
 // ─── What a session has named as secret ──────────────────────────────────────
 
 const PIECES: Int;
@@ -1419,7 +1654,7 @@ type Value =
     | Placeholder
 
 type Form =
-    // `export DB_PASSWORD=… run`
+// `export DB_PASSWORD=… run`
     | Assigned
     // `postgres://svc.prod:…@db.test/x`
     | InUrl
@@ -1511,7 +1746,9 @@ fn redacted(pieces: Seq<Piece>, known: Seq<Value>, of: Int) -> Seq<Copied> {
         let piece = pieces.head();
         let is_gone = marks(piece) || LOOKS_IN_THE_WHOLE_SESSION && has(known, piece.value);
         // One after the other: this one knows only what came before it, and itself.
-        let next = if GATHERS_BEFORE_IT_REDACTS || pieces.len() == 1 { known } else {
+        let next = if GATHERS_BEFORE_IT_REDACTS || pieces.len() == 1 {
+            known
+        } else {
             gathered(pieces.slice(1, 2), known)
         };
         let rest = redacted(pieces.tail(), next, of);
@@ -1521,12 +1758,7 @@ fn redacted(pieces: Seq<Piece>, known: Seq<Value>, of: Int) -> Seq<Copied> {
 
 impl Session {
     action init() -> Session {
-        Session {
-            written: [],
-            record: [],
-            known: [],
-            has_more: false,
-        }
+        Session { written: [], record: [], known: [], has_more: false, }
     }
 
     action writes(self, value: Value, form: Form, kind: PieceKind) -> Session {
@@ -1547,13 +1779,18 @@ impl Session {
         let before = gathered(self.written.slice(0, copied + 1), self.known);
         let known = gathered(self.written, self.known);
         let more = {
-            piece.value for piece in {self.written[n] for n in 0..len}
-            if is_gathered(piece) && !has(known, piece.value)
+            piece.value for piece in {self.written[n] for n in 0..len} if is_gathered(piece)
+            && !has(known, piece.value)
         };
         Self {
             ..self,
             known,
-            record: self.record ++ redacted(new, if GATHERS_BEFORE_IT_REDACTS { known } else { before }, len),
+            record:
+                self.record ++ redacted(
+                    new,
+                    if GATHERS_BEFORE_IT_REDACTS { known } else { before },
+                    len
+                ),
             has_more: SAYS_THAT_THERE_ARE_MORE && (self.has_more || more != {}),
         }
     }
@@ -1568,7 +1805,11 @@ impl Session {
 
     action next(self) -> Session {
         any {
-            any value: Value, form: Form, kind: PieceKind { self.writes(value, form, kind) },
+            any value: Value,
+            form: Form,
+            kind: PieceKind {
+                self.writes(value, form, kind)
+            },
             self.passes(),
             self.restarts(),
         }
@@ -1584,8 +1825,8 @@ impl Session {
 
     fn names_of_all(self, of: Int) -> Set<Value> {
         {
-            piece.value for piece in {self.written[n] for n in 0..of}
-            if Session::is_named(piece) && piece.value in {Marked, Random, Phrase}
+            piece.value for piece in {self.written[n] for n in 0..of} if Session::is_named(piece)
+            && piece.value in {Marked, Random, Phrase}
         }
     }
 
@@ -1599,19 +1840,23 @@ impl Session {
     fn what_the_session_has_named_is_gone(self) -> Bool {
         all n in 0..self.record.len() {
             let names = self.names_of_all(self.record[n].of);
-            self.written[n].value in names && names.len() <= MOST_SECRETS ==> self.record[n].seen == Gone
+            self.written[n].value in names
+            && names.len() <= MOST_SECRETS
+            ==> self.record[n].seen == Gone
         }
     }
 
     fn what_nothing_named_stays(self) -> Bool {
         all n in 0..self.record.len() {
-            !Session::is_named(self.written[n]) && !(self.written[n].value in self.names_of_all(self.record[n].of))
+            !Session::is_named(self.written[n])
+            && !(self.written[n].value in self.names_of_all(self.record[n].of))
             ==> self.record[n].seen == Whole
         }
     }
 
     fn it_says_if_there_are_more(self) -> Bool {
-        self.record.len() == self.written.len() && self.known != []
+        self.record.len() == self.written.len()
+        && self.known != []
         ==> self.has_more == (self.names_of_all(self.written.len()).len() > MOST_SECRETS)
     }
 
@@ -1625,7 +1870,8 @@ impl Session {
     // What the limit costs.
     fn no_named_one_is_ever_left(self) -> Bool {
         all n in 0..self.record.len() {
-            self.written[n].value in self.names_of_all(self.record[n].of) ==> self.record[n].seen == Gone
+            self.written[n].value in self.names_of_all(self.record[n].of)
+            ==> self.record[n].seen == Gone
         }
     }
 }
@@ -2072,6 +2318,7 @@ test shipped_shares_the_last_slot {
 // ─── A session and its subagents ─────────────────────────────────────────────
 
 const TOMBSTONE_FOR_EACH_SUBAGENT: Bool;
+const LOOKS_FOR_THEIR_SUBAGENTS_TOO: Bool;
 const LOOKS_AT_THE_PARENTS_TOMBSTONE: Bool;
 const READS_THE_PARENT_FIRST: Bool;
 
@@ -2162,23 +2409,30 @@ impl Family {
         }
     }
 
-    // One transaction. What is in the record names its parent there, so all the known ones are found.
+    // One transaction. What is in the record names its parent there, so all the known ones are found, step by step. The first
+    // need not be in the record: a person can forget a session before `recalld` has seen it.
     action person_forgets(self) -> Family {
-        require First in self.record && !self.is_asked;
+        require !self.is_asked;
+        let known = if !TOMBSTONE_FOR_EACH_SUBAGENT {
+            {}
+        } else if LOOKS_FOR_THEIR_SUBAGENTS_TOO {
+            self.record
+        } else {
+            {m for m in self.record if Family::parent(m) == Some(First)}
+        };
         Self {
             ..self,
             is_asked: true,
-            tombstones:
-                self.tombstones | (if TOMBSTONE_FOR_EACH_SUBAGENT { self.record } else { {First} }),
+            tombstones: self.tombstones | {First} | known,
         }
     }
 
-    // Those that were known when the person asked.
+    // All that has a tombstone.
     action removes(self) -> Family {
         require self.is_asked && !self.is_done;
         Self {
             ..self,
-            record: {},
+            record: self.record - self.tombstones,
             is_done: true,
         }
     }
@@ -2212,6 +2466,12 @@ model family {
 model only_the_first_gets_a_tombstone {
     ..family;
     const TOMBSTONE_FOR_EACH_SUBAGENT = false;
+    expect = invariant(Family::no_subagent_brings_it_back);
+}
+
+model only_direct_subagents_get_a_tombstone {
+    ..family;
+    const LOOKS_FOR_THEIR_SUBAGENTS_TOO = false;
     expect = invariant(Family::no_subagent_brings_it_back);
 }
 
