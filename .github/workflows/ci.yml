@@ -25,6 +25,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all --benches --tests --examples --all-features --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # How long the redactor takes says something only of a release build.
+      - run: cargo test --release --locked -p ono-harnesses --lib a_long_text_slow
       - run: pnpm typecheck
       - run: pnpm test
 

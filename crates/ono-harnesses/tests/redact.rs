@@ -1,0 +1,324 @@
+//! What one session has named as secret, in all of its lines. No secret here is a real one.
+use ono_harnesses::history::redact::Secrets;
+use serde_json::{Value, json};
+use std::borrow::Cow;
+
+const WORDS: &str = "correct-horse-battery-staple";
+
+/// Gathers all of them first, as `recalld` has to.
+fn lines(lines: &[String]) -> Vec<String> {
+    let mut secrets = Secrets::new();
+    lines.iter().for_each(|line| secrets.gather_line(line));
+    let lines = lines.iter().map(|line| secrets.redact_line(line));
+    lines.map(Cow::into_owned).collect()
+}
+
+fn line(value: Value) -> String {
+    lines(&[value.to_string()]).remove(0)
+}
+
+/// Different, with a digit in the first letters.
+fn secret(nth: usize) -> String {
+    format!("q{}Zt{:x}", nth + 1_000, (nth + 7) * 0x9e37_79b1)
+}
+
+#[test]
+fn a_secret_of_one_line_is_taken_out_of_all_others() {
+    let naming = [
+        json!({ "command": "export DB_PASSWORD=Tr0ub4dor&3xyz" }),
+        json!({ "password": "Tr0ub4dor&3xyz" }),
+        json!({ "a": [{ "out": "{\"password\": \"Tr0ub4dor&3xyz\"}" }] }),
+    ];
+    for naming in naming {
+        let before = json!({ "text": "It is Tr0ub4dor&3xyz." }).to_string();
+        let after = json!({ "Tr0ub4dor&3xyz": ["xTr0ub4dor&3xyzx"] }).to_string();
+        assert_eq!(
+            lines(&[before, naming.to_string(), after])[..]
+                .iter()
+                .step_by(2)
+                .collect::<Vec<_>>(),
+            [
+                r#"{"text":"It is [REDACTED:named-secret]."}"#,
+                r#"{"[REDACTED:named-secret]":["x[REDACTED:named-secret]x"]}"#
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_long_result_and_the_transcript_share_their_secrets() {
+    let mut secrets = Secrets::new();
+    secrets.gather_text("one\nDB_PASSWORD=a1B2c3d4e5\n");
+    secrets.gather_line(&json!({ "api_key": "f6G7h8J9k1" }).to_string());
+    let line = json!({ "text": "a1B2c3d4e5" }).to_string();
+    assert_eq!(
+        secrets.redact_line(&line),
+        r#"{"text":"[REDACTED:named-secret]"}"#
+    );
+    assert_eq!(
+        secrets.redact_text("so f6G7h8J9k1\n"),
+        "so [REDACTED:named-secret]\n"
+    );
+}
+
+#[test]
+fn without_a_digit_only_a_long_one_with_a_mark_is_looked_for_in_other_lines() {
+    let others = |secret: &str| {
+        let naming = json!({ "run": format!("PASSWORD={secret} run") }).to_string();
+        let other = json!({ "text": format!("so {secret} is") }).to_string();
+        let [named, other] = lines(&[naming, other]).try_into().unwrap();
+        assert!(!named.contains(secret), "{named}");
+        !other.contains(secret)
+    };
+    assert!(others(WORDS));
+    assert!(others("horse-battes"));
+    assert!(others("sw0rdfish"));
+    assert!(!others("horse-batte"));
+    assert!(!others("swordfishes"));
+    assert!(!others("CorrectHorseBattery"));
+    // It is no part of a longer word either.
+    let long = json!({ "text": format!("{WORDS}s") }).to_string();
+    let naming = json!({ "password": WORDS }).to_string();
+    assert_eq!(lines(&[naming, long.clone()])[1], long);
+}
+
+#[test]
+fn a_placeholder_does_not_take_its_word_out_of_the_session() {
+    for word in [
+        "something",
+        "changeme",
+        "your-password-here",
+        "<your password>",
+        "change-me",
+    ] {
+        let naming = json!({ "text": format!("password: {word}\npostgres://u:{word}@db.test") });
+        let other = json!({ "text": format!("or {word}.") }).to_string();
+        assert_eq!(lines(&[naming.to_string(), other.clone()])[1], other);
+    }
+}
+
+#[test]
+fn a_thousand_secrets_are_looked_for_and_more_are_reported() {
+    let all: Vec<_> = (0..1_001).map(secret).collect();
+    let mut secrets = Secrets::new();
+    for secret in &all[..1_000] {
+        for _ in 0..2 {
+            secrets.gather_line(&json!({ "password": secret }).to_string());
+        }
+    }
+    assert!(!secrets.has_more());
+    let text = all.join("\n");
+    let left = |secrets: &Secrets| {
+        let out = secrets.redact_text(&text).into_owned();
+        all.iter().filter(|secret| out.contains(*secret)).count()
+    };
+    assert_eq!(left(&secrets), 1);
+    secrets.gather_line(&json!({ "password": all[1_000] }).to_string());
+    assert!(secrets.has_more());
+    assert_eq!(left(&secrets), 1);
+    // Where something marks it, it still goes.
+    let named = secrets
+        .redact_text(&format!("password={}", all[1_000]))
+        .into_owned();
+    assert_eq!(named, "password=[REDACTED:named-secret]");
+}
+
+#[test]
+fn the_name_of_a_field_says_what_its_string_is() {
+    for (name, value) in [
+        ("password", "horse battery"),
+        ("password", "it's \"quoted\" \\ and\nmore"),
+        ("DB_PASSWORD", "ключ от дома"),
+        ("clientSecret", "Ab12Cd34 and more"),
+        ("passphrase", "one two three"),
+        ("token", "a1B2c3d4e5F6g7H8 \"x\""),
+        ("api_key", "a1B2c3d4"),
+    ] {
+        assert_eq!(
+            line(json!({ "a": 1, name: value, "z": "horse" })),
+            json!({ "a": 1, name: "[REDACTED:named-secret]", "z": "horse" }).to_string()
+        );
+        let list = line(json!({ name: [value, [value]], "z": [value.len()] }));
+        assert!(!list.contains(&json!(value).to_string()), "{list}");
+    }
+    assert_eq!(
+        line(json!({ "headers": { "Authorization": "Bearer swordfishes" } })),
+        r#"{"headers":{"Authorization":"Bearer [REDACTED:authorization]"}}"#
+    );
+    assert_eq!(
+        line(json!({ "Cookie": "sid=swordfishes; theme=dark" })),
+        r#"{"Cookie":"sid=[REDACTED:cookie]; theme=dark"}"#
+    );
+}
+
+#[test]
+fn ordinary_lines_stay_as_they_are() {
+    for value in [
+        json!({ "password": "${DB_PASSWORD}", "secret": "<your secret>" }),
+        json!({ "password": { "type": "string", "description": "horse battery" } }),
+        json!({ "password_hint": "horse battery", "secretary": "Jane Smith" }),
+        json!({ "password": "Required", "token": "horse battery staple" }),
+        json!({ "key": "Enter", "tokens": 1234, "password": null }),
+        json!({ "cacheKey": "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567" }),
+        json!({ "password": "[REDACTED:named-secret]", "Cookie": "a=[REDACTED:cookie]" }),
+        json!([{ "password": 1 }, "horse battery"]),
+    ] {
+        let text = value.to_string();
+        let mut secrets = Secrets::new();
+        secrets.gather_line(&text);
+        assert!(matches!(secrets.redact_line(&text), Cow::Borrowed(same) if same == text));
+    }
+}
+
+#[test]
+fn only_the_secret_is_written_anew() {
+    // Spaces, escapes that need none, half a character, numbers and doubled names stay.
+    let line = concat!(
+        " { \"\\u0061\" : \"\\/ \\ud83d\\ude00 \\ud83d \\u00e9 PASSWORD=a1B2c3\\u00644 \\ud83d\\n\\/\" ,",
+        "\t\"n\":1.50e+01, \"n\" : [ ] , \"password\":\"horse\\tbattery\\ude00\",\"x\":\"é a1B2c3d4é\" }\r"
+    );
+    let out = lines(&[line.to_owned()]).remove(0);
+    assert_eq!(
+        out,
+        concat!(
+            " { \"\\u0061\" : \"\\/ \\ud83d\\ude00 \\ud83d \\u00e9 PASSWORD=[REDACTED:named-secret] \\ud83d\\n\\/\" ,",
+            "\t\"n\":1.50e+01, \"n\" : [ ] , \"password\":\"[REDACTED:named-secret]\",\"x\":\"é [REDACTED:named-secret]é\" }\r"
+        )
+    );
+}
+
+/// `recalld redact` does this when the rules have changed.
+#[test]
+fn a_label_is_no_name_of_a_secret() {
+    for rule in [
+        "named-secret",
+        "authorization",
+        "cookie",
+        "private-key",
+        "ono-token",
+        "url-password",
+    ] {
+        let label = format!("[REDACTED:{rule}]");
+        let text =
+            format!("{label}: a1B2c3d4e5F6g7H8\n{label}=x-a1B2c3d4e5F6g7H8 {label} : 'horse'");
+        let line = json!({ label.clone(): "a1B2c3d4e5F6g7H8 and more", "text": text }).to_string();
+        let mut secrets = Secrets::new();
+        secrets.gather_line(&line);
+        secrets.gather_text(&text);
+        assert_eq!(secrets.redact_line(&line), line);
+        assert_eq!(secrets.redact_text(&text), text);
+    }
+    // Only a whole one is a label.
+    for text in [
+        "[REDACTED:password=a1B2c3d4",
+        "[REDACTED:my-password]=a1B2c3d4",
+        "[REDACTED: password: a1B2c3d4",
+    ] {
+        assert!(!Secrets::new().redact_text(text).contains("a1B2c3d4"));
+    }
+}
+
+#[test]
+fn a_line_that_is_no_json_is_a_text() {
+    for line in [
+        "PASSWORD=a1B2c3d4 {\"a\":\"b\"}",
+        "{\"password\": \"a1B2c3d4\"",
+        "{\"a\": \"b\"} a1B2c3d4 password=a1B2c3d4",
+    ] {
+        assert!(!lines(&[line.to_owned()])[0].contains("a1B2c3d4"));
+    }
+}
+
+#[test]
+fn the_lines_of_a_long_result_keep_their_numbers() {
+    let label = ["RSA", "PRIVATE", "KEY"].join(" ");
+    let text = format!("a\n-----BEGIN {label}-----\r\nx1\nx2\n-----END {label}-----\nb");
+    let secrets = Secrets::new();
+    assert_eq!(
+        secrets.redact_text(&text),
+        "a\n[REDACTED:private-key]\n\n\n\nb"
+    );
+    let line = secrets
+        .redact_line(&json!({ "text": text }).to_string())
+        .into_owned();
+    assert_eq!(line, r#"{"text":"a\n[REDACTED:private-key]\nb"}"#);
+    // One that was cut off does not take the next string with it.
+    let line = json!([format!("-----BEGIN {label}-----\nx1"), "b"]).to_string();
+    assert_eq!(
+        secrets.redact_line(&line),
+        r#"["[REDACTED:private-key]","b"]"#
+    );
+}
+
+/// Any line stays JSON, and what is not taken out of it stands there as before.
+#[test]
+fn any_line_stays_json_with_all_other_bytes() {
+    const PIECES: &[&str] = &[
+        "password",
+        "\"",
+        "\\",
+        "\n",
+        ": ",
+        "=",
+        "&",
+        " ",
+        "Tr0ub4dor",
+        "horse battery",
+        "é",
+        "😀",
+        "token",
+        "a1B2c3d4e5F6g7H8",
+        "https://u:pw12345678@x.test/?a=",
+        "Cookie: sid=",
+        "; ",
+        "'",
+        "Authorization: Bearer ",
+        "cache key",
+        "sk-ant-a1b2c3d4e5f6",
+        "-----BEGIN PRIVATE KEY-----",
+        "{\"secret\":\"",
+        "\\\"",
+        "\u{1}",
+        "secret",
+        "key",
+        "curl -b '",
+        "[",
+        "]",
+        ",",
+        "{",
+        "}",
+    ];
+    let mut x = 11_u32;
+    let mut next = |count: usize| {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345) % (1 << 31);
+        (x >> 12) as usize % count
+    };
+    let mut changed = 0;
+    for _ in 0..6_000 {
+        let mut string = || {
+            (0..next(7))
+                .map(|_| PIECES[next(PIECES.len())])
+                .collect::<String>()
+        };
+        let value =
+            json!({ string(): string(), "password": [string(), 1.5], "a": { string(): string() } });
+        let line = value.to_string();
+        let mut secrets = Secrets::new();
+        secrets.gather_line(&line);
+        let out = secrets.redact_line(&line);
+        assert!(serde_json::from_str::<Value>(&out).is_ok(), "{line}\n{out}");
+        changed += usize::from(out != line);
+        // What stands between the labels is in the line, in this order.
+        let mut rest = line.as_str();
+        for (nth, part) in out.split("[REDACTED:").enumerate() {
+            let part = if nth == 0 {
+                part
+            } else {
+                part.split_once(']').unwrap().1
+            };
+            rest =
+                &rest[rest.find(part).unwrap_or_else(|| panic!("{line}\n{out}"))..][part.len()..];
+        }
+    }
+    assert!(changed > 2_000, "{changed}");
+}

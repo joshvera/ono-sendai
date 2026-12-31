@@ -1,6 +1,6 @@
 // RFD 0015: what `recalld` must hold to when it keeps the transcripts of agents. Design: docs/rfds/RFD0015-recalld.md.
 //
-// There are six parts, each with its own models. The first five are steps 1 to 3 of the RFD, `Roles` is step 4:
+// There are seven parts, each with its own models. The first six are steps 1 to 3 of the RFD, `Roles` is step 4:
 //
 // `Store`:  one transcript in one file. The harness writes it, and may delete it, compress it or write it anew. `recalld`
 //           copies it into the record, indexes the record, crashes, makes its index again, and forgets.
@@ -8,6 +8,8 @@
 //           with, and which lines were given up.
 // `Cleans`: one session with a secret that is named in one line and repeated in another. New rules, `recalld redact`, the
 //           index made again, forgetting, searches that are still running, and what a deletion leaves in the files.
+// `Session`: what the redactor keeps of one session, and which text it takes out because of it. A drive test at the end
+//           replays it against `Secrets` in `ono-harnesses`. `Cleans` takes that for granted.
 // `Family`: a session, its subagent, and the subagent's own. The person forgets the first.
 // `Reads`:  several searches at once while the file grows. Which lines each has to see, also of the sessions that it only
 //           counts, and what two readers would do. All wordings of one search are one search here: they wait for one pass.
@@ -18,7 +20,7 @@
 // feed is not read. One action of `recalld` is at most one transaction in one of its two databases, and a crash can come
 // between any two.
 //
-// Not modeled, so they need tests: the redactor's rules, parsing, ranking, a file that is changed in place (none was seen to
+// Not modeled, so they need tests: the redactor's rules but for those of `Session`, parsing, ranking, a file that is changed in place (none was seen to
 // do that), a disk that is full or loses what it had synced, copies of a session's text in other sessions, and that SQLite's
 // files have no bytes of what `Cleans` takes for erased. Vectors are step 6, and need a part of their own then.
 
@@ -522,6 +524,15 @@ model store {
     const REDACTS_A_SESSION_AT_ONCE = true;
     const WAITS_UNTIL_THE_LOG_IS_EMPTY = true;
     const A_SEARCH_RUNS_UNTIL_ITS_ANSWER = true;
+    const PIECES = 3;
+    const MOST_SECRETS = 1;
+    const GATHERS_BEFORE_IT_REDACTS = true;
+    const LOOKS_IN_THE_WHOLE_SESSION = true;
+    const ONLY_WHAT_IS_NO_WORD_IS_FOR_ALL = true;
+    const SOME_KEYS_ARE_NO_SECRETS = true;
+    const FIELDS_NAME_THEIR_STRINGS = true;
+    const RESULTS_ARE_GATHERED = true;
+    const SAYS_THAT_THERE_ARE_MORE = true;
     const TOMBSTONE_FOR_EACH_SUBAGENT = true;
     const LOOKS_AT_THE_PARENTS_TOMBSTONE = true;
     const READS_THE_PARENT_FIRST = true;
@@ -1376,6 +1387,428 @@ model a_session_can_be_forgotten_after_half_a_redaction {
     ..cleans;
     invariants = [Cleans::nothing_is_forgotten_after_half_a_redaction];
     expect = invariant(Cleans::nothing_is_forgotten_after_half_a_redaction);
+}
+
+// ─── What a session has named as secret ──────────────────────────────────────
+
+const PIECES: Int;
+const MOST_SECRETS: Int;
+const GATHERS_BEFORE_IT_REDACTS: Bool;
+const LOOKS_IN_THE_WHOLE_SESSION: Bool;
+const ONLY_WHAT_IS_NO_WORD_IS_FOR_ALL: Bool;
+const SOME_KEYS_ARE_NO_SECRETS: Bool;
+const FIELDS_NAME_THEIR_STRINGS: Bool;
+const RESULTS_ARE_GATHERED: Bool;
+const SAYS_THAT_THERE_ARE_MORE: Bool;
+
+type Value =
+    // Two that look random. The first has a `&` and a `=` in it.
+    | Marked
+    | Random
+    // `correct-horse-battery-staple`
+    | Phrase
+    // `swordfishes`, which another line can need.
+    | Word
+    // `your-password-here`
+    | Placeholder
+
+type Form =
+    // `export DB_PASSWORD=… run`
+    | Assigned
+    // `postgres://u:…@db.test/x`
+    | InUrl
+    // The same as `Assigned`, and once more behind it.
+    | Repeated
+    // `cache key: …`
+    | OpenKey
+    | Bare
+    // These two are only in JSON: `{"password": "…"}`, and a field that has the value for its name.
+    | Field
+    | FieldName
+
+type Kind =
+    | InLine
+    | InResult
+
+struct Piece {
+    value: Value,
+    form: Form,
+    kind: Kind,
+}
+
+type Seen =
+    | Whole
+    | Gone
+    // The model never says it, so the drive test notices.
+    | InPart
+
+struct Copied {
+    seen: Seen,
+    // How many pieces there were when it was redacted.
+    of: Int,
+}
+
+struct Session {
+    // Lines and long results, in the order in which they are gathered.
+    written: Seq<Piece>,
+    record: Seq<Copied>,
+    // In memory.
+    known: Seq<Value>,
+    has_more: Bool,
+}
+
+// A long result has no fields.
+const FORMS_OF_A_RESULT: Set<Form> = {Assigned, InUrl, Repeated, OpenKey, Bare};
+
+fn marks(piece: Piece) -> Bool {
+    match piece.form {
+        // Whoever puts it there says that it is one.
+        InUrl => true,
+        Assigned => piece.value != Placeholder,
+        Repeated => piece.value != Placeholder,
+        Field => piece.value != Placeholder && FIELDS_NAME_THEIR_STRINGS,
+        OpenKey => !SOME_KEYS_ARE_NO_SECRETS && piece.value in {Marked, Random},
+        Bare => false,
+        FieldName => false,
+    }
+}
+
+fn is_for_all(value: Value) -> Bool {
+    value in {Marked, Random, Phrase} || !ONLY_WHAT_IS_NO_WORD_IS_FOR_ALL
+}
+
+fn is_gathered(piece: Piece) -> Bool {
+    marks(piece) && is_for_all(piece.value) && (piece.kind == InLine || RESULTS_ARE_GATHERED)
+}
+
+fn has(known: Seq<Value>, value: Value) -> Bool {
+    exists n in 0..known.len() {
+        known[n] == value
+    }
+}
+
+// The first ones that there is room for.
+fn gathered(pieces: Seq<Piece>, known: Seq<Value>) -> Seq<Value> {
+    if pieces.len() == 0 {
+        known
+    } else {
+        let value = pieces.head().value;
+        let is_new = is_gathered(pieces.head()) && !has(known, value) && known.len() < MOST_SECRETS;
+        gathered(pieces.tail(), if is_new { known.push(value) } else { known })
+    }
+}
+
+fn redacted(pieces: Seq<Piece>, known: Seq<Value>, of: Int) -> Seq<Copied> {
+    if pieces.len() == 0 {
+        []
+    } else {
+        let piece = pieces.head();
+        let is_gone = marks(piece) || LOOKS_IN_THE_WHOLE_SESSION && has(known, piece.value);
+        // One after the other: this one knows only what came before it, and itself.
+        let next = if GATHERS_BEFORE_IT_REDACTS || pieces.len() == 1 { known } else {
+            gathered(pieces.slice(1, 2), known)
+        };
+        let rest = redacted(pieces.tail(), next, of);
+        [Copied { seen: if is_gone { Gone } else { Whole }, of, }] ++ rest
+    }
+}
+
+impl Session {
+    action init() -> Session {
+        Session {
+            written: [],
+            record: [],
+            known: [],
+            has_more: false,
+        }
+    }
+
+    action writes(self, value: Value, form: Form, kind: Kind) -> Session {
+        require self.written.len() < PIECES;
+        require kind == InLine || form in FORMS_OF_A_RESULT;
+        Self {
+            ..self,
+            written: self.written.push(Piece { value, form, kind, }),
+        }
+    }
+
+    // Reads all from the beginning, and copies what is new.
+    action passes(self) -> Session {
+        require self.record.len() < self.written.len();
+        let len = self.written.len();
+        let copied = self.record.len();
+        let new = self.written.slice(copied, len);
+        let before = gathered(self.written.slice(0, copied + 1), self.known);
+        let known = gathered(self.written, self.known);
+        let more = {
+            piece.value for piece in {self.written[n] for n in 0..len}
+            if is_gathered(piece) && !has(known, piece.value)
+        };
+        Self {
+            ..self,
+            known,
+            record: self.record ++ redacted(new, if GATHERS_BEFORE_IT_REDACTS { known } else { before }, len),
+            has_more: SAYS_THAT_THERE_ARE_MORE && (self.has_more || more != {}),
+        }
+    }
+
+    action restarts(self) -> Session {
+        Self {
+            ..self,
+            known: [],
+            has_more: false,
+        }
+    }
+
+    action next(self) -> Session {
+        any {
+            any value: Value, form: Form, kind: Kind { self.writes(value, form, kind) },
+            self.passes(),
+            self.restarts(),
+        }
+    }
+
+    // ─── Properties. They say themselves what a secret is, and ask no rule ───
+
+    fn is_named(piece: Piece) -> Bool {
+        piece.form == InUrl || piece.form in {Assigned, Repeated, Field} && piece.value != Placeholder
+    }
+
+    fn names_of_all(self, of: Int) -> Set<Value> {
+        {
+            piece.value for piece in {self.written[n] for n in 0..of}
+            if Session::is_named(piece) && piece.value in {Marked, Random, Phrase}
+        }
+    }
+
+    fn what_is_marked_is_gone(self) -> Bool {
+        all n in 0..self.record.len() {
+            Session::is_named(self.written[n]) ==> self.record[n].seen == Gone
+        }
+    }
+
+    // Also if it was named in a later line of the same pass, in a long result, or before a restart.
+    fn what_the_session_has_named_is_gone(self) -> Bool {
+        all n in 0..self.record.len() {
+            let names = self.names_of_all(self.record[n].of);
+            self.written[n].value in names && names.len() <= MOST_SECRETS ==> self.record[n].seen == Gone
+        }
+    }
+
+    fn what_nothing_named_stays(self) -> Bool {
+        all n in 0..self.record.len() {
+            !Session::is_named(self.written[n]) && !(self.written[n].value in self.names_of_all(self.record[n].of))
+            ==> self.record[n].seen == Whole
+        }
+    }
+
+    fn it_says_if_there_are_more(self) -> Bool {
+        self.record.len() == self.written.len() && self.known != []
+        ==> self.has_more == (self.names_of_all(self.written.len()).len() > MOST_SECRETS)
+    }
+
+    // Witnesses.
+    fn no_bare_one_is_ever_gone(self) -> Bool {
+        all n in 0..self.record.len() {
+            self.written[n].form == Bare ==> self.record[n].seen == Whole
+        }
+    }
+
+    // What the limit costs.
+    fn no_named_one_is_ever_left(self) -> Bool {
+        all n in 0..self.record.len() {
+            self.written[n].value in self.names_of_all(self.record[n].of) ==> self.record[n].seen == Gone
+        }
+    }
+}
+
+model session {
+    ..store;
+    init = Session::init;
+    next = Session::next;
+    invariants = [
+        Session::what_is_marked_is_gone,
+        Session::what_the_session_has_named_is_gone,
+        Session::what_nothing_named_stays,
+        Session::it_says_if_there_are_more,
+    ];
+    step_properties = [];
+}
+
+model lines_are_redacted_one_after_the_other {
+    ..session;
+    const GATHERS_BEFORE_IT_REDACTS = false;
+    invariants = [Session::what_the_session_has_named_is_gone];
+    expect = invariant(Session::what_the_session_has_named_is_gone);
+}
+
+model a_secret_is_only_looked_for_where_it_is_named {
+    ..session;
+    const LOOKS_IN_THE_WHOLE_SESSION = false;
+    invariants = [Session::what_the_session_has_named_is_gone];
+    expect = invariant(Session::what_the_session_has_named_is_gone);
+}
+
+model a_word_is_taken_out_of_the_whole_session {
+    ..session;
+    const ONLY_WHAT_IS_NO_WORD_IS_FOR_ALL = false;
+    invariants = [Session::what_nothing_named_stays];
+    expect = invariant(Session::what_nothing_named_stays);
+}
+
+model any_key_is_a_secret {
+    ..session;
+    const SOME_KEYS_ARE_NO_SECRETS = false;
+    invariants = [Session::what_nothing_named_stays];
+    expect = invariant(Session::what_nothing_named_stays);
+}
+
+model a_string_is_read_without_its_field {
+    ..session;
+    const FIELDS_NAME_THEIR_STRINGS = false;
+    invariants = [Session::what_is_marked_is_gone];
+    expect = invariant(Session::what_is_marked_is_gone);
+}
+
+model long_results_are_not_gathered {
+    ..session;
+    const RESULTS_ARE_GATHERED = false;
+    invariants = [Session::what_the_session_has_named_is_gone];
+    expect = invariant(Session::what_the_session_has_named_is_gone);
+}
+
+model nobody_hears_of_the_others {
+    ..session;
+    const SAYS_THAT_THERE_ARE_MORE = false;
+    invariants = [Session::it_says_if_there_are_more];
+    expect = invariant(Session::it_says_if_there_are_more);
+}
+
+model a_bare_secret_can_be_taken_out {
+    ..session;
+    invariants = [Session::no_bare_one_is_ever_gone];
+    expect = invariant(Session::no_bare_one_is_ever_gone);
+}
+
+model a_secret_beyond_the_limit_is_left {
+    ..session;
+    invariants = [Session::no_named_one_is_ever_left];
+    expect = invariant(Session::no_named_one_is_ever_left);
+}
+
+// ─── The shipped redactor ────────────────────────────────────────────────────
+
+// crates/ono-harnesses/examples/session_secrets.rs writes each piece as a line of JSON or as text, and `Secrets` gathers
+// and redacts it. Its limit is 1,000, so the example names 1,000 less `MOST_SECRETS` others first.
+test session_drive {
+    model = session;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "ono-harnesses", "--example", "session_secrets"];
+    seeds = 1024;
+    steps = 10;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+// Each of these breaks one rule in a copy of the shipped code (crates/ono-harnesses/drive/mutant.mjs).
+
+test shipped_others_are_not_looked_for {
+    ..session_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["others_are_not_looked_for"];
+    expect = diverges;
+}
+
+test shipped_any_word_is_for_all {
+    ..session_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["any_word_is_for_all"];
+    expect = diverges;
+}
+
+test shipped_a_placeholder_is_for_all {
+    ..session_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["a_placeholder_is_for_all"];
+    expect = diverges;
+}
+
+test shipped_any_key_is_a_secret {
+    ..session_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["any_key_is_a_secret"];
+    expect = diverges;
+}
+
+test shipped_fields_have_no_name {
+    ..session_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["fields_have_no_name"];
+    expect = diverges;
+}
+
+test shipped_names_are_not_read {
+    ..session_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["names_are_not_read"];
+    expect = diverges;
+}
+
+test shipped_results_are_not_gathered {
+    ..session_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["results_are_not_gathered"];
+    expect = diverges;
+}
+
+test shipped_an_ampersand_ends_a_value {
+    ..session_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["an_ampersand_ends_a_value"];
+    expect = diverges;
+}
+
+test shipped_one_less_is_kept {
+    ..session_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["one_less_is_kept"];
+    expect = diverges;
+}
+
+test shipped_one_more_is_kept {
+    ..session_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["one_more_is_kept"];
+    expect = diverges;
+}
+
+test shipped_one_value_counts_twice {
+    ..session_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["one_value_counts_twice"];
+    expect = diverges;
+}
+
+test shipped_nobody_hears_of_more {
+    ..session_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["nobody_hears_of_more"];
+    expect = diverges;
 }
 
 // ─── A session and its subagents ─────────────────────────────────────────────

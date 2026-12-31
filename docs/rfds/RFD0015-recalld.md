@@ -1,6 +1,6 @@
 # RFD 0015: `recalld`, a memory of past sessions on the machine
 
-- Status: Draft. Section 6 (wordings, hits of one session) and section 14 (a reranker) were changed after the reranker's test. A review of that asked for corrections, and they are made and not yet checked. The readers of step 1 are written. Their review found that a session can be in several files at once and that `agy` names no folder, and sections 2 to 7 now answer that. Not reviewed again. Section 12 (projects and roles) was rewritten on 2026-12-31 after the user decided idea 8, and is accepted
+- Status: Draft. Section 6 (wordings, hits of one session) and section 14 (a reranker) were changed after the reranker's test. A review of that asked for corrections, and they are made and not yet checked. The readers and the redactor of step 1 are written. Their review found that a session can be in several files at once and that `agy` names no folder, and sections 2 to 7 now answer that. Not reviewed again. Section 12 (projects and roles) was rewritten on 2026-12-31 after the user decided idea 8, and is accepted
 - Date: 2026-12-30
 - Issue: [#103](https://github.com/joshvera/ono-sendai/issues/103)
 - Models: [`specs/recalld.spock`](../../specs/recalld.spock)
@@ -154,7 +154,7 @@ A result that is too long for the transcript is in a file beside it, `projects/<
 
 **It happens once, before a line is stored.** Neither the index, a log nor an answer ever has the original. It is a net and no proof, so the record has to be guarded as if secrets were in it (section 8).
 
-`redact()` in `ono-harnesses` takes one text and knows nothing of JSON or of other lines. Step 1 makes this of it:
+`redact()` in `ono-harnesses` takes one text and knows nothing of JSON or of other lines. `agents_history` uses it. Beside it, with the same rules, `history::redact` has this:
 
 ```rust
 /// The version of the rules. Each change of a rule raises it.
@@ -166,49 +166,48 @@ impl Secrets {
     pub fn gather_text(&mut self, text: &str);              // a whole long result
     pub fn redact_line<'a>(&self, line: &'a str) -> Cow<'a, str>;
     pub fn redact_text<'a>(&self, text: &'a str) -> Cow<'a, str>;
+    pub fn has_more(&self) -> bool;                         // more than are looked for
 }
 ```
 
 - **First gather, then redact.** A pass that finds new lines gathers the secrets of all of them and of new long results, and then redacts them with everything that the session has named. So a secret that is named in a result is taken out of the transcript too, and the other way round.
 - **After a restart the secrets are gathered again** when the session has something new: from the beginning of each of its transcripts, of which the one with new lines is read then anyway to compare it, and from the long results that are still there. If a session has nothing new, its secrets are not needed, since nothing of it is redacted.
-- **`redact_line`** goes through the strings of the line, field names too, and gives each to the rules together with the name of its field: in `{"password": "horse battery"}` the string itself shows nothing. Only strings with a finding are written anew. All other bytes stay, and the line stays valid JSON.
+- **`redact_line`** goes through the strings of the line, field names too, and gives each to the rules together with the name of its field: in `{"password": "horse battery"}` the string itself shows nothing. The strings of a list have the list's name. Only the finding is written anew. All other bytes stay, and the line stays valid JSON. A line that is no JSON is taken for a text.
 - **`redact_text`** takes the whole text, since a private key goes over many lines. It leaves the line feeds of what it takes out, so no line gets another number, now or when `redact` runs later.
 
-**What is missed:** a secret that nothing marks. One that stands in a line that was copied before the line that names it. One that is named in a session and repeated in its subagent, since each has its own secrets. And after a restart, one that only a long result named whose file is gone by then.
+**What is missed:** a secret that nothing marks. A number, as in `{"password": 12345678}`, and a value whose name is itself a value, as in `{"name": "password", "value": "…"}`. The same secret written in another way, such as `\u0026` for `&` inside of quoted JSON. One that stands in a line that was copied before the line that names it. One that is named in a session and repeated in its subagent, since each has its own secrets. And after a restart, one that only a long result named whose file is gone by then.
 
-### The rules that step 1 still has to change
+### The rules that step 1 changed
 
-The branch `fix/redactor-gaps` (`8579f30`) already takes out `password=correct-horse-battery-staple`, `PROD_PASS=…` and cookies. It is not on `main`, and step 1 begins when it is. Tried on its code, these are left:
+Each row is a test in `crates/ono-harnesses`.
 
-| | Today | Step 1 |
+| | Before | Now |
 |---|---|---|
-| `password: Tr0ub4dor&3xyz` | `&3xyz` is left over | a value without quotes ends at `&` only in a URL |
-| `cache key: build-a81b…`, `public key: …` | taken out, though it is no secret | `key` after `cache`, `object`, `partition`, `primary`, `foreign`, `idempotency` or `public` is no secret's name. After other names a UUID or 40 hex digits are still taken out, since tokens look like that too |
+| `password: Tr0ub4dor&xyz=1` | `&xyz=1` was left over | a value without quotes ends at `&` only in a URL: after `://`, or after a `?` with a field. In a form such as `password=x&page=2` the fields behind it go too |
+| `cache key: build-a81b…`, `public key: …` | taken out, though it is no secret | `key` after `cache`, `object`, `partition`, `primary`, `foreign`, `idempotency` or `public` is no secret's name, if the name ends there. After other names a UUID or 40 hex digits are still taken out, since tokens look like that too |
 | A secret from another line | kept where nothing marks it | looked for in the whole session (`Secrets`). One without a digit only if it has 12 characters or more and one of them is no letter, or a placeholder such as `password: something` would take that word out of the whole session |
-| More than 256 different secrets | the others are not looked for | 1,000 for a session. `status` names a session that has more. All are looked for in one go, by a table of their first 8 bytes: one after the other, 256 took 2.4 s for 4 MB |
-| **Time** | **quadratic** | linear, see below |
+| More than 256 different secrets | the others were not looked for | 1,000 for a session, and 16 MiB of them. `Secrets::has_more` says if a session has more, for `status`. All are looked for in one go, by a table of their first 8 bytes |
+| A label from before | `[REDACTED:named-secret]: x` took out `x` | a label names no secret, so `recalld redact` does not take out what stands behind one |
 
 ### It must not take quadratic time
 
-Twice the input takes four times as long, for six kinds of input. This is `8579f30`, optimized, with the text repeated:
+One line can have 16 MiB, and nothing else is written meanwhile. `8579f30` took four times as long for twice the input, which would have been about 10 hours for such a line. The cause was always the same: a rule found its beginning again inside of what it had just read, and read to the end once more. `main` has linear scans since `bf53167`. Step 1 keeps them so for the strings of a line and for the table of secrets.
 
-| | 20 KB | 80 KB | The same with linear scans, 4 MB |
-|---|--:|--:|--:|
-| `password=` | 54 ms | 835 ms | 176 ms |
-| `token:` | 66 ms | 1,173 ms | 221 ms |
-| `key` | 56 ms | 901 ms | 41 ms |
-| `eyJ` | 56 ms | 944 ms | 32 ms |
-| `sk-ant-` | 30 ms | 511 ms | 58 ms |
-| `xoxb-` | 46 ms | 728 ms | 36 ms |
-| ordinary text | 0.3 ms | 1.0 ms | 41 ms |
+A release build, 4 MB of the same text, on a busy machine:
 
-Reckoned from this, one line of 16 MB takes about 10 hours, in which nothing else is written. A debug build takes about 40 times as long (2.1 s for 20 KB of `password=` here, and up to 23 s were seen elsewhere). The cause is always the same: a rule finds its beginning again inside of what it has just read, and reads to the end once more. The last column is a prototype on the code of `main`, with these three changes, that passed the redactor's own tests:
+| | `gather_line` and `redact_line` together | Times ordinary text |
+|---|--:|--:|
+| `password=` | 288 ms | 5 |
+| `token:` | 339 ms | 6 |
+| `key` | 472 ms | 9 |
+| `eyJ` | 18 ms | 0.3 |
+| `sk-ant-` | 40 ms | 0.7 |
+| `xoxb-` | 26 ms | 0.5 |
+| the slowest of all rules (`apikey=`) | 633 ms | 12 |
 
-1. **After a match, a rule goes on behind what it has read:** behind the token, the name or the value that it took.
-2. **If it did not take the value,** it goes on inside, but remembers where that value ends and does not look for the end again.
-3. **Whether a value looks random or like a placeholder** is decided by its first 256 bytes.
+**The test:** 4 MB of each rule's beginning take at most 20 times as long as ordinary text of the same length, in a release build. So does 1 MB of each in a line of JSON: as one string, as many, and as fields (at most 14 times here). Ordinary text has words such as "key" and "session", or hardly any rule would look at it.
 
-**The test:** 4 MB of each row, of `-----BEGIN PRIVATE KEY-----` (also quadratic) and of each other rule's beginning take at most 20 times as long as ordinary text of the same length, in a release build.
+1,000 secrets add about 13 ms to 4 MB. If somebody makes 1,000 long ones that begin alike, and a text that repeats this beginning, 4 MB take 4.6 s. That is still linear.
 
 ## 4. The index, and catching up
 
@@ -448,13 +447,14 @@ Each of these was in an earlier draft. Without it there is less to build, and le
 
 ## 10. What the model checks
 
-[`specs/recalld.spock`](../../specs/recalld.spock) has six parts. All of its 49 models end as expected.
+[`specs/recalld.spock`](../../specs/recalld.spock) has seven parts. All of its 59 models end as expected.
 
 | Model | States | Checks |
 |---|--:|---|
 | `store` | 8,216 | One transcript in one file: the harness writes, deletes, compresses and rewrites it, while `recalld` copies, indexes, crashes, fills its index again line by line, and forgets |
 | `files` | 197,128 | A session in up to three files that are all there, after rewinds as in Codex. One of them can be written anew. They are copied and indexed in any order |
 | `cleans` | 784 | A secret that one line names and another repeats: new rules, `redact`, `forget`, a new index, restarts, a search that is still running or lets go between two wordings, and what a deletion leaves in the logs |
+| `session` | 2,699,764 | Step 1: what a session has named as secret, in up to three lines and long results, with restarts and a limit. A drive replays it against `Secrets`, and against 12 copies with one fault each |
 | `family` | 178 | A session, its subagent and the subagent's own. Files come and go, and the first is forgotten |
 | `reads` | 85,931 | Two searches while files grow, in their scope and beyond it |
 | `two_readers` | 1,753,018 | Two daemons at once, which the lock prevents |
@@ -487,7 +487,7 @@ Each rule was left out once, and the model then fails:
 
 Seven more rules are about `roles` (section 12). Ten models show that the interesting cases happen, such as a session that is forgotten while its index is half full. `store` was also checked once with 4 lines (18,261 states) and once with 2 rewrites (27,703).
 
-**Not modeled:** the redactor's rules, parsing, ranking, a full disk, copies in other sessions, and the bytes that SQLite leaves behind. These need tests. The models take a job's transactions for whole, and allow the losses that section 2 names. The models of vectors in the last draft (`ed60157`) are gone with them. Step 6 needs them again.
+**Not modeled:** the redactor's rules but for those of `session`, parsing, ranking, a full disk, copies in other sessions, and the bytes that SQLite leaves behind. These need tests. The models take a job's transactions for whole, and allow the losses that section 2 names. The models of vectors in the last draft (`ed60157`) are gone with them. Step 6 needs them again.
 
 ## 11. Order of work
 

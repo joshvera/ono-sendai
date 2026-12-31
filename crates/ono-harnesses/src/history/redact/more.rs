@@ -17,9 +17,15 @@
 //!   if no backslash joins them.
 
 use super::{
-    Counts, LastRun, SURE_NAMES, Span, VAGUE_NAMES, begins_word, echoes, is_name, is_placeholder,
-    is_quote, is_word, run,
+    Counts, LABEL, LastRun, Marks, SURE_NAMES, Span, VAGUE_NAMES, begins_word, is_in_label,
+    is_name, is_quote, is_word, names_no_secret, run,
 };
+
+const SESSIONS: &[&str] = &["session", "sessid", "sid"];
+/// What `authorizations` looks for, and with a space behind it the older rule.
+pub(super) const SCHEMES: &[&str] = &["bearer", "basic", "token", "apikey"];
+/// What `named_values` looks for beside the names of the older rules.
+pub(super) const OTHER_NAMES: &[&str] = &["passphrase", "_pass", "session", "sessid", "sid"];
 
 /// `PASSWORD_FILE` and `secretName` say something about a secret and have none.
 const DESCRIPTIONS: &[&str] = &[
@@ -104,23 +110,85 @@ const NEAR: usize = 64;
 /// How much of a value is looked at to say what it is.
 const BEGINNING: usize = 128;
 
-pub(super) fn spans(text: &str, lower: &str, found: &[Span]) -> Vec<Span> {
+pub(super) fn spans(text: &str, lower: &str, found: &[Span], marks: Marks) -> Vec<Span> {
     let mut spans = vec![];
-    rests(text, found, &mut spans);
-    url_passwords(text, &mut spans);
-    authorizations(text, lower, &mut spans);
-    named_values(text, lower, &mut spans);
-    cookies(text, lower, &mut spans);
-    curl_cookies(text, &mut spans);
-    let echoes = echoes(text, &spans, |secret, at| {
-        // Letters alone can also be a part of other words.
-        !is_usual(secret) && (has_digit(secret) || is_whole(text, secret, at))
-    });
-    spans.extend(echoes);
+    let urls = Urls::of(text);
+    rests(text, &urls, found, &mut spans);
+    if marks.has(Marks::URL) {
+        url_passwords(text, &mut spans);
+    }
+    authorizations(text, lower, marks, &urls, &mut spans);
+    named_values(text, lower, marks, &urls, &mut spans);
+    if marks.has(Marks::COOKIE) {
+        cookies(text, lower, &mut spans);
+    }
+    if marks.has(Marks::CURL) {
+        curl_cookies(text, &mut spans);
+    }
     spans
 }
 
-fn is_whole(text: &str, secret: &str, at: usize) -> bool {
+/// What a string is that has a whole field of JSON for itself, by the field's name. In
+/// `{"password": "horse battery"}` it can have spaces and quotes, which end a value in a
+/// text. `begins` says that the rules for a text have found its beginning.
+pub(super) fn is_field_secret(name: &str, marks: Marks, value: &str, begins: bool) -> bool {
+    let is_sure = || {
+        let lower = name.to_ascii_lowercase();
+        let names = SURE_NAMES.iter().chain(&["passphrase", "_pass"]);
+        names.filter(|known| marks.has(known)).any(|known| {
+            lower.match_indices(known).any(|(at, _)| {
+                let end = at + known.len();
+                !goes_on(name, end) && !is_described(&name[end..]) && !is_in_label(name, at)
+            })
+        })
+    };
+    let is_plain = |c: char| c.is_ascii_graphic() && !is_quote(c as u8);
+    // One plain word is all that the other rules need to see, and it can be code.
+    begins
+        || (value.len() >= 8
+            && !value.chars().all(is_plain)
+            && is_sure()
+            && !is_usual(value.trim())
+            && !is_enclosed(value.trim()))
+}
+
+/// `<your password>`, `${{ secrets.PASSWORD }}` and what was taken out before.
+fn is_enclosed(value: &str) -> bool {
+    let value = value.trim_start_matches(['$', '%']);
+    [('(', ')'), ('{', '}'), ('[', ']'), ('<', '>')]
+        .iter()
+        .any(|(open, close)| value.starts_with(*open) && value.ends_with(*close))
+}
+
+/// Where the addresses in a text have their fields. Only there does a `&` end a value.
+struct Urls(Vec<(usize, usize)>);
+
+impl Urls {
+    fn of(text: &str) -> Self {
+        let mut urls: Vec<(usize, usize)> = vec![];
+        if !text.contains('&') {
+            return Self(urls);
+        }
+        // `https://x.test/a` and `/a?b=c`
+        for (at, _) in text.match_indices(['?', ':']) {
+            let rest = &text[at..];
+            let has_field = || rest[run(rest, 1, is_name)..].starts_with(['=', '&']);
+            let is_one = rest.starts_with("://") || (rest.starts_with('?') && has_field());
+            if is_one && urls.last().is_none_or(|(_, end)| at >= *end) {
+                let end = run(text, at, |b| b.is_ascii_graphic() && !is_quote(b));
+                urls.push((at, end));
+            }
+        }
+        Self(urls)
+    }
+
+    fn has(&self, at: usize) -> bool {
+        let behind = self.0.partition_point(|(from, _)| *from < at);
+        behind > 0 && at <= self.0[behind - 1].1
+    }
+}
+
+pub(super) fn is_whole(text: &str, secret: &str, at: usize) -> bool {
     let bytes = text.as_bytes();
     let end = at + secret.len();
     // The `n` of a line break in quoted JSON is no part of the word after it.
@@ -130,15 +198,27 @@ fn is_whole(text: &str, secret: &str, at: usize) -> bool {
 }
 
 /// Finds where values end. Those without quotes that end at one place are read once.
-#[derive(Default)]
-struct Ends(LastRun);
+struct Ends<'a> {
+    urls: &'a Urls,
+    last: LastRun,
+}
 
-impl Ends {
+impl<'a> Ends<'a> {
+    fn new(urls: &'a Urls) -> Self {
+        Self {
+            urls,
+            last: LastRun::default(),
+        }
+    }
+
     /// The value begins at `from`, and is known to go on until `at`.
     fn of(&mut self, text: &str, from: usize, at: usize) -> usize {
         match quote_before(text, from) {
             Some(quote) => quoted_end(text, from, at, quote),
-            None => self.0.end(at, |at| bare_end(text, at)),
+            None => {
+                let is_in_url = self.urls.has(from);
+                self.last.end(at, |at| bare_end(text, at, is_in_url))
+            }
         }
     }
 }
@@ -172,15 +252,16 @@ fn quoted_end(text: &str, from: usize, at: usize, quote: char) -> usize {
 }
 
 /// A separator is a part of the value if more of it comes right after. In `a=b&c=d` that
-/// is the next field, and in `Key<Name>` a type.
-fn bare_end(text: &str, at: usize) -> usize {
+/// is the next field if it is in a URL, and in `Key<Name>` a type.
+fn bare_end(text: &str, at: usize, is_in_url: bool) -> usize {
     let is_end = |(length, c): &(usize, char)| {
         let rest = &text[at + length + c.len_utf8()..];
         match c {
             '"' | '\'' | '`' | '\\' | '<' | '>' => true,
             c if SEPARATORS.contains(c) => {
                 !rest.starts_with(char::is_alphanumeric)
-                    || rest[run(rest, 0, is_name)..].starts_with(['=', ':'])
+                    || ((*c != '&' || is_in_url)
+                        && rest[run(rest, 0, is_name)..].starts_with(['=', ':']))
             }
             _ => !is_part(*c),
         }
@@ -190,14 +271,20 @@ fn bare_end(text: &str, at: usize) -> usize {
 }
 
 /// What was cut off at a separator from a value that was found.
-fn rests(text: &str, found: &[Span], spans: &mut Vec<Span>) {
+fn rests(text: &str, urls: &Urls, found: &[Span], spans: &mut Vec<Span>) {
     let is_cut = |span: &&Span| matches!(span.rule, "named-secret" | "authorization");
     let mut found: Vec<_> = found.iter().filter(is_cut).collect();
     found.sort_by_key(|span| span.from);
-    let mut ends = Ends::default();
+    let mut ends = Ends::new(urls);
+    // One inside of the last has the same end, and says nothing new.
+    let mut done = 0;
     for span in found {
+        if span.from < done {
+            continue;
+        }
         let to = ends.of(text, span.from, span.to);
         if to > span.to {
+            done = to;
             spans.push(Span { to, ..*span });
         }
     }
@@ -236,8 +323,8 @@ fn url_passwords(text: &str, spans: &mut Vec<Span>) {
 }
 
 /// Behind the header's name any value is a secret, and elsewhere random letters are.
-fn authorizations(text: &str, lower: &str, spans: &mut Vec<Span>) {
-    for scheme in ["bearer", "basic", "token", "apikey"] {
+fn authorizations(text: &str, lower: &str, marks: Marks, urls: &Urls, spans: &mut Vec<Span>) {
+    for scheme in SCHEMES.iter().filter(|scheme| marks.has(scheme)) {
         for (at, _) in lower.match_indices(scheme) {
             let end = at + scheme.len();
             let from = run(text, end, |b| matches!(b, b' ' | b'\t'));
@@ -250,7 +337,7 @@ fn authorizations(text: &str, lower: &str, spans: &mut Vec<Span>) {
                 .strip_suffix(':')
                 .map(|name| name.trim_end_matches(is_between));
             let has_header = name.is_some_and(|name| name.ends_with("authorization"));
-            let to = bare_end(text, from);
+            let to = bare_end(text, from, urls.has(from));
             let value = beginning(text, from, to);
             let is_secret = if has_header {
                 value.len() >= 8
@@ -258,7 +345,7 @@ fn authorizations(text: &str, lower: &str, spans: &mut Vec<Span>) {
                     && !is_variable(value)
                     && !is_template(value, false)
             } else {
-                scheme != "token" && is_jumbled(value)
+                *scheme != "token" && is_jumbled(value)
             };
             if is_secret {
                 spans.push(Span {
@@ -284,8 +371,7 @@ struct Assigned<'a> {
     to: usize,
 }
 
-fn named_values(text: &str, lower: &str, spans: &mut Vec<Span>) {
-    const SESSIONS: &[&str] = &["session", "sessid", "sid"];
+fn named_values(text: &str, lower: &str, marks: Marks, urls: &Urls, spans: &mut Vec<Span>) {
     for (names, is_sure, least, entropy) in [
         (SURE_NAMES, true, 8, 2.5),
         (&["passphrase"], true, 8, 2.5),
@@ -293,16 +379,25 @@ fn named_values(text: &str, lower: &str, spans: &mut Vec<Span>) {
         (VAGUE_NAMES, false, 16, 3.5),
         (SESSIONS, false, 16, 3.0),
     ] {
-        for known in names {
-            let mut ends = Ends::default();
+        // A sign or a space is between the name and its value.
+        let has_room = |known: &str| text.len() > known.len() + least;
+        for known in names
+            .iter()
+            .filter(|known| marks.has(known) && has_room(known))
+        {
+            let mut ends = Ends::new(urls);
             let mut done = 0;
             for (at, _) in lower.match_indices(known) {
+                if is_in_label(text, at) {
+                    continue;
+                }
                 let end = at + known.len();
                 let name = near(text, end, is_name);
                 let rest = &text[end..name];
                 let is_session = names == SESSIONS;
                 let is_other = match *known {
                     "_pass" => &text[at..name] != "_PASS",
+                    "key" => names_no_secret(text, at),
                     "sid" if at > 0 && text.as_bytes()[at - 1].is_ascii_alphanumeric() => true,
                     // An agent's session has a name as well.
                     _ if is_session => {
@@ -487,7 +582,7 @@ fn cookies(text: &str, lower: &str, spans: &mut Vec<Span>) {
     // A name in a header that was read is not the beginning of another one.
     let mut done = 0;
     for (at, known) in lower.match_indices("cookie") {
-        if at < done {
+        if at < done || is_in_label(text, at) {
             continue;
         }
         let name = near(text, at + known.len(), is_name);
@@ -518,9 +613,9 @@ fn curl_cookies(text: &str, spans: &mut Vec<Span>) {
                 // in `'a='b` and `a='b'`. If it ended with the text, each flag would read that.
                 let part = match quote_before(text, first) {
                     Some(_) => after_quotes(text, first),
-                    None => bare_end(text, first),
+                    None => bare_end(text, first, true),
                 };
-                let end = bare_end(text, run(text, part, is_quote));
+                let end = bare_end(text, run(text, part, is_quote), true);
                 cookie_header(&text[..end], first, spans);
             }
             _ => {}
@@ -569,7 +664,7 @@ fn cookie_header(text: &str, first: usize, spans: &mut Vec<Span>) -> usize {
                 let quote = quote_before(text, from).filter(|_| is_quoted);
                 let to = match quote {
                     Some(quote) => quoted_end(text, from, from, quote),
-                    None => bare_end(text, from),
+                    None => bare_end(text, from, true),
                 };
                 let value = beginning(text, from, to);
                 if is_cookie
@@ -579,7 +674,7 @@ fn cookie_header(text: &str, first: usize, spans: &mut Vec<Span>) -> usize {
                     && !is_variable(value)
                     && !is_template(value, true)
                     // The bracket at its end is not in the value, so it is no template.
-                    && !value.starts_with("[REDACTED:")
+                    && !value.starts_with(LABEL)
                 {
                     spans.push(Span {
                         from,
@@ -630,7 +725,10 @@ fn is_template(value: &str, is_quoted: bool) -> bool {
     let value = value.trim_start_matches(['$', '%']);
     if !is_quoted {
         // `key: &Name`
-        return value.starts_with(SEPARATORS) || is_placeholder(value, &Counts::of(value));
+        return value.starts_with(SEPARATORS)
+            || value.starts_with(['$', '{', '<', '%', '[', '('])
+            || value.bytes().any(|b| matches!(b, b'(' | b'{' | b'['))
+            || value.bytes().all(|b| b"*xX.".contains(&b));
     }
     let pairs = [('(', ')'), ('{', '}'), ('[', ']'), ('<', '>')];
     let has_pair = |(open, close)| {
@@ -644,7 +742,7 @@ fn is_template(value: &str, is_quoted: bool) -> bool {
             .all(|b| matches!(b, b'*' | b'x' | b'X' | b'.'))
 }
 
-fn is_usual(value: &str) -> bool {
+pub(super) fn is_usual(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     USUAL.contains(&lower.as_str()) || (lower.starts_with("your") && !has_digit(value))
 }
@@ -709,7 +807,7 @@ fn has_uuid(value: &str) -> bool {
     })
 }
 
-fn has_digit(value: &str) -> bool {
+pub(super) fn has_digit(value: &str) -> bool {
     value.bytes().any(|b| b.is_ascii_digit())
 }
 
@@ -733,9 +831,10 @@ fn is_jumbled(value: &str) -> bool {
         length / 4
     };
     let is_part = |b: &u8| b.is_ascii_alphanumeric() || b"+/=-".contains(b);
+    // Most values have few capitals, so that comes first.
     length >= 16
-        && bytes.iter().all(is_part)
         && count(u8::is_ascii_uppercase) >= least
+        && bytes.iter().all(is_part)
         && count(u8::is_ascii_lowercase) >= length / 5
         && pairs(|one, other| one != other) >= least
         && pairs(|one, other| one && other) >= length / 12
@@ -857,7 +956,12 @@ mod tests {
     #[test]
     fn a_value_is_taken_out_to_its_end() {
         for (before, secret, after) in [
+            ("password: ", "Tr0ub4dor&3xyz", ""),
             ("password: ", "Ab12Cd34&3xyz", ""),
+            ("password: ", "Ab12Cd34&xyz=1", ""),
+            ("PASSWORD=", "Ab12Cd34&x:yz&z=1", " next"),
+            ("Authorization: Bearer ", "0a1b2c3d4e5f6789&xyz=1", "'"),
+            ("Is it so? password: ", "Ab12Cd34&xyz=1", ""),
             ("password: ", "Ab12c&3xyz99", "\nnext"),
             ("password: ", "AbCdEfGh&3xyz", ""),
             ("PASSWORD=", "Ab12,Cd34;3x)y}z]4", " next"),
@@ -877,6 +981,8 @@ mod tests {
                 "a1B2c3d4e5F6g7H8",
                 "&page=2&user=me",
             ),
+            ("GET /login?password=", "Ab12Cd34", "&page=2 HTTP/1.1"),
+            ("/login?a&password=", "Ab12Cd34", "&page=2"),
             ("{password: ", "Ab12Cd34", ", user: me}"),
             ("connect(password=", "Ab12Cd34", ");"),
             ("<password>", "Ab12Cd34", "</password>"),
@@ -886,6 +992,51 @@ mod tests {
         }
         let twice = redact("password: Ab12Cd34&3xyz\nIt was Ab12Cd34&3xyz.");
         assert!(!twice.contains("3xyz"), "{twice}");
+    }
+
+    #[test]
+    fn a_key_that_anybody_may_see_stays_and_all_others_are_taken_out() {
+        let build = "build-a81b4c5d6e7f80912233445566778899aabbccdd";
+        let uuid = "9f8e7d6c-5b4a-3210-fedc-ba9876543210";
+        for value in [build, &build[6..], uuid, &randomish(4, 40)] {
+            for name in [
+                "cache key",
+                "Cache-Key",
+                "cache_keys",
+                "cacheKey",
+                "prompt_cache_key",
+                "S3_OBJECT_KEY",
+                "s3ObjectKey",
+                "partitionKey",
+                "primary key",
+                "foreign_key",
+                "Idempotency-Key",
+                "public key",
+                "PUBLIC_KEY",
+            ] {
+                let texts = [
+                    format!("{name}: {value}"),
+                    format!("{name}={value}"),
+                    format!("{{\"{name}\": \"{value}\"}}"),
+                    format!("cmd --{name} {value}"),
+                ];
+                keeps(&texts.each_ref().map(String::as_str));
+            }
+            for name in [
+                "key",
+                "deploy key",
+                "encryption_key",
+                "republic key",
+                "unpublicKey",
+                "public_key_token",
+                "publicSecretKey",
+                "private_key",
+                "cache_api_key",
+            ] {
+                hides(&format!("{name}: "), value, "");
+                hides(&format!("{{\"{name}\": \""), value, "\"}");
+            }
+        }
     }
 
     #[test]
@@ -907,7 +1058,7 @@ mod tests {
     #[test]
     fn a_secret_that_is_repeated_leaves_room_for_the_others() {
         let (one, other) = (randomish(8, 32), randomish(9, 32));
-        let many = format!("SECRET={one}\n").repeat(super::super::MOST_ECHOES);
+        let many = format!("SECRET={one}\n").repeat(super::super::MOST);
         let out = redact(&format!("{many}SECRET={other}\nIt was {other}."));
         assert!(!out.contains(&other));
     }
