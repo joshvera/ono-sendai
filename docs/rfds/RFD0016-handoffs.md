@@ -15,7 +15,7 @@ A project has work that goes on for weeks, and agents that last for hours. Today
 
 | Step | What it gives | State |
 |---|---|---|
-| 1. Handoffs | A new holder learns what counts, what was started and what is not known, without the old transcript | Built, sections 2 to 5 |
+| 1. Handoffs | A new holder learns what counts, what was started and what is not known, without the old transcript | The library is built, sections 2 to 5. Agents have no tool for it yet, section 6 |
 | 2. A role's inbox | An agent offers a task to a role and not to a session. ono knows who writes, and refuses a former holder | In design, an RFD of its own |
 | 3. Shared coordination | What several projects need for engineering, such as shared machines and landing | Not designed |
 
@@ -27,6 +27,9 @@ Each step is useful without the next one.
 - **Everybody else is there for one task**, and ends with it: workers, and the critics and reviewers who check them.
 - **Write it down once.** A small entry that lasts, and at most a wake that points to it. Nobody confirms that they have read it. That something was delivered does not mean that it was accepted.
 - **Chat is for discussion.** A change of scope or acceptance is recorded before anybody acts on it.
+- **Worker and orchestrator are roles too**, like those that a project defines. What this RFD says of a role goes for all of them. Today the code treats them differently: the orchestrator's role becomes vacant when its session ends, and a custom role goes on naming the ended session. Step 2 has to work for both.
+- **A rule belongs in code, where that is possible.** The goal is that few checks live only in the instructions of a project or a role. An agent can forget an instruction, and a compaction can lose it.
+- **Agents use this through MCP tools**, and later perhaps through MCP events instead of typed wakes. New parts are written in Rust, or in TypeScript where ono already has it.
 - **ono has the mechanics, and the project has the policy.** ono does not decide what is accepted, what may start, or whether work is done.
 
 ## 2. What a handoff is
@@ -84,11 +87,14 @@ How it was checked: three models with controls and witnesses, drives that replay
 
 ## 6. Before live use
 
-1. **Clear a proven start whose session ended while its prompt was unconfirmed.** Today it is held for good.
-2. **Add a forgotten start later**, marked as late for good.
-3. **A second project** has to recover a real task from the store, with a new holder that has no transcript.
+1. **Tools for agents.** Today `ono-handoff` is a library that nothing in ono calls. An agent needs MCP tools to publish a record, to read one with its assessment, and to list open tasks. They need the caller's identity from step 2 for every write. Reading can come before.
+2. **Reading at the start.** A new holder has to be shown its open tasks when it starts or takes over a role, and not only be told in its instructions to look.
+3. **Clear a proven start whose session ended while its prompt was unconfirmed.** Today it is held for good.
+4. **Add a forgotten start later**, marked as late for good.
+5. **A second project** has to recover a real task from the store, with a new holder that has no transcript.
+6. **A plan for the switch**: which project first, what it stops using, who decides, and how to go back.
 
-1 and 2 change what the crate promises, so each needs its own model and drive. Their requirements are in [the models](../research/2026-12-30-handoff-models.md#needed-before-live-use-and-not-built).
+3 and 4 change what the crate promises, so each needs its own model and drive. Their requirements are in [the models](../research/2026-12-30-handoff-models.md#needed-before-live-use-and-not-built).
 
 ## 7. What it does not do
 
