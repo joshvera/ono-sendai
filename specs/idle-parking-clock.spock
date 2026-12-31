@@ -510,3 +510,70 @@ model a_park_outlasts_a_break {
     invariants = [Host::no_tab_closes_right_after_a_break];
     expect = invariant(Host::no_tab_closes_right_after_a_break);
 }
+
+// The same clocks against the shipped transition, including its alarm after each wake.
+test parking_clock {
+    model = three_finished_workers;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/parking-driver.mjs";
+    args = ["clock"];
+    seeds = 108;
+    steps = 32;
+    coverage = partial;
+    expect = ok;
+}
+
+test the_clock_runs_before_the_result_is_read {
+    ..parking_clock;
+    args = ["clock", "the_clock_runs_before_the_result_is_read"];
+    expect = diverges;
+}
+
+test the_clock_runs_while_the_host_is_away {
+    ..parking_clock;
+    args = ["clock", "the_clock_runs_while_the_host_is_away"];
+    expect = diverges;
+}
+
+test the_clock_runs_while_the_setting_is_off {
+    ..parking_clock;
+    args = ["clock", "the_clock_runs_while_the_setting_is_off"];
+    expect = diverges;
+}
+
+test only_alarms_and_answers_look {
+    ..parking_clock;
+    args = ["clock", "only_alarms_and_answers_look"];
+    expect = diverges;
+}
+
+test all_close_at_once {
+    ..parking_clock;
+    args = ["clock", "all_close_at_once"];
+    expect = diverges;
+}
+
+test an_alarm_spins {
+    ..parking_clock;
+    args = ["clock", "an_alarm_spins"];
+    expect = diverges;
+}
+
+test a_refusal_keeps_its_place {
+    ..parking_clock;
+    args = ["clock", "a_refusal_keeps_its_place"];
+    expect = diverges;
+}
+
+test a_refusal_is_final {
+    ..parking_clock;
+    args = ["clock", "a_refusal_is_final"];
+    expect = diverges;
+}
+
+test a_refused_tab_is_asked_about_at_once {
+    ..parking_clock;
+    args = ["clock", "a_refused_tab_is_asked_about_at_once"];
+    expect = diverges;
+}
