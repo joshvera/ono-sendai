@@ -947,6 +947,24 @@ impl Runs {
         }
     }
 
+    // Start the first program before queuing both waiters. Only then may it answer.
+    // may_start chooses the next program, whatever order the calls arrived in.
+    action driven_in_order(self) -> Runs {
+        let all_here = all c: Call { self.calls[c].phase != NotYet };
+        any {
+            any c in {c for c: Call if self.line == [] || self.alive != {}} {
+                self.a_call_comes(c)
+            },
+            any c in {c for c: Call if all_here} {
+                self.it_is_answered(c)
+            },
+            any c: Call {
+                self.its_program_starts(c),
+                self.its_program_has_ended(c),
+            },
+        }
+    }
+
     // By what really runs, and not by what `onod` knows. One of an earlier `onod` can still be about to end.
     fn one_runs_for_a_project(self) -> Bool {
         self.are_apart(self.alive - self.orphans)
@@ -1142,6 +1160,12 @@ model driven_runs {
 model driven_runs_of_which_two_hang {
     ..driven_runs;
     const HOW_MANY_HANG = 2;
+}
+
+model two_waiters {
+    ..runs_that_all_answer;
+    type Project = {p};
+    next = Runs::driven_in_order;
 }
 
 model driven_runs_whose_callers_hang_up {
@@ -1555,6 +1579,24 @@ test runs_drive {
     ];
     seeds = 24;
     steps = 24;
+}
+
+test two_waiters_drive {
+    ..runs_drive;
+    model = two_waiters;
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "handoff_adapter", "--", "two_waiters"];
+    seeds = 1;
+    steps = 12;
+    disabled_every = 0;
+}
+
+test swaps_the_two_waiters_drive {
+    ..two_waiters_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["two_waiters", "swaps_the_two_waiters"];
+    shrink = false;
+    expect = diverges;
 }
 
 test runs_of_which_two_hang_drive {

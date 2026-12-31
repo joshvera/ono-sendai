@@ -106,6 +106,8 @@ impl Machine {
         let first = next(3);
         let calls = CALLS.map(|name| {
             let of = match (kind, name) {
+                // In two_waiters all three calls are for the same answering project.
+                _ if how_many_hang == 0 => 0,
                 (0, Name::C1 | Name::C2) => first,
                 (1, _) => first + name as usize,
                 _ => next(3),
@@ -123,7 +125,11 @@ impl Machine {
             (name, call)
         });
         let hanging = (0..how_many_hang).map(|n| PROJECTS[(first + n) % 3]);
-        let leaves_a_child = PROJECTS.get(next(4)).copied();
+        let leaves_a_child = if how_many_hang == 0 {
+            None
+        } else {
+            PROJECTS.get(next(4)).copied()
+        };
         let limit = u64::try_from((STEP * LIMIT).as_millis())?;
         let setup = kept(Setup::new(&root).with_limits(600_000, limit));
         let machine = Self {
@@ -390,7 +396,16 @@ impl Driven for Machine {
                 } else {
                     A_MOMENT
                 };
-                if !self.sees(wait, |all| all.has_started(name))? {
+                // Once a later waiter has started, waiting for its timeout could
+                // make the right program appear to have been first.
+                let next = |all: &Self| {
+                    all.calls.iter().any(|(other, call)| {
+                        call.phase == Phase::Waits
+                            && call.project == project
+                            && all.has_started(*other)
+                    })
+                };
+                if !self.sees(wait, next)? || !self.has_started(name) {
                     return Ok(false);
                 }
                 Phase::Asks

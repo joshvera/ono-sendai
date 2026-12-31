@@ -210,6 +210,9 @@ const rules = {
         }`],
   // How many of them run at a time.
   runs_a_project_twice_at_once: ["adapter", "while !is_next(&lines) {", "while false && !is_next(&lines) {"],
+  swaps_the_two_waiters: ["adapter", ".push_back(number);", `.push_back(number);
+        let line = lines.of.get_mut(project).unwrap();
+        if line.len() == 3 { line.swap(1, 2); }`],
   leaves_the_program_when_it_is_answered: ["program", `        if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
             // SAFETY: kill has no preconditions, and the group is that of a child that nobody has waited for.
             unsafe { libc::kill(-group, libc::SIGKILL) };
@@ -696,7 +699,7 @@ if (isOfOno) {
 } else if (["stops", "turns_alone", "switches", "files", "files_alone", "steps", "closes", "resumes"].includes(model)) {
   copy("crates/onod/examples/park.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/rex_server.rs");
-} else if (["asking", "asking_three_questions", "asking_one_that_only_answers", "asking_one_that_never_answers", "driven_runs", "driven_runs_of_which_two_hang", "driven_runs_whose_callers_hang_up"].includes(model)) {
+} else if (["asking", "asking_three_questions", "asking_one_that_only_answers", "asking_one_that_never_answers", "driven_runs", "two_waiters", "driven_runs_of_which_two_hang", "driven_runs_whose_callers_hang_up"].includes(model)) {
   copy("crates/onod/examples/handoff_adapter.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/examples/handoff_adapter/asking.rs");
   copy("crates/onod/examples/handoff_adapter/runs.rs");
