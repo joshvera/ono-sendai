@@ -1,0 +1,354 @@
+// RFD 0016 §9, RFD 0017 §3. The IPC client and the MCP server each
+// outlive changes in the other end. Kept separate so the fake wire is
+// confined to each external peer.
+type Fault = | Sound | Early | SpendOffline | SpendOutside | Foreign | Wrong | UnverifiedStatus | UnverifiedPending | ReportOnly | Endless | FreshDeadline | SkipProbe | LostReceipt | RequireClaim
+const BUG: Fault;
+type Result = | Quiet | Waiting | Expired | Unsupported | Outside | NoSign | Mismatch
+    | WorkerRefused | Verified | Local | Unused | Uncertain | Receipt
+
+struct Calls {
+    phase: Int, word: Bool, online: Bool, project: Bool,
+    heads: Int, commits: Int, codex: Bool, result: Result,
+}
+impl Calls {
+    action init() -> Calls {
+        Self { phase: 0, word: false, online: false, project: true,
+            heads: 0, commits: 0, codex: false, result: Quiet }
+    }
+    action start_record(self) -> Calls {
+        require self.phase == 0;
+        Self { ..self, phase: 1, word: true, result: if BUG == Early { Unsupported } else { Waiting } }
+    }
+    action legacy_hello(self) -> Calls {
+        require self.phase == 1;
+        Self { ..self, phase: 2, word: BUG != SpendOffline, result: Unsupported }
+    }
+    action take_unused(self) -> Calls {
+        require self.phase == 2 || self.phase == 16;
+        Self { ..self, phase: self.phase + 1, word: false, result: if self.word { Unused } else { NoSign } }
+    }
+    fn read(self, bug: Fault) -> Calls {
+        let check = self.online && BUG != bug;
+        Self { ..self, phase: self.phase + 1, heads: if check { self.heads+1 } else { self.heads },
+            result: if check { Verified } else { Local } }
+    }
+    action look(self) -> Calls {
+        require self.phase == 3 || self.phase == 12;
+        self.read(UnverifiedStatus)
+    }
+    action list(self) -> Calls {
+        require self.phase == 4 || self.phase == 13;
+        self.read(UnverifiedPending)
+    }
+    action upgrade(self) -> Calls {
+        require self.phase == 5;
+        Self { ..self, phase: 6, online: true, result: Quiet }
+    }
+    action remove_project(self) -> Calls {
+        require self.phase == 6;
+        Self { ..self, phase: 7, project: false, word: true, result: Quiet }
+    }
+    action restore_project(self) -> Calls {
+        require self.phase == 8;
+        Self { ..self, phase: 9, project: true, result: Quiet }
+    }
+    action submit(self) -> Calls {
+        require self.phase == 7 || self.phase == 9 || self.phase == 10;
+        let sends = self.word && self.project && BUG != Foreign;
+        Self { ..self, phase: self.phase+1, word: self.word && !self.project && BUG != SpendOutside,
+            heads: if sends { self.heads+1 } else { self.heads },
+            commits: if sends { self.commits+1 } else { self.commits },
+            result: if !self.project { Outside } else if !self.word { NoSign }
+                else if BUG == Foreign { Mismatch } else { WorkerRefused } }
+    }
+    action wrong_tool(self) -> Calls {
+        require self.phase == 11;
+        Self { ..self, phase: 12, result: if BUG == Wrong { WorkerRefused } else { Mismatch } }
+    }
+    action launch_codex(self) -> Calls {
+        require self.phase == 14;
+        Self { ..self, phase: 15, codex: BUG != ReportOnly, result: Quiet }
+    }
+    action expire(self) -> Calls {
+        require self.phase == 15;
+        Self { ..self, phase: 16, word: true, online: false, heads: 0, commits: 0, codex: false,
+            result: if BUG == Endless { Unsupported } else { Expired } }
+    }
+    action lose_commit_reply(self) -> Calls {
+        require self.phase == 0;
+        Self { ..self, phase: 1, online: true, heads: 1, commits: 1,
+            result: if BUG == FreshDeadline { Waiting } else { Uncertain } }
+    }
+    fn shared_budget(self) -> Bool { self.commits > 0 ==> self.result == Uncertain }
+    action next(self) -> Calls {
+        any { self.start_record(), self.legacy_hello(), self.take_unused(), self.look(), self.list(),
+            self.upgrade(), self.remove_project(), self.restore_project(), self.submit(), self.wrong_tool(),
+            self.launch_codex(), self.expire() }
+    }
+    fn until_hello(self) -> Bool { self.phase == 1 ==> self.result == Waiting }
+    fn vouch(self) -> Bool {
+        (self.phase == 3 || self.phase == 17 ==> self.result == Unused)
+        && (self.phase == 9 ==> self.word)
+    }
+    fn caller(self) -> Bool {
+        (self.phase == 10 && self.word == false ==> self.result == WorkerRefused)
+        && (self.phase == 11 ==> self.result == NoSign)
+        && (self.phase == 12 ==> self.result == Mismatch)
+    }
+    fn checked(self) -> Bool {
+        (self.phase == 4 || self.phase == 5 ==> self.result == Local)
+        && (self.phase == 13 || self.phase == 14 ==> self.result == Verified)
+    }
+    fn launched(self) -> Bool { self.phase == 15 ==> self.codex }
+    fn deadline(self) -> Bool { self.phase == 16 ==> self.result == Expired }
+}
+model calls {
+    const BUG = Sound;
+    init = Calls::init;
+    next = Calls::next;
+    invariants = [Calls::until_hello, Calls::vouch, Calls::caller, Calls::checked, Calls::launched, Calls::deadline];
+    deadlock = false;
+}
+test calls {
+    model = calls;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "record_calls"];
+    // Observe the replies and effects. The model also keeps private state.
+    coverage = partial;
+    steps = 17;
+    seeds = 1;
+    shrink = false;
+    expect = ok;
+}
+
+// A silent worker after the second RPC costs what remains of the same
+// budget. The uncertain outcome is distinct from a refused write.
+model timed_write {
+    ..calls;
+    next = Calls::lose_commit_reply;
+    invariants = [Calls::shared_budget];
+}
+test timed_write { ..calls; model = timed_write; steps = 1; }
+model fresh_deadline {
+    ..timed_write;
+    const BUG = FreshDeadline;
+    expect = invariant(Calls::shared_budget);
+}
+test fresh_deadline {
+    ..timed_write;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_calls", "fresh_deadline"];
+    expect = diverges;
+}
+
+// Probe on every write, even on a retry, since the daemon can be replaced.
+struct Client {
+    phase: Int, probes: Int, sent: Int, schema: Bool, intact: Bool, result: Result,
+}
+impl Client {
+    action init() -> Client {
+        Self { phase: 0, probes: 0, sent: 0, schema: false, intact: true, result: Quiet }
+    }
+    action list_tools(self) -> Client {
+        require self.phase == 0;
+        Self { ..self, phase: 1, schema: BUG != RequireClaim }
+    }
+    action legacy(self) -> Client {
+        require self.phase == 1 || self.phase == 4;
+        Self { ..self, phase: self.phase+1, probes: self.probes+1,
+            sent: if BUG == SkipProbe { self.sent+1 } else { self.sent },
+            result: if BUG == SkipProbe { Receipt } else { Unsupported } }
+    }
+    action lose(self) -> Client {
+        require self.phase == 2;
+        Self { ..self, phase: 3, probes: self.probes+1, sent: self.sent+1,
+            result: if BUG == LostReceipt { Quiet } else { Uncertain } }
+    }
+    action retry(self) -> Client {
+        require self.phase == 3;
+        Self { ..self, phase: 4, probes: self.probes+1, sent: self.sent+1, result: Receipt }
+    }
+    action next(self) -> Client { any { self.list_tools(), self.legacy(), self.lose(), self.retry() } }
+    fn each_time(self) -> Bool {
+        (self.phase > 0 ==> self.probes == self.phase-1)
+        && (self.phase == 2 || self.phase == 5 ==> self.result == Unsupported)
+    }
+    fn lost(self) -> Bool { self.phase == 3 ==> self.result == Uncertain }
+    fn schema_ok(self) -> Bool { self.phase > 0 ==> self.schema && self.intact }
+}
+model client {
+    const BUG = Sound;
+    init = Client::init;
+    next = Client::next;
+    invariants = [Client::each_time, Client::lost, Client::schema_ok];
+    deadlock = false;
+}
+test client {
+    ..calls;
+    model = client;
+    coverage = strict;
+    runtime = node;
+    entry = "crates/ono/drive/record-mcp.mjs";
+    args = [];
+    steps = 5;
+}
+
+model waits_for_features {
+    ..calls;
+    const BUG = Early;
+    expect = invariant(Calls::until_hello);
+}
+test waits_for_features {
+    ..calls;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_calls", "waits_for_features"];
+    expect = diverges;
+}
+
+model keeps_offline_sign {
+    ..calls;
+    const BUG = SpendOffline;
+    expect = invariant(Calls::vouch);
+}
+test keeps_offline_sign {
+    ..calls;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_calls", "keeps_offline_sign"];
+    expect = diverges;
+}
+
+model keeps_unassigned_sign {
+    ..calls;
+    const BUG = SpendOutside;
+    expect = invariant(Calls::vouch);
+}
+test keeps_unassigned_sign {
+    ..calls;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_calls", "keeps_unassigned_sign"];
+    expect = diverges;
+}
+
+model rejects_foreign_session {
+    ..calls;
+    const BUG = Foreign;
+    expect = invariant(Calls::caller);
+}
+test rejects_foreign_session {
+    ..calls;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_calls", "rejects_foreign_session"];
+    expect = diverges;
+}
+
+model rejects_wrong_tool {
+    ..calls;
+    const BUG = Wrong;
+    expect = invariant(Calls::caller);
+}
+test rejects_wrong_tool {
+    ..calls;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_calls", "rejects_wrong_tool"];
+    expect = diverges;
+}
+
+model status_needs_heads {
+    ..calls;
+    const BUG = UnverifiedStatus;
+    expect = invariant(Calls::checked);
+}
+test status_needs_heads {
+    ..calls;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_calls", "status_needs_heads"];
+    expect = diverges;
+}
+
+model pending_needs_heads {
+    ..calls;
+    const BUG = UnverifiedPending;
+    expect = invariant(Calls::checked);
+}
+test pending_needs_heads {
+    ..calls;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_calls", "pending_needs_heads"];
+    expect = diverges;
+}
+
+model codex_handoff_launch {
+    ..calls;
+    const BUG = ReportOnly;
+    expect = invariant(Calls::launched);
+}
+test codex_handoff_launch {
+    ..calls;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_calls", "codex_handoff_launch"];
+    expect = diverges;
+}
+
+model bound_hello {
+    ..calls;
+    const BUG = Endless;
+    expect = invariant(Calls::deadline);
+}
+test bound_hello {
+    ..calls;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_calls", "bound_hello"];
+    expect = diverges;
+}
+
+model record_probe {
+    ..client;
+    const BUG = SkipProbe;
+    expect = invariant(Client::each_time);
+}
+test record_probe {
+    ..client;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_mcp", "record_probe"];
+    expect = diverges;
+}
+
+model record_uncertain {
+    ..client;
+    const BUG = LostReceipt;
+    expect = invariant(Client::lost);
+}
+test record_uncertain {
+    ..client;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_mcp", "record_uncertain"];
+    expect = diverges;
+}
+
+model record_nullable {
+    ..client;
+    const BUG = RequireClaim;
+    expect = invariant(Client::schema_ok);
+}
+test record_nullable {
+    ..client;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_mcp", "record_nullable"];
+    expect = diverges;
+}
+

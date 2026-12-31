@@ -47,6 +47,9 @@ export const drives = [
   "specs/handoff-answers.spock",
   "specs/handoff-callers.spock",
   "specs/handoff-commits.spock",
+  "specs/handoff-late-start.spock",
+  "specs/handoff-record-commit.spock",
+  "specs/handoff-record-calls.spock",
   "specs/handoff-entries.spock",
   "specs/handoff-inbox-link.spock",
   "specs/handoff-line.spock",
@@ -102,6 +105,9 @@ const aloneDrives = [
   "crates/onod/drive/park.spock",
   "crates/onod/drive/report-status.spock",
   "specs/handoff-callers.spock",
+  "specs/handoff-late-start.spock",
+  "specs/handoff-record-commit.spock",
+  "specs/handoff-record-calls.spock",
 ];
 
 const RUST_DRIVE_SHARDS = 3;
