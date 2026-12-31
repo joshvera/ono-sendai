@@ -1,0 +1,2105 @@
+// When a record of a handoff counts: section 9 of RFD 0016. ono-otp says which record counts, and the store follows. What
+// `Store::publish` answers was probed again: docs/research/2026-12-30-record-commit-model.md, which also has every counterexample.
+//
+// **Nothing here is held to any code, since there is none.** `tools/spock/check.mjs` finds each file in specs/ and checks its models.
+// It runs a drive only for the files that `tools/spock/discover.mjs` names under `drives`, does not miss one for this file, and says
+// nothing of that. So a green run says that the design holds within these bounds, and no more. It needs its drive before it lands with
+// code.
+//
+// ono-otp has the head of each task, who holds each role, and which sessions have ended. The machine has the store and the stored
+// requests. A history is the whole chain up to a revision, with the operations, as in specs/handoff-store.spock. So a head is a history
+// here: its digests stand for one.
+//
+// Begins with: no head, nothing in the store, no holder, and every caller at rest.
+//
+// Steps: a call reads, or writes a new request or one that was sent before. Then it goes on step by step, beside the others: it asks for
+// the head, reads the store, finishes what is one behind, judges, stores its request and sends the commit, hears of it, publishes. It
+// can stop between any two steps, be cut off, or give up. A commit whose caller is gone still arrives, or never does. Roles move at any
+// time, also back. Only in models that name it: a session ends, the connection goes, a lock stays, a session goes on in another tab,
+// ono-otp or the store goes back, a request is lost, somebody writes past the tools.
+//
+// What a caller sees is `told`. `Finished` and `NotPublished` are no answers, and only show what has just happened. The fields of `World`
+// from `saw` on are only for the rules below: no step looks at them.
+//
+// `publish` is one step: what is inside it has specs/handoff-store.spock. Three tries, or three rounds, are not counted: a call may give
+// up at any time instead.
+//
+// Bounds: each model names its own. Nothing is claimed beyond that, and nothing says that a call ever ends.
+//
+// Taken for granted:
+// - ono-otp makes one transition of a commit, and answers what it has stored. Today it does so with every input.
+// - What is synced stays. If a power failure takes a request or a revision back, that is a loss here.
+// - The caller's tab is known. How onod finds it is in RFD 0017.
+//
+// Not here: the inbox, the starts in a record, damage that Git can see (it holds the task before any of this), whether work is over, a
+// project that is archived (for a commit the same as a session that has ended), and an attempt that a former holder makes with a receipt.
+
+const REVISIONS: Int;
+const TABS: Int;
+// How often each can happen in one run.
+const HEAD_GOES_BACK: Int;
+const STORE_GOES_BACK: Int;
+const REQUESTS_LOST: Int;
+const WRITTEN_PAST: Int;
+// Commits on their way that nobody waits for any more.
+const ORPHANS: Int;
+// Requests that are stored, and neither committed nor at work.
+const LEFT_OVER: Int;
+// Calls that only read, at any one time.
+const READERS: Int;
+const SENDS_AGAIN: Bool;
+const HAS_VACANCIES: Bool;
+const TASKS: Set<Task>;
+const ROLES: Set<Role>;
+const TEXTS: Set<Text>;
+const GOES_OFFLINE: Bool;
+const HAS_LOCKS: Bool;
+const SESSIONS_END: Bool;
+// Only for `a_refused_request_can_still_come`.
+const NOTES_REFUSALS: Bool;
+// Each is a rule. A control turns one off.
+const CHECKS_THE_ROLE_IN_THE_COMMIT: Bool;
+const AN_ENDED_SESSION_HOLDS_NOTHING: Bool;
+const STORES_THE_REQUEST_FIRST: Bool;
+const COMMITS_BEFORE_IT_PUBLISHES: Bool;
+const TAKES_THE_HEAD_EXACTLY: Bool;
+const COMPARES_THE_OPERATION: Bool;
+const READS_WITH_THE_HEAD: Bool;
+const ANSWERS_ONCE_IT_IS_IN_THE_STORE: Bool;
+const OPERATIONS_ARE_OF_A_SESSION: Bool;
+const COMPARES_BEFORE_IT_JUDGES: Bool;
+const JUDGES_WHAT_IT_HAS_COMPARED: Bool;
+const FINISHES_THE_SAME_REQUEST: Bool;
+const TASKS_ARE_APART: Bool;
+const COMMITS_ONLY_ON_THE_HEAD: Bool;
+const KEEPS_THE_OWNER: Bool;
+const SAYS_WHAT_IS_NOT_VERIFIED: Bool;
+const ASKS_FOR_THE_HEAD_AGAIN: Bool;
+const KEEPS_EVERY_REQUEST: Bool;
+const NEVER_MOVES_A_REF_BACK: Bool;
+const A_LOCK_HOLDS_NOTHING: Bool;
+
+type Task =
+    | One
+    | Two
+
+type Role =
+    | Lead
+    | Critic
+
+type Text =
+    | This
+    | That
+
+type Session;
+
+// What a caller calls its operation. Two sessions can use the same one.
+type Id;
+
+// A process of onod at work for one call. It can stop between any two steps, for as long as it likes.
+type Caller;
+
+struct Entry {
+    session: Session,
+    id: Id,
+    owner: Role,
+    text: Text,
+}
+
+type History = Seq<Entry>;
+
+// The last entry is what is asked for, and all before it is what it continues.
+struct Request {
+    task: Task,
+    to: History,
+}
+
+type Stage =
+    | Rests
+    // It has to ask for the head.
+    | Begins
+    // It has this head, and has to read the store.
+    | HasHead(History)
+    // The store was one behind this head.
+    | Behind(History)
+    // This was in the store, and is more than the head.
+    | Ahead(History)
+    // This was in the store, and is the head. Only for a writer.
+    | Agrees(History)
+    // Only without COMMITS_BEFORE_IT_PUBLISHES.
+    | PublishesFirst
+    | Sends
+    | Waits
+    | Publishes
+
+struct Call {
+    stage: Stage,
+    task: Task,
+    // None if it only reads.
+    wants: Option<History>,
+    tab: 1..=TABS,
+}
+
+struct Commit {
+    request: Request,
+    tab: 1..=TABS,
+    // None once nobody waits for the answer.
+    from: Option<Caller>,
+}
+
+type Why =
+    | Lost
+    | Diverged
+    | NotCommitted
+    | Refuses
+    | Locked
+    | Another
+
+type No =
+    | OldTab
+    | NotHolder
+    | OtherOwner
+    | Reused
+    | Stale
+
+type Told =
+    | Silence
+    // For a reader. An empty one says that there is nothing.
+    | Shows(Task, History)
+    | NotVerified(Task)
+    // For a writer. True if step 3 found it, and false if step 6 put it there.
+    | Receipt(Request, Bool)
+    | Refused(Request, No)
+    | CommittedOnly(Request)
+    // For a reader (None) or for this writer.
+    | Held(Task, Why, Option<Session>)
+    // Not an answer: somebody has put this into the store for another.
+    | Finished(Request, Option<Session>)
+    | NotPublished(Task)
+
+// What the caller of this answer had seen.
+struct Basis {
+    saw: Option<History>,
+    owed: Set<History>,
+    tab: 1..=TABS,
+}
+
+type Verdict =
+    | IsThere
+    | IsReused
+    | IsStale
+    | IsTrouble(Why)
+    | IsNext
+
+type Compared =
+    | Same
+    | OneBehind
+    | More
+    | Bad(Why)
+
+struct World {
+    // In ono-otp.
+    head: Map<Task, History>,
+    holder: Map<Role, Option<Session>>,
+    ended: Set<Session>,
+    tab: Map<Session, 1..=TABS>,
+    // On the machine.
+    store: Map<Task, History>,
+    requests: Set<Request>,
+    calls: Map<Caller, Call>,
+    // Between the two.
+    is_online: Bool,
+    wire: Set<Commit>,
+    told: Told,
+    head_went_back: 0..=HEAD_GOES_BACK,
+    store_went_back: 0..=STORE_GOES_BACK,
+    requests_lost: 0..=REQUESTS_LOST,
+    written_past: 0..=WRITTEN_PAST,
+    // The head that a call has seen last, or has left in its commit.
+    saw: Map<Caller, Option<History>>,
+    // What was committed when it began.
+    owed: Map<Caller, Set<History>>,
+    // Step 5 has sent it back to step 2.
+    sent_back: Set<Caller>,
+    basis: Option<Basis>,
+    // Committed, and not forgotten by ono-otp before it was in the store.
+    due: Map<Task, Set<History>>,
+    // Requests that were durable and are gone.
+    gone: Set<Request>,
+    // Where something was lost, damaged or written past the tools, or ono-otp went back.
+    harmed: Set<Task>,
+    // Those where the store itself has lost something.
+    robbed: Set<Task>,
+    // Those whose session has gone on in another tab since the commit.
+    from_an_older_tab: Set<Request>,
+    // Those that step 5 has refused, and whose caller was told so.
+    refused: Set<Request>,
+}
+
+impl World {
+    fn at_rest() -> Call {
+        Call { stage: Rests, task: One, wants: None, tab: 1 }
+    }
+
+    action init() -> World {
+        World {
+            head: {i -> [] for i in TASKS},
+            holder: {r -> None for r in ROLES},
+            ended: {},
+            tab: {s -> 1 for s: Session},
+            store: {i -> [] for i in TASKS},
+            requests: {},
+            calls: {c -> World::at_rest() for c: Caller},
+            is_online: true,
+            wire: {},
+            told: Silence,
+            head_went_back: 0,
+            store_went_back: 0,
+            requests_lost: 0,
+            written_past: 0,
+            saw: {c -> None for c: Caller},
+            owed: {c -> {} for c: Caller},
+            sent_back: {},
+            basis: None,
+            due: {i -> {} for i in TASKS},
+            gone: {},
+            harmed: {},
+            robbed: {},
+            from_an_older_tab: {},
+            refused: {},
+        }
+    }
+
+    // ─── Histories ───────────────────────────────────────────────────────────
+
+    fn first(q: History, n: Int) -> History {
+        q.slice(0, if n < q.len() { n } else { q.len() })
+    }
+
+    fn last(q: History) -> Entry {
+        q[q.len() - 1]
+    }
+
+    fn before(q: History) -> History {
+        q.slice(0, q.len() - 1)
+    }
+
+    // As the store tells operations apart.
+    fn is_same_operation(a: Entry, b: Entry) -> Bool {
+        a.id == b.id && (a.session == b.session || !OPERATIONS_ARE_OF_A_SESSION)
+    }
+
+    fn is_same_entry(a: Entry, b: Entry) -> Bool {
+        World::is_same_operation(a, b) && a.owner == b.owner && a.text == b.text
+    }
+
+    // By the positions, so with the operations.
+    fn is_same(a: History, b: History) -> Bool {
+        a.len() == b.len()
+        && all n in 0..a.len() {
+            World::is_same_entry(a[n], b[n])
+        }
+    }
+
+    fn continues(q: History, start: History) -> Bool {
+        q.len() >= start.len() && World::is_same(World::first(q, start.len()), start)
+    }
+
+    // By the digests of the records, which say nothing of the operations.
+    fn has_same_records(a: History, b: History) -> Bool {
+        a.len() == b.len()
+        && all n in 0..a.len() {
+            a[n].owner == b[n].owner && a[n].text == b[n].text
+        }
+    }
+
+    // What `Store::publish` makes of a request by this history: `History::judge` in crates/ono-handoff.
+    fn verdict(q: History, to: History) -> Verdict {
+        let expected = World::before(to);
+        if q.len() < expected.len() {
+            IsTrouble(Lost)
+        } else if !World::continues(q, expected) {
+            IsTrouble(Diverged)
+        } else if World::continues(q, to) {
+            IsThere
+        } else if exists n in 0..q.len() {
+            World::is_same_operation(q[n], World::last(to))
+        } {
+            IsReused
+        } else if q.len() != expected.len() {
+            IsStale
+        } else {
+            IsNext
+        }
+    }
+
+    // ─── Answers ─────────────────────────────────────────────────────────────
+
+    fn quiet(self) -> World {
+        World {
+            ..self,
+            told: Silence,
+            basis: None,
+        }
+    }
+
+    fn goes_on(self, c: Caller, stage: Stage) -> World {
+        World {
+            ..self.quiet(),
+            calls:
+                self.calls.update(
+                    c,
+                    Call {
+                        ..self.calls[c],
+                        stage,
+                    }
+                ),
+        }
+    }
+
+    fn goes_on_with(self, c: Caller, stage: Stage, saw: History) -> World {
+        World {
+            ..self.quiet(),
+            calls:
+                self.calls.update(
+                    c,
+                    Call {
+                        ..self.calls[c],
+                        stage,
+                    }
+                ),
+            saw: self.saw.update(c, Some(saw)),
+        }
+    }
+
+    fn answers(self, c: Caller, told: Told) -> World {
+        let call = self.calls[c];
+        World {
+            ..self,
+            told,
+            calls: self.calls.update(c, World::at_rest()),
+            basis: Some(Basis { saw: self.saw[c], owed: self.owed[c], tab: call.tab }),
+            saw: self.saw.update(c, None),
+            owed: self.owed.update(c, {}),
+            sent_back: self.sent_back - {c},
+        }
+    }
+
+    fn session_of(call: Call) -> Option<Session> {
+        match call.wants {
+            Some(to) => Some(World::last(to).session),
+            None => None,
+        }
+    }
+
+    fn holds_it(self, c: Caller, why: Why) -> World {
+        let call = self.calls[c];
+        self.answers(c, Held(call.task, why, World::session_of(call)))
+    }
+
+    // ─── Calls ───────────────────────────────────────────────────────────────
+
+    action somebody_reads(self, c: Caller, i: Task) -> World {
+        let reading = {
+            d for d: Caller if self.calls[d].stage != Rests && self.calls[d].wants == None
+        };
+        require reading.len() < READERS && self.calls[c].stage == Rests;
+        let call = Call {
+            ..World::at_rest(),
+            stage: Begins,
+            task: i,
+        };
+        Self {
+            ..self.quiet(),
+            calls: self.calls.update(c, call),
+            owed: self.owed.update(c, self.due[i]),
+        }
+    }
+
+    fn begins(self, c: Caller, s: Session, i: Task, to: History) -> World {
+        let call = Call {
+            ..World::at_rest(),
+            stage: Begins,
+            task: i,
+            wants: Some(to),
+            tab: self.tab[s],
+        };
+        World {
+            ..self.quiet(),
+            calls: self.calls.update(c, call),
+        }
+    }
+
+    // After what it has just read. By the time of any later step that can be old. It need not hold the role.
+    action somebody_writes(
+        self,
+        c: Caller,
+        s: Session,
+        i: Task,
+        id: Id,
+        owner: Role,
+        text: Text
+    ) -> World {
+        require self.calls[c].stage == Rests && !(s in self.ended);
+        require self.store[i].len() < REVISIONS;
+        self.begins(c, s, i, self.store[i].push(Entry { session: s, id, owner, text }))
+    }
+
+    // The same request once more, or that of a predecessor.
+    action somebody_sends_it_again(self, c: Caller, s: Session, r: Request) -> World {
+        require SENDS_AGAIN && r in self.requests && self.calls[c].stage == Rests;
+        require !(s in self.ended);
+        let entry = Entry {
+            ..World::last(r.to),
+            session: s,
+        };
+        self.begins(c, s, r.task, World::before(r.to).push(entry))
+    }
+
+    fn without_its_caller(m: Commit, c: Caller) -> Commit {
+        if m.from == Some(c) {
+            Commit {
+                ..m,
+                from: None,
+            }
+        } else {
+            m
+        }
+    }
+
+    // onod is restarted, or the caller goes away. A commit that is on its way can still arrive.
+    action call_is_cut_off(self, c: Caller) -> World {
+        require self.calls[c].stage != Rests;
+        let orphans = {m for m in self.wire if m.from == None};
+        require self.calls[c].stage == Waits ==> orphans.len() < ORPHANS;
+        Self {
+            ..self.quiet(),
+            calls: self.calls.update(c, World::at_rest()),
+            wire: {World::without_its_caller(m, c) for m in self.wire},
+            saw: self.saw.update(c, None),
+            owed: self.owed.update(c, {}),
+            sent_back: self.sent_back - {c},
+        }
+    }
+
+    action call_gives_up(self, c: Caller) -> World {
+        let call = self.calls[c];
+        let told = match call.stage {
+            Begins => Some(NotVerified(call.task)),
+            HasHead(_) => Some(NotVerified(call.task)),
+            Behind(_) => Some(NotVerified(call.task)),
+            Ahead(_) => Some(NotVerified(call.task)),
+            Publishes => match call.wants {
+                Some(to) => Some(CommittedOnly(Request { task: call.task, to })),
+                None => None,
+            },
+            _ => None,
+        };
+        require let Some(answer) = told;
+        let is_a_read = call.wants == None;
+        if is_a_read && !SAYS_WHAT_IS_NOT_VERIFIED {
+            self.answers(c, Shows(call.task, []))
+        } else {
+            self.answers(c, answer)
+        }
+    }
+
+    // ─── Step 2, and a read: compare the store with the head ─────────────────
+
+    action call_asks_for_the_head(self, c: Caller) -> World {
+        let call = self.calls[c];
+        require call.stage == Begins && self.is_online;
+        let h = self.head[call.task];
+        match call.wants {
+            None => if READS_WITH_THE_HEAD {
+                self.goes_on_with(c, HasHead(h), h)
+            } else {
+                self.goes_on_with(c, HasHead(self.store[call.task]), h)
+            },
+            Some(to) => if call.tab == self.tab[World::last(to).session] {
+                self.goes_on_with(c, HasHead(h), h)
+            } else {
+                self.answers(c, Refused(Request { task: call.task, to }, OldTab))
+            },
+        }
+    }
+
+    // `h` was asked for before `q` was read.
+    fn compare(h: History, q: History) -> Compared {
+        let is_the_head = if COMPARES_THE_OPERATION {
+            World::is_same(q, h)
+        } else {
+            World::has_same_records(q, h)
+        };
+        if is_the_head {
+            Same
+        } else if q.len() > h.len() {
+            More
+        } else if q.len() == h.len() || !World::continues(h, q) {
+            Bad(Diverged)
+        } else if q.len() == h.len() - 1 {
+            OneBehind
+        } else {
+            Bad(Lost)
+        }
+    }
+
+    // Another task that is held now, if somebody looked.
+    fn has_trouble_elsewhere(self, i: Task) -> Bool {
+        exists j in TASKS {
+            j != i
+            && match World::compare(self.head[j], self.store[j]) {
+                Bad(_) => true,
+                More => true,
+                OneBehind => !(Request { task: j, to: self.head[j] } in self.requests),
+                Same => false,
+            }
+        }
+    }
+
+    // The store has what the head says that was asked for last.
+    fn agrees(self, c: Caller, q: History) -> World {
+        let call = self.calls[c];
+        if call.wants != None {
+            self.goes_on(c, Agrees(q))
+        } else if !TASKS_ARE_APART && self.has_trouble_elsewhere(call.task) {
+            self.holds_it(c, Another)
+        } else {
+            self.answers(c, Shows(call.task, q))
+        }
+    }
+
+    action call_reads_the_store(self, c: Caller) -> World {
+        let call = self.calls[c];
+        require let HasHead(h) = call.stage;
+        let q = self.store[call.task];
+        if call.wants != None && !COMPARES_BEFORE_IT_JUDGES {
+            self.agrees(c, q)
+        } else {
+            match World::compare(h, q) {
+                Same => self.agrees(c, q),
+                OneBehind => self.goes_on(c, Behind(h)),
+                Bad(why) => self.holds_it(c, why),
+                More => if !TAKES_THE_HEAD_EXACTLY && World::continues(q, h) {
+                    self.agrees(c, q)
+                } else if ASKS_FOR_THE_HEAD_AGAIN {
+                    self.goes_on(c, Ahead(q))
+                } else {
+                    self.holds_it(c, NotCommitted)
+                },
+            }
+        }
+    }
+
+    action call_asks_for_the_head_again(self, c: Caller) -> World {
+        let call = self.calls[c];
+        require let Ahead(q) = call.stage;
+        require self.is_online;
+        let h = self.head[call.task];
+        match World::compare(h, q) {
+            Same => self.goes_on_with(c, Ahead(q), h).agrees(c, q),
+            More => self.holds_it(c, NotCommitted),
+            _ => if h.len() == q.len() {
+                self.holds_it(c, Diverged)
+            } else {
+                self.goes_on_with(c, HasHead(h), h)
+            },
+        }
+    }
+
+    // ─── Publishing ──────────────────────────────────────────────────────────
+
+    // What the store has after `Store::publish`.
+    fn with_published(self, r: Request) -> Map<Task, History> {
+        let q = self.store[r.task];
+        match World::verdict(q, r.to) {
+            IsNext => self.store.update(r.task, r.to),
+            IsThere => if NEVER_MOVES_A_REF_BACK {
+                self.store
+            } else {
+                self.store.update(r.task, r.to)
+            },
+            _ => self.store,
+        }
+    }
+
+    fn why(verdict: Verdict) -> Why {
+        match verdict {
+            IsTrouble(why) => why,
+            _ => Refuses,
+        }
+    }
+
+    // It loads the request and publishes it. If the answer is lost, it tries again.
+    action call_finishes(self, c: Caller, is_heard: Bool) -> World {
+        let call = self.calls[c];
+        require let Behind(h) = call.stage;
+        let r = Request { task: call.task, to: h };
+        let q = self.store[call.task];
+        let is_done = World {
+            ..self.goes_on(c, if is_heard { HasHead(h) } else { Behind(h) }),
+            store: self.with_published(r),
+            told: Finished(r, World::session_of(call)),
+        };
+        if !(r in self.requests) {
+            self.holds_it(c, Lost)
+        } else {
+            match World::verdict(q, h) {
+                IsNext => is_done,
+                IsThere => if FINISHES_THE_SAME_REQUEST || q.len() >= REVISIONS {
+                    is_done
+                } else {
+                    World {
+                        ..is_done,
+                        store: self.store.update(call.task, q.push(World::last(h))),
+                    }
+                },
+                other => self.holds_it(c, World::why(other)),
+            }
+        }
+    }
+
+    // A git that was killed has left its lock. Nothing changes.
+    action call_meets_a_lock(self, c: Caller) -> World {
+        let call = self.calls[c];
+        require HAS_LOCKS;
+        require match call.stage {
+            Behind(_) => true,
+            Publishes => true,
+            _ => false,
+        };
+        if A_LOCK_HOLDS_NOTHING {
+            Self {
+                ..self.quiet(),
+                told: NotPublished(call.task),
+            }
+        } else {
+            self.holds_it(c, Locked)
+        }
+    }
+
+    // ─── Steps 3 to 6 ────────────────────────────────────────────────────────
+
+    action writer_judges(self, c: Caller) -> World {
+        let call = self.calls[c];
+        require let Agrees(compared) = call.stage;
+        require let Some(to) = call.wants;
+        let q = if JUDGES_WHAT_IT_HAS_COMPARED { compared } else { self.store[call.task] };
+        let r = Request { task: call.task, to };
+        match World::verdict(q, to) {
+            IsThere => self.answers(c, Receipt(r, true)),
+            IsReused => self.answers(c, Refused(r, Reused)),
+            IsStale => self.answers(c, Refused(r, Stale)),
+            IsTrouble(why) => self.holds_it(c, why),
+            IsNext => self.goes_on(
+                c,
+                if COMMITS_BEFORE_IT_PUBLISHES { Sends } else { PublishesFirst }
+            ),
+        }
+    }
+
+    action writer_publishes_first(self, c: Caller) -> World {
+        let call = self.calls[c];
+        require call.stage == PublishesFirst;
+        require let Some(to) = call.wants;
+        Self {
+            ..self.goes_on(c, Sends),
+            store: self.with_published(Request { task: call.task, to }),
+        }
+    }
+
+    // For a bound, and no rule.
+    fn left_over(self) -> Set<Request> {
+        {
+            r for r in self.requests if !World::continues(self.head[r.task], r.to)
+            && !(
+                exists m in self.wire {
+                    m.request == r
+                }
+            )
+            && !(
+                exists c: Caller {
+                    self.calls[c].wants == Some(r.to) && self.calls[c].task == r.task
+                }
+            )
+        }
+    }
+
+    // Steps 4 and 5 until the commit is on its way. That it is cut off in between is the same as a commit that never arrives.
+    action writer_stores_and_sends(self, c: Caller) -> World {
+        let call = self.calls[c];
+        require call.stage == Sends && self.is_online;
+        require let Some(to) = call.wants;
+        let r = Request { task: call.task, to };
+        let last = World::last(to);
+        require (self.left_over() - {r}).len() <= LEFT_OVER;
+        // Without the rule, somebody asks for the role now, and the commit does not look again.
+        require CHECKS_THE_ROLE_IN_THE_COMMIT || self.holds(last.session, last.owner);
+        Self {
+            ..self.goes_on(c, Waits),
+            requests: if STORES_THE_REQUEST_FIRST { self.requests | {r} } else { self.requests },
+            wire: self.wire | {Commit { request: r, tab: call.tab, from: Some(c) }},
+        }
+    }
+
+    // As ono-otp sees it.
+    fn holds(self, s: Session, role: Role) -> Bool {
+        role in ROLES
+        && self.holder[role] == Some(s)
+        && (!(s in self.ended) || !AN_ENDED_SESSION_HOLDS_NOTHING)
+    }
+
+    // One transition of ono-otp.
+    action commit_arrives(self, m: Commit) -> World {
+        require m in self.wire && self.is_online;
+        let r = m.request;
+        let h = self.head[r.task];
+        let entry = World::last(r.to);
+        let gone = Self {
+            ..self.quiet(),
+            wire: self.wire - {m},
+        };
+        let is_used = h != [] && World::is_same_operation(World::last(h), entry);
+        let is_on_the_head = World::has_same_records(h, World::before(r.to));
+        if m.tab != self.tab[entry.session] {
+            gone.hears_no(m, OldTab)
+        } else if is_used && World::is_same(h, r.to) {
+            gone.hears_yes(m, h)
+        } else if is_used {
+            gone.hears_no(m, Reused)
+        } else if !is_on_the_head && COMMITS_ONLY_ON_THE_HEAD {
+            gone.hears_of_another_head(m)
+        } else if KEEPS_THE_OWNER && h != [] && World::last(h).owner != entry.owner {
+            gone.hears_no(m, OtherOwner)
+        } else if CHECKS_THE_ROLE_IN_THE_COMMIT && !self.holds(entry.session, entry.owner) {
+            gone.hears_no(m, NotHolder)
+        } else {
+            let committed = Self {
+                ..gone,
+                head: self.head.update(r.task, r.to),
+                requests:
+                    if KEEPS_EVERY_REQUEST {
+                        self.requests
+                    } else {
+                        self.requests - {Request { task: r.task, to: h }}
+                    },
+                due: self.due.update(r.task, World::with_due(self.due[r.task], r.to)),
+            };
+            committed.hears_yes(m, r.to)
+        }
+    }
+
+    // The longest ones only.
+    fn with_due(due: Set<History>, h: History) -> Set<History> {
+        if h == []
+        || exists d in due {
+            World::continues(d, h)
+        } {
+            due
+        } else {
+            {d for d in due if !World::continues(h, d)} | {h}
+        }
+    }
+
+    // What is left of it when ono-otp goes back: what is in the store by now. Of the rest nothing can know, as (d) says itself.
+    fn known_here(due: Set<History>, q: History) -> Set<History> {
+        let known = {
+            World::first(d, n) for d in due,
+            n in 1..=REVISIONS if n <= d.len() && World::continues(q, World::first(d, n))
+        };
+        {
+            d for d in known if !(
+                exists e in known {
+                    e != d && World::continues(e, d)
+                }
+            )
+        }
+    }
+
+    fn hears_yes(self, m: Commit, h: History) -> World {
+        match m.from {
+            Some(c) => if ANSWERS_ONCE_IT_IS_IN_THE_STORE {
+                self.goes_on_with(c, Publishes, h)
+            } else {
+                self.goes_on_with(c, Publishes, h).answers(c, Receipt(m.request, false))
+            },
+            None => self,
+        }
+    }
+
+    fn hears_no(self, m: Commit, no: No) -> World {
+        match m.from {
+            Some(c) => World {
+                ..self.answers(c, Refused(m.request, no)),
+                refused: if NOTES_REFUSALS { self.refused | {m.request} } else { self.refused },
+            },
+            None => self,
+        }
+    }
+
+    fn hears_of_another_head(self, m: Commit) -> World {
+        match m.from {
+            Some(c) => World {
+                ..self.goes_on(c, Begins),
+                sent_back: self.sent_back | {c},
+            },
+            None => self,
+        }
+    }
+
+    action commit_is_lost(self, m: Commit) -> World {
+        require m in self.wire && m.from == None;
+        Self {
+            ..self.quiet(),
+            wire: self.wire - {m},
+        }
+    }
+
+    action writer_publishes(self, c: Caller, is_heard: Bool) -> World {
+        let call = self.calls[c];
+        require call.stage == Publishes;
+        require let Some(to) = call.wants;
+        let r = Request { task: call.task, to };
+        let stored = Self {
+            ..self.quiet(),
+            store: self.with_published(r),
+            requests: self.requests | (if STORES_THE_REQUEST_FIRST { {} } else { {r} }),
+        };
+        match World::verdict(self.store[call.task], to) {
+            IsNext => if is_heard { stored.answers(c, Receipt(r, false)) } else { stored },
+            IsThere => if is_heard { stored.answers(c, Receipt(r, false)) } else { stored },
+            other => self.holds_it(c, World::why(other)),
+        }
+    }
+
+    // ─── ono-otp ─────────────────────────────────────────────────────────────
+
+    action role_moves(self, role: Role, to: Option<Session>) -> World {
+        require role in ROLES && self.holder[role] != to;
+        require match to {
+            Some(s) => !(s in self.ended),
+            None => HAS_VACANCIES,
+        };
+        Self {
+            ..self.quiet(),
+            holder: self.holder.update(role, to),
+        }
+    }
+
+    // Or is archived. A role that the project defines goes on naming it.
+    action session_ends(self, s: Session) -> World {
+        require SESSIONS_END && !(s in self.ended);
+        Self {
+            ..self.quiet(),
+            ended: self.ended | {s},
+        }
+    }
+
+    action session_goes_on_in_another_tab(self, s: Session) -> World {
+        require self.tab[s] < TABS && !(s in self.ended);
+        let its_own = {
+            Request { task: i, to: World::first(self.head[i], n) } for i in TASKS,
+            n in 1..=REVISIONS if n <= self.head[i].len() && self.head[i][n - 1].session == s
+        };
+        Self {
+            ..self.quiet(),
+            tab: self.tab.update(s, self.tab[s] + 1),
+            from_an_older_tab: self.from_an_older_tab | its_own,
+        }
+    }
+
+    // ─── Trouble ─────────────────────────────────────────────────────────────
+
+    action connection_changes(self) -> World {
+        require GOES_OFFLINE;
+        Self {
+            ..self.quiet(),
+            is_online: !self.is_online,
+        }
+    }
+
+    action head_goes_back(self, i: Task, n: 0..=REVISIONS) -> World {
+        require self.head_went_back < HEAD_GOES_BACK && n < self.head[i].len();
+        let left = World::first(self.head[i], n);
+        Self {
+            ..self.quiet(),
+            head_went_back: self.head_went_back + 1,
+            head: self.head.update(i, left),
+            due:
+                self.due.update(
+                    i,
+                    World::with_due(World::known_here(self.due[i], self.store[i]), left)
+                ),
+            owed:
+                {
+                    c -> if self.calls[c].task == i {
+                        World::known_here(self.owed[c], self.store[i])
+                    } else {
+                        self.owed[c]
+                    } for c: Caller
+                },
+            harmed: self.harmed | {i},
+        }
+    }
+
+    action store_goes_back(self, i: Task, n: 0..=REVISIONS) -> World {
+        require self.store_went_back < STORE_GOES_BACK && n < self.store[i].len();
+        Self {
+            ..self.quiet(),
+            store_went_back: self.store_went_back + 1,
+            store: self.store.update(i, World::first(self.store[i], n)),
+            harmed: self.harmed | {i},
+            robbed: self.robbed | {i},
+        }
+    }
+
+    action request_is_lost(self, r: Request) -> World {
+        require r in self.requests && self.requests_lost < REQUESTS_LOST;
+        Self {
+            ..self.quiet(),
+            requests_lost: self.requests_lost + 1,
+            requests: self.requests - {r},
+            gone: self.gone | {r},
+            harmed: self.harmed | {r.task},
+        }
+    }
+
+    // Anything, so also the very request that somebody is about to make.
+    action somebody_writes_past_the_tools(
+        self,
+        i: Task,
+        s: Session,
+        id: Id,
+        owner: Role,
+        text: Text
+    ) -> World {
+        require self.written_past < WRITTEN_PAST && self.store[i].len() < REVISIONS;
+        Self {
+            ..self.quiet(),
+            written_past: self.written_past + 1,
+            store: self.store.update(i, self.store[i].push(Entry { session: s, id, owner, text })),
+            harmed: self.harmed | {i},
+        }
+    }
+
+    action next(self) -> World {
+        any {
+            any c: Caller {
+                any i in TASKS {
+                    self.somebody_reads(c, i),
+                    any s: Session,
+                    id: Id,
+                    owner in ROLES,
+                    text in TEXTS {
+                        self.somebody_writes(c, s, i, id, owner, text)
+                    },
+                },
+                any s: Session,
+                r in self.requests {
+                    self.somebody_sends_it_again(c, s, r)
+                },
+                self.call_is_cut_off(c),
+                self.call_gives_up(c),
+                self.call_asks_for_the_head(c),
+                self.call_reads_the_store(c),
+                self.call_asks_for_the_head_again(c),
+                any is_heard: Bool {
+                    self.call_finishes(c, is_heard),
+                    self.writer_publishes(c, is_heard),
+                },
+                self.call_meets_a_lock(c),
+                self.writer_judges(c),
+                self.writer_publishes_first(c),
+                self.writer_stores_and_sends(c),
+            },
+            any m in self.wire { self.commit_arrives(m), self.commit_is_lost(m), },
+            any role in ROLES {
+                self.role_moves(role, None),
+                any s: Session {
+                    self.role_moves(role, Some(s))
+                },
+            },
+            any s: Session { self.session_ends(s), self.session_goes_on_in_another_tab(s), },
+            self.connection_changes(),
+            any i in TASKS {
+                any n: 0..=REVISIONS { self.head_goes_back(i, n), self.store_goes_back(i, n), },
+                any s: Session,
+                id: Id,
+                owner in ROLES,
+                text in TEXTS {
+                    self.somebody_writes_past_the_tools(i, s, id, owner, text)
+                },
+            },
+            any r in self.requests {
+                self.request_is_lost(r)
+            },
+        }
+    }
+
+    // ─── What has to hold: (a) to (k) of the section, and one more ───────────
+
+    // Whether the step to `next` was a commit for this task, and of what.
+    fn committed(self, next: World, i: Task) -> Option<History> {
+        let h = next.head[i];
+        if h != self.head[i] && next.head_went_back == self.head_went_back { Some(h) } else { None }
+    }
+
+    // (a)
+    fn only_the_holder_commits(self, next: World) -> Bool {
+        all i in TASKS {
+            match self.committed(next, i) {
+                Some(h) => {
+                    let entry = World::last(h);
+                    self.holder[entry.owner] == Some(entry.session)
+                    && !(entry.session in self.ended)
+                },
+                None => true,
+            }
+        }
+    }
+
+    // (b)
+    fn what_is_committed_had_a_durable_request(self, next: World) -> Bool {
+        all i in TASKS {
+            match self.committed(next, i) {
+                Some(h) => Request { task: i, to: h } in self.requests | self.gone,
+                None => true,
+            }
+        }
+    }
+
+    // (c), first half.
+    fn the_store_has_only_what_was_committed(self) -> Bool {
+        all i in TASKS {
+            i in self.harmed || World::continues(self.head[i], self.store[i])
+        }
+    }
+
+    // (c), second half: what is shown was the head at one moment of this very read, to the last operation.
+    fn only_the_head_is_shown(self) -> Bool {
+        match self.told {
+            Shows(_, q) => match self.basis {
+                Some(basis) => basis.saw == None || basis.saw == Some(q),
+                None => false,
+            },
+            _ => true,
+        }
+    }
+
+    // (d), and more: whatever anybody committed before the read began. By the records, which are what is shown.
+    fn a_read_misses_nothing(self) -> Bool {
+        match self.told {
+            Shows(_, q) => match self.basis {
+                Some(basis) => all h in basis.owed {
+                    q.len() >= h.len() && World::has_same_records(World::first(q, h.len()), h)
+                },
+                None => false,
+            },
+            _ => true,
+        }
+    }
+
+    // (e). A store that loses the record right after it was read is left out: see `a_receipt_for_what_has_just_been_lost`.
+    fn a_receipt_is_for_its_own_committed_record(self) -> Bool {
+        match self.told {
+            Receipt(r, _) => match self.basis {
+                Some(basis) => match basis.saw {
+                    Some(saw) => saw.len() >= r.to.len()
+                    && World::first(saw, r.to.len()) == r.to
+                    && (World::continues(self.store[r.task], r.to) || r.task in self.robbed),
+                    None => false,
+                },
+                None => false,
+            },
+            _ => true,
+        }
+    }
+
+    // (e), to the letter.
+    fn a_receipt_is_for_what_is_in_the_store_now(self) -> Bool {
+        match self.told {
+            Receipt(r, _) => World::continues(self.store[r.task], r.to),
+            _ => true,
+        }
+    }
+
+    fn has_each_operation_once(q: History) -> Bool {
+        all n in 0..q.len(),
+        m in 0..q.len() {
+            n < m ==> !World::is_same_operation(q[n], q[m])
+        }
+    }
+
+    // (f)
+    fn an_operation_takes_effect_once(self) -> Bool {
+        all i in TASKS {
+            i in self.harmed
+            || World::has_each_operation_once(self.head[i])
+            && World::has_each_operation_once(self.store[i])
+        }
+    }
+
+    // (g)
+    fn only_its_own_trouble_holds_a_task(self) -> Bool {
+        match self.told {
+            Held(i, _, _) => i in self.harmed || self.harmed == {},
+            _ => true,
+        }
+    }
+
+    // (h). By the records, since that is what the commit compares.
+    fn a_commit_continues_the_head(self, next: World) -> Bool {
+        all i in TASKS {
+            match self.committed(next, i) {
+                Some(h) => World::has_same_records(self.head[i], World::before(h)),
+                None => true,
+            }
+        }
+    }
+
+    // (i)
+    fn the_owner_stays(self) -> Bool {
+        all i in TASKS {
+            all n in 0..self.head[i].len() {
+                self.head[i][n].owner == self.head[i][0].owner
+            }
+        }
+    }
+
+    // (i), to the letter.
+    fn a_task_never_gets_another_owner(self, next: World) -> Bool {
+        all i in TASKS {
+            all d in self.due[i] {
+                next.head[i] == [] || next.head[i][0].owner == d[0].owner
+            }
+        }
+    }
+
+    // (j). Not only for "nothing": without the head, no answer is given as one that counts.
+    fn what_counts_was_verified(self) -> Bool {
+        let is_verified = match self.basis {
+            Some(basis) => basis.saw != None,
+            None => false,
+        };
+        match self.told {
+            Shows(_, _) => is_verified,
+            Receipt(_, _) => is_verified,
+            _ => true,
+        }
+    }
+
+    // (k)
+    fn others_alone_never_hold_a_task(self) -> Bool {
+        match self.told {
+            Held(_, _, _) => self.harmed != {},
+            _ => true,
+        }
+    }
+
+    // One more, for the late finish. Only a loss takes anything from the store.
+    fn the_ref_never_goes_back(self, next: World) -> Bool {
+        next.store_went_back != self.store_went_back
+        || (
+            all i in TASKS {
+                World::continues(next.store[i], self.store[i])
+            }
+        )
+    }
+
+    // Another one, so that step 5 and step 2 do not go round in a circle: whoever is sent back gets its answer in step 3.
+    fn nobody_is_sent_back_twice(self) -> Bool {
+        self.harmed != {}
+        || (
+            all c: Caller {
+                !(c in self.sent_back)
+                || self.calls[c].stage != Sends && self.calls[c].stage != Waits
+            }
+        )
+    }
+
+    // ─── Witnesses: each says that something never happens, and it does ──────
+
+    fn all_rest(self) -> Bool {
+        self.wire == {}
+        && all c: Caller {
+            self.calls[c].stage == Rests
+        }
+    }
+
+    // Two are committed and in the store, by two holders, and a reader is shown both.
+    fn nobody_is_shown_the_records_of_two_holders(self) -> Bool {
+        match self.told {
+            Shows(_, q) => q.len() < 2 || q[0].session == q[1].session,
+            _ => true,
+        }
+    }
+
+    fn nobody_is_told_that_there_is_nothing(self) -> Bool {
+        match self.told {
+            Shows(_, q) => q != [],
+            _ => true,
+        }
+    }
+
+    fn nobody_gets_a_receipt_for_the_last_revision(self) -> Bool {
+        match self.told {
+            Receipt(r, _) => r.to.len() < REVISIONS,
+            _ => true,
+        }
+    }
+
+    // Cut after step 4. The request is there, and nothing else will come of it.
+    fn no_request_stays_uncommitted(self) -> Bool {
+        !self.all_rest()
+        || all r in self.requests {
+            World::continues(self.head[r.task], r.to)
+        }
+    }
+
+    // Cut after step 5.
+    fn no_commit_waits_for_its_record(self) -> Bool {
+        !self.all_rest()
+        || all i in TASKS {
+            self.store[i].len() >= self.head[i].len()
+        }
+    }
+
+    // Cut after step 6, or an answer that was lost at step 5: the same request again, after others went on.
+    fn no_receipt_comes_after_others_went_on(self) -> Bool {
+        match self.told {
+            Receipt(r, is_found) => !is_found || self.head[r.task].len() == r.to.len(),
+            _ => true,
+        }
+    }
+
+    fn no_successor_finishes(self) -> Bool {
+        match self.told {
+            Finished(r, Some(s)) => {
+                let entry = World::last(r.to);
+                s == entry.session || self.holder[entry.owner] != Some(s)
+            },
+            _ => true,
+        }
+    }
+
+    fn no_two_finish_at_once(self) -> Bool {
+        all c: Caller,
+        d: Caller {
+            match self.calls[c].stage {
+                Behind(h) => c == d
+                || self.calls[d].stage != Behind(h)
+                || self.store[self.calls[c].task] != h,
+                _ => true,
+            }
+        }
+    }
+
+    fn no_former_holder_is_refused_after_step_4(self) -> Bool {
+        match self.told {
+            Refused(r, NotHolder) => !(r in self.requests),
+            _ => true,
+        }
+    }
+
+    // A, then B, then A again.
+    fn no_role_comes_back(self) -> Bool {
+        all i in TASKS {
+            self.store[i].len() < 3
+            || self.store[i][0].session == self.store[i][1].session
+            || self.store[i][0].session != self.store[i][2].session
+        }
+    }
+
+    // Both had passed step 3 on the same head, and the other one was first.
+    fn no_commit_finds_another_head(self, next: World) -> Bool {
+        all c: Caller {
+            self.calls[c].stage != Waits || next.calls[c].stage != Begins
+        }
+    }
+
+    fn no_commit_arrives_beside_another_write(self, next: World) -> Bool {
+        all i in TASKS {
+            self.committed(next, i) == None
+            || !(
+                exists m in self.wire - next.wire {
+                    m.from == None
+                }
+            )
+            || (
+                all c: Caller {
+                    self.calls[c].wants == None
+                }
+            )
+        }
+    }
+
+    fn nobody_finishes_what_others_continued(self) -> Bool {
+        match self.told {
+            Finished(r, _) => self.store[r.task].len() == r.to.len(),
+            _ => true,
+        }
+    }
+
+    fn no_id_is_used_by_two_sessions(self) -> Bool {
+        all i in TASKS {
+            all n in 0..self.store[i].len(),
+            m in 0..self.store[i].len() {
+                n == m || self.store[i][n].id != self.store[i][m].id
+            }
+        }
+    }
+
+    // One commit between the looks of a reader at the head and at the store.
+    fn no_read_agrees_at_its_second_look(self, next: World) -> Bool {
+        all c: Caller {
+            match self.calls[c].stage {
+                Ahead(q) => match next.told {
+                    Shows(_, p) => p != q || next.calls[c].stage != Rests,
+                    _ => true,
+                },
+                _ => true,
+            }
+        }
+    }
+
+    // And two.
+    fn no_read_begins_anew(self, next: World) -> Bool {
+        all c: Caller {
+            match self.calls[c].stage {
+                Ahead(_) => match next.calls[c].stage {
+                    HasHead(_) => false,
+                    _ => true,
+                },
+                _ => true,
+            }
+        }
+    }
+
+    fn no_receipt_reaches_another_tab(self) -> Bool {
+        match self.told {
+            Receipt(r, true) => match self.basis {
+                Some(basis) => basis.tab == 1 || !(r in self.from_an_older_tab),
+                None => true,
+            },
+            _ => true,
+        }
+    }
+
+    fn nobody_names_another_owner(self) -> Bool {
+        match self.told {
+            Refused(_, OtherOwner) => false,
+            _ => true,
+        }
+    }
+
+    // The store has lost the last one, and it is shown again.
+    fn no_loss_is_mended(self) -> Bool {
+        match self.told {
+            Shows(i, q) => self.store_went_back == 0 || q.len() < REVISIONS,
+            _ => true,
+        }
+    }
+
+    fn no_loss_is_noticed(self) -> Bool {
+        match self.told {
+            Held(_, Lost, _) => self.store_went_back == 0,
+            _ => true,
+        }
+    }
+
+    // ono-otp went back, and whoever has published last repeats its request.
+    fn no_repeat_is_held(self) -> Bool {
+        match self.told {
+            Held(i, NotCommitted, Some(s)) => self.head_went_back == 0
+            || World::last(self.store[i]).session != s,
+            _ => true,
+        }
+    }
+
+    // It went back between steps 5 and 6. The receipt stands, and the next call finds the task held.
+    fn no_receipt_is_for_what_ono_has_forgotten(self) -> Bool {
+        match self.told {
+            Receipt(r, false) => World::continues(self.head[r.task], r.to),
+            _ => true,
+        }
+    }
+
+    fn nothing_past_the_tools_is_noticed(self) -> Bool {
+        match self.told {
+            Held(_, NotCommitted, _) => self.written_past == 0,
+            _ => true,
+        }
+    }
+
+    // Between steps 2 and 3, with the very operation of the caller.
+    fn nothing_is_written_between_the_steps(self) -> Bool {
+        all c: Caller {
+            match self.calls[c].stage {
+                Agrees(q) => match self.calls[c].wants {
+                    Some(to) => self.store[self.calls[c].task] != to || self.written_past == 0,
+                    None => true,
+                },
+                _ => true,
+            }
+        }
+    }
+
+    // A step of ono-otp that says yes and changes nothing: the first commit of this request came through after all.
+    fn no_commit_is_repeated(self, next: World) -> Bool {
+        all m in self.wire - next.wire {
+            self.head[m.request.task] != m.request.to || next.head != self.head || m.from == None
+        }
+    }
+
+    // Its first commit was still on its way, and the role came back.
+    fn no_refused_request_comes(self, next: World) -> Bool {
+        all i in TASKS {
+            match self.committed(next, i) {
+                Some(h) => !(Request { task: i, to: h } in self.refused),
+                None => true,
+            }
+        }
+    }
+
+    fn no_read_stays_unverified(self) -> Bool {
+        match self.told {
+            NotVerified(_) => self.is_online,
+            _ => true,
+        }
+    }
+
+    fn nobody_waits_for_the_store(self) -> Bool {
+        match self.told {
+            CommittedOnly(_) => false,
+            _ => true,
+        }
+    }
+
+    // One is held for good, and the other one gets its receipt.
+    fn no_task_goes_on_beside_a_held_one(self) -> Bool {
+        match self.told {
+            Receipt(r, _) => all i in TASKS {
+                i == r.task || self.store[i].len() <= self.head[i].len()
+            },
+            _ => true,
+        }
+    }
+}
+
+// Two sessions, two callers, two revisions, and all that a healthy day has but late commits.
+model records {
+    type Session = {a, b};
+    type Id = {x, y};
+    type Caller = {c1, c2};
+    const REVISIONS = 2;
+    const TABS = 1;
+    const HEAD_GOES_BACK = 0;
+    const STORE_GOES_BACK = 0;
+    const REQUESTS_LOST = 0;
+    const WRITTEN_PAST = 0;
+    const ORPHANS = 0;
+    const TASKS = {One};
+    const ROLES = {Lead};
+    const TEXTS = {This};
+    const READERS = 1;
+    const LEFT_OVER = 1;
+    const SENDS_AGAIN = true;
+    const HAS_VACANCIES = true;
+    const GOES_OFFLINE = false;
+    const HAS_LOCKS = false;
+    const SESSIONS_END = false;
+    const NOTES_REFUSALS = false;
+    const CHECKS_THE_ROLE_IN_THE_COMMIT = true;
+    const AN_ENDED_SESSION_HOLDS_NOTHING = true;
+    const STORES_THE_REQUEST_FIRST = true;
+    const COMMITS_BEFORE_IT_PUBLISHES = true;
+    const TAKES_THE_HEAD_EXACTLY = true;
+    const COMPARES_THE_OPERATION = true;
+    const READS_WITH_THE_HEAD = true;
+    const ANSWERS_ONCE_IT_IS_IN_THE_STORE = true;
+    const OPERATIONS_ARE_OF_A_SESSION = true;
+    const COMPARES_BEFORE_IT_JUDGES = true;
+    const JUDGES_WHAT_IT_HAS_COMPARED = true;
+    const FINISHES_THE_SAME_REQUEST = true;
+    const TASKS_ARE_APART = true;
+    const COMMITS_ONLY_ON_THE_HEAD = true;
+    const KEEPS_THE_OWNER = true;
+    const SAYS_WHAT_IS_NOT_VERIFIED = true;
+    const ASKS_FOR_THE_HEAD_AGAIN = true;
+    const KEEPS_EVERY_REQUEST = true;
+    const NEVER_MOVES_A_REF_BACK = true;
+    const A_LOCK_HOLDS_NOTHING = true;
+    init = World::init;
+    next = World::next;
+    invariants = [
+        World::the_store_has_only_what_was_committed,
+        World::only_the_head_is_shown,
+        World::a_read_misses_nothing,
+        World::a_receipt_is_for_its_own_committed_record,
+        World::an_operation_takes_effect_once,
+        World::only_its_own_trouble_holds_a_task,
+        World::the_owner_stays,
+        World::what_counts_was_verified,
+        World::others_alone_never_hold_a_task,
+        World::nobody_is_sent_back_twice,
+    ];
+    step_properties = [
+        World::only_the_holder_commits,
+        World::what_is_committed_had_a_durable_request,
+        World::a_commit_continues_the_head,
+        World::the_ref_never_goes_back,
+    ];
+    symmetry = [
+        Session,
+        Id,
+        Caller,
+    ];
+    deadlock = false;
+}
+
+// A commit can arrive when its caller is gone.
+model late_commits {
+    ..records;
+    type Id = {x, y};
+    const ORPHANS = 1;
+    const LEFT_OVER = 0;
+    const READERS = 0;
+    const HAS_VACANCIES = false;
+}
+
+model late_commits_and_two_readers {
+    ..records;
+    type Id = {x};
+    const ORPHANS = 1;
+    const READERS = 2;
+}
+
+model with_a_former_holder_that_ends {
+    ..records;
+    type Id = {x};
+    const SESSIONS_END = true;
+    const ORPHANS = 1;
+}
+
+model offline {
+    ..records;
+    type Id = {x};
+    const GOES_OFFLINE = true;
+    const ORPHANS = 1;
+}
+
+model locks {
+    ..records;
+    type Id = {x};
+    const HAS_LOCKS = true;
+    const ORPHANS = 1;
+}
+
+model two_roles {
+    ..records;
+    type Id = {x};
+    const ROLES = {Lead, Critic};
+    const LEFT_OVER = 0;
+    const READERS = 0;
+    const HAS_VACANCIES = false;
+}
+
+model two_texts {
+    ..records;
+    type Id = {x};
+    const TEXTS = {This, That};
+    const LEFT_OVER = 0;
+    const READERS = 0;
+    const HAS_VACANCIES = false;
+}
+
+model two_tabs {
+    ..records;
+    type Id = {x};
+    const TABS = 2;
+    const LEFT_OVER = 0;
+    const READERS = 0;
+    const HAS_VACANCIES = false;
+}
+
+model three_revisions {
+    ..records;
+    const REVISIONS = 3;
+    const LEFT_OVER = 0;
+    const HAS_VACANCIES = false;
+}
+
+model three_callers {
+    ..records;
+    type Id = {x};
+    type Caller = {c1, c2, c3};
+    const LEFT_OVER = 0;
+    const HAS_VACANCIES = false;
+    const READERS = 2;
+}
+
+model the_head_goes_back {
+    ..records;
+    type Id = {x};
+    const HEAD_GOES_BACK = 1;
+    const ORPHANS = 1;
+}
+
+model the_store_goes_back {
+    ..records;
+    type Id = {x};
+    const STORE_GOES_BACK = 1;
+    const ORPHANS = 1;
+}
+
+model a_request_is_lost {
+    ..records;
+    type Id = {x};
+    const REQUESTS_LOST = 1;
+    const ORPHANS = 1;
+}
+
+model written_past_the_tools {
+    ..records;
+    type Id = {x};
+    const WRITTEN_PAST = 1;
+    const ORPHANS = 1;
+}
+
+model two_tasks {
+    ..records;
+    type Id = {x};
+    const TASKS = {One, Two};
+    const REVISIONS = 1;
+    const ORPHANS = 1;
+}
+
+model two_tasks_and_trouble {
+    ..records;
+    type Id = {x};
+    const TASKS = {One, Two};
+    const REVISIONS = 1;
+    const WRITTEN_PAST = 1;
+    const LEFT_OVER = 0;
+    const HAS_VACANCIES = false;
+}
+
+// ─── Controls. In each one a rule is off, and what it protects has to fail ───
+
+// (a)
+model checks_the_role_before_the_commit {
+    ..records;
+    const CHECKS_THE_ROLE_IN_THE_COMMIT = false;
+    invariants = [];
+    step_properties = [World::only_the_holder_commits];
+    expect = step_property(World::only_the_holder_commits);
+}
+
+model takes_an_ended_session_for_the_holder {
+    ..with_a_former_holder_that_ends;
+    const AN_ENDED_SESSION_HOLDS_NOTHING = false;
+    invariants = [];
+    step_properties = [World::only_the_holder_commits];
+    expect = step_property(World::only_the_holder_commits);
+}
+
+// (b)
+model commits_before_the_request_is_durable {
+    ..records;
+    const STORES_THE_REQUEST_FIRST = false;
+    invariants = [];
+    step_properties = [World::what_is_committed_had_a_durable_request];
+    expect = step_property(World::what_is_committed_had_a_durable_request);
+}
+
+// (c)
+model publishes_before_the_commit {
+    ..records;
+    const COMMITS_BEFORE_IT_PUBLISHES = false;
+    invariants = [World::the_store_has_only_what_was_committed];
+    step_properties = [];
+    expect = invariant(World::the_store_has_only_what_was_committed);
+}
+
+model takes_the_head_for_a_wake {
+    ..written_past_the_tools;
+    const TAKES_THE_HEAD_EXACTLY = false;
+    invariants = [World::only_the_head_is_shown];
+    step_properties = [];
+    expect = invariant(World::only_the_head_is_shown);
+}
+
+// Not in the section. Another operation can have put the same record there, and the digest of the record does not tell the two apart.
+model compares_only_the_records {
+    ..written_past_the_tools;
+    const COMPARES_THE_OPERATION = false;
+    invariants = [World::only_the_head_is_shown];
+    step_properties = [];
+    expect = invariant(World::only_the_head_is_shown);
+}
+
+// (d)
+model reads_without_the_head {
+    ..records;
+    const READS_WITH_THE_HEAD = false;
+    invariants = [World::a_read_misses_nothing];
+    step_properties = [];
+    expect = invariant(World::a_read_misses_nothing);
+}
+
+// (e)
+model answers_after_the_commit {
+    ..records;
+    const ANSWERS_ONCE_IT_IS_IN_THE_STORE = false;
+    invariants = [World::a_receipt_is_for_its_own_committed_record];
+    step_properties = [];
+    expect = invariant(World::a_receipt_is_for_its_own_committed_record);
+}
+
+model a_successor_gets_the_receipt {
+    ..records;
+    const OPERATIONS_ARE_OF_A_SESSION = false;
+    invariants = [World::a_receipt_is_for_its_own_committed_record];
+    step_properties = [];
+    expect = invariant(World::a_receipt_is_for_its_own_committed_record);
+}
+
+model judges_without_comparing {
+    ..written_past_the_tools;
+    const COMPARES_BEFORE_IT_JUDGES = false;
+    invariants = [World::a_receipt_is_for_its_own_committed_record];
+    step_properties = [];
+    expect = invariant(World::a_receipt_is_for_its_own_committed_record);
+}
+
+model judges_by_a_new_look {
+    ..written_past_the_tools;
+    const JUDGES_WHAT_IT_HAS_COMPARED = false;
+    invariants = [World::a_receipt_is_for_its_own_committed_record];
+    step_properties = [];
+    expect = invariant(World::a_receipt_is_for_its_own_committed_record);
+}
+
+// (f)
+model finishes_with_a_new_request {
+    ..records;
+    const FINISHES_THE_SAME_REQUEST = false;
+    invariants = [World::an_operation_takes_effect_once];
+    step_properties = [];
+    expect = invariant(World::an_operation_takes_effect_once);
+}
+
+// (g)
+model one_held_task_fails_the_list {
+    ..two_tasks_and_trouble;
+    const TASKS_ARE_APART = false;
+    invariants = [World::only_its_own_trouble_holds_a_task];
+    step_properties = [];
+    expect = invariant(World::only_its_own_trouble_holds_a_task);
+}
+
+// (h)
+model commits_on_any_head {
+    ..records;
+    const COMMITS_ONLY_ON_THE_HEAD = false;
+    invariants = [];
+    step_properties = [World::a_commit_continues_the_head];
+    expect = step_property(World::a_commit_continues_the_head);
+}
+
+// (i)
+model takes_the_owner_of_the_request {
+    ..two_roles;
+    const KEEPS_THE_OWNER = false;
+    invariants = [World::the_owner_stays];
+    step_properties = [];
+    expect = invariant(World::the_owner_stays);
+}
+
+// (j)
+model calls_an_unverified_read_empty {
+    ..offline;
+    const SAYS_WHAT_IS_NOT_VERIFIED = false;
+    invariants = [World::what_counts_was_verified];
+    step_properties = [];
+    expect = invariant(World::what_counts_was_verified);
+}
+
+// (k)
+model does_not_ask_for_the_head_again {
+    ..records;
+    const ASKS_FOR_THE_HEAD_AGAIN = false;
+    invariants = [World::others_alone_never_hold_a_task];
+    step_properties = [];
+    expect = invariant(World::others_alone_never_hold_a_task);
+}
+
+model deletes_a_request_that_is_not_the_head {
+    ..three_callers;
+    const KEEPS_EVERY_REQUEST = false;
+    invariants = [World::others_alone_never_hold_a_task];
+    step_properties = [];
+    expect = invariant(World::others_alone_never_hold_a_task);
+}
+
+model a_late_finish_holds_the_task {
+    ..three_revisions;
+    const NEVER_MOVES_A_REF_BACK = false;
+    invariants = [World::others_alone_never_hold_a_task];
+    step_properties = [];
+    expect = invariant(World::others_alone_never_hold_a_task);
+}
+
+model a_lock_holds_the_task {
+    ..locks;
+    const A_LOCK_HOLDS_NOTHING = false;
+    invariants = [World::others_alone_never_hold_a_task];
+    step_properties = [];
+    expect = invariant(World::others_alone_never_hold_a_task);
+}
+
+// The same rule as in `a_late_finish_holds_the_task`, seen at once and with fewer revisions.
+model a_late_finish_moves_the_ref_back {
+    ..records;
+    const NEVER_MOVES_A_REF_BACK = false;
+    invariants = [];
+    step_properties = [World::the_ref_never_goes_back];
+    expect = step_property(World::the_ref_never_goes_back);
+}
+
+// ─── Where the words of the section say more than holds ───
+
+// (e): the store loses the record after it was read and before the answer.
+model a_receipt_for_what_has_just_been_lost {
+    ..the_store_goes_back;
+    invariants = [World::a_receipt_is_for_what_is_in_the_store_now];
+    step_properties = [];
+    expect = invariant(World::a_receipt_is_for_what_is_in_the_store_now);
+}
+
+// (i): ono-otp forgets the first record, and a session of another role commits a first one.
+model another_owner_after_ono_went_back {
+    ..the_head_goes_back;
+    const ROLES = {Lead, Critic};
+    const READERS = 0;
+    invariants = [];
+    step_properties = [World::a_task_never_gets_another_owner];
+    expect = step_property(World::a_task_never_gets_another_owner);
+}
+
+// (d): ono-otp and the store lose the same record. Then nothing is left that shows it.
+model both_go_back {
+    ..the_head_goes_back;
+    const STORE_GOES_BACK = 1;
+    invariants = [World::a_read_misses_nothing];
+    step_properties = [];
+    expect = invariant(World::a_read_misses_nothing);
+}
+
+// Step 5: what it refuses for the role, or for the tab, is refused only for now.
+model a_refused_request_can_still_come {
+    ..records;
+    const REVISIONS = 1;
+    const NOTES_REFUSALS = true;
+    invariants = [];
+    step_properties = [World::no_refused_request_comes];
+    expect = step_property(World::no_refused_request_comes);
+}
+
+// ─── Witnesses ───
+
+model a_new_holder_is_shown_everything {
+    ..records;
+    invariants = [World::nobody_is_shown_the_records_of_two_holders];
+    step_properties = [];
+    expect = invariant(World::nobody_is_shown_the_records_of_two_holders);
+}
+
+model there_can_be_nothing {
+    ..records;
+    invariants = [World::nobody_is_told_that_there_is_nothing];
+    step_properties = [];
+    expect = invariant(World::nobody_is_told_that_there_is_nothing);
+}
+
+model a_last_revision_gets_its_receipt {
+    ..three_revisions;
+    invariants = [World::nobody_gets_a_receipt_for_the_last_revision];
+    step_properties = [];
+    expect = invariant(World::nobody_gets_a_receipt_for_the_last_revision);
+}
+
+model cut_after_the_request_is_stored {
+    ..records;
+    invariants = [World::no_request_stays_uncommitted];
+    step_properties = [];
+    expect = invariant(World::no_request_stays_uncommitted);
+}
+
+model cut_after_the_commit {
+    ..records;
+    invariants = [World::no_commit_waits_for_its_record];
+    step_properties = [];
+    expect = invariant(World::no_commit_waits_for_its_record);
+}
+
+model a_receipt_comes_after_others_went_on {
+    ..records;
+    invariants = [World::no_receipt_comes_after_others_went_on];
+    step_properties = [];
+    expect = invariant(World::no_receipt_comes_after_others_went_on);
+}
+
+model a_successor_finishes {
+    ..records;
+    invariants = [World::no_successor_finishes];
+    step_properties = [];
+    expect = invariant(World::no_successor_finishes);
+}
+
+model two_finish_at_once {
+    ..records;
+    invariants = [World::no_two_finish_at_once];
+    step_properties = [];
+    expect = invariant(World::no_two_finish_at_once);
+}
+
+model a_former_holder_is_refused_after_step_4 {
+    ..records;
+    invariants = [World::no_former_holder_is_refused_after_step_4];
+    step_properties = [];
+    expect = invariant(World::no_former_holder_is_refused_after_step_4);
+}
+
+model a_role_comes_back {
+    ..three_revisions;
+    invariants = [World::no_role_comes_back];
+    step_properties = [];
+    expect = invariant(World::no_role_comes_back);
+}
+
+model a_commit_finds_another_head {
+    ..records;
+    invariants = [];
+    step_properties = [World::no_commit_finds_another_head];
+    expect = step_property(World::no_commit_finds_another_head);
+}
+
+model a_commit_arrives_beside_another_write {
+    ..late_commits;
+    invariants = [];
+    step_properties = [World::no_commit_arrives_beside_another_write];
+    expect = step_property(World::no_commit_arrives_beside_another_write);
+}
+
+model a_commit_is_repeated {
+    ..records;
+    invariants = [];
+    step_properties = [World::no_commit_is_repeated];
+    expect = step_property(World::no_commit_is_repeated);
+}
+
+model a_reader_finishes_what_others_continued {
+    ..three_callers;
+    invariants = [World::nobody_finishes_what_others_continued];
+    step_properties = [];
+    expect = invariant(World::nobody_finishes_what_others_continued);
+}
+
+model an_id_is_used_by_two_sessions {
+    ..records;
+    invariants = [World::no_id_is_used_by_two_sessions];
+    step_properties = [];
+    expect = invariant(World::no_id_is_used_by_two_sessions);
+}
+
+model one_commit_between_two_looks {
+    ..records;
+    invariants = [];
+    step_properties = [World::no_read_agrees_at_its_second_look];
+    expect = step_property(World::no_read_agrees_at_its_second_look);
+}
+
+model two_commits_between_two_looks {
+    ..records;
+    invariants = [];
+    step_properties = [World::no_read_begins_anew];
+    expect = step_property(World::no_read_begins_anew);
+}
+
+model a_receipt_reaches_another_tab {
+    ..two_tabs;
+    invariants = [World::no_receipt_reaches_another_tab];
+    step_properties = [];
+    expect = invariant(World::no_receipt_reaches_another_tab);
+}
+
+model a_request_names_another_owner {
+    ..two_roles;
+    invariants = [World::nobody_names_another_owner];
+    step_properties = [];
+    expect = invariant(World::nobody_names_another_owner);
+}
+
+model a_loss_is_mended {
+    ..the_store_goes_back;
+    invariants = [World::no_loss_is_mended];
+    step_properties = [];
+    expect = invariant(World::no_loss_is_mended);
+}
+
+model a_loss_is_noticed {
+    ..the_store_goes_back;
+    invariants = [World::no_loss_is_noticed];
+    step_properties = [];
+    expect = invariant(World::no_loss_is_noticed);
+}
+
+model a_repeat_is_held_after_ono_went_back {
+    ..the_head_goes_back;
+    invariants = [World::no_repeat_is_held];
+    step_properties = [];
+    expect = invariant(World::no_repeat_is_held);
+}
+
+model ono_goes_back_before_the_record_is_stored {
+    ..the_head_goes_back;
+    invariants = [World::no_receipt_is_for_what_ono_has_forgotten];
+    step_properties = [];
+    expect = invariant(World::no_receipt_is_for_what_ono_has_forgotten);
+}
+
+model a_record_past_the_tools_is_noticed {
+    ..written_past_the_tools;
+    invariants = [World::nothing_past_the_tools_is_noticed];
+    step_properties = [];
+    expect = invariant(World::nothing_past_the_tools_is_noticed);
+}
+
+model somebody_writes_between_steps_2_and_3 {
+    ..written_past_the_tools;
+    invariants = [World::nothing_is_written_between_the_steps];
+    step_properties = [];
+    expect = invariant(World::nothing_is_written_between_the_steps);
+}
+
+model a_read_stays_unverified_offline {
+    ..offline;
+    invariants = [World::no_read_stays_unverified];
+    step_properties = [];
+    expect = invariant(World::no_read_stays_unverified);
+}
+
+model a_commit_waits_for_the_store {
+    ..locks;
+    invariants = [World::nobody_waits_for_the_store];
+    step_properties = [];
+    expect = invariant(World::nobody_waits_for_the_store);
+}
+
+model a_task_goes_on_beside_a_held_one {
+    ..two_tasks_and_trouble;
+    invariants = [World::no_task_goes_on_beside_a_held_one];
+    step_properties = [];
+    expect = invariant(World::no_task_goes_on_beside_a_held_one);
+}
