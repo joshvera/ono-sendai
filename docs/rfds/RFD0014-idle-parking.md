@@ -408,7 +408,7 @@ What is left between `onod` and `ono-otp` is one command and one feature. It was
 - Text that is typed between the second look and the close. Rex has no close with a condition. The gap is as short as for a paste.
 - The tab's place, its scrollback and a person's view of it. The new tab opens in the project's group.
 - Timers and plain `$.state` of a mod. Nothing shows them. A project that depends on one leaves the setting off.
-- A worker can be kept that could be parked: Esc cancels a wakeup, and the last `Stop` still lists it. A turn whose `Stop` came late has no entry, and neither has one that rested beside a job and ended without another `Stop`. A command such as `/effort` looks like a turn without a `Stop`, so it keeps the tab open until the next turn, whatever it changed. One worker's durable cron keeps every worker in that folder open.
+- A worker can be kept that could be parked: Esc cancels a wakeup, and the last `Stop` still lists it. A turn whose `Stop` came late has no entry, and neither has one that rested beside a job and ended without another `Stop`. Nor has one whose `Stop` came while a restarted `onod` did not see the tab: it knows no process of it then, and refuses the hook at once. A command such as `/effort` looks like a turn without a `Stop`, so it keeps the tab open until the next turn, whatever it changed. One worker's durable cron keeps every worker in that folder open.
 - **An erase does not reach the older tabs.** Their records stay in `onod`, as those of every ended session do today.
 
 **Measured since** (probes, section 8):
