@@ -47,6 +47,8 @@ const files = {
   // What an agent reads of its project's tasks.
   handoff: "crates/onod/src/handoff.rs",
   inbox: "crates/onod/src/handoff/inbox.rs",
+  records: "crates/onod/src/handoff/records.rs",
+  codex: "crates/ono-harnesses/src/codex.rs",
   writer: "crates/onod/src/handoff/writer.rs",
   signs: "crates/ono-harnesses/src/handoff.rs",
   handoffView: "crates/onod/src/handoff/view.rs",
@@ -60,11 +62,37 @@ const files = {
   offer: "crates/ono-handoff/src/offer.rs",
   handoffAnswers: "crates/ono-handoff/src/adapter.rs",
   handoffFacts: "crates/ono-handoff/src/facts.rs",
+  handoffRecord: "crates/ono-handoff/src/record.rs",
   handoffStore: "crates/ono-handoff/src/store.rs",
   handoffPending: "crates/ono-handoff/src/pending.rs",
 };
 // [module, unique expression, replacement]
 const rules = {
+  // RFD 0016 §9. Host commitments, recovery and launch.
+  drops_wake_only_task: ["records","known.iter().map(|wake|","known.iter().take(0).map(|wake|"],
+  claim_of_current_revision: ["handoffRecord","claimed >= start.against","claimed > start.against"],
+  late_start_needs_offer: ["records","&& s.late.is_none()",""],
+  mix_hides_ordinary_start: ["records","&& s.late.is_none()","&& false"],
+  old_starts_rechecked: ["records","s.against == record.revision() && s.late.is_none()","s.late.is_none()"],
+  commit_before_stage: ["records","store.stage(&request).map_err(|e| e.to_string())?","Digest::of(b\"unstaged\")"],
+  ignores_unpublished_head: ["records","recover(store, task, &history, head)?;","return Err(Trouble::Lost { known: Revision::FIRST, readable: None });"],
+  trusts_missing_request: ["records","let request = store.staged(&digest).map_err","if store.staged(&digest).is_err() { return Ok(()); } let request = store.staged(&digest).map_err"],
+  skips_two_lost_revisions: ["records","readable.map_or(0, Revision::get) + 1 != head.revision","false"],
+  compares_only_record: ["records","&& op.as_str() == head.operation",""],
+  trusts_store_ahead: ["records","if matches_head(&history, found.tasks.get(name))","if !found.tasks.contains_key(name) || matches_head(&history, found.tasks.get(name))"],
+  no_second_look: ["records","if local > head.map_or(0, |h| h.revision) {","if false {"],
+  replays_as_new_record: ["records","Verdict::Published(done) => return Ok(receipt(done, &request.next)),","Verdict::Published(_) => return Err(\"stale\".into()),"],
+  shares_record_receipt: ["records","&(&found.session, proposal.operation)","&proposal.operation"],
+  no_record_retry: ["records","InboxAnswer::Changed => continue,","InboxAnswer::Changed => return Err(\"stale\".into()),"],
+  calls_busy_store_held: ["records","if let Err(Trouble::Unavailable(why)) = &result {","if let Err(Trouble::Unavailable(why)) = &result && false {"],
+  receipt_before_publish: ["records","let done = finish(store, &request).map_err(|why| why.to_string())?;","let done = match finish(store, &request) { Ok(done) => done, Err(_) => Receipt { task: request.task.clone(), operation: request.operation.clone(), tip: Tip { record: Digest::of(&record.to_stored()?), revision: record.revision(), position: \"0000000000000000000000000000000000000000\".try_into().map_err(|_| \"no name\")? } } };"],
+  accepts_bad_reference: ["records","Err(NoOffer::None) => None,","Err(NoOffer::None | NoOffer::Misnamed) => None,"],
+  credits_late_start: ["handoffStore","if start.late.is_some() {","if false {"],
+  ignores_offer_damage: ["handoffProject","Err(ono_handoff::store::Trouble::Nothing) => ContentFact::Missing,","Err(ono_handoff::store::Trouble::Nothing) => ContentFact::Matches,"],
+  omits_head_only_task: ["records","listed.extend(found.tasks.keys().cloned()","listed.extend(found.tasks.keys().take(0).cloned()"],
+  no_claude_vouch: ["tool","\"--event\", \"PreToolUse\"","\"--event\", \"PostToolUse\""],
+  no_codex_socket: ["codex","env_vars=[\"ONO_SOCKET\"]","env_vars=[]"],
+  records_without_capability: ["records"," && features.iter().any(|name| name == \"records\")",""],
   // RFD 0017, host side of the role inbox.
   one_bad_task_loses_the_list: ["inbox", "entries.iter().any(|e| e[\"damaged\"] == true)", "true"],
   forgets_newer_offer: ["inbox", "InboxStatus::Accepted | InboxStatus::Returned", "InboxStatus::Accepted"],
@@ -295,9 +323,9 @@ const rules = {
   a_hook_does_not_name_the_tool: ["engine", ".context(&parsed.hook, assignment, session.report_tool())", ".context(&parsed.hook, assignment, None)"],
   a_prompt_does_not_name_the_tool: ["input", "assignment_text(a, s.report_tool())", "assignment_text(a, None)"],
   agy_is_given_the_name_of_claudes_tool: ["tool", "Harness::Agy => Some(AGY_TOOL),", "Harness::Agy => Some(CLAUDE_TOOL),"],
-  no_hook_looks_at_reports: ["tool", '"hooks": {"PreToolUse": [{"matcher": CLAUDE_TOOL, "hooks": [check]}]},', '"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [check]}]},'],
+  no_hook_looks_at_reports: ["tool", '"matcher": CLAUDE_TOOL, "hooks": [check]', '"matcher": "Bash", "hooks": [check]'],
   a_subagent_of_claude_may_report: ["tool", "Ok(call.agent_id.map(|_| refusal.to_string()))", "Ok(call.agent_id.and_then(|_| None))"],
-  a_failed_check_lets_the_report_through: ["tool", '"onFailure": "block"', '"onFailure": "continue"'],
+  a_failed_check_lets_the_report_through: ["tool", '"timeout": CHECK_SECONDS,\n        "onFailure": "block"', '"timeout": CHECK_SECONDS,\n        "onFailure": "continue"'],
   an_agent_type_counts_as_a_subagent: ["tool", "    agent_id: Option<String>,\n", '    #[serde(rename = "agent_type")]\n    agent_id: Option<String>,\n'],
   // The effect of a late or lost Rex answer.
   close_breaks_the_link: ["engine", 'self.note(&format!("no answer closing {session}: {e}"));', "self.disconnect(&e)?;"],
@@ -656,7 +684,7 @@ if (moduleName === "control") {
   tree(rex + "/src").forEach(path => copy(path));
   manifest = withRex(manifest);
 }
-if (["table", "kinds", "control", "agy", "claude", "context", "tool", "tab", "parked", "signs"].includes(moduleName)) {
+if (["table", "kinds", "control", "agy", "claude", "context", "tool", "tab", "parked", "signs", "codex"].includes(moduleName)) {
   const table = "crates/ono-harnesses";
   const harnesses = absolute(read(table + "/Cargo.toml"));
   put(table + "/Cargo.toml", (moduleName === "control" ? withRex(harnesses) : harnesses)
@@ -696,6 +724,9 @@ if (isOfOno) {
   copy("crates/onod/examples/handoff_adapter/asking.rs");
   copy("crates/onod/examples/handoff_adapter/runs.rs");
   copy("crates/onod/tests/common/adapters.rs");
+} else if (model === "record_link") {
+  copy("crates/onod/examples/record_link.rs", "crates/onod/examples/" + example + ".rs");
+  copy("crates/onod/tests/common/records.rs");
 } else if (model === "inbox_link") {
   copy("crates/onod/examples/inbox_link.rs", "crates/onod/examples/" + example + ".rs");
 } else if (model === "handoff_callers") {

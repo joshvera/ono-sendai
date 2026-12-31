@@ -46,6 +46,7 @@ fn main() {
         HistoryItem::decl(&cfg),
         HistoryContent::decl(&cfg),
         ToolStatus::decl(&cfg),
+        RecordHead::decl(&cfg),
         InboxQuery::decl(&cfg),
         InboxWrite::decl(&cfg),
         InboxDecision::decl(&cfg),

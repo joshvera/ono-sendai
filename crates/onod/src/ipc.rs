@@ -101,6 +101,10 @@ pub enum Request {
     Inbox {
         read: handoff::inbox::Read,
     },
+    Record {
+        sign: ono_harnesses::handoff::Write,
+        proposal: Box<handoff::records::Proposal>,
+    },
     InboxWrite {
         sign: ono_harnesses::handoff::Write,
         entry: Box<ono_handoff::inbox::Entry>,
@@ -307,6 +311,8 @@ pub struct DaemonStatus {
     /// A new request is safe only after this daemon has said so.
     #[serde(default)]
     pub inbox: bool,
+    #[serde(default)]
+    pub records: bool,
     pub version: String,
     pub pid: u32,
     pub rex: PathBuf,

@@ -1,0 +1,908 @@
+// RFD 0016 §§6,9 and RFD 0017 §3. Executable boundary histories for
+// handoff-record-commit and handoff-late-start. Each action starts fresh.
+type Observation = | Quiet | Advertised | Denied | Empty | Written | Single | Stale | Missing | Repaired | Lost | Held | Verified | Unverified | Committed
+type AccountCase = | ALegacy | AModern | AForeign | AMoved | AOldTab | AReader | ARole | AOwner | AParent | ARevision | ARepeat | AReused | AWaiting | AClosed | AOther | AIndependent | APhantom | AAccepted | APreview | AWake | AScope | ACount | AWaitingCount | AFull
+const ACCOUNTBUG: Set<AccountCase>;
+type HostCase = | HStage | HCut | HLost | HBehind | HMismatch | HAhead | HConcurrent | HRetry | HSuccessor | HConflict | HBusy | HLock | HMalformed | HMixed | HOffer | HNeighbor | HClaude | HCodex | HLegacy | HWake | HClaim | HLate | HOrdinary | HCarry
+const HOSTBUG: Set<HostCase>;
+
+struct Account { seen: Observation, #wanted: Observation }
+impl Account {
+    action init() -> Account { Account { seen: Quiet, #wanted: Quiet } }
+    action check(self, case: AccountCase) -> Account {
+        let wanted = match case {
+            ALegacy => Quiet,
+            AModern => Advertised,
+            AForeign => Denied,
+            AMoved => Denied,
+            AOldTab => Denied,
+            AReader => Single,
+            ARole => Denied,
+            AOwner => Denied,
+            AParent => Stale,
+            ARevision => Stale,
+            ARepeat => Written,
+            AReused => Denied,
+            AWaiting => Denied,
+            AClosed => Denied,
+            AOther => Denied,
+            AIndependent => Written,
+            APhantom => Denied,
+            AAccepted => Written,
+            APreview => Single,
+            AWake => Single,
+            AScope => Denied,
+            ACount => Single,
+            AWaitingCount => Single,
+            AFull => Single,
+        };
+        let seen = if case in ACCOUNTBUG {
+            match case {
+                ALegacy => Advertised,
+                AModern => Quiet,
+                AForeign => Empty,
+                AMoved => Empty,
+                AOldTab => Written,
+                AReader => Empty,
+                ARole => Written,
+                AOwner => Written,
+                AParent => Written,
+                ARevision => Written,
+                ARepeat => Denied,
+                AReused => Written,
+                AWaiting => Written,
+                AClosed => Written,
+                AOther => Written,
+                AIndependent => Denied,
+                APhantom => Written,
+                AAccepted => Denied,
+                APreview => Empty,
+                AWake => Empty,
+                AScope => Written,
+                ACount => Empty,
+                AWaitingCount => Empty,
+                AFull => Empty,
+            }
+        } else { wanted };
+        Self { seen: seen, #wanted: wanted }
+    }
+    action next(self) -> Account { any c: AccountCase { self.check(c) } }
+    fn exact(self) -> Bool { self.seen == self.#wanted }
+}
+
+model account {
+    const ACCOUNTBUG = {};
+    const HOSTBUG = {};
+    init = Account::init;
+    next = Account::next;
+    invariants = [Account::exact];
+}
+
+model advertises_heads_to_legacy {
+    ..account;
+    const ACCOUNTBUG = {ALegacy};
+    expect = invariant(Account::exact);
+}
+
+model omits_heads_capability {
+    ..account;
+    const ACCOUNTBUG = {AModern};
+    expect = invariant(Account::exact);
+}
+
+model heads_for_other_host {
+    ..account;
+    const ACCOUNTBUG = {AForeign};
+    expect = invariant(Account::exact);
+}
+
+model heads_outside_project {
+    ..account;
+    const ACCOUNTBUG = {AMoved};
+    expect = invariant(Account::exact);
+}
+
+model takes_another_session {
+    ..account;
+    const ACCOUNTBUG = {AOldTab};
+    expect = invariant(Account::exact);
+}
+
+model loses_committed_head {
+    ..account;
+    const ACCOUNTBUG = {AReader};
+    expect = invariant(Account::exact);
+}
+
+model record_after_transfer {
+    ..account;
+    const ACCOUNTBUG = {ARole};
+    expect = invariant(Account::exact);
+}
+
+model renames_record_owner {
+    ..account;
+    const ACCOUNTBUG = {AOwner};
+    expect = invariant(Account::exact);
+}
+
+model record_ignores_parent {
+    ..account;
+    const ACCOUNTBUG = {AParent};
+    expect = invariant(Account::exact);
+}
+
+model record_skips_revision {
+    ..account;
+    const ACCOUNTBUG = {ARevision};
+    expect = invariant(Account::exact);
+}
+
+model rechecks_role_on_retry {
+    ..account;
+    const ACCOUNTBUG = {ARepeat};
+    expect = invariant(Account::exact);
+}
+
+model changes_request_at_head {
+    ..account;
+    const ACCOUNTBUG = {AReused};
+    expect = invariant(Account::exact);
+}
+
+model record_on_waiting_offer {
+    ..account;
+    const ACCOUNTBUG = {AWaiting};
+    expect = invariant(Account::exact);
+}
+
+model record_after_close {
+    ..account;
+    const ACCOUNTBUG = {AClosed};
+    expect = invariant(Account::exact);
+}
+
+model record_for_old_offer {
+    ..account;
+    const ACCOUNTBUG = {AOther};
+    expect = invariant(Account::exact);
+}
+
+model demands_inbox_for_all {
+    ..account;
+    const ACCOUNTBUG = {AIndependent};
+    expect = invariant(Account::exact);
+}
+
+model takes_unoffered_start {
+    ..account;
+    const ACCOUNTBUG = {APhantom};
+    expect = invariant(Account::exact);
+}
+
+model refuses_accepted_start {
+    ..account;
+    const ACCOUNTBUG = {AAccepted};
+    expect = invariant(Account::exact);
+}
+
+model omits_holder_tasks {
+    ..account;
+    const ACCOUNTBUG = {APreview};
+    expect = invariant(Account::exact);
+}
+
+model loses_tasks_on_wake {
+    ..account;
+    const ACCOUNTBUG = {AWake};
+    expect = invariant(Account::exact);
+}
+
+model accepts_invalid_task {
+    ..account;
+    const ACCOUNTBUG = {AScope};
+    expect = invariant(Account::exact);
+}
+
+model loses_record_count {
+    ..account;
+    const ACCOUNTBUG = {ACount};
+    expect = invariant(Account::exact);
+}
+
+model loses_waiting_count {
+    ..account;
+    const ACCOUNTBUG = {AWaitingCount};
+    expect = invariant(Account::exact);
+}
+
+model truncates_instructions {
+    ..account;
+    const ACCOUNTBUG = {AFull};
+    expect = invariant(Account::exact);
+}
+
+test account_drive {
+    model = account;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-worker/drive/records.mjs";
+    args = [];
+    coverage = strict;
+    seeds = 4;
+    steps = 32;
+    shrink = false;
+    expect = ok;
+}
+
+test advertises_heads_to_legacy {
+    ..account_drive;
+    args = ["advertises_heads_to_legacy"];
+    expect = diverges;
+}
+
+test omits_heads_capability {
+    ..account_drive;
+    args = ["omits_heads_capability"];
+    expect = diverges;
+}
+
+test heads_for_other_host {
+    ..account_drive;
+    args = ["heads_for_other_host"];
+    expect = diverges;
+}
+
+test heads_outside_project {
+    ..account_drive;
+    args = ["heads_outside_project"];
+    expect = diverges;
+}
+
+test takes_another_session {
+    ..account_drive;
+    args = ["takes_another_session"];
+    expect = diverges;
+}
+
+test loses_committed_head {
+    ..account_drive;
+    args = ["loses_committed_head"];
+    expect = diverges;
+}
+
+test record_after_transfer {
+    ..account_drive;
+    args = ["record_after_transfer"];
+    expect = diverges;
+}
+
+test renames_record_owner {
+    ..account_drive;
+    args = ["renames_record_owner"];
+    expect = diverges;
+}
+
+test record_ignores_parent {
+    ..account_drive;
+    args = ["record_ignores_parent"];
+    expect = diverges;
+}
+
+test record_skips_revision {
+    ..account_drive;
+    args = ["record_skips_revision"];
+    expect = diverges;
+}
+
+test rechecks_role_on_retry {
+    ..account_drive;
+    args = ["rechecks_role_on_retry"];
+    expect = diverges;
+}
+
+test changes_request_at_head {
+    ..account_drive;
+    args = ["changes_request_at_head"];
+    expect = diverges;
+}
+
+test record_on_waiting_offer {
+    ..account_drive;
+    args = ["record_on_waiting_offer"];
+    expect = diverges;
+}
+
+test record_after_close {
+    ..account_drive;
+    args = ["record_after_close"];
+    expect = diverges;
+}
+
+test record_for_old_offer {
+    ..account_drive;
+    args = ["record_for_old_offer"];
+    expect = diverges;
+}
+
+test demands_inbox_for_all {
+    ..account_drive;
+    args = ["demands_inbox_for_all"];
+    expect = diverges;
+}
+
+test takes_unoffered_start {
+    ..account_drive;
+    args = ["takes_unoffered_start"];
+    expect = diverges;
+}
+
+test refuses_accepted_start {
+    ..account_drive;
+    args = ["refuses_accepted_start"];
+    expect = diverges;
+}
+
+test omits_holder_tasks {
+    ..account_drive;
+    args = ["omits_holder_tasks"];
+    expect = diverges;
+}
+
+test loses_tasks_on_wake {
+    ..account_drive;
+    args = ["loses_tasks_on_wake"];
+    expect = diverges;
+}
+
+test accepts_invalid_task {
+    ..account_drive;
+    args = ["accepts_invalid_task"];
+    expect = diverges;
+}
+
+test loses_record_count {
+    ..account_drive;
+    args = ["loses_record_count"];
+    expect = diverges;
+}
+
+test loses_waiting_count {
+    ..account_drive;
+    args = ["loses_waiting_count"];
+    expect = diverges;
+}
+
+test truncates_instructions {
+    ..account_drive;
+    args = ["truncates_instructions"];
+    expect = diverges;
+}
+
+struct Host { seen: Observation, #wanted: Observation }
+impl Host {
+    action init() -> Host { Host { seen: Quiet, #wanted: Quiet } }
+    action check(self, case: HostCase) -> Host {
+        let wanted = match case {
+            HStage => Written,
+            HCut => Repaired,
+            HLost => Lost,
+            HBehind => Lost,
+            HMismatch => Held,
+            HAhead => Held,
+            HConcurrent => Verified,
+            HRetry => Written,
+            HSuccessor => Denied,
+            HConflict => Written,
+            HBusy => Unverified,
+            HLock => Committed,
+            HMalformed => Denied,
+            HMixed => Single,
+            HOffer => Single,
+            HNeighbor => Single,
+            HClaude => Single,
+            HCodex => Single,
+            HLegacy => Quiet,
+            HWake => Lost,
+            HClaim => Denied,
+            HLate => Single,
+            HOrdinary => Single,
+            HCarry => Single,
+        };
+        let seen = if case in HOSTBUG {
+            match case {
+                HStage => Missing,
+                HCut => Lost,
+                HLost => Missing,
+                HBehind => Missing,
+                HMismatch => Missing,
+                HAhead => Missing,
+                HConcurrent => Held,
+                HRetry => Missing,
+                HSuccessor => Written,
+                HConflict => Missing,
+                HBusy => Held,
+                HLock => Written,
+                HMalformed => Written,
+                HMixed => Missing,
+                HOffer => Missing,
+                HNeighbor => Missing,
+                HClaude => Missing,
+                HCodex => Missing,
+                HLegacy => Advertised,
+                HWake => Missing,
+                HClaim => Written,
+                HLate => Missing,
+                HOrdinary => Missing,
+                HCarry => Missing,
+            }
+        } else { wanted };
+        Self { seen: seen, #wanted: wanted }
+    }
+    action next(self) -> Host { any c: HostCase { self.check(c) } }
+    fn exact(self) -> Bool { self.seen == self.#wanted }
+}
+
+model host {
+    const ACCOUNTBUG = {};
+    const HOSTBUG = {};
+    init = Host::init;
+    next = Host::next;
+    invariants = [Host::exact];
+}
+
+model commit_before_stage {
+    ..host;
+    const HOSTBUG = {HStage};
+    expect = invariant(Host::exact);
+}
+
+model ignores_unpublished_head {
+    ..host;
+    const HOSTBUG = {HCut};
+    expect = invariant(Host::exact);
+}
+
+model trusts_missing_request {
+    ..host;
+    const HOSTBUG = {HLost};
+    expect = invariant(Host::exact);
+}
+
+model skips_two_lost_revisions {
+    ..host;
+    const HOSTBUG = {HBehind};
+    expect = invariant(Host::exact);
+}
+
+model compares_only_record {
+    ..host;
+    const HOSTBUG = {HMismatch};
+    expect = invariant(Host::exact);
+}
+
+model trusts_store_ahead {
+    ..host;
+    const HOSTBUG = {HAhead};
+    expect = invariant(Host::exact);
+}
+
+model no_second_look {
+    ..host;
+    const HOSTBUG = {HConcurrent};
+    expect = invariant(Host::exact);
+}
+
+model replays_as_new_record {
+    ..host;
+    const HOSTBUG = {HRetry};
+    expect = invariant(Host::exact);
+}
+
+model shares_record_receipt {
+    ..host;
+    const HOSTBUG = {HSuccessor};
+    expect = invariant(Host::exact);
+}
+
+model no_record_retry {
+    ..host;
+    const HOSTBUG = {HConflict};
+    expect = invariant(Host::exact);
+}
+
+model calls_busy_store_held {
+    ..host;
+    const HOSTBUG = {HBusy};
+    expect = invariant(Host::exact);
+}
+
+model receipt_before_publish {
+    ..host;
+    const HOSTBUG = {HLock};
+    expect = invariant(Host::exact);
+}
+
+model accepts_bad_reference {
+    ..host;
+    const HOSTBUG = {HMalformed};
+    expect = invariant(Host::exact);
+}
+
+model credits_late_start {
+    ..host;
+    const HOSTBUG = {HMixed};
+    expect = invariant(Host::exact);
+}
+
+model ignores_offer_damage {
+    ..host;
+    const HOSTBUG = {HOffer};
+    expect = invariant(Host::exact);
+}
+
+model omits_head_only_task {
+    ..host;
+    const HOSTBUG = {HNeighbor};
+    expect = invariant(Host::exact);
+}
+
+model no_claude_vouch {
+    ..host;
+    const HOSTBUG = {HClaude};
+    expect = invariant(Host::exact);
+}
+
+model no_codex_socket {
+    ..host;
+    const HOSTBUG = {HCodex};
+    expect = invariant(Host::exact);
+}
+
+model records_without_capability {
+    ..host;
+    const HOSTBUG = {HLegacy};
+    expect = invariant(Host::exact);
+}
+
+model drops_wake_only_task {
+    ..host;
+    const HOSTBUG = {HWake};
+    expect = invariant(Host::exact);
+}
+
+model claim_of_current_revision {
+    ..host;
+    const HOSTBUG = {HClaim};
+    expect = invariant(Host::exact);
+}
+
+model late_start_needs_offer {
+    ..host;
+    const HOSTBUG = {HLate};
+    expect = invariant(Host::exact);
+}
+
+model mix_hides_ordinary_start {
+    ..host;
+    const HOSTBUG = {HOrdinary};
+    expect = invariant(Host::exact);
+}
+
+model old_starts_rechecked {
+    ..host;
+    const HOSTBUG = {HCarry};
+    expect = invariant(Host::exact);
+}
+
+test host_drive {
+    model = host;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "record_link"];
+    coverage = strict;
+    seeds = 4;
+    steps = 32;
+    shrink = false;
+    expect = ok;
+}
+
+test commit_before_stage {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "commit_before_stage"];
+    expect = diverges;
+}
+
+test ignores_unpublished_head {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "ignores_unpublished_head"];
+    expect = diverges;
+}
+
+test trusts_missing_request {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "trusts_missing_request"];
+    expect = diverges;
+}
+
+test skips_two_lost_revisions {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "skips_two_lost_revisions"];
+    expect = diverges;
+}
+
+test compares_only_record {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "compares_only_record"];
+    expect = diverges;
+}
+
+test trusts_store_ahead {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "trusts_store_ahead"];
+    expect = diverges;
+}
+
+test no_second_look {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "no_second_look"];
+    expect = diverges;
+}
+
+test replays_as_new_record {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "replays_as_new_record"];
+    expect = diverges;
+}
+
+test shares_record_receipt {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "shares_record_receipt"];
+    expect = diverges;
+}
+
+test no_record_retry {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "no_record_retry"];
+    expect = diverges;
+}
+
+test calls_busy_store_held {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "calls_busy_store_held"];
+    expect = diverges;
+}
+
+test receipt_before_publish {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "receipt_before_publish"];
+    expect = diverges;
+}
+
+test accepts_bad_reference {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "accepts_bad_reference"];
+    expect = diverges;
+}
+
+test credits_late_start {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "credits_late_start"];
+    expect = diverges;
+}
+
+test ignores_offer_damage {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "ignores_offer_damage"];
+    expect = diverges;
+}
+
+test omits_head_only_task {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "omits_head_only_task"];
+    expect = diverges;
+}
+
+test no_claude_vouch {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "no_claude_vouch"];
+    expect = diverges;
+}
+
+test no_codex_socket {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "no_codex_socket"];
+    expect = diverges;
+}
+
+test records_without_capability {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "records_without_capability"];
+    expect = diverges;
+}
+
+test drops_wake_only_task {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "drops_wake_only_task"];
+    expect = diverges;
+}
+
+test claim_of_current_revision {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "claim_of_current_revision"];
+    expect = diverges;
+}
+
+test late_start_needs_offer {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "late_start_needs_offer"];
+    expect = diverges;
+}
+
+test mix_hides_ordinary_start {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "mix_hides_ordinary_start"];
+    expect = diverges;
+}
+
+test old_starts_rechecked {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_link", "old_starts_rechecked"];
+    expect = diverges;
+}
+
+// A delayed ordinary start and a competing decision both name the empty
+// history. Either may arrive again. Only the start has a successor here.
+// The worker knows just the head. Retries of earlier revisions are for
+// onod, which sees the whole chain.
+type Event = | Transfer | Accept | Begin | Compete | Advance
+type Head = | Blank | Began | Competed | Advanced
+
+struct Commits {
+    head: Head, holds: Bool, accepted: Bool, seen: Observation, #right: Bool,
+}
+impl Commits {
+    action init() -> Commits {
+        Self { head: Blank, holds: true, accepted: false, seen: Quiet, #right: true }
+    }
+    action event(self, e: Event) -> Commits {
+        let holds = if e == Transfer { !self.holds } else { self.holds };
+        let accepted = self.accepted || e == Accept;
+        let sent = match e {
+            Begin => Began,
+            Compete => Competed,
+            Advance => Advanced,
+            _ => Blank,
+        };
+        let retry = sent == self.head;
+        let fits = if e == Advance { self.head == Began } else { self.head == Blank };
+        let result = if sent == Blank { Quiet }
+            else if retry && (! (ARepeat in ACCOUNTBUG) || holds) { Written }
+            else if retry { Denied }
+            else if !(fits || (AParent in ACCOUNTBUG && e == Advance && self.head == Competed)) { Stale }
+            else if !holds && !(ARole in ACCOUNTBUG) { Denied }
+            else if e == Begin && !accepted && !(AWaiting in ACCOUNTBUG) { Denied }
+            else { Written };
+        let allowed = holds && (e != Begin || accepted);
+        let right = if sent == Blank { result == Quiet }
+            else if retry { result == Written }
+            else if !fits { result == Stale }
+            else if allowed { result == Written }
+            else { result == Denied };
+        Self {
+            head: if result == Written { sent } else { self.head },
+            holds: holds, accepted: accepted, seen: result, #right: right,
+        }
+    }
+    action next(self) -> Commits { any e: Event { self.event(e) } }
+    fn one_winner(self) -> Bool { self.#right }
+}
+
+model commits {
+    const ACCOUNTBUG = {};
+    const HOSTBUG = {};
+    init = Commits::init;
+    next = Commits::next;
+    invariants = [Commits::one_winner];
+}
+test sequence_drive {
+    model = commits;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-worker/drive/records.mjs";
+    args = ["sequence"];
+    coverage = strict;
+    seeds = 80;
+    steps = 20;
+    shrink = false;
+    expect = ok;
+}
+model sequence_role {
+    ..commits;
+    const ACCOUNTBUG = {ARole};
+    expect = invariant(Commits::one_winner);
+}
+test sequence_role {
+    ..sequence_drive;
+    args = ["sequence", "record_after_transfer"];
+    expect = diverges;
+}
+model sequence_waiting {
+    ..commits;
+    const ACCOUNTBUG = {AWaiting};
+    expect = invariant(Commits::one_winner);
+}
+test sequence_waiting {
+    ..sequence_drive;
+    args = ["sequence", "record_on_waiting_offer"];
+    expect = diverges;
+}
+model sequence_repeat {
+    ..commits;
+    const ACCOUNTBUG = {ARepeat};
+    expect = invariant(Commits::one_winner);
+}
+test sequence_repeat {
+    ..sequence_drive;
+    args = ["sequence", "rechecks_role_on_retry"];
+    expect = diverges;
+}
+model sequence_parent {
+    ..commits;
+    const ACCOUNTBUG = {AParent};
+    expect = invariant(Commits::one_winner);
+}
+test sequence_parent {
+    ..sequence_drive;
+    args = ["sequence", "record_ignores_parent"];
+    expect = diverges;
+}

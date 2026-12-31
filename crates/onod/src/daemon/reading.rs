@@ -20,9 +20,30 @@ pub(super) struct Worker<'a> {
     reader: &'a Reader,
     /// All of the call has to be over then.
     until: Instant,
+    pub(super) verifies: bool,
 }
 
 impl Ono for Worker<'_> {
+    fn records(
+        &mut self,
+        query: ono_harnesses::inbox::InboxQuery,
+    ) -> Result<ono_harnesses::inbox::InboxAnswer, String> {
+        let question = Question::Inbox {
+            session: self.reader.session.clone(),
+            project: self.reader.project.clone(),
+            query: Box::new(query),
+        };
+        if gone(self.stream) {
+            return Err("Nobody waits for the answer".into());
+        }
+        match ask_worker(self.shared, self.stream, question, Some(self.until))
+            .map_err(|e| e.to_string())??
+        {
+            Told::Inbox(answer) => Ok(answer),
+            _ => Err("The worker answered another question".into()),
+        }
+    }
+
     fn now(&mut self) -> Timestamp {
         Timestamp(SystemClock.unix_ms())
     }
@@ -70,6 +91,7 @@ pub(super) fn read<T>(
         shared,
         stream,
         reader: &reader,
+        verifies: shared.engine()?.records_available(),
         until,
     };
     let Reader {

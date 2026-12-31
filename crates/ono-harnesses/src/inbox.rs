@@ -6,6 +6,17 @@ use ts_rs::TS;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InboxQuery {
+    // These two also require the separately negotiated records feature.
+    Heads {
+        task: Option<String>,
+    },
+    Record {
+        session: String,
+        head: RecordHead,
+        previous: Option<String>,
+        ordinary: bool,
+        offer: Option<String>,
+    },
     List {
         role: String,
     },
@@ -89,9 +100,24 @@ pub enum InboxVerdict {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InboxAnswer {
-    Refused { reason: String },
-    Written { digest: String, position: u32 },
-    Snapshot { tasks: Vec<InboxTask> },
+    Heads {
+        session: String,
+        heads: Vec<RecordHead>,
+    },
+    Recorded {
+        request: String,
+    },
+    Changed,
+    Refused {
+        reason: String,
+    },
+    Written {
+        digest: String,
+        position: u32,
+    },
+    Snapshot {
+        tasks: Vec<InboxTask>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, TS)]
@@ -136,4 +162,14 @@ pub struct InboxItem {
     pub resumed_from: Option<String>,
     pub role: String,
     pub write: InboxWrite,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, TS)]
+pub struct RecordHead {
+    pub task: String,
+    pub owner: String,
+    pub revision: u32,
+    pub record: String,
+    pub operation: String,
+    pub request: String,
 }

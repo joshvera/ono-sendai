@@ -90,6 +90,46 @@ pub(crate) fn read(
     reply(stream, result)
 }
 
+pub(crate) fn record(
+    shared: &Shared,
+    stream: &UnixStream,
+    caller: &Caller,
+    sign: Write,
+    proposal: handoff::records::Proposal,
+) -> io::Result<()> {
+    wait_for_tab(shared, caller)?;
+    let (reader, writer, online) = {
+        let mut engine = shared.engine()?;
+        (
+            engine.reader(caller),
+            engine.writer(caller, sign)?,
+            engine.records_available(),
+        )
+    };
+    let result = reader.map_err(|why| why.to_string()).and_then(|reader| {
+        let writer =
+            writer.map_err(|_| "The harness did not vouch for a main-agent record call")?;
+        if writer.tool != ono_harnesses::handoff::Tool::Record || writer.session != reader.session {
+            return Err("The caller's sign does not match the record call".into());
+        }
+        if !online {
+            return Err("Writing requires a connection to a worker with record support".into());
+        }
+        let store = handoff::open(&reader.state, &reader.project).map_err(|e| e.to_string())?;
+        let done = handoff::records::publish(&store, &reader.project, proposal, |query| {
+            ask(
+                shared,
+                stream,
+                reader.session.clone(),
+                reader.project.clone(),
+                query,
+            )
+        })?;
+        serde_json::to_value(done).map_err(|why| why.to_string())
+    });
+    reply(stream, result)
+}
+
 pub(crate) fn write(
     shared: &Shared,
     stream: &UnixStream,

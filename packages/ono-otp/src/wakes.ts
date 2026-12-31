@@ -1,5 +1,6 @@
 // A wake is typed like a prompt, but only names signals. They wait in the mailbox until their reader has it.
 import type { Run, State, Unresolved } from "./contract";
+import { preview } from "#otp/records";
 import { compose, type Item } from "#otp/compose";
 import { recipient, sameTarget, type Draft, type Pending, type Queued, type Sent } from "#otp/draft";
 import { isHeld, joined, openWindow } from "#otp/runs";
@@ -92,7 +93,7 @@ export function assemble(draft: Draft, session: string, mails: readonly Queued[]
   const wake = compose(items.filter(isAgain), items.filter(item => !isAgain(item)));
   const aboutPrompts = new Set(items.filter(item => item.isAboutPrompts).flatMap(({ events }) => events));
   return wake && {
-    delivery: "followUp", message: draft.id("wake"), target: { session }, text: wake.text, createdAt: draft.now,
+    delivery: "followUp", message: draft.id("wake"), target: { session }, text: preview(next, session) + wake.text, createdAt: draft.now,
     source: { type: "wake", events: wake.events, workers: wake.workers, ...(wake.events.some(id => aboutPrompts.has(id)) && { waits: true }) },
   };
 }

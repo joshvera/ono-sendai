@@ -45,6 +45,7 @@ fn unseen<T>(fact: T, read_at: Timestamp) -> Observed<T> {
 pub struct AboutTask {
     read_at: Timestamp,
     /// Each text once.
+    pub(crate) offers: BTreeMap<ono_handoff::names::Digest, ContentFact>,
     contents: Vec<(ContentRef, Observed<ContentFact>, Option<Failure>)>,
     starts: BTreeMap<StartId, (Vec<Observed<ActionFact>>, Option<Failure>)>,
 }
@@ -54,6 +55,7 @@ impl AboutTask {
     pub fn new(read_at: Timestamp) -> Self {
         Self {
             read_at,
+            offers: BTreeMap::new(),
             contents: vec![],
             starts: BTreeMap::new(),
         }
@@ -76,6 +78,85 @@ impl AboutTask {
             said.ask_start(task, start, adapter, ono);
         }
         said
+    }
+
+    /// Only a committed offer on this task, with its checked local
+    /// contents, can stand in for text. Older offers are for display.
+    pub fn offers(
+        &mut self,
+        whole: &ono_handoff::store::Whole,
+        git: &ono_handoff::git::GitStore,
+        ono: &mut impl Ono,
+    ) -> Result<(), crate::handoff::Refused> {
+        use ono_handoff::offer::named_by;
+        use ono_harnesses::inbox::{InboxAnswer, InboxQuery, InboxWrite};
+        let latest = &whole.latest.record;
+        let task = latest.task();
+        let names = latest
+            .contents()
+            .starts
+            .iter()
+            .filter_map(|s| whole.offer_behind(s).ok())
+            .chain(named_by(latest).ok())
+            .collect::<std::collections::BTreeSet<_>>();
+        if names.is_empty() {
+            return Ok(());
+        }
+        wait_until_after(self.read_at, ono);
+        let asked_at = ono.now();
+        let tasks = match ono.records(InboxQuery::Task {
+            task: task.scope.to_string(),
+        }) {
+            Ok(InboxAnswer::Snapshot { tasks }) => tasks,
+            Ok(InboxAnswer::Refused { .. }) => return Err(crate::handoff::Refused::Moved),
+            _ => return Ok(()),
+        };
+        for digest in names {
+            let committed = tasks.iter().any(|t| {
+                t.task == task.scope.as_str()
+                    && t.entries.iter().any(|e| {
+                        e.digest == digest.as_str()
+                            && matches!(
+                                e.write,
+                                InboxWrite::Offer { .. } | InboxWrite::Amend { .. }
+                            )
+                    })
+            });
+            let fact = if !committed {
+                ContentFact::Missing
+            } else {
+                match git.entry(&task.project, &digest) {
+                    Ok(entry)
+                        if entry.request().task == task.scope
+                            && matches!(
+                                entry.request().write,
+                                ono_handoff::inbox::Write::Offer(_)
+                            ) =>
+                    {
+                        ContentFact::Matches
+                    }
+                    Err(ono_handoff::store::Trouble::Nothing) => ContentFact::Missing,
+                    Err(ono_handoff::store::Trouble::Unavailable(_)) => ContentFact::Unknown,
+                    _ => ContentFact::Differs,
+                }
+            };
+            let found = Observed {
+                fact,
+                asked_at,
+                answered_at: ono.now(),
+            };
+            self.offers.insert(digest.clone(), fact);
+            if let Some(content) = latest
+                .contents()
+                .evidence
+                .iter()
+                .find(|c| is_offer(c) && c.sha256 == digest)
+                && named_by(latest).ok().as_ref() == Some(&digest)
+            {
+                self.contents.push((content.clone(), found, None));
+            }
+        }
+        Ok(())
     }
 
     pub fn ask_content(

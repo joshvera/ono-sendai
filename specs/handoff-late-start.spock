@@ -2,9 +2,9 @@
 // section 6, item 4. What was probed, what each model showed and what follows for the code:
 // docs/research/2026-12-30-late-start-model.md.
 //
-// THIS SPEC HAS NO DRIVE. Nothing of it is built: today `publish` has no mark for a late start and refuses one that names an
-// earlier revision (`LateStart`). So this checks a design, and no code. tools/spock checks it like every file in specs/, and
-// does not list it among the drives (tools/spock/discover.mjs). Whoever builds it adds the drive, and mutants of the code.
+// This file models even attempts that a writer has yet to disclose. specs/handoff-record-link.spock drives the observable
+// rules through onod and Git, including ordinary and late starts in the same revision, the claim, and the repeated receipt.
+// A real drive cannot tell which undisclosed attempts were made.
 //
 // Begins with: a task without a revision, and attempts that nobody has made.
 //

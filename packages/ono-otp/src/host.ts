@@ -400,7 +400,9 @@ export function connect(draft: Draft, host: Host): Refusal {
     const adopted = [...draft.next.sessions.values()]
       .filter(({ id, adoption, ended }) => here(id) && adoption !== null && !ended)
       .map(({ id, adoption }) => ({ session: id, pending: adoption === "pending" }));
-    draft.effects.push({ type: "hello", host: host.id, features: host.features.includes("inbox") ? [...KNOWN, "inbox"] : KNOWN, adopted });
+    const features: readonly OwnFeature[] = host.features.includes("inbox") ? [...KNOWN, "inbox"] : KNOWN;
+    const records = features.includes("inbox") && host.features.includes("records");
+    draft.effects.push({ type: "hello", host: host.id, features: records ? [...features, "records"] : features, adopted });
   }
   stuck.reconnect(draft, host.id);
   waiting.reconnect(draft, host.id);

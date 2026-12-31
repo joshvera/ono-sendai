@@ -27,18 +27,19 @@
 //!   task could be missing.
 //! - Some starts are held for good: see [`facts::Hold::Start`]. A task leaves the list all the same once the product says that its
 //!   work is over. That is a decision of a person or of the owner, and proves nothing of the start.
-//! - A revision that brings a start names the offer that it is for in its evidence. [`store::Whole::offer_behind`] finds that one,
-//!   whatever later revisions name.
+//! - [`store::Whole::offer_behind`] looks up the offer in the revision that brought an ordinary start. The offer of a
+//!   late start is unknown, whatever the writer claims or the revision names.
 //! - ono asks a project through a program of its own, for which [`adapter`] has the lines, the trait and the function.
 //! - How far the work has come is not judged here. That is the product's own matter, by what it retains now.
 //!
 //! RFD 0017 adds [`inbox::Entry`] and [`git::inbox`] beside those records. Local presence gives no receipt from
 //! the project. The entry rules and the drive against a real repository are in `specs/handoff-entries.spock`.
+//! `specs/handoff-record-link.spock` drives the host and account commitment protocol of RFD 0016 section 9.
 
 pub mod adapter;
 pub mod facts;
 pub mod git;
-mod history;
+pub mod history;
 pub mod inbox;
 pub mod names;
 pub mod offer;

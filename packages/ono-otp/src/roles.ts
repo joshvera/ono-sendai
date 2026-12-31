@@ -1,4 +1,5 @@
 import type { Lifecycle, MonitorOptions, Project, Run, Said, Session, Signal, Supervision } from "./contract";
+import { preview } from "#otp/records";
 import { assignmentFor, isToldAlready } from "#otp/assignment";
 import { recipient, sameTarget, without, type Draft, type Mail, type Target } from "#otp/draft";
 import { given, lost, ORCHESTRATOR, rolesOf, rolesStoredFor, storedFor, stripped } from "#otp/holders";
@@ -21,7 +22,10 @@ export function tell(draft: Draft, id: string): void {
   const { assignment } = session;
   const project = assignment.projectId === null ? null : draft.next.projects.get(assignment.projectId) ?? null;
   const next = assignmentFor(project, rolesOf(draft.next, session));
-  if (!isToldAlready(assignment, next)) draft.assign(id, next);
+  const before = draft.before.sessions.get(id);
+  const changed = before && rolesOf(draft.before, before).join(",") !== rolesOf(draft.next, session).join(",");
+  if (!isToldAlready(assignment, next) || (changed && (preview(draft.next, id) || preview(draft.before, id))))
+    draft.assign(id, next);
 }
 
 /** It leaves the project, so it has none of its roles any more, also not as the last holder. */

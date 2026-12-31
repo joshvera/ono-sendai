@@ -2,10 +2,9 @@
 // `Store::publish` answers was probed again: docs/research/2026-12-30-record-commit-model.md, which also has every counterexample and
 // says which text of the section this follows.
 //
-// **Nothing here is held to any code, since there is none.** `tools/spock/check.mjs` finds each file in specs/ and checks its models.
-// It runs a drive only for the files that `tools/spock/discover.mjs` names under `drives`, does not miss one for this file, and says
-// nothing of that. So a green run says that the design holds within these bounds, and no more. It needs its drive before it lands with
-// code.
+// This file explores the design, including cuts inside a call. The implementation drives and their controls live in
+// specs/handoff-record-link.spock. They replay account transitions and host histories at the observable boundaries.
+// They do not reproduce every interleaving inside the model below.
 //
 // ono-otp has the head of each task, who holds each role, and which sessions have ended. The machine has the store and the stored
 // requests. A history is the whole chain up to a revision, with the operations, as in specs/handoff-store.spock. So a head is a history

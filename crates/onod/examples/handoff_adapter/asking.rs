@@ -246,6 +246,7 @@ fn latest(project: &ProjectId, subjects: &[Subject]) -> Done<Latest> {
         match subject {
             Subject::AContent => contents.evidence.push(content(format!("text-{n}"))?),
             Subject::AStart => contents.starts.push(Start {
+                late: None,
                 id: format!("start-{n}").try_into()?,
                 against: Revision::FIRST,
                 how: How::Prompt {
