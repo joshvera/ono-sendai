@@ -105,6 +105,20 @@ mv $dir kept-dir; ln -s nowhere $dir; says "its directory is a link to nowhere";
 echo > $dir; says "its directory is a file"; rm $dir; mv kept-dir $dir
 for mode in 000 300; do chmod $mode $dir; says "its directory has mode $mode"; chmod 755 $dir; done
 ln -s .. $dir/loop; echo "with a link to the directory above: for-each-ref lists $(g for-each-ref --format='%(refname)' refs/ono-handoff/v1/ 2>/dev/null | grep -c /loop/) names behind it"; rm $dir/loop
+echo "--- a ref is only packed, and the list of packed refs is not as git wrote it"
+list=s.git/packed-refs; g pack-refs --all 2>/dev/null; rm -f $at
+limited() { perl -e 'alarm 2; exec @ARGV' git --git-dir=s.git "$@"; }
+tells() { local v c e; v=$(limited for-each-ref --format='%(objectname)' $X 2>/dev/null); c=$?; limited show-ref --exists $X >/dev/null 2>&1; e=$?; echo "$1: for-each-ref exit $c, $([ "$v" = $Q ] && echo "the ref" || echo nothing); show-ref --exists exit $e"; }
+tells "as it was"; mv $list kept-list
+tells "no list"
+ln -s nowhere $list; tells "a link to nowhere"; rm $list
+: > $list; tells "nothing in it"; rm $list
+mkfifo $list; tells "a pipe (142 is a limit of two seconds)" 2>/dev/null; rm $list
+mkdir $list; tells "a directory"; rmdir $list
+cp kept-list $list; chmod 000 $list; tells "one that cannot be read"; rm -f $list
+head -1 kept-list > $list; tells "only its first line"; rm $list
+mv kept-list $list
+git init -q --bare e.git; git --git-dir=e.git pack-refs --all; echo "with no ref to pack, git writes: $(cat e.git/packed-refs)"
 echo "--- refs that for-each-ref leaves out without a word"
 g update-ref refs/ono-handoff/v1/hidden/x $A $Z; g symbolic-ref refs/ono-handoff/v1/p/nowhere refs/ono-handoff/v1/p/none; ln -s gone s.git/refs/ono-handoff/v1/p/link
 chmod 000 s.git/refs/ono-handoff/v1/hidden

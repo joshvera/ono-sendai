@@ -180,6 +180,7 @@ impl GitStore {
     /// Where the ref leads, or None if there is none. What cannot be read is not absent.
     fn tip(&self, name: &str) -> Result<Option<Id>, Trouble> {
         let broken = |reason: String| trouble(Failure::Corrupt(reason), None);
+        self.check_packed().map_err(Trouble::Unavailable)?;
         self.check_way(name)
             .map_err(|failure| trouble(failure, None))?;
         // Each question is a git of its own, and somebody can publish between two of them.
@@ -251,6 +252,27 @@ impl GitStore {
             }
         }
         Ok(())
+    }
+
+    /// Whether the list of packed refs is one that Git wrote. There need not be one. If it is a link to nowhere, or has nothing in it,
+    /// Git says without a word that no ref is packed, and a task that is only there looks like one that nobody has started. On a
+    /// pipe, Git waits for ever. It is the list of all tasks, so this says nothing of any one of them.
+    fn check_packed(&self) -> Result<(), String> {
+        let name = "packed-refs";
+        let place = self.git.dir().join(name);
+        let found = fs::symlink_metadata(&place).and_then(|found| {
+            if found.is_file() {
+                fs::File::open(&place)?;
+            }
+            Ok(found)
+        });
+        match found {
+            // Git begins each with a line about the list itself.
+            Ok(found) if found.is_file() && found.len() > 0 => Ok(()),
+            Ok(_) => Err(format!("{name}: git did not write this")),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("{name}: {error}")),
+        }
     }
 
     /// Git follows one that leads to a directory, wherever that is.
@@ -362,6 +384,7 @@ impl GitStore {
     }
 
     fn names(&self) -> Result<BTreeSet<String>, String> {
+        self.check_packed()?;
         // Not in one moment, so what goes from a file into the list of packed refs in between is in the second.
         let mut names = self.files()?;
         let listed = self

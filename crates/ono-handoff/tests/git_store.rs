@@ -789,6 +789,81 @@ fn packed_objects_and_refs_are_as_good() {
     );
 }
 
+/// If Git takes it for a list of nothing, a task that is only packed looks like one that nobody has started.
+#[test]
+fn a_list_of_packed_refs_that_git_did_not_write_is_an_error() {
+    let repository = Repository::new();
+    let store = open(&repository);
+    let packed = publish(&store, &one(), 1).remove(0).tip;
+    let list = repository.0.join("packed-refs");
+    assert!(!list.exists());
+    assert_eq!(tip(&store, &one(), &[]), Ok(packed.clone()), "no list");
+    assert_eq!(store.tasks().unwrap(), [Listed::Task(one())], "no list");
+    repository.git(&["pack-refs", "--all"], b"");
+    assert!(!repository.0.join(ref_of(&one())).exists());
+    let loose = publish(&store, &two(), 1).remove(0).tip;
+
+    let kept = repository.0.join("kept");
+    let answers = || {
+        let again = request(&one(), "again", None, contents("again", vec![]));
+        let is_silent = |trouble: &Trouble| matches!(trouble, Trouble::Unavailable(_));
+        let mut answers = Vec::new();
+        if !tip(&store, &one(), &[]).is_err_and(|trouble| is_silent(&trouble)) {
+            answers.push("a read of the packed one");
+        }
+        if !tip(&store, &two(), &[]).is_err_and(|trouble| is_silent(&trouble)) {
+            answers.push("a read of the loose one");
+        }
+        if !store.tasks().is_err_and(|trouble| is_silent(&trouble)) {
+            answers.push("the list");
+        }
+        match store.publish(&again) {
+            Err(PublishError::Trouble(Trouble::Unavailable(_))) => {}
+            Ok(_) => answers.push("a second start"),
+            Err(_) => answers.push("a publish"),
+        }
+        answers
+    };
+    type Make<'a> = &'a dyn Fn();
+    let instead: [(&str, Make); 5] = [
+        ("a link to nowhere", &|| symlink("nowhere", &list).unwrap()),
+        ("a link to the list", &|| symlink(&kept, &list).unwrap()),
+        ("a directory", &|| fs::create_dir(&list).unwrap()),
+        ("nothing in it", &|| fs::write(&list, "").unwrap()),
+        ("one that cannot be read", &|| {
+            fs::copy(&kept, &list).unwrap();
+            common::writable(&list, 0o000);
+        }),
+    ];
+    let mut answered = Vec::new();
+    for (what, make) in instead {
+        fs::rename(&list, &kept).unwrap();
+        make();
+        answered.extend(answers().into_iter().map(|answer| (what, answer)));
+        if fs::symlink_metadata(&list).unwrap().is_dir() {
+            fs::remove_dir(&list).unwrap();
+        }
+        fs::rename(&kept, &list).unwrap();
+    }
+    assert_eq!(answered, []);
+
+    // Git would wait for somebody to write to it.
+    fs::rename(&list, &kept).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&list)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(answers(), [""; 0], "a pipe");
+    fs::rename(&kept, &list).unwrap();
+
+    assert_eq!(tip(&store, &one(), &[]), Ok(packed));
+    assert_eq!(tip(&store, &two(), &[]), Ok(loose));
+    assert_eq!(store.tasks().unwrap().len(), 2);
+}
+
 // ─── The repository and what is around it ────────────────────────────────────
 
 #[test]

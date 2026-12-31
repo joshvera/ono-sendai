@@ -25,6 +25,7 @@ Each task has a chain of records. Several processes may add to it, any of them c
 14. **`git cat-file --batch` calls an empty or damaged object "missing"**, with the reason on stderr and exit code 0.
 15. **An older value that is packed stands in for a later one whose file cannot be reached.** `git for-each-ref` gives it without a word and with exit code 0, if the file is now a link to nowhere or a pipe, or if its directory is a link to nowhere, a file, or one that cannot be read or listed. On a pipe `git show-ref --exists` waits for ever.
 16. **Git follows a link to a directory of refs**, also out of the repository, or back into it. With one link to the directory above, `git for-each-ref` listed every ref again and again, until the system had enough of it.
+17. **A list of packed refs that is a link to nowhere, or has nothing in it, counts as a list of no refs.** `git for-each-ref` leaves out what was packed, and `git show-ref --exists` calls it absent, both without a word. On a pipe they wait for ever. For a directory, or a list that cannot be read, they exit with 128. Git itself never leaves the list empty: with no ref to pack, it still writes the first line.
 
 ## What the crate has to do
 
@@ -35,6 +36,7 @@ Each task has a chain of records. Several processes may add to it, any of them c
 | Count what Git warns of as a task that is held. Take "absent" only from `show-ref --exists` | 4, 12 |
 | Before it asks Git for a ref, look at the way to its file: real directories that can be read, and then a real file. It may end early, since a packed ref needs none of them. Hold the task if anything else is there, also a link that leads to the right place | 12, 15 |
 | Go through the files of the refs itself, beside `for-each-ref`, and fail if a directory cannot be read or Git says anything unknown | 4 |
+| Before each read and each list, look at `packed-refs`: none, or a real file that can be read and has something in it. With anything else the store does not answer, for any task, also if the list is a link that leads to the right place | 17 |
 | List a link by its own name and follow none. Leave out what Git lists behind one, unless it has the name of a task | 16 |
 | Follow the parents by `cat-file`, then have every object checked by its name, and count what is on stderr as a failure | 5, 13, 14 |
 | Fix the author, the date and the message. This also keeps the user's name out | 6 |
@@ -48,9 +50,8 @@ Each task has a chain of records. Several processes may add to it, any of them c
 
 ## Limits
 
-- **A loss that nobody knows of cannot be seen.** If a ref goes back to an older commit, or is gone, the rest is a sound history. Only a wake, a receipt or an expected tip that names a later revision shows it. Then the task is held.
+- **A loss that nobody knows of cannot be seen.** If a ref goes back to an older commit, or is gone, the rest is a sound history. The same goes for a list of packed refs that is gone or has lost whole lines, since Git also makes stores without one and lists that short. Only a wake, a receipt or an expected tip that names a later revision shows it. Then the task is held.
 - **A power failure can cause such a loss**, also after a receipt. With the settings above Git syncs the files. It does not sync the directories, and both a ref and an object get their name by a rename. So a power failure can take back moves of a ref, and can also lose an object that a ref leads to. The second is noticed, and holds the task as broken. The first is noticed only by whoever knows of a later revision. No power failure was tried.
-- **If the list of packed refs is itself a link to nowhere, that is not noticed.** Git says that nothing is packed. A task with only a packed ref then looks as if it had never been there, unless a wake names it.
 - **A commit that no ref leads to is not published**, even if it is whole. Nothing looks for one. After a loss, a person may find it with `git fsck --lost-found`.
 - **Who can write to the directory can change everything**, with valid hashes. The store finds damage, and not an attacker.
 - **A locked task cannot go on without a person.** It can still be read.
