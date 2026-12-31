@@ -297,7 +297,7 @@ A spec of its own, with `publish` as one step, since `specs/handoff-store.spock`
 
 ## 10. Amendment: how ono asks a project
 
-- Status: The design is reviewed and approved, last on 2026-12-31. **Built since, and that is not reviewed yet**: all of it but what is under "Open". The runner is `crates/onod/src/handoff/adapter.rs`, the command `crates/ono/src/handoff.rs`, and the project's side `ono_handoff::adapter`. The models are [`specs/handoff-adapter.spock`](../../specs/handoff-adapter.spock) and `Asking` in [`specs/handoff-answers.spock`](../../specs/handoff-answers.spock), both with drives. The [note](../research/2026-12-31-project-facts-model.md) on these models, which was not reviewed, says what they leave out, such as whether an adapter's answers are true. "Today" under "What the crate gets" means before that. No project has an adapter yet, so the time limits are not measured with one
+- Status: The design is reviewed and approved, last on 2026-12-31. **Built since**: all of it but what is under "Open". The first review of the code found that a copy could be exchanged between the look and the start. So the copies are root's now, and "Who may set it", "What it is worth" and the limits of a call have changed. That is not reviewed yet. The runner is `crates/onod/src/handoff/adapter.rs`, the command `crates/ono/src/handoff.rs`, and the project's side `ono_handoff::adapter`. The models are [`specs/handoff-adapter.spock`](../../specs/handoff-adapter.spock) and `Asking` in [`specs/handoff-answers.spock`](../../specs/handoff-answers.spock), both with drives. The [note](../research/2026-12-31-project-facts-model.md) on these models, which was not reviewed, says what they leave out, such as whether an adapter's answers are true. "Today" under "What the crate gets" means before that. No project has an adapter yet, so the time limits are not measured with one
 
 ### The problem
 
@@ -328,26 +328,58 @@ Three things about a task only its project knows: whether the texts that a recor
 - **Outside the lock of the engine.** `onod` has one lock for its state, and hooks wait three seconds at most. So a run never holds it.
 - **One run at a time for one project, and no limit for the machine.** A second call for the same project waits, and its time limit counts from its beginning. Projects never wait for each other, so one that hangs costs no other its answers. A person has approved every adapter, so there are few.
 - **With an environment of its own**: `HOME`, `LANG`, and a fixed `PATH` of the system's own folders. Not the person's `PATH`: it is in a file that any process of the user can write. An adapter that needs another program calls it by its full path. Nothing else is passed, so no `ONO_SOCKET` and no credentials. It inherits no open files but its input and output.
-- **In a folder that has only its copy**, one for each project. It finds the project by a path of its own.
+- **In the folder of its copy**, one for each project. Nobody but an administrator can put anything in there. There can be earlier copies beside it, and nothing else. It finds the project by a path of its own.
 - **In a process group of its own.** At the end of a call, for whatever reason, `onod` ends the whole group and waits for the adapter itself. What it writes to its error output is read all the time, so that it cannot block, and only the last 4 KB are kept, in `onod`'s log. **`onod` waits for neither output to close.** A child that began a session of its own is not in the group and can keep both open. Once the adapter itself is gone, `onod` logs what it has read so far, closes its ends and answers.
 - **If `onod` ends during a run**, launchd does not end the adapter, which has a group of its own. Its input is closed then, so it should end by itself. One that does not is left over, and the next `onod` does not know of it. It does no harm but the load: it only reads, and nobody hears its answers.
-- **`ono mcp` waits longer for `status` and `pending`** than the limit of a call. It gives up after 80 seconds, since `onod` asks the worker as well, and after five for a report.
+- **Whoever hangs up is not worked for.** `onod` looks five times a second whether the caller is still there, both while the call waits for its turn and while the adapter is asked. If not, the call leaves the line, or its adapter is ended, and the worker is not asked either. Otherwise the next call for this project, often the same one again, would wait for an answer that nobody reads.
+- **All of a call is over before the harness gives up.** Codex waits 60 seconds for a tool if nobody has told it otherwise. So `ono mcp` waits 55 for `status` and `pending`, and five for a report. `onod` ends a call 50 seconds after its beginning, and answers with what it has by then. The adapter has 30 of these, with the wait for its turn, and the worker has the rest. Only reading the records with Git has no limit.
 
 ### Who may set it
 
 **A person does, with an administrator's password**: `ono handoff adapter set <project> <path>`. `ono link`, `ono settle` and `ono restart` ask for it for the same reason: an agent can run `ono` too. It matters more here, since `onod` runs without a sandbox. If a request to `onod` were enough, an agent in a sandbox could have its own program run outside of it, or take the place of another project's adapter.
 
-1. The command copies the file into the folder for this project in `onod`'s own directory, under the name of its SHA-256. It takes a regular file and no link.
-2. It shows the project, the path and the digest, and asks for the password. **Where `sudo` asks for none, it refuses**, as `ono settle` and `ono restart` do: an agent could approve its own program there. Then the project, the path, the digest and the time are in a file that only an administrator can write, like the other approvals. **Each project has a file of its own**, so two commands at once cannot undo each other. Its name is escaped like the names of the refs in `ono-handoff`, since a project's ID can have dots and capital letters.
-3. `onod` runs only a copy whose digest is the approved one, and looks at that before each run. There is no request to `onod` for any of this, and no MCP tool.
+1. The command reads the file, once, and changes nothing yet. It takes a regular file and no link, of 128 MB at most, and no path with characters that nobody can see. A script is refused if anybody but root could exchange its interpreter: the file, a directory on the way to it, or a link.
+2. It shows the project, the path and the digest of what it has read, and asks for the password. **Where `sudo` asks for none, it refuses**, as `ono settle` and `ono restart` do: an agent could approve its own program there.
+3. **What the password approves does both, as root**: it keeps the copy, and then it writes the approval, with the project, the path, the digest and the time. The program comes to it on its standard input, so root opens no path that a user has named. It writes the program into a folder of root's, takes the digest there, and changes nothing if that is not the one that was shown. With `--no-sudo` a person pastes the command into another terminal, and there the shell opens the file anew. If it is another one by then, nothing is approved.
+4. `onod` runs only a copy whose digest is the approved one, and looks at that before each run. It also looks whether the approval, the copy, the folders of both and the interpreter are still such that only root can change them. There is no request to `onod` for any of this, and no MCP tool.
 
-`ono handoff adapter remove <project>` takes the approval back, with the password as well, and refuses where `sudo` asks for none. Then nothing is answered for this project.
+| | Where | Who can change it |
+|---|---|---|
+| The approval | `/etc/ono-sendai/<uid>.adapter.<project>.json` | Root |
+| The copies | `/etc/ono-sendai/<uid>.adapter.<project>/<sha256>` | Root |
 
-If the copy is damaged or gone, every answer is "not answered", and the tools say why. A new build of the adapter changes nothing until a person sets it again, and until then the earlier one goes on answering. A new copy has another name, so a run that is under way is not disturbed.
+**Each project has a file and a folder of its own**, so two commands at once cannot undo each other. The name of the project is escaped like the names of the refs in `ono-handoff`, since a project's ID can have dots and capital letters.
 
-Only one file is copied, so an adapter should be one compiled program. **What this does not stop**: a hostile process of the same user without a sandbox could exchange the copy between the look and the start.
+`ono handoff adapter remove <project>` takes the approval back, with the password as well, and refuses where `sudo` asks for none. Then nothing is answered for this project. The copies stay, and nothing runs them. An administrator can delete them by hand.
+
+If the copy is damaged or gone, every answer is "not answered", and the tools say why. A new build of the adapter changes nothing until a person sets it again, and until then the earlier one goes on answering. A new copy has another name, so a run that is under way is not disturbed, and neither is the approved one if the command breaks off halfway.
+
+Only one file is copied, so an adapter should be one compiled program. **Everybody on the machine can read the copies**, so there can be no secret in one.
 
 **The approved copy is the one that was approved when the run began.** `status` and `pending` show the digest of the copy that has answered, and when that was approved, also if a person has set another one meanwhile. `pending` needs it most, since a wrong "over" takes a task off the list before anybody asks for its `status`. Whether the file at the path that was approved is another one by now is shown by `ono doctor`, which a person runs. `onod` never opens that path.
+
+### What it is worth
+
+The digest alone protects nothing. macOS starts a program only by its path, so there is always a moment between the look and the start. In the first version the copies were in a folder of the user's. A process that did nothing but rename files there had another program run in 4 of 400 tries. No order of steps closes that, and no second look. **What closes it is that nobody can exchange the file, and for that it has to belong to root.**
+
+This is about a process of the same user that has no sandbox and not the password:
+
+| | It can | It cannot |
+|---|---|---|
+| The file at the path | Change it at any time | Have `onod` run it. `onod` never opens it, and what a password approves is what was shown |
+| The approval | Read it, and have a password asked for | Write, replace or delete it |
+| The copy and its folder | Read and run it | Change, exchange, rename or delete it, or put a library or a module beside it |
+| The interpreter of a script | Run it | Exchange it, or it is not run |
+
+**So the claim is: `onod` runs for a project no file that an administrator has not approved for it.** An agent in a sandbox cannot come out of it that way, and neither can one without a sandbox have `onod` run its own file as a project's adapter.
+
+**It is not that a hostile process of the same user without a sandbox could not forge an answer.** It has everything that the user has, and an approval cannot take that away:
+
+- **It can take the place of `onod` or `ono`**: their programs, the plist for launchd, the socket and `config.json`, which says where a project's records are, all belong to the user. So do the records. A person who gives the password also trusts the `ono` that asks for it.
+- **It can interfere with the program as it runs**, such as by ending it, and it can change the project's own state that an adapter reads.
+- **It can change what the program loads or calls by itself.** `onod` looks at one file and its interpreter, and at nothing that comes after. So an adapter takes nothing from a folder that an agent can write to: no libraries from there, `-I` for one in Python, which would otherwise load what is in the person's home folder, and no `/usr/bin/env` with a program that is not the system's.
+
+To close these as well, `ono` and `onod` themselves would have to belong to root. That is not planned.
 
 ### What the crate gets
 
@@ -378,10 +410,11 @@ In two specs: [`specs/handoff-answers.spock`](../../specs/handoff-answers.spock)
   - (a) Without a proper answer to this very question a fact is "not answered", or "unknown" for a content and for the work. It is never one that says that somebody has looked: not "no evidence", "missing", "not started" or "over". And no start is cleared without one that counts.
   - (b) A task leaves the list only by "over", asked for after the list was begun and answered by the copy that was approved when the run began. A task whose history is not sound never leaves it.
   - (c) An answer that comes after its question was given up counts for no question.
-  - (d) Only a copy that a person has approved for this project is ever run, and only if it is whole.
+  - (d) Only a copy that a person has approved for this project is ever run, and only if it is whole. Also if somebody exchanges files at any moment, such as between the look and the start.
   - (e) No fact has a later time than the look that it comes from.
-- **Mutants:** an early end is "no evidence", "not answered" becomes "unread" on the way, an answer with another ID counts, or a prompt that was taken or refused is cleared without an answer, by one that is too early, by an empty list in the crate, by "not answered" beside another look, or by "no evidence" that stands in the list before another `Why` (a). Two of these take two faults at once, the empty list and the look that is too early, since the order in `action` and the rule for clearing each prevent them; a time limit drops the task (b); the next question gets the late answer of the one before, which takes two faults at once, since the ID and the end of the run each prevent it (c); the file at the path is run, the digest is looked at only when it is set, a request to `onod` sets the adapter, or it is set where `sudo` asks for no password (d); the adapter answers from memory (e).
-- The drive runs a real program that answers late, twice, wrongly, too much or not at all, writes the next answer before the question, answers with a word that is not in the list, fills its error output, leaves a child behind, and one that is built anew or damaged between two calls. Hooks are answered while it hangs.
+- **Mutants:** an early end is "no evidence", "not answered" becomes "unread" on the way, an answer with another ID counts, or a prompt that was taken or refused is cleared without an answer, by one that is too early, by an empty list in the crate, by "not answered" beside another look, or by "no evidence" that stands in the list before another `Why` (a). Two of these take two faults at once, the empty list and the look that is too early, since the order in `action` and the rule for clearing each prevent them; a time limit drops the task (b); the next question gets the late answer of the one before, which takes two faults at once, since the ID and the end of the run each prevent it (c); the file at the path is run, the digest is looked at only when it is set, the copies are where the user can write, so that one is exchanged after the look, root keeps whatever it is given, a request to `onod` sets the adapter, or it is set where `sudo` asks for no password (d); the adapter answers from memory (e).
+- The drive runs a real program that answers late, twice, wrongly, too much or not at all, writes the next answer before the question, answers with a word that is not in the list, fills its error output, leaves a child behind, and one that is built anew or damaged between two calls. Callers hang up, in the line and during a run. Hooks are answered while it hangs.
+- **Not in the models:** the interpreter of a script, the limit of the size, and that the files belong to root. Tests have the first two. For the last the drives and the tests take a folder of their own in place of `/etc/ono-sendai`, and an owner who is not root. Tests with 400 runs, while a process exchanges whatever the user can write, show the moment between the look and the start.
 
 ### Considered
 
@@ -391,9 +424,13 @@ In two specs: [`specs/handoff-answers.spock`](../../specs/handoff-answers.spock)
 | Files of a fixed form that ono reads | Every project would have to write its state twice, and the copy gets old. Whether a commit is retained or a job ran is not in a file |
 | A service of the project that is always running | One more thing to run and to find dead. Its answers could come from memory |
 | A library that `onod` loads | A crash of it is a crash of `onod`, and it would have to be built for each version |
+| The copies in `onod`'s own folder, with a digest that is looked at before each run | The first version. The digest says what the file was, and not what is started |
+| Start the file that was looked at, and not its path | macOS has no call for that |
+| Exchange-proof flags on a file of the user's (`uchg`) | The user can take them off again |
 | An MCP server of the project | It would do. But a model can call such tools as well, and it needs more than three questions and answers |
 
 ### Open
 
 - (e) rests on the adapter, and ono cannot check it. The trait without times makes the mistake harder, and no more.
 - Whether the adapter should run in a sandbox that only lets it read. That would make "it only reads" more than a promise.
+- Whether `remove` should delete the copies. Today they stay until an administrator does it by hand.
