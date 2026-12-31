@@ -1,0 +1,2211 @@
+// RFD 0017: an agent offers a task to a role, and whoever holds the role accepts it, declines it or returns a result.
+// The rules are those of docs/rfds/RFD0017-role-inbox.md, section 2. The letters (a) to (k) are those of its section 4.
+//
+// Begins with: no task and no text. One session holds Research and another one Eng, or nobody does (`BEGINS_VACANT`).
+//
+// Steps: an agent calls a tool (`agent_calls`). `onod` stores the text (`onod_stores`), `ono-otp` checks and commits in one step
+// (`otp_takes`), and the reply comes (`reply_comes`). Between any two of these the call can be cut, and it can be made again, by
+// the same session or by another one. Roles move, sessions end, texts are damaged, hints are lost, the connection breaks.
+//
+// There is one such call at a time. Everybody else writes at once (`somebody_writes`). `ono-otp` takes one input after the
+// other, so all that a slow call can notice of the others is what they had committed when it was taken.
+//
+// What a caller sees is `Told` in its call, and what a reader sees is `read`. Fields with `#` are only for the rules below.
+//
+// An entry is known by its place in the task's order, from 1. The head is a place too, and 0 if there is no entry.
+//
+// Bounds: three sessions, two roles, two tasks, up to six entries for a task, two ended sessions, one damage. Not all of these at
+// once: each model names its own. An operation ID is a number, and a new one is the least that is free. Nothing is claimed beyond.
+//
+// Taken for granted, and read in the code on main at c95ed6c:
+// - `ono-otp` takes one input after the other, and stores the state before any reply leaves (`Machine.apply`).
+// - What a replaced connection still says is dropped (`webSocketMessage`). So a call that was cut and is made again over the next
+//   connection cannot be overtaken by its earlier self. If it could, one that was refused could still count later.
+// - A session has at most one role in a project (`promote`, `assignRole`).
+// - A custom role goes on naming a session that has ended or is being deleted, and the orchestrator's becomes vacant with the end
+//   (`end` in roles.ts). Here the binding always stays, and `role_becomes_vacant` can come next. That has both in it.
+// - A session whose deletion fails is not archived any more (`host_result`), and a project can come back too.
+// - A role that is bound can not be deleted (`applyRolePatch`).
+//
+// Not here: how `onod` tells processes apart (`TheCaller`), the bytes of a text and of a digest, Git, and how many entries are kept.
+// A call is for a task of a named project. No model says that anything ever happens.
+
+// ─── Bounds ──────────────────────────────────────────────────────────────────
+
+const TASKS: Set<Task>;
+const ENTRIES: Int;
+const CHALLENGES: Int;
+const KINDS: Set<Kind>;
+const TEXTS: Set<Text>;
+// Who offers a new task.
+const OFFERERS: Set<Role>;
+// There is a call that can be cut between any two steps.
+const HAS_A_SLOW_CALL: Bool;
+// Texts that no entry has stay in the state once their call is over. By the rules nothing depends on them, so most models drop
+// them.
+const LEFT_OVERS_STAY: Bool;
+// If they stay, how many there can be.
+const STRAYS: Int;
+// An operation ID is used for something else, or by somebody else.
+const REUSES_IDS: Bool;
+// Also sessions call that do not have the role.
+const ANYBODY_CALLS: Bool;
+const ROLES_THAT_MOVE: Set<Role>;
+const BEGINS_VACANT: Bool;
+const ENDS: Int;
+const THINGS_ARE_ARCHIVED: Bool;
+const ROLES_ARE_DELETED: Bool;
+const DAMAGES: Int;
+const HAS_HINTS: Bool;
+const CONNECTION_BREAKS: Bool;
+// Keeps what only some witnesses ask about.
+const REMEMBERS_MORE: Bool;
+// ─── Rules. A control turns one off ──────────────────────────────────────────
+
+const FINDS_THE_CALLER_BY_ITS_PROCESS: Bool;
+const CHECKS_THE_ROLE: Bool;
+const AN_ENDED_SESSION_HOLDS_NOTHING: Bool;
+const AN_ARCHIVED_SESSION_HOLDS_NOTHING: Bool;
+const NOBODY_HOLDS_A_ROLE_OF_AN_ARCHIVED_PROJECT: Bool;
+const OFFERS_ONLY_TO_A_ROLE_OF_THE_PROJECT: Bool;
+const CHECKS_AND_COMMITS_IN_ONE_STEP: Bool;
+const LOOKS_FOR_THE_OPERATION: Bool;
+const COMPARES_THE_DIGEST: Bool;
+const COMPARES_THE_SESSION: Bool;
+// The digest is of all that is asked for: the task, the kind, the head, and the entries that it names. Not only of the words.
+const A_DIGEST_IS_OF_THE_WHOLE_WRITE: Bool;
+const STORES_THE_TEXT_FIRST: Bool;
+// Before it says that a text is stored, `onod` looks whether the one that is there is whole.
+const LOOKS_AT_A_TEXT_THAT_IS_THERE: Bool;
+// The RFD says that a text is only ever created, so this is off. `repairs` shows what it would change.
+const REPAIRS_A_DAMAGED_TEXT: Bool;
+const SAYS_WHAT_IS_DAMAGED: Bool;
+const DAMAGE_CONCERNS_ONE_TASK: Bool;
+const ONLY_WHAT_IS_COMMITTED_COUNTS: Bool;
+const LISTS_WITHOUT_A_HINT: Bool;
+const LISTS_WHAT_CAME_BACK: Bool;
+const SAYS_THAT_IT_IS_NOT_VERIFIED: Bool;
+const A_LOST_HINT_IS_DROPPED: Bool;
+const CHECKS_THE_HEAD: Bool;
+// Otherwise by its digest.
+const A_HEAD_IS_A_PLACE: Bool;
+const A_CHALLENGE_LEAVES_THE_HEAD: Bool;
+const ONLY_AN_ANSWER_ENDS_A_CHALLENGE: Bool;
+const ONLY_THE_ADDRESSED_ROLE_ANSWERS: Bool;
+const A_CLOSE_NAMES_EVERY_CHALLENGE: Bool;
+const A_CLOSE_SPARES_WHAT_IS_ACCEPTED: Bool;
+const A_DECLINE_SPARES_WHAT_IS_ACCEPTED: Bool;
+const AN_AMENDMENT_LEAVES_IT_ACCEPTED: Bool;
+
+// ─── What there is ───────────────────────────────────────────────────────────
+
+type Session;
+
+type Role =
+    | Research
+    | Eng
+
+type Task =
+    | One
+    | Two
+
+type Life =
+    | Live
+    // It is being deleted. That can fail, and then it is live again.
+    | Archived
+    | Ended
+
+type TheCaller =
+    | TheAgent
+    // A script in its shell, an agent that it started, an old tab, a background service: whatever says that it is the agent.
+    | SomethingElse
+
+type Kind =
+    | Offers
+    | Accepts
+    | Declines
+    | Returns
+    | Closes
+    | Challenges
+
+type Text =
+    | This
+    | That
+
+// What is asked for.
+struct Paper {
+    task: Task,
+    kind: Kind,
+    // Written against this one.
+    head: 0..=ENTRIES,
+    // The offer that was worked on, or the entry that is questioned. Otherwise 0.
+    names: 0..=ENTRIES,
+    // The challenges that it answers, or that a close ends.
+    answers: Set<Int>,
+    text: Text,
+}
+
+struct Request {
+    session: Session,
+    // In whose name it is. For most kinds the task says that.
+    role: Role,
+    operation: Int,
+    paper: Paper,
+}
+
+struct Entry {
+    by: Session,
+    role: Role,
+    operation: Int,
+    paper: Paper,
+}
+
+type Status =
+    | Missing
+    | Offered
+    | Accepted
+    | Declined
+    | Returned
+    | Closed
+
+// What `ono-otp` has of a task.
+struct Book {
+    entries: Seq<Entry>,
+    offering: Role,
+    status: Status,
+    head: 0..=ENTRIES,
+    // The latest one, and the one that was accepted. If they differ, a newer version waits.
+    offer: 0..=ENTRIES,
+    accepted: 0..=ENTRIES,
+    open: Set<Int>,
+}
+
+type Why =
+    | NotTheRole
+    | NoSuchRole
+    | Conflict
+    | WrongState
+    | Stale
+    | NotForYou
+    | HasOpenChallenges
+    | IsHeld
+    | TextIsDamaged
+
+type Told =
+    | Receipt(Int)
+    | Refused(Why)
+
+type Step =
+// Nobody works on it. It can be made again.
+    | Rests
+    | Stored
+    // Only without `CHECKS_AND_COMMITS_IN_ONE_STEP`.
+    | Checked
+    | Replied(Told)
+
+struct Call {
+    request: Request,
+    step: Step,
+}
+
+type Hint =
+    | NoHint
+    | Waits
+    | Came
+    | Lost
+    // In `unresolved`, where a person has to settle it.
+    | Undecided
+
+struct Item {
+    // The task itself waits for the role, and not only a challenge.
+    waits: Bool,
+    is_accepted: Bool,
+    has_newer: Bool,
+    challenges: Set<Int>,
+    is_damaged: Bool,
+}
+
+type Shown =
+    | Absent
+    | Open(Item)
+
+type View =
+    | Verified(Map<Task, Shown>)
+    // Those with any text on this machine.
+    | NotVerified(Set<Task>)
+
+struct Inbox {
+    books: Map<Task, Book>,
+    // By their digests.
+    whole: Set<Paper>,
+    broken: Set<Paper>,
+    roles: Set<Role>,
+    holder: Map<Role, Option<Session>>,
+    life: Map<Session, Life>,
+    project_is_archived: Bool,
+    is_connected: Bool,
+    hints: Map<Role, Hint>,
+    call: Option<Call>,
+    damages: 0..=DAMAGES,
+    #caller: TheCaller,
+    // The text was whole when `onod` last asked for this commit.
+    #was_whole: Bool,
+    #refused_for_the_role: Set<Request>,
+    #a_false_one_wrote: Bool,
+    #offered_to_nobody: Bool,
+    #a_late_one_counted: Bool,
+    #a_text_was_missing: Bool,
+    #a_text_was_missing_at_the_commit: Bool,
+    #a_receipt_was_wrong: Bool,
+    #a_receipt_was_withheld: Bool,
+    #a_challenge_was_in_the_way: Bool,
+    // How many entries there were when a result was refused for its head.
+    #a_result_was_late: Int,
+    #a_receipt_came_late: Bool,
+    #damage_hid_a_receipt: Bool,
+}
+
+impl Inbox {
+    action init() -> Inbox {
+        let research = one_of({s for s: Session});
+        let eng = one_of({s for s: Session});
+        require research != eng;
+        Inbox {
+            books:
+                {
+                    i -> Book {
+                        entries: [],
+                        offering: Research,
+                        status: Missing,
+                        head: 0,
+                        offer: 0,
+                        accepted: 0,
+                        open: {},
+                    } for i: Task
+                },
+            whole: {},
+            broken: {},
+            roles: {Research, Eng},
+            holder:
+                {Research -> Some(research), Eng -> if BEGINS_VACANT { None } else { Some(eng) },},
+            life: {s -> Live for s: Session},
+            project_is_archived: false,
+            is_connected: true,
+            hints: {r -> NoHint for r: Role},
+            call: None,
+            damages: 0,
+            #caller: TheAgent,
+            #was_whole: false,
+            #refused_for_the_role: {},
+            #a_false_one_wrote: false,
+            #offered_to_nobody: false,
+            #a_late_one_counted: false,
+            #a_text_was_missing: false,
+            #a_text_was_missing_at_the_commit: false,
+            #a_receipt_was_wrong: false,
+            #a_receipt_was_withheld: false,
+            #a_challenge_was_in_the_way: false,
+            #a_result_was_late: 0,
+            #a_receipt_came_late: false,
+            #damage_hid_a_receipt: false,
+        }
+    }
+
+    fn other(role: Role) -> Role {
+        if role == Research { Eng } else { Research }
+    }
+
+    // From 1.
+    fn entry(book: Book, n: Int) -> Entry {
+        book.entries[n - 1]
+    }
+
+    fn places(book: Book) -> Set<Int> {
+        1..=book.entries.len()
+    }
+
+    fn digest(paper: Paper) -> Paper {
+        if A_DIGEST_IS_OF_THE_WHOLE_WRITE {
+            paper
+        } else {
+            Paper { task: One, kind: Offers, head: 0, names: 0, answers: {}, text: paper.text, }
+        }
+    }
+
+    // ─── What ono-otp checks ─────────────────────────────────────────────────
+
+    fn holds(self, s: Session, role: Role) -> Bool {
+        self.holder[role] == Some(s)
+        && (self.life[s] != Ended || !AN_ENDED_SESSION_HOLDS_NOTHING)
+        && (self.life[s] != Archived || !AN_ARCHIVED_SESSION_HOLDS_NOTHING)
+        && (!self.project_is_archived || !NOBODY_HOLDS_A_ROLE_OF_AN_ARCHIVED_PROJECT)
+    }
+
+    // The table of rule 4.
+    fn is_allowed_in(status: Status, kind: Kind) -> Bool {
+        match kind {
+            Offers => status != Closed,
+            Accepts => status in {Offered, Accepted},
+            Declines => status in {Offered, Declined}
+            || status == Accepted && !A_DECLINE_SPARES_WHAT_IS_ACCEPTED,
+            Returns => status in {Accepted, Returned},
+            Closes => status in {Offered, Declined, Returned}
+            || status == Accepted && !A_CLOSE_SPARES_WHAT_IS_ACCEPTED,
+            Challenges => !(status in {Missing, Closed}),
+        }
+    }
+
+    // Whose name a write needs, or None if there can be no such write.
+    fn role_for(book: Book, paper: Paper) -> Option<Role> {
+        match paper.kind {
+            Offers => if book.status == Missing { None } else { Some(book.offering) },
+            Closes => Some(book.offering),
+            Accepts => Some(Inbox::other(book.offering)),
+            Declines => Some(Inbox::other(book.offering)),
+            Returns => Some(Inbox::other(book.offering)),
+            Challenges => if paper.names in Inbox::places(book) {
+                Some(Inbox::other(Inbox::entry(book, paper.names).role))
+            } else {
+                None
+            },
+        }
+    }
+
+    fn is_in_its_name(book: Book, r: Request) -> Bool {
+        match Inbox::role_for(book, r.paper) {
+            Some(needed) => r.role == needed,
+            None => true,
+        }
+    }
+
+    fn is_at_the_head(book: Book, paper: Paper) -> Bool {
+        if !CHECKS_THE_HEAD || paper.kind == Challenges {
+            true
+        } else if A_HEAD_IS_A_PLACE || paper.head == 0 || book.head == 0 {
+            paper.head == book.head
+        } else {
+            Inbox::digest(Inbox::entry(book, paper.head).paper) == Inbox::digest(
+                Inbox::entry(book, book.head).paper
+            )
+        }
+    }
+
+    // The role that a challenge is addressed to.
+    fn addressed(book: Book, challenge: Int) -> Role {
+        Inbox::other(Inbox::entry(book, challenge).role)
+    }
+
+    // Some text of this task is stored and not committed. The first draft of the design took that for an open admission.
+    fn has_an_admission(self, paper: Paper) -> Bool {
+        let book = self.books[paper.task];
+        exists other in self.whole {
+            other.task == paper.task
+            && other != paper
+            && all n in Inbox::places(book) {
+                Inbox::entry(book, n).paper != other
+            }
+        }
+    }
+
+    // None if it can be committed.
+    fn answer(self, r: Request) -> Option<Told> {
+        let paper = r.paper;
+        let book = self.books[paper.task];
+        let same = {
+            n for n in Inbox::places(book) if Inbox::entry(book, n).operation == r.operation
+        };
+        if LOOKS_FOR_THE_OPERATION && same != {} {
+            let found = Inbox::entry(book, same.min());
+            let is_same = (
+                Inbox::digest(found.paper) == Inbox::digest(paper)
+                || !COMPARES_THE_DIGEST
+            )
+            && (found.by == r.session || !COMPARES_THE_SESSION);
+            Some(if is_same { Receipt(same.min()) } else { Refused(Conflict) })
+        } else if CHECKS_THE_ROLE
+        && !(self.holds(r.session, r.role) && Inbox::is_in_its_name(book, r)) {
+            Some(Refused(NotTheRole))
+        } else if book.status == Missing
+        && OFFERS_ONLY_TO_A_ROLE_OF_THE_PROJECT
+        && !(Inbox::other(r.role) in self.roles) {
+            Some(Refused(NoSuchRole))
+        } else if !Inbox::is_allowed_in(book.status, paper.kind) {
+            Some(Refused(WrongState))
+        } else if !Inbox::is_at_the_head(book, paper) {
+            Some(Refused(Stale))
+        } else if ONLY_THE_ADDRESSED_ROLE_ANSWERS
+        && paper.kind != Closes
+        && exists c in paper.answers {
+            Inbox::addressed(book, c) != r.role
+        } {
+            Some(Refused(NotForYou))
+        } else if A_CLOSE_NAMES_EVERY_CHALLENGE
+        && paper.kind == Closes
+        && !(book.open <= paper.answers) {
+            Some(Refused(HasOpenChallenges))
+        } else if !ONLY_WHAT_IS_COMMITTED_COUNTS && self.has_an_admission(paper) {
+            Some(Refused(IsHeld))
+        } else {
+            None
+        }
+    }
+
+    fn booked(book: Book, r: Request) -> Book {
+        let kind = r.paper.kind;
+        let n = book.entries.len() + 1;
+        let stays_accepted = book.status == Accepted && AN_AMENDMENT_LEAVES_IT_ACCEPTED;
+        Book {
+            entries:
+                book.entries.push(Entry {
+                    by: r.session,
+                    role: r.role,
+                    operation: r.operation,
+                    paper: r.paper,
+                }),
+            offering: if book.status == Missing { r.role } else { book.offering },
+            status:
+                match kind {
+                    Offers => if stays_accepted { Accepted } else { Offered },
+                    Accepts => Accepted,
+                    Declines => Declined,
+                    Returns => Returned,
+                    Closes => Closed,
+                    Challenges => book.status,
+                },
+            head:
+                if kind == Closes || kind == Challenges && A_CHALLENGE_LEAVES_THE_HEAD {
+                    book.head
+                } else {
+                    n
+                },
+            offer: if kind == Offers { n } else { book.offer },
+            accepted:
+                match kind {
+                    Offers => if stays_accepted { book.accepted } else { 0 },
+                    Accepts => book.offer,
+                    _ => book.accepted,
+                },
+            open:
+                if kind == Challenges {
+                    book.open | {n}
+                } else if kind == Closes || !ONLY_AN_ANSWER_ENDS_A_CHALLENGE {
+                    {}
+                } else {
+                    book.open - r.paper.answers
+                },
+        }
+    }
+
+    action commits(self, r: Request) -> Inbox {
+        let i = r.paper.task;
+        let book = self.books[i];
+        let after = Self {
+            ..self,
+            books: self.books.update(i, Inbox::booked(book, r)),
+        };
+        let concerns = fn(role: Role) {
+            HAS_HINTS && role != r.role && self.item(role, i) != after.item(role, i)
+        };
+        Self {
+            ..after,
+            hints: {role -> if concerns(role) { Waits } else { self.hints[role] } for role: Role},
+            #a_false_one_wrote:
+                self.#a_false_one_wrote
+                || self.#caller != TheAgent
+                || !(self.really_holds(r.session, r.role) && Inbox::is_in_its_name(book, r)),
+            #offered_to_nobody:
+                self.#offered_to_nobody
+                || book.status == Missing && !(Inbox::other(r.role) in self.roles),
+            #a_late_one_counted:
+                self.#a_late_one_counted
+                || r.paper.kind != Challenges && r.paper.head != Inbox::real_head(book),
+            #a_text_was_missing: self.#a_text_was_missing || !self.#was_whole,
+            #a_text_was_missing_at_the_commit:
+                self.#a_text_was_missing_at_the_commit
+                || REMEMBERS_MORE && !(Inbox::digest(r.paper) in self.whole),
+        }
+    }
+
+    // ─── A call ──────────────────────────────────────────────────────────────
+
+    fn used(self, i: Task) -> Set<Int> {
+        let book = self.books[i];
+        {Inbox::entry(book, n).operation for n in Inbox::places(book)}
+    }
+
+    fn of_the_call(self, i: Task) -> Set<Int> {
+        match self.call {
+            Some(call) => if call.request.paper.task == i { {call.request.operation} } else { {} },
+            None => ({}),
+        }
+    }
+
+    fn new_operation(self, i: Task) -> Int {
+        ((1..=ENTRIES + 2) - self.used(i) - self.of_the_call(i)).min()
+    }
+
+    // A bound, and no rule.
+    fn has_room(self, paper: Paper) -> Bool {
+        let book = self.books[paper.task];
+        let challenges = {
+            n for n in Inbox::places(book) if Inbox::entry(book, n).paper.kind == Challenges
+        };
+        book.entries.len() < ENTRIES && (paper.kind == Challenges ==> challenges.len() < CHALLENGES)
+    }
+
+    // From what the caller can read now. Whether it is allowed is for `ono-otp` to say. A new offer has no head and names nothing.
+    fn is_a_write(self, role: Role, paper: Paper) -> Bool {
+        let book = self.books[paper.task];
+        let named = fn(kinds: Set<Kind>) {
+            paper.names in Inbox::places(book)
+            && Inbox::entry(book, paper.names).paper.kind in kinds
+        };
+        paper.task in TASKS
+        && paper.kind in KINDS
+        && paper.text in TEXTS
+        && paper.head == book.head
+        && (
+            match paper.kind {
+                Returns => named({Offers}),
+                Challenges => named({Offers, Accepts, Declines, Returns}),
+                _ => paper.names == 0,
+            }
+        )
+        && (paper.kind == Challenges ==> paper.answers == {})
+        && (
+            match Inbox::role_for(book, paper) {
+                Some(needed) => role == needed,
+                None => paper.kind == Offers && role in OFFERERS,
+            }
+        )
+        && (book.status == Missing ==> paper.kind == Offers)
+    }
+
+    action agent_calls(
+        self,
+        caller: TheCaller,
+        s: Session,
+        role: Role,
+        paper: Paper,
+        operation: Int
+    ) -> Inbox {
+        require HAS_A_SLOW_CALL && self.call == None && self.is_a_write(role, paper);
+        // `onod` refuses what is not the agent itself, and knows of the end before `ono-otp` does.
+        require caller == TheAgent || !FINDS_THE_CALLER_BY_ITS_PROCESS;
+        require self.life[s] != Ended && (ANYBODY_CALLS || self.really_holds(s, role));
+        require operation == self.new_operation(paper.task)
+        || REUSES_IDS && operation in self.used(paper.task);
+        Self {
+            ..self,
+            call:
+                Some(Call { request: Request { session: s, role, operation, paper }, step: Rests }),
+            #caller: caller,
+            #was_whole: false,
+        }
+    }
+
+    fn stepped(self, step: Step) -> Inbox {
+        match self.call {
+            Some(call) => Self {
+                ..self,
+                call:
+                    Some(Call {
+                        ..call,
+                        step,
+                    }),
+            },
+            None => self,
+        }
+    }
+
+    fn strays(self) -> Set<Paper> {
+        self.whole - {
+            Inbox::digest(self.books[i].entries[n].paper) for i: Task,
+            n in 0..ENTRIES if n < self.books[i].entries.len()
+        }
+    }
+
+    fn was_committed(self, r: Request) -> Bool {
+        let book = self.books[r.paper.task];
+        exists n in Inbox::places(book) {
+            Inbox::is_it(book, n, r)
+        }
+    }
+
+    fn is_it(book: Book, n: Int, r: Request) -> Bool {
+        let entry = Inbox::entry(book, n);
+        entry.operation == r.operation && entry.paper == r.paper && entry.by == r.session
+    }
+
+    // Under its digest. A text is only ever created, so one that is there and damaged stays as it is.
+    action onod_stores(self) -> Inbox {
+        require let Some(call) = self.call;
+        require call.step == Rests && self.is_connected;
+        let digest = Inbox::digest(call.request.paper);
+        let is_broken = digest in self.broken && !REPAIRS_A_DAMAGED_TEXT;
+        let whole = if is_broken || !STORES_THE_TEXT_FIRST {
+            self.whole
+        } else {
+            self.whole | {digest}
+        };
+        let is_refused = is_broken && LOOKS_AT_A_TEXT_THAT_IS_THERE;
+        let after = Self {
+            ..self,
+            whole,
+            broken: self.broken - whole,
+            #was_whole: digest in whole,
+            #damage_hid_a_receipt:
+                self.#damage_hid_a_receipt || is_refused && self.was_committed(call.request),
+        };
+        require !LEFT_OVERS_STAY || after.strays().len() <= STRAYS;
+        after.stepped(if is_refused { Replied(Refused(TextIsDamaged)) } else { Stored })
+    }
+
+    action answers(self, r: Request, told: Told) -> Inbox {
+        let book = self.books[r.paper.task];
+        let was_committed = self.was_committed(r);
+        Self {
+            ..self.stepped(Replied(told)),
+            #a_receipt_was_wrong:
+                self.#a_receipt_was_wrong
+                || (
+                    match told {
+                        Receipt(n) => !Inbox::is_it(book, n, r),
+                        Refused(_) => false,
+                    }
+                ),
+            #a_receipt_was_withheld:
+                self.#a_receipt_was_withheld
+                || was_committed
+                && (
+                    match told {
+                        Receipt(_) => false,
+                        Refused(_) => true,
+                    }
+                ),
+            #a_challenge_was_in_the_way:
+                self.#a_challenge_was_in_the_way
+                || told == Refused(Stale) && r.paper.head == Inbox::real_head(book),
+            #a_result_was_late:
+                if REMEMBERS_MORE && told == Refused(Stale) && r.paper.kind == Returns {
+                    book.entries.len()
+                } else {
+                    self.#a_result_was_late
+                },
+            // The entry was there, and by now somebody else has the role.
+            #a_receipt_came_late:
+                self.#a_receipt_came_late
+                || REMEMBERS_MORE
+                && was_committed
+                && told != Refused(Conflict)
+                && exists s: Session {
+                    s != r.session && self.really_holds(s, r.role)
+                },
+            #refused_for_the_role:
+                if REMEMBERS_MORE && told == Refused(NotTheRole) {
+                    self.#refused_for_the_role | {r}
+                } else {
+                    self.#refused_for_the_role
+                },
+        }
+    }
+
+    action otp_takes(self) -> Inbox {
+        require let Some(call) = self.call;
+        require call.step == Stored && self.is_connected;
+        let r = call.request;
+        match self.answer(r) {
+            Some(told) => {
+                let after = self.answers(r, told);
+                Self { ..after }
+            },
+            None => {
+                require self.has_room(r.paper);
+                if CHECKS_AND_COMMITS_IN_ONE_STEP {
+                    let n = self.books[r.paper.task].entries.len() + 1;
+                    let after = self.commits(r);
+                    Self {
+                        ..after,
+                        call: after.stepped(Replied(Receipt(n))).call,
+                    }
+                } else {
+                    self.stepped(Checked)
+                }
+            },
+        }
+    }
+
+    // Only in a control.
+    action otp_commits_what_it_has_checked(self) -> Inbox {
+        require let Some(call) = self.call;
+        require call.step == Checked && self.has_room(call.request.paper);
+        let n = self.books[call.request.paper.task].entries.len() + 1;
+        let after = self.commits(call.request);
+        Self {
+            ..after,
+            call: after.stepped(Replied(Receipt(n))).call,
+        }
+    }
+
+    fn is_over(self) -> Inbox {
+        Self {
+            ..self,
+            call: None,
+            whole: if LEFT_OVERS_STAY { self.whole } else { self.whole - self.strays() },
+        }
+    }
+
+    action reply_comes(self) -> Inbox {
+        require let Some(call) = self.call;
+        require match call.step {
+            Replied(_) => true,
+            _ => false,
+        };
+        self.is_over()
+    }
+
+    // onod or the connection is gone, or the reply is lost. The caller knows nothing.
+    action call_is_cut(self) -> Inbox {
+        require let Some(call) = self.call;
+        require call.step != Rests;
+        Self { ..self.stepped(Rests), }
+    }
+
+    action caller_gives_up(self) -> Inbox {
+        require let Some(call) = self.call;
+        require call.step == Rests;
+        self.is_over()
+    }
+
+    // The very same request, for example by the successor after `ono restart`, which has the transcript.
+    action another_session_repeats_it(self, s: Session) -> Inbox {
+        require let Some(call) = self.call;
+        require REUSES_IDS && call.step == Rests && self.may_be_repeated_by(s, call.request);
+        Self {
+            ..self,
+            call:
+                Some(Call {
+                    ..call,
+                    request:
+                        Request {
+                            ..call.request,
+                            session: s,
+                        },
+                }),
+        }
+    }
+
+    fn may_be_repeated_by(self, s: Session, r: Request) -> Bool {
+        s != r.session && self.life[s] == Live
+    }
+
+    // Somebody else's whole call. What would be refused changes nothing, so it is left out.
+    action somebody_writes(self, s: Session, role: Role, paper: Paper, operation: Int) -> Inbox {
+        require self.is_connected && self.is_a_write(role, paper) && self.has_room(paper);
+        require operation == self.new_operation(paper.task)
+        || REUSES_IDS && operation in self.of_the_call(paper.task);
+        let digest = Inbox::digest(paper);
+        let r = Request { session: s, role, operation, paper };
+        require !(digest in self.broken) && self.really_holds(s, role) && self.answer(r) == None;
+        let stored = Self {
+            ..self,
+            whole: self.whole | {digest},
+            #was_whole: true,
+            #caller: TheAgent,
+        };
+        let after = stored.commits(r);
+        Self {
+            ..after,
+            // These are about the slow call.
+            #was_whole: self.#was_whole,
+            #caller: self.#caller,
+        }
+    }
+
+    // ─── What else happens ───────────────────────────────────────────────────
+
+    action role_goes_to(self, role: Role, s: Session) -> Inbox {
+        require role in ROLES_THAT_MOVE & self.roles && !self.project_is_archived;
+        require self.life[s] == Live
+        && all r: Role {
+            self.holder[r] != Some(s)
+        };
+        Self {
+            ..self,
+            holder: self.holder.update(role, Some(s)),
+        }
+    }
+
+    action role_becomes_vacant(self, role: Role) -> Inbox {
+        require role in ROLES_THAT_MOVE && self.holder[role] != None;
+        Self {
+            ..self,
+            holder: self.holder.update(role, None),
+        }
+    }
+
+    action session_ends(self, s: Session) -> Inbox {
+        let ended = {other for other: Session if self.life[other] == Ended};
+        require self.life[s] != Ended && ended.len() < ENDS;
+        Self {
+            ..self,
+            life: self.life.update(s, Ended),
+        }
+    }
+
+    action session_is_archived(self, s: Session) -> Inbox {
+        require THINGS_ARE_ARCHIVED && self.life[s] == Live;
+        Self {
+            ..self,
+            life: self.life.update(s, Archived),
+        }
+    }
+
+    action deletion_fails(self, s: Session) -> Inbox {
+        require self.life[s] == Archived;
+        Self {
+            ..self,
+            life: self.life.update(s, Live),
+        }
+    }
+
+    action project_is_archived_or_comes_back(self) -> Inbox {
+        require THINGS_ARE_ARCHIVED;
+        Self {
+            ..self,
+            project_is_archived: !self.project_is_archived,
+        }
+    }
+
+    action role_is_deleted(self, role: Role) -> Inbox {
+        require ROLES_ARE_DELETED && role in self.roles && self.holder[role] == None;
+        Self {
+            ..self,
+            roles: self.roles - {role},
+        }
+    }
+
+    action role_is_defined_again(self, role: Role) -> Inbox {
+        require !(role in self.roles);
+        Self {
+            ..self,
+            roles: self.roles | {role},
+        }
+    }
+
+    // It is not there any more, or not what its digest says.
+    action text_is_damaged(self, digest: Paper, is_gone: Bool) -> Inbox {
+        require self.damages < DAMAGES && digest in self.whole;
+        Self {
+            ..self,
+            damages: self.damages + 1,
+            whole: self.whole - {digest},
+            broken: if is_gone { self.broken } else { self.broken | {digest} },
+        }
+    }
+
+    action hint_comes(self, role: Role) -> Inbox {
+        require self.hints[role] == Waits;
+        Self {
+            ..self,
+            hints: self.hints.update(role, Came),
+        }
+    }
+
+    action hint_is_lost(self, role: Role) -> Inbox {
+        require self.hints[role] == Waits;
+        Self {
+            ..self,
+            hints: self.hints.update(role, if A_LOST_HINT_IS_DROPPED { Lost } else { Undecided }),
+        }
+    }
+
+    action connection_breaks(self) -> Inbox {
+        require CONNECTION_BREAKS && self.is_connected;
+        let is_cut = match self.call {
+            Some(call) => call.step != Rests,
+            None => false,
+        };
+        let after = if is_cut { self.stepped(Rests) } else { self };
+        Self {
+            ..after,
+            is_connected: false,
+        }
+    }
+
+    action connection_is_back(self) -> Inbox {
+        require !self.is_connected;
+        Self {
+            ..self,
+            is_connected: true,
+        }
+    }
+
+    action next(self) -> Inbox {
+        any {
+            self.somebody_calls_or_writes(),
+            self.onod_stores(),
+            self.otp_takes(),
+            self.otp_commits_what_it_has_checked(),
+            self.reply_comes(),
+            self.call_is_cut(),
+            self.caller_gives_up(),
+            self.project_is_archived_or_comes_back(),
+            self.connection_breaks(),
+            self.connection_is_back(),
+            any s: Session {
+                self.another_session_repeats_it(s),
+                self.session_ends(s),
+                self.session_is_archived(s),
+                self.deletion_fails(s),
+                any role: Role {
+                    self.role_goes_to(role, s)
+                },
+            },
+            any role: Role {
+                self.role_becomes_vacant(role),
+                self.role_is_deleted(role),
+                self.role_is_defined_again(role),
+                self.hint_comes(role),
+                self.hint_is_lost(role),
+            },
+            any digest in self.whole,
+            is_gone: Bool {
+                self.text_is_damaged(digest, is_gone)
+            },
+        }
+    }
+
+    action somebody_calls_or_writes(self) -> Inbox {
+        let task = one_of(TASKS);
+        let kind = one_of(KINDS);
+        let text = one_of(TEXTS);
+        let role = one_of({Research, Eng});
+        let s = one_of({s for s: Session});
+        let book = self.books[task];
+        let names = one_of(if kind in {Returns, Challenges} { Inbox::places(book) } else { ({0}) });
+        let answers = one_of(book.open.subsets());
+        let paper = Paper { task, kind, head: book.head, names, answers, text };
+        let operation = one_of(
+            {self.new_operation(task)} | self.used(task) | self.of_the_call(task)
+        );
+        any {
+            any caller: TheCaller {
+                self.agent_calls(caller, s, role, paper, operation)
+            },
+            self.somebody_writes(s, role, paper, operation),
+        }
+    }
+
+    // ─── Reading ─────────────────────────────────────────────────────────────
+
+    fn list_with(book: Book) -> Option<Role> {
+        match book.status {
+            Missing => None,
+            Offered => Some(Inbox::other(book.offering)),
+            Accepted => Some(Inbox::other(book.offering)),
+            Declined => if LISTS_WHAT_CAME_BACK { Some(book.offering) } else { None },
+            Returned => if LISTS_WHAT_CAME_BACK { Some(book.offering) } else { None },
+            Closed => None,
+        }
+    }
+
+    fn is_damaged(self, i: Task) -> Bool {
+        let book = self.books[i];
+        exists n in Inbox::places(book) {
+            !(Inbox::digest(Inbox::entry(book, n).paper) in self.whole)
+        }
+    }
+
+    fn item(self, role: Role, i: Task) -> Shown {
+        let book = self.books[i];
+        let waits = Inbox::list_with(book) == Some(role);
+        let challenges = {c for c in book.open if Inbox::addressed(book, c) == role};
+        if !waits && challenges == {} {
+            Absent
+        } else {
+            Open(Item {
+                waits,
+                is_accepted: book.status == Accepted,
+                has_newer: book.status == Accepted && book.accepted != book.offer,
+                challenges,
+                is_damaged: SAYS_WHAT_IS_DAMAGED && self.is_damaged(i),
+            })
+        }
+    }
+
+    // `handoff_open`, by any session of the project.
+    fn read(self, role: Role) -> View {
+        let any_damage = exists i in TASKS {
+            self.is_damaged(i)
+        };
+        let nothing = !self.is_connected
+        && !SAYS_THAT_IT_IS_NOT_VERIFIED
+        || !LISTS_WITHOUT_A_HINT && self.hints[role] == Lost
+        || !DAMAGE_CONCERNS_ONE_TASK && any_damage;
+        if !self.is_connected && SAYS_THAT_IT_IS_NOT_VERIFIED {
+            NotVerified({paper.task for paper in self.whole})
+        } else {
+            Verified({i -> if nothing { Absent } else { self.item(role, i) } for i in TASKS})
+        }
+    }
+
+    // ─── What is really so. By the entries alone, and whatever rule is off ────
+
+    fn really_holds(self, s: Session, role: Role) -> Bool {
+        self.holder[role] == Some(s) && self.life[s] == Live && !self.project_is_archived
+    }
+
+    fn last_of(book: Book, kinds: Set<Kind>) -> Int {
+        ({0} | {n for n in Inbox::places(book) if Inbox::entry(book, n).paper.kind in kinds}).max()
+    }
+
+    fn real_head(book: Book) -> Int {
+        Inbox::last_of(book, {Offers, Accepts, Declines, Returns})
+    }
+
+    fn real_status(book: Book) -> Status {
+        let word = Inbox::last_of(book, {Accepts, Declines, Returns});
+        let is_answered = word > Inbox::last_of(book, {Offers});
+        if book.entries == [] {
+            Missing
+        } else if Inbox::last_of(book, {Closes}) > 0 {
+            Closed
+        } else if word == 0 {
+            Offered
+        } else {
+            match Inbox::entry(book, word).paper.kind {
+                Accepts => Accepted,
+                Declines => if is_answered { Declined } else { Offered },
+                _ => if is_answered { Returned } else { Offered },
+            }
+        }
+    }
+
+    // The role that has to do something next, or None if nobody has.
+    fn waits_for(book: Book) -> Option<Role> {
+        match Inbox::real_status(book) {
+            Missing => None,
+            Closed => None,
+            Offered => Some(Inbox::other(book.entries[0].role)),
+            Accepted => Some(Inbox::other(book.entries[0].role)),
+            Declined => Some(book.entries[0].role),
+            Returned => Some(book.entries[0].role),
+        }
+    }
+
+    // By an entry of the role that it is for, or by a close. Both have to name it.
+    fn is_ended(book: Book, challenge: Int) -> Bool {
+        exists n in Inbox::places(book) {
+            let entry = Inbox::entry(book, n);
+            n > challenge
+            && challenge in entry.paper.answers
+            && (entry.paper.kind == Closes || entry.role == Inbox::addressed(book, challenge))
+        }
+    }
+
+    fn really_open(book: Book) -> Set<Int> {
+        {
+            n for n in Inbox::places(book) if Inbox::entry(book, n).paper.kind == Challenges
+            && !Inbox::is_ended(book, n)
+        }
+    }
+
+    // ─── What has to hold ────────────────────────────────────────────────────
+
+    // (a)
+    fn nobody_writes_for_a_role_that_they_do_not_hold(self) -> Bool {
+        !self.#a_false_one_wrote
+    }
+
+    // (a), of the other side: a made-up role gets no task.
+    fn a_task_is_offered_to_a_role_that_there_is(self) -> Bool {
+        !self.#offered_to_nobody
+    }
+
+    // (b)
+    fn an_operation_has_one_effect(self) -> Bool {
+        all i in TASKS {
+            let book = self.books[i];
+            self.used(i).len() == book.entries.len()
+        }
+    }
+
+    // (b), of the other side: whoever repeats what was committed gets the receipt.
+    fn a_repeat_gets_its_receipt(self) -> Bool {
+        !self.#a_receipt_was_withheld
+    }
+
+    // (c). When `onod` asked for it. Between that and the commit it can be lost: `a_text_can_be_lost_on_the_way`.
+    fn what_counts_had_its_text(self) -> Bool {
+        !self.#a_text_was_missing
+    }
+
+    // (c)
+    fn what_is_damaged_shows(self) -> Bool {
+        all i in TASKS,
+        role: Role {
+            match self.read(role) {
+                Verified(shown) => match shown[i] {
+                    Open(item) => self.is_damaged(i) ==> item.is_damaged,
+                    Absent => true,
+                },
+                NotVerified(_) => true,
+            }
+        }
+    }
+
+    // (d)
+    fn a_connected_read_shows_what_waits(self) -> Bool {
+        all i in TASKS,
+        role: Role {
+            let book = self.books[i];
+            let challenges = {
+                c for c in Inbox::really_open(book) if Inbox::addressed(book, c) == role
+            };
+            let waits = Inbox::waits_for(book) == Some(role);
+            self.is_connected
+            && (waits || challenges != {})
+            ==> (
+                match self.read(role) {
+                    Verified(shown) => match shown[i] {
+                        Open(item) => item.waits == waits && item.challenges == challenges,
+                        Absent => false,
+                    },
+                    NotVerified(_) => false,
+                }
+            )
+        }
+    }
+
+    // (e). Whatever was cut or damaged: the role that a task waits for can go on with it now, in each way that the table gives.
+    fn nothing_holds_a_task(self) -> Bool {
+        all i in TASKS,
+        s: Session {
+            let book = self.books[i];
+            let ways = match Inbox::real_status(book) {
+                Offered => ({Accepts, Declines}),
+                Accepted => ({Accepts, Returns}),
+                Declined => ({Offers, Closes}),
+                Returned => ({Offers, Closes}),
+                _ => ({}),
+            };
+            all kind in ways,
+            role: Role {
+                let paper = Paper {
+                    task: i,
+                    kind,
+                    head: Inbox::real_head(book),
+                    names: if kind == Returns { book.offer } else { 0 },
+                    answers: if kind == Closes { Inbox::really_open(book) } else { {} },
+                    text: This,
+                };
+                let r = Request { session: s, role, operation: self.new_operation(i), paper };
+                Inbox::waits_for(book) == Some(role)
+                && self.really_holds(s, role)
+                ==> self.answer(r) == None
+            }
+        }
+    }
+
+    // (e). One damage makes one task damaged at most, and the others are listed as before.
+    fn one_damage_concerns_one_task(self) -> Bool {
+        let damaged = {i for i in TASKS if self.is_damaged(i)};
+        damaged.len() <= self.damages
+        && all i in TASKS - damaged,
+        role: Role {
+            self.is_connected
+            && Inbox::waits_for(self.books[i]) == Some(role)
+            ==> (
+                match self.read(role) {
+                    Verified(shown) => match shown[i] {
+                        Open(item) => !item.is_damaged,
+                        Absent => false,
+                    },
+                    NotVerified(_) => false,
+                }
+            )
+        }
+    }
+
+    // (f)
+    fn a_late_write_changes_nothing(self) -> Bool {
+        !self.#a_late_one_counted
+    }
+
+    // (g)
+    fn nothing_open_is_only_said_if_it_is_so(self) -> Bool {
+        all role: Role {
+            match self.read(role) {
+                Verified(shown) => (
+                    all i in TASKS {
+                        shown[i] == Absent
+                    }
+                )
+                ==> all i in TASKS {
+                    Inbox::waits_for(self.books[i]) != Some(role)
+                },
+                NotVerified(_) => true,
+            }
+        }
+    }
+
+    // (h)
+    fn a_challenge_moves_no_head(self) -> Bool {
+        all i in TASKS {
+            self.books[i].head == Inbox::real_head(self.books[i])
+        }
+    }
+
+    // (h). Only a close can be refused because of one, and that says so.
+    fn a_challenge_is_in_nobodys_way(self) -> Bool {
+        !self.#a_challenge_was_in_the_way
+    }
+
+    // (i)
+    fn a_receipt_is_for_what_was_asked(self) -> Bool {
+        !self.#a_receipt_was_wrong
+    }
+
+    // (j)
+    fn only_its_answer_ends_a_challenge(self) -> Bool {
+        all i in TASKS {
+            self.books[i].open == Inbox::really_open(self.books[i])
+        }
+    }
+
+    // (k)
+    fn what_is_accepted_ends_by_a_result(self) -> Bool {
+        all i in TASKS {
+            let book = self.books[i];
+            all n in Inbox::places(book) {
+                let before = Book {
+                    ..book,
+                    entries: book.entries.slice(0, n - 1),
+                };
+                Inbox::entry(book, n).paper.kind in {Closes, Declines}
+                ==> Inbox::real_status(before) != Accepted
+            }
+        }
+    }
+
+    // (k)
+    fn the_status_is_what_the_entries_say(self) -> Bool {
+        all i in TASKS {
+            self.books[i].status == Inbox::real_status(self.books[i])
+        }
+    }
+
+    // (k)
+    fn an_open_task_is_on_one_list(self) -> Bool {
+        all i in TASKS {
+            let book = self.books[i];
+            let lists = {
+                role for role: Role if match self.item(role, i) {
+                    Open(item) => item.waits,
+                    Absent => false,
+                }
+            };
+            lists.len() == (if Inbox::real_status(book) in {Missing, Closed} { 0 } else { 1 })
+        }
+    }
+
+    // Rule 6.
+    fn no_hint_waits_for_a_person(self) -> Bool {
+        all role: Role {
+            self.hints[role] != Undecided
+        }
+    }
+
+    // ─── Witnesses: each says that something never happens, and it does ──────
+
+    // The slow call has this answer, and was for one of these kinds.
+    fn is_told(self, told: Told, kinds: Set<Kind>) -> Bool {
+        match self.call {
+            Some(call) => call.step == Replied(told) && call.request.paper.kind in kinds,
+            None => false,
+        }
+    }
+
+    fn kinds_of(book: Book) -> Seq<Kind> {
+        book.entries.map(fn(entry) { entry.paper.kind })
+    }
+
+    // It had the role, wrote with it, and is still there.
+    fn no_former_holder_is_refused(self) -> Bool {
+        match self.call {
+            Some(call) => !(
+                call.step == Replied(Refused(NotTheRole)) && self.life[call.request.session] == Live
+                && exists n in Inbox::places(self.books[One]) {
+                    let entry = Inbox::entry(self.books[One], n);
+                    entry.by == call.request.session && entry.role == call.request.role
+                }
+            ),
+            None => true,
+        }
+    }
+
+    // A wrote with the role, lost it, was refused, and got it back. Then the very request that was refused counts.
+    fn a_refusal_for_the_role_is_final(self) -> Bool {
+        let entries = self.books[One].entries;
+        all r in self.#refused_for_the_role {
+            all n in 0..entries.len() {
+                !(
+                    entries[n].by == r.session
+                    && entries[n].operation == r.operation
+                    && entries[n].paper == r.paper
+                    && exists m in 0..n {
+                        entries[m].by == r.session && entries[m].role == r.role
+                    }
+                )
+            }
+        }
+    }
+
+    // A committed just before the role went to B, and B sees it.
+    fn no_new_holder_finds_what_was_just_accepted(self) -> Bool {
+        let book = self.books[One];
+        !(
+            self.is_told(Receipt(2), {Accepts})
+            && exists s: Session {
+                self.really_holds(s, Eng) && book.entries[1].by != s
+            }
+            && self.item(Eng, One) != Absent
+        )
+    }
+
+    fn no_offer_waits_for_a_first_holder(self) -> Bool {
+        Inbox::kinds_of(self.books[One]) != [Offers, Accepts]
+    }
+
+    // The reply was lost, the role went to somebody else, and the repeat was answered with the first receipt.
+    fn no_first_receipt_comes_after_the_role_moved(self) -> Bool {
+        !self.#a_receipt_came_late
+    }
+
+    fn no_successor_is_refused(self) -> Bool {
+        match self.call {
+            Some(call) => !(
+                call.step == Replied(Refused(Conflict))
+                && self.really_holds(call.request.session, call.request.role)
+                && exists n in Inbox::places(self.books[One]) {
+                    let entry = Inbox::entry(self.books[One], n);
+                    entry.paper == call.request.paper
+                    && entry.operation == call.request.operation
+                    && self.life[entry.by] == Ended
+                }
+            ),
+            None => true,
+        }
+    }
+
+    // The challenge was written against the first offer, came after the amendment, and is still open.
+    fn no_challenge_crosses_an_amendment(self) -> Bool {
+        let book = self.books[One];
+        !(
+            self.is_told(Receipt(3), {Challenges})
+            && Inbox::kinds_of(book) == [Offers, Offers, Challenges]
+            && book.entries[2].paper.head == 1
+            && book.open == {3}
+        )
+    }
+
+    // And the other way round: the amendment was written before there was a challenge, and still counts and answers nothing.
+    fn no_amendment_crosses_a_challenge(self) -> Bool {
+        let book = self.books[One];
+        !(
+            self.is_told(Receipt(3), {Offers})
+            && Inbox::kinds_of(book) == [Offers, Challenges, Offers]
+            && book.open == {2}
+        )
+    }
+
+    // A decline and an accept of the same head.
+    fn no_decline_crosses_an_accept(self) -> Bool {
+        let book = self.books[One];
+        !(
+            Inbox::kinds_of(book) == [Offers, Accepts]
+            && (
+                match self.call {
+                    Some(call) => call.request.paper.kind == Declines
+                    && call.request.paper.head == 1
+                    && call.step == Replied(Refused(WrongState)),
+                    None => false,
+                }
+            )
+        )
+    }
+
+    fn no_close_is_held_up_by_a_challenge(self) -> Bool {
+        !self.is_told(Refused(HasOpenChallenges), {Closes})
+    }
+
+    // It was accepted, then amended, and the result is for the one that was accepted.
+    fn no_result_names_an_older_offer(self) -> Bool {
+        let book = self.books[One];
+        !(
+            Inbox::kinds_of(book) == [Offers, Accepts, Offers, Returns]
+            && book.entries[3].paper.names == 1
+        )
+    }
+
+    // Eng worked on a version that nobody in its name ever accepted. The rules allow it.
+    fn a_result_is_for_an_accepted_offer(self) -> Bool {
+        let book = self.books[One];
+        !(
+            Inbox::kinds_of(book) == [Offers, Accepts, Offers, Returns]
+            && book.entries[3].paper.names == 3
+        )
+    }
+
+    // Whether the addressed role can answer it, and the offer, what is accepted and whose turn it is stay as they are.
+    fn can_only_answer(book: Book, challenge: Int) -> Bool {
+        let role = Inbox::addressed(book, challenge);
+        exists kind in {Offers, Accepts, Declines, Returns},
+        s: Session {
+            let paper = Paper {
+                task: One,
+                kind,
+                head: book.head,
+                names: if kind == Returns { book.offer } else { 0 },
+                answers: {challenge},
+                text: This,
+            };
+            let after = Inbox::booked(book, Request { session: s, role, operation: 0, paper });
+            Inbox::is_allowed_in(book.status, kind)
+            && Inbox::role_for(book, paper) == Some(role)
+            && after.status == book.status
+            && after.accepted == book.accepted
+            && after.offer == book.offer
+        }
+    }
+
+    // Eng is asked why it accepted, and then there is a newer version. It can answer only by accepting that one or by a result.
+    fn eng_can_answer_and_do_nothing_else(self) -> Bool {
+        let book = self.books[One];
+        all c in book.open {
+            Inbox::addressed(book, c) == Eng ==> Inbox::can_only_answer(book, c)
+        }
+    }
+
+    // Research is asked about its offer after the result has come. It can answer only by a new offer, which opens the task again.
+    fn research_can_answer_what_has_come_back(self) -> Bool {
+        let book = self.books[One];
+        book.status == Returned
+        ==> all c in book.open {
+            Inbox::addressed(book, c) == Research ==> Inbox::can_only_answer(book, c)
+        }
+    }
+
+    // Eng has answered, and neither a hint nor its list tells that to Research.
+    fn who_asked_hears_of_the_answer(self) -> Bool {
+        let book = self.books[One];
+        !(
+            Inbox::kinds_of(book) == [Offers, Accepts, Challenges, Accepts]
+            && book.open == {}
+            && self.hints[Research] == NoHint
+            && self.item(Research, One) == Absent
+        )
+    }
+
+    fn no_damage_is_beside_a_sound_task(self) -> Bool {
+        match self.read(Eng) {
+            Verified(shown) => match (shown[One], shown[Two]) {
+                (Open(one), Open(two)) => !(one.is_damaged && !two.is_damaged),
+                _ => true,
+            },
+            NotVerified(_) => true,
+        }
+    }
+
+    // It was whole when `onod` asked for the commit, and not any more when `ono-otp` committed. Nobody can notice that then.
+    fn a_text_is_there_at_the_commit(self) -> Bool {
+        !self.#a_text_was_missing_at_the_commit
+    }
+
+    // It was committed, the reply was lost, and the text is damaged. `onod` refuses the repeat before it asks `ono-otp`, so there is
+    // no first receipt.
+    fn damage_hides_no_receipt(self) -> Bool {
+        !self.#damage_hid_a_receipt
+    }
+
+    // The caller can send this very write no more, although nobody has it: its text is there and damaged.
+    fn no_text_is_in_the_way(self) -> Bool {
+        (
+            match self.call {
+                Some(call) => call.step != Replied(Refused(TextIsDamaged)),
+                None => true,
+            }
+        )
+        || exists i in TASKS {
+            self.books[i].entries != []
+        }
+    }
+
+    // A text without an entry, and its caller has given up. Somebody else goes on.
+    fn no_text_is_left_over(self) -> Bool {
+        !(self.call == None && self.strays() != {} && self.books[One].status == Accepted)
+    }
+
+    // The first Eng declined and has ended. Research amended and has ended too. The hint is lost, and the new Eng sees the task.
+    fn no_cold_inbox(self) -> Bool {
+        let book = self.books[One];
+        !(
+            Inbox::kinds_of(book) == [Offers, Declines, Offers]
+            && (
+                all n in Inbox::places(book) {
+                    self.life[Inbox::entry(book, n).by] == Ended
+                }
+            )
+            && self.hints[Eng] == Lost
+            && (
+                exists s: Session {
+                    self.really_holds(s, Eng)
+                }
+            )
+            && (
+                match self.read(Eng) {
+                    Verified(shown) => shown[One] != Absent,
+                    NotVerified(_) => false,
+                }
+            )
+        )
+    }
+
+    fn no_read_is_unverified(self) -> Bool {
+        self.read(Eng) != NotVerified({One})
+    }
+
+    // It is accepted, so Research cannot close it. Eng is no role of the project any more, so nobody can be given it.
+    fn somebody_can_always_go_on(self) -> Bool {
+        !(self.books[One].status == Accepted && !(Eng in self.roles))
+    }
+
+    // Scenario 5. The result was written on the accept, and refused after the amendment. Now it is written on that, and names the
+    // offer that it was for. The challenge in between is still open.
+    fn no_result_is_written_again(self) -> Bool {
+        let book = self.books[One];
+        !(
+            self.#a_result_was_late == 4
+            && Inbox::kinds_of(book) == [Offers, Accepts, Challenges, Offers, Returns]
+            && book.entries[4].paper.names == 1
+            && book.open == {3}
+        )
+    }
+
+    // Scenario 8. A accepted, the role went to B, Research amended, B returned a result for the first version, and Research closed.
+    fn no_task_goes_from_hand_to_hand(self) -> Bool {
+        let book = self.books[One];
+        !(
+            Inbox::kinds_of(book) == [Offers, Accepts, Offers, Returns, Closes]
+            && book.entries[1].by != book.entries[3].by
+            && book.entries[3].paper.names == 1
+        )
+    }
+}
+
+// Nobody is cut off and no role moves: what the kinds of entries do to a task, one after the other.
+model agreement {
+    type Session = {s1, s2, s3};
+    const TASKS = {One};
+    const ENTRIES = 6;
+    const CHALLENGES = 2;
+    const KINDS = {Offers, Accepts, Declines, Returns, Closes, Challenges};
+    const TEXTS = {This};
+    const OFFERERS = {Research};
+    const HAS_A_SLOW_CALL = false;
+    const LEFT_OVERS_STAY = false;
+    const STRAYS = 0;
+    const REUSES_IDS = false;
+    const ANYBODY_CALLS = false;
+    const ROLES_THAT_MOVE = {};
+    const BEGINS_VACANT = false;
+    const ENDS = 0;
+    const THINGS_ARE_ARCHIVED = false;
+    const ROLES_ARE_DELETED = false;
+    const DAMAGES = 0;
+    const HAS_HINTS = false;
+    const CONNECTION_BREAKS = false;
+    const REMEMBERS_MORE = false;
+    const FINDS_THE_CALLER_BY_ITS_PROCESS = true;
+    const CHECKS_THE_ROLE = true;
+    const AN_ENDED_SESSION_HOLDS_NOTHING = true;
+    const AN_ARCHIVED_SESSION_HOLDS_NOTHING = true;
+    const NOBODY_HOLDS_A_ROLE_OF_AN_ARCHIVED_PROJECT = true;
+    const OFFERS_ONLY_TO_A_ROLE_OF_THE_PROJECT = true;
+    const CHECKS_AND_COMMITS_IN_ONE_STEP = true;
+    const LOOKS_FOR_THE_OPERATION = true;
+    const COMPARES_THE_DIGEST = true;
+    const COMPARES_THE_SESSION = true;
+    const A_DIGEST_IS_OF_THE_WHOLE_WRITE = true;
+    const STORES_THE_TEXT_FIRST = true;
+    const LOOKS_AT_A_TEXT_THAT_IS_THERE = true;
+    const REPAIRS_A_DAMAGED_TEXT = false;
+    const SAYS_WHAT_IS_DAMAGED = true;
+    const DAMAGE_CONCERNS_ONE_TASK = true;
+    const ONLY_WHAT_IS_COMMITTED_COUNTS = true;
+    const LISTS_WITHOUT_A_HINT = true;
+    const LISTS_WHAT_CAME_BACK = true;
+    const SAYS_THAT_IT_IS_NOT_VERIFIED = true;
+    const A_LOST_HINT_IS_DROPPED = true;
+    const CHECKS_THE_HEAD = true;
+    const A_HEAD_IS_A_PLACE = true;
+    const A_CHALLENGE_LEAVES_THE_HEAD = true;
+    const ONLY_AN_ANSWER_ENDS_A_CHALLENGE = true;
+    const ONLY_THE_ADDRESSED_ROLE_ANSWERS = true;
+    const A_CLOSE_NAMES_EVERY_CHALLENGE = true;
+    const A_CLOSE_SPARES_WHAT_IS_ACCEPTED = true;
+    const A_DECLINE_SPARES_WHAT_IS_ACCEPTED = true;
+    const AN_AMENDMENT_LEAVES_IT_ACCEPTED = true;
+    init = Inbox::init;
+    next = Inbox::next;
+    invariants = [
+        Inbox::nobody_writes_for_a_role_that_they_do_not_hold,
+        Inbox::a_task_is_offered_to_a_role_that_there_is,
+        Inbox::an_operation_has_one_effect,
+        Inbox::a_repeat_gets_its_receipt,
+        Inbox::what_counts_had_its_text,
+        Inbox::what_is_damaged_shows,
+        Inbox::a_connected_read_shows_what_waits,
+        Inbox::nothing_holds_a_task,
+        Inbox::one_damage_concerns_one_task,
+        Inbox::a_late_write_changes_nothing,
+        Inbox::nothing_open_is_only_said_if_it_is_so,
+        Inbox::a_challenge_moves_no_head,
+        Inbox::a_challenge_is_in_nobodys_way,
+        Inbox::a_receipt_is_for_what_was_asked,
+        Inbox::only_its_answer_ends_a_challenge,
+        Inbox::what_is_accepted_ends_by_a_result,
+        Inbox::the_status_is_what_the_entries_say,
+        Inbox::an_open_task_is_on_one_list,
+        Inbox::no_hint_waits_for_a_person,
+    ];
+    symmetry = [Session];
+    deadlock = false;
+}
+
+// One call is cut anywhere and made again, while others write.
+model crossing {
+    ..agreement;
+    const ENTRIES = 4;
+    const HAS_A_SLOW_CALL = true;
+}
+
+// An ID is used again: for something else, by another session, or by two at once.
+model operations {
+    ..crossing;
+    const ENTRIES = 2;
+    const KINDS = {Offers, Accepts, Challenges};
+    const TEXTS = {This, That};
+    const REUSES_IDS = true;
+    const ROLES_THAT_MOVE = {Eng};
+    const ENDS = 1;
+}
+
+// Both roles can offer the same task.
+model either_offers {
+    ..crossing;
+    const ENTRIES = 3;
+    const OFFERERS = {Research, Eng};
+}
+
+// Everybody calls, both roles move, and a session ends.
+model holders {
+    ..crossing;
+    const ENTRIES = 2;
+    const KINDS = {Offers, Accepts, Declines};
+    const ANYBODY_CALLS = true;
+    const ROLES_THAT_MOVE = {Research, Eng};
+    const ENDS = 1;
+}
+
+// A session or the project is archived, and comes back.
+model archives {
+    ..holders;
+    const ROLES_THAT_MOVE = {Eng};
+    const ENDS = 0;
+    const THINGS_ARE_ARCHIVED = true;
+}
+
+// A role that nobody has is deleted, and defined again.
+model roles_that_go {
+    ..holders;
+    const ANYBODY_CALLS = false;
+    const ENDS = 0;
+    const ROLES_ARE_DELETED = true;
+}
+
+// Two tasks with the same words, and one text is damaged.
+model damage {
+    ..crossing;
+    const TASKS = {One, Two};
+    const ENTRIES = 2;
+    const KINDS = {Offers, Accepts, Declines};
+    const DAMAGES = 1;
+}
+
+// If storing the same text again put a damaged one right, the repeat would get its receipt as well.
+model repairs {
+    ..damage;
+    const REPAIRS_A_DAMAGED_TEXT = true;
+    invariants = [
+        Inbox::nobody_writes_for_a_role_that_they_do_not_hold,
+        Inbox::a_task_is_offered_to_a_role_that_there_is,
+        Inbox::an_operation_has_one_effect,
+        Inbox::a_repeat_gets_its_receipt,
+        Inbox::what_counts_had_its_text,
+        Inbox::what_is_damaged_shows,
+        Inbox::a_connected_read_shows_what_waits,
+        Inbox::nothing_holds_a_task,
+        Inbox::one_damage_concerns_one_task,
+        Inbox::a_late_write_changes_nothing,
+        Inbox::nothing_open_is_only_said_if_it_is_so,
+        Inbox::a_challenge_moves_no_head,
+        Inbox::a_challenge_is_in_nobodys_way,
+        Inbox::a_receipt_is_for_what_was_asked,
+        Inbox::only_its_answer_ends_a_challenge,
+        Inbox::what_is_accepted_ends_by_a_result,
+        Inbox::the_status_is_what_the_entries_say,
+        Inbox::an_open_task_is_on_one_list,
+        Inbox::no_hint_waits_for_a_person,
+        Inbox::damage_hides_no_receipt,
+    ];
+}
+
+// A text stays without an entry.
+model left_overs {
+    ..crossing;
+    const ENTRIES = 3;
+    const KINDS = {Offers, Accepts, Declines};
+    const LEFT_OVERS_STAY = true;
+    const STRAYS = 1;
+}
+
+// Hints are lost and the connection breaks.
+model reading {
+    ..agreement;
+    const TASKS = {One, Two};
+    const ENTRIES = 3;
+    const CHALLENGES = 1;
+    const HAS_HINTS = true;
+    const CONNECTION_BREAKS = true;
+}
+
+// A head can be named by its digest as well, as long as that is of the whole write.
+model heads_by_digest {
+    ..crossing;
+    const ENTRIES = 3;
+    const A_HEAD_IS_A_PLACE = false;
+}
+
+// Controls. In each one a rule is off, and what it protects has to fail.
+
+// (a)
+model believes_who_calls {
+    ..holders;
+    const FINDS_THE_CALLER_BY_ITS_PROCESS = false;
+    invariants = [Inbox::nobody_writes_for_a_role_that_they_do_not_hold];
+    expect = invariant(Inbox::nobody_writes_for_a_role_that_they_do_not_hold);
+}
+
+model believes_the_role_that_is_stated {
+    ..holders;
+    const CHECKS_THE_ROLE = false;
+    invariants = [Inbox::nobody_writes_for_a_role_that_they_do_not_hold];
+    expect = invariant(Inbox::nobody_writes_for_a_role_that_they_do_not_hold);
+}
+
+model takes_an_ended_session_for_a_holder {
+    ..holders;
+    const AN_ENDED_SESSION_HOLDS_NOTHING = false;
+    invariants = [Inbox::nobody_writes_for_a_role_that_they_do_not_hold];
+    expect = invariant(Inbox::nobody_writes_for_a_role_that_they_do_not_hold);
+}
+
+model takes_an_archived_session_for_a_holder {
+    ..archives;
+    const AN_ARCHIVED_SESSION_HOLDS_NOTHING = false;
+    invariants = [Inbox::nobody_writes_for_a_role_that_they_do_not_hold];
+    expect = invariant(Inbox::nobody_writes_for_a_role_that_they_do_not_hold);
+}
+
+model writes_in_an_archived_project {
+    ..archives;
+    const NOBODY_HOLDS_A_ROLE_OF_AN_ARCHIVED_PROJECT = false;
+    invariants = [Inbox::nobody_writes_for_a_role_that_they_do_not_hold];
+    expect = invariant(Inbox::nobody_writes_for_a_role_that_they_do_not_hold);
+}
+
+model checks_first_and_commits_later {
+    ..holders;
+    const CHECKS_AND_COMMITS_IN_ONE_STEP = false;
+    invariants = [Inbox::nobody_writes_for_a_role_that_they_do_not_hold];
+    expect = invariant(Inbox::nobody_writes_for_a_role_that_they_do_not_hold);
+}
+
+model offers_to_a_made_up_role {
+    ..roles_that_go;
+    const OFFERS_ONLY_TO_A_ROLE_OF_THE_PROJECT = false;
+    invariants = [Inbox::a_task_is_offered_to_a_role_that_there_is];
+    expect = invariant(Inbox::a_task_is_offered_to_a_role_that_there_is);
+}
+
+// (b)
+model a_repeat_has_a_second_effect {
+    ..crossing;
+    const LOOKS_FOR_THE_OPERATION = false;
+    invariants = [Inbox::an_operation_has_one_effect];
+    expect = invariant(Inbox::an_operation_has_one_effect);
+}
+
+model a_repeat_is_refused {
+    ..crossing;
+    const LOOKS_FOR_THE_OPERATION = false;
+    invariants = [Inbox::a_repeat_gets_its_receipt];
+    expect = invariant(Inbox::a_repeat_gets_its_receipt);
+}
+
+// (c)
+model commits_before_the_text_is_there {
+    ..crossing;
+    const STORES_THE_TEXT_FIRST = false;
+    invariants = [Inbox::what_counts_had_its_text];
+    expect = invariant(Inbox::what_counts_had_its_text);
+}
+
+model takes_a_damaged_text_for_stored {
+    ..damage;
+    const LOOKS_AT_A_TEXT_THAT_IS_THERE = false;
+    invariants = [Inbox::what_counts_had_its_text];
+    expect = invariant(Inbox::what_counts_had_its_text);
+}
+
+model hides_what_is_damaged {
+    ..damage;
+    const SAYS_WHAT_IS_DAMAGED = false;
+    invariants = [Inbox::what_is_damaged_shows];
+    expect = invariant(Inbox::what_is_damaged_shows);
+}
+
+// (d)
+model lists_only_what_had_a_hint {
+    ..reading;
+    const LISTS_WITHOUT_A_HINT = false;
+    invariants = [Inbox::a_connected_read_shows_what_waits];
+    expect = invariant(Inbox::a_connected_read_shows_what_waits);
+}
+
+// (e)
+model a_text_alone_holds_the_task {
+    ..left_overs;
+    const ONLY_WHAT_IS_COMMITTED_COUNTS = false;
+    invariants = [Inbox::nothing_holds_a_task];
+    expect = invariant(Inbox::nothing_holds_a_task);
+}
+
+model one_damaged_text_fails_the_list {
+    ..damage;
+    const DAMAGE_CONCERNS_ONE_TASK = false;
+    invariants = [Inbox::one_damage_concerns_one_task];
+    expect = invariant(Inbox::one_damage_concerns_one_task);
+}
+
+model two_tasks_share_a_text {
+    ..damage;
+    const A_DIGEST_IS_OF_THE_WHOLE_WRITE = false;
+    invariants = [Inbox::one_damage_concerns_one_task];
+    expect = invariant(Inbox::one_damage_concerns_one_task);
+}
+
+// (f)
+model ignores_the_head {
+    ..crossing;
+    const CHECKS_THE_HEAD = false;
+    invariants = [Inbox::a_late_write_changes_nothing];
+    expect = invariant(Inbox::a_late_write_changes_nothing);
+}
+
+model a_head_is_known_by_its_words {
+    ..heads_by_digest;
+    const A_DIGEST_IS_OF_THE_WHOLE_WRITE = false;
+    invariants = [Inbox::a_late_write_changes_nothing];
+    expect = invariant(Inbox::a_late_write_changes_nothing);
+}
+
+// (g)
+model says_nothing_is_open_without_a_connection {
+    ..reading;
+    const SAYS_THAT_IT_IS_NOT_VERIFIED = false;
+    invariants = [Inbox::nothing_open_is_only_said_if_it_is_so];
+    expect = invariant(Inbox::nothing_open_is_only_said_if_it_is_so);
+}
+
+// (h)
+model a_challenge_is_the_new_head {
+    ..crossing;
+    const A_CHALLENGE_LEAVES_THE_HEAD = false;
+    invariants = [Inbox::a_challenge_moves_no_head];
+    expect = invariant(Inbox::a_challenge_moves_no_head);
+}
+
+model a_challenge_makes_others_late {
+    ..crossing;
+    const A_CHALLENGE_LEAVES_THE_HEAD = false;
+    invariants = [Inbox::a_challenge_is_in_nobodys_way];
+    expect = invariant(Inbox::a_challenge_is_in_nobodys_way);
+}
+
+// (i)
+model any_text_gets_the_receipt {
+    ..operations;
+    const COMPARES_THE_DIGEST = false;
+    invariants = [Inbox::a_receipt_is_for_what_was_asked];
+    expect = invariant(Inbox::a_receipt_is_for_what_was_asked);
+}
+
+model a_successor_gets_the_receipt {
+    ..operations;
+    const COMPARES_THE_SESSION = false;
+    invariants = [Inbox::a_receipt_is_for_what_was_asked];
+    expect = invariant(Inbox::a_receipt_is_for_what_was_asked);
+}
+
+model the_same_words_get_the_receipt {
+    ..operations;
+    const A_DIGEST_IS_OF_THE_WHOLE_WRITE = false;
+    invariants = [Inbox::a_receipt_is_for_what_was_asked];
+    expect = invariant(Inbox::a_receipt_is_for_what_was_asked);
+}
+
+// (j)
+model a_new_head_ends_every_challenge {
+    ..agreement;
+    const ONLY_AN_ANSWER_ENDS_A_CHALLENGE = false;
+    invariants = [Inbox::only_its_answer_ends_a_challenge];
+    expect = invariant(Inbox::only_its_answer_ends_a_challenge);
+}
+
+model anybody_answers_a_challenge {
+    ..agreement;
+    const ONLY_THE_ADDRESSED_ROLE_ANSWERS = false;
+    invariants = [Inbox::only_its_answer_ends_a_challenge];
+    expect = invariant(Inbox::only_its_answer_ends_a_challenge);
+}
+
+model a_close_passes_over_a_challenge {
+    ..agreement;
+    const A_CLOSE_NAMES_EVERY_CHALLENGE = false;
+    invariants = [Inbox::only_its_answer_ends_a_challenge];
+    expect = invariant(Inbox::only_its_answer_ends_a_challenge);
+}
+
+// (k)
+model a_close_takes_what_is_accepted {
+    ..agreement;
+    const A_CLOSE_SPARES_WHAT_IS_ACCEPTED = false;
+    invariants = [Inbox::what_is_accepted_ends_by_a_result];
+    expect = invariant(Inbox::what_is_accepted_ends_by_a_result);
+}
+
+model a_decline_takes_what_is_accepted {
+    ..agreement;
+    const A_DECLINE_SPARES_WHAT_IS_ACCEPTED = false;
+    invariants = [Inbox::what_is_accepted_ends_by_a_result];
+    expect = invariant(Inbox::what_is_accepted_ends_by_a_result);
+}
+
+model an_amendment_undoes_the_accept {
+    ..agreement;
+    const AN_AMENDMENT_LEAVES_IT_ACCEPTED = false;
+    invariants = [Inbox::the_status_is_what_the_entries_say];
+    expect = invariant(Inbox::the_status_is_what_the_entries_say);
+}
+
+model what_came_back_is_on_no_list {
+    ..agreement;
+    const LISTS_WHAT_CAME_BACK = false;
+    invariants = [Inbox::an_open_task_is_on_one_list];
+    expect = invariant(Inbox::an_open_task_is_on_one_list);
+}
+
+// Rule 6. This is what `giveUp` in wakes.ts does with a wake today.
+model a_lost_hint_waits_for_a_person {
+    ..reading;
+    const A_LOST_HINT_IS_DROPPED = false;
+    invariants = [Inbox::no_hint_waits_for_a_person];
+    expect = invariant(Inbox::no_hint_waits_for_a_person);
+}
+
+// Witnesses.
+
+model a_former_holder_can_be_refused {
+    ..holders;
+    invariants = [Inbox::no_former_holder_is_refused];
+    expect = invariant(Inbox::no_former_holder_is_refused);
+}
+
+model a_refusal_is_only_for_now {
+    ..holders;
+    const REMEMBERS_MORE = true;
+    const ENTRIES = 3;
+    const KINDS = {Offers, Accepts};
+    const ROLES_THAT_MOVE = {Eng};
+    const ENDS = 0;
+    const THINGS_ARE_ARCHIVED = false;
+    invariants = [Inbox::a_refusal_for_the_role_is_final];
+    expect = invariant(Inbox::a_refusal_for_the_role_is_final);
+}
+
+model a_new_holder_can_find_what_was_just_accepted {
+    ..holders;
+    invariants = [Inbox::no_new_holder_finds_what_was_just_accepted];
+    expect = invariant(Inbox::no_new_holder_finds_what_was_just_accepted);
+}
+
+model an_offer_can_wait_for_a_first_holder {
+    ..holders;
+    const BEGINS_VACANT = true;
+    invariants = [Inbox::no_offer_waits_for_a_first_holder];
+    expect = invariant(Inbox::no_offer_waits_for_a_first_holder);
+}
+
+model a_first_receipt_can_come_after_the_role_moved {
+    ..holders;
+    const REMEMBERS_MORE = true;
+    invariants = [Inbox::no_first_receipt_comes_after_the_role_moved];
+    expect = invariant(Inbox::no_first_receipt_comes_after_the_role_moved);
+}
+
+model a_successor_can_be_refused {
+    ..operations;
+    invariants = [Inbox::no_successor_is_refused];
+    expect = invariant(Inbox::no_successor_is_refused);
+}
+
+model a_challenge_can_cross_an_amendment {
+    ..crossing;
+    invariants = [Inbox::no_challenge_crosses_an_amendment];
+    expect = invariant(Inbox::no_challenge_crosses_an_amendment);
+}
+
+model an_amendment_can_cross_a_challenge {
+    ..crossing;
+    invariants = [Inbox::no_amendment_crosses_a_challenge];
+    expect = invariant(Inbox::no_amendment_crosses_a_challenge);
+}
+
+model a_decline_can_cross_an_accept {
+    ..crossing;
+    invariants = [Inbox::no_decline_crosses_an_accept];
+    expect = invariant(Inbox::no_decline_crosses_an_accept);
+}
+
+model a_close_can_be_held_up_by_a_challenge {
+    ..crossing;
+    invariants = [Inbox::no_close_is_held_up_by_a_challenge];
+    expect = invariant(Inbox::no_close_is_held_up_by_a_challenge);
+}
+
+model a_result_can_name_an_older_offer {
+    ..agreement;
+    invariants = [Inbox::no_result_names_an_older_offer];
+    expect = invariant(Inbox::no_result_names_an_older_offer);
+}
+
+model a_result_can_name_what_nobody_accepted {
+    ..agreement;
+    invariants = [Inbox::a_result_is_for_an_accepted_offer];
+    expect = invariant(Inbox::a_result_is_for_an_accepted_offer);
+}
+
+model an_answer_can_take_up_a_newer_version {
+    ..agreement;
+    invariants = [Inbox::eng_can_answer_and_do_nothing_else];
+    expect = invariant(Inbox::eng_can_answer_and_do_nothing_else);
+}
+
+model an_answer_can_open_the_task_again {
+    ..agreement;
+    invariants = [Inbox::research_can_answer_what_has_come_back];
+    expect = invariant(Inbox::research_can_answer_what_has_come_back);
+}
+
+model an_answer_can_go_unheard {
+    ..agreement;
+    const HAS_HINTS = true;
+    invariants = [Inbox::who_asked_hears_of_the_answer];
+    expect = invariant(Inbox::who_asked_hears_of_the_answer);
+}
+
+model a_damaged_task_can_be_beside_a_sound_one {
+    ..damage;
+    invariants = [Inbox::no_damage_is_beside_a_sound_task];
+    expect = invariant(Inbox::no_damage_is_beside_a_sound_task);
+}
+
+model a_text_can_be_lost_on_the_way {
+    ..damage;
+    const REMEMBERS_MORE = true;
+    invariants = [Inbox::a_text_is_there_at_the_commit];
+    expect = invariant(Inbox::a_text_is_there_at_the_commit);
+}
+
+model damage_can_hide_a_receipt {
+    ..damage;
+    invariants = [Inbox::damage_hides_no_receipt];
+    expect = invariant(Inbox::damage_hides_no_receipt);
+}
+
+model a_damaged_text_can_be_in_the_way {
+    ..damage;
+    invariants = [Inbox::no_text_is_in_the_way];
+    expect = invariant(Inbox::no_text_is_in_the_way);
+}
+
+model a_text_can_be_left_over {
+    ..left_overs;
+    invariants = [Inbox::no_text_is_left_over];
+    expect = invariant(Inbox::no_text_is_left_over);
+}
+
+// Scenario 1.
+model an_inbox_can_be_cold {
+    ..reading;
+    const TASKS = {One};
+    const HAS_A_SLOW_CALL = false;
+    const ROLES_THAT_MOVE = {Research, Eng};
+    const ENDS = 2;
+    invariants = [Inbox::no_cold_inbox];
+    expect = invariant(Inbox::no_cold_inbox);
+}
+
+model a_read_can_be_unverified {
+    ..reading;
+    invariants = [Inbox::no_read_is_unverified];
+    expect = invariant(Inbox::no_read_is_unverified);
+}
+
+model an_accepted_task_can_be_nobodys {
+    ..roles_that_go;
+    invariants = [Inbox::somebody_can_always_go_on];
+    expect = invariant(Inbox::somebody_can_always_go_on);
+}
+
+// Scenario 5.
+model a_result_can_be_written_again {
+    ..crossing;
+    const REMEMBERS_MORE = true;
+    const ENTRIES = 5;
+    const KINDS = {Offers, Accepts, Returns, Challenges};
+    invariants = [Inbox::no_result_is_written_again];
+    expect = invariant(Inbox::no_result_is_written_again);
+}
+
+// Scenario 8.
+model a_task_can_go_from_hand_to_hand {
+    ..agreement;
+    const KINDS = {Offers, Accepts, Returns, Closes};
+    const ROLES_THAT_MOVE = {Eng};
+    invariants = [Inbox::no_task_goes_from_hand_to_hand];
+    expect = invariant(Inbox::no_task_goes_from_hand_to_hand);
+}
