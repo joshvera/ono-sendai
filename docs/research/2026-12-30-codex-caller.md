@@ -6,8 +6,8 @@
 ## Answer
 
 **Yes for the main agent of a Codex that runs in a tab with `--no-daemon`**, with the rule of `caller.rs` as it is.
-Today it is refused only because `report::whose` refuses the harness. Telling its subagents apart is **not shown**
-here, and the check may not stop the agent's own shell (see below).
+Today it is refused only because `report::whose` refuses the harness. A subagent's call can be told apart too
+([below](#telling-a-subagents-call-from-the-main-agents)), but the check may not stop the agent's own shell.
 
 "Seen" was observed here. "Not tried" was not.
 
@@ -61,11 +61,8 @@ This is probably not special to Codex, but it was not checked for the other harn
 ## What a fix needs
 
 1. `report::whose` takes `Codex`. The caller rule stays as it is.
-2. Refuse subagents and the approval reviewer. A subagent has a second server, also a child of the tab's `codex`
-   ([earlier probe](2026-12-29-report-status-probes.md)), so ancestry accepts it. `ono mcp` passes on only the
-   *names* of `_meta` keys today; it would have to read `thread_source` in `x-codex-turn-metadata` and refuse all
-   but the main agent's. The session files of this run say `user` for the main thread and `guardian_review` for the
-   reviewer. What the main agent's `_meta` says at a call was not recorded: probe that first, and fail closed.
+2. Refuse every call that is not marked as the main thread's (see below): `ono mcp` has to read
+   `x-codex-turn-metadata.thread_source` and pass a call on only if it is `user`.
 3. `ono` gives the server `env_vars = ["ONO_SOCKET"]`, at launch or in Codex's configuration.
 4. `onod` launches Codex with `--no-daemon`, or such a session is refused. Check this for adopted agents too.
 5. Say in the RFD that this identifies a process, not a model's intent: the agent's own shell may pass.
@@ -74,8 +71,7 @@ Then, per the project's rule, a Spock spec and a drive test.
 
 ## Not tried
 
-- A subagent, a nested `codex` run by the agent's shell tool, and an agent that a person started without
-  `--no-daemon`.
+- A nested `codex` run by the agent's shell tool, and an agent that a person started without `--no-daemon`.
 - A call abandoned by a time limit or by ending the session.
 - The `node` fallback of npm's launcher, Linux, remote hosts, adopted agents, other Codex versions and models.
 
@@ -84,3 +80,83 @@ Then, per the project's rule, a Spock spec and a drive test.
 Codex wrote its usual session files, and its configuration and hooks files did not change. The private Rex server,
 the second `onod`, the listener, the throwaway Codex and the example program are gone. The rig's folder `/tmp/ocx`
 (logs and state of the private servers) is still there.
+
+## Telling a subagent's call from the main agent's
+
+Probed the same day in a second round: codex 0.180.0, Claude Code 2.1.358. A tee in front of `ono mcp` logged the key
+names of each call's `_meta` and the value of `thread_source`, nothing else of it. `ono mcp` was given a socket that
+does not exist, so no `onod` heard these calls.
+
+| | Can a subagent's call be told apart and refused? |
+|---|---|
+| Codex | **Yes**, by `thread_source` in the call's `_meta` |
+| Claude Code, from the call alone | **No** |
+| Claude Code, with a `PreToolUse` hook | **Yes** |
+
+### Codex
+
+One prompt: the main agent calls, then one subagent does.
+
+| | server process | `_meta` keys | `thread_source` |
+|---|---|---|---|
+| main agent | first | `callId`, `itemId`, `progressToken`, `sessionId`, `threadId`, `windowId`, `x-codex-turn-metadata` | `user` |
+| subagent | second | the same | `subagent` |
+
+Inside `x-codex-turn-metadata` both had `auto_review_enabled`, `codex_version`, `model`,
+`node_repl_auto_review_required`, `node_repl_disabled`, `reasoning_effort`, `sandbox`, `sandbox_mode`, `session_id`,
+`thread_id`, `thread_source`, `turn_id`, `turn_started_at_unix_ms`, `turn_trigger` and `workspaces`. The subagent also
+had `parent_thread_id` and `subagent_kind`.
+
+The **approval reviewer** ran (its session files say `guardian_review`) and made no call. Read in the source
+(tag `rust-v0.180.0`): its configuration has no MCP servers (`core/src/guardian/tests.rs` asserts it), so it has no
+`_meta` to carry. The same source says of other threads, none of them run here:
+
+| Thread | `thread_source` |
+|---|---|
+| subagent, `/review` | `subagent` |
+| memory consolidation | `memory_consolidation` |
+| side chat, thread title and other features | a name of their own, such as `tui_side_chat` |
+| a thread the terminal UI starts or forks | `user` |
+
+The field is optional in the source, so a call can come without it.
+
+**The rule:** pass a call on only if `_meta["x-codex-turn-metadata"].thread_source` is exactly `user`. Refuse any other
+value, and a call that lacks the key or the object. It follows that a thread recorded without a `thread_source` cannot
+report (inferred).
+
+### Claude Code
+
+Headless runs (`claude -p`, Haiku), each with its own `--mcp-config` and `--settings`, without the user's settings.
+
+**From the call alone there is nothing to go by.** The main agent and a `general-purpose` subagent called through the
+same server process, and both calls had only `claudecode/toolUseId` and `progressToken` in `_meta`.
+
+**A `PreToolUse` hook does tell them apart.** Its input had `agent_id` and `agent_type` for the subagent's call and
+neither for the main agent's. Its `tool_use_id` was the call's `claudecode/toolUseId` both times. The hook ran to its
+end (it slept 1.5 s) before the call reached the server.
+
+| Case | Result |
+|---|---|
+| the hook answers `deny` when there is an `agent_id` | the subagent's call never reached the server; the main agent's did |
+| a main agent started with `--agent` | `agent_type` is there, `agent_id` is not. So the rule has to use `agent_id` |
+| the hook exits 1 | **the call goes through** |
+| the hook exits 1 and has `"onFailure": "block"` | blocked, nothing reached the server |
+
+Two ways to use it:
+
+1. **The hook refuses.** A matcher for the one tool, `deny` on `agent_id`, and `onFailure: "block"`. Small. But where
+   hooks do not run at all (turned off by a setting or a policy), every subagent passes and `onod` cannot tell.
+2. **`onod` asks for the hook's word.** The hook tells `onod` the `tool_use_id` and whether there was an `agent_id`;
+   `ono mcp` passes on the call's `claudecode/toolUseId`; `onod` takes a report only for an id it has heard of without
+   an `agent_id`. No hook, no report. This fails closed and is the better of the two. Not built or tried.
+
+### Limits of both
+
+`_meta` and a hook's input come from the caller's side, and may only refuse. Neither stops a process of the agent's own
+shell that passes the ancestry check and writes what it likes.
+
+Not tried: Claude Code in its terminal UI, background and forked subagents, teammates, workflow agents, a subagent with
+MCP servers of its own, a newer or older version of either harness; for Codex, a call from `/review` or a side chat.
+
+Side effects of this round: one Codex prompt and five short `claude -p` runs (`--no-session-persistence`), in a second
+private Rex server that is stopped. Codex wrote its usual session files. Its configuration did not change.
