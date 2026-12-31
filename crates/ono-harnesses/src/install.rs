@@ -526,9 +526,10 @@ pub(crate) fn resolve(path: &Path) -> Result<PathBuf, InstallError> {
     match fs::canonicalize(path) {
         Ok(path) => Ok(path),
         Err(source) if source.kind() == io::ErrorKind::NotFound => {
-            // A link whose target is missing would be replaced by the write.
+            // Another installer may have created the file since canonicalize.
+            // Resolve it now. A dangling link must still fail, or we'd replace it.
             if fs::symlink_metadata(path).is_ok() {
-                return Err(error(source));
+                return fs::canonicalize(path).map_err(error);
             }
             match (path.parent(), path.file_name()) {
                 (Some(parent), Some(name)) => Ok(resolve(parent)?.join(name)),

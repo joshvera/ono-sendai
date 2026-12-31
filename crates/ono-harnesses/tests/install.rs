@@ -377,6 +377,22 @@ fn a_private_linked_file_stays_both() {
 }
 
 #[test]
+fn installing_never_replaces_a_dangling_link() {
+    let fixture = Fixture::new();
+    let link = fixture.config.join("settings.json");
+    let missing = fixture.root.join("missing.json");
+    symlink(&missing, &link).unwrap();
+    let result = fixture
+        .installer()
+        .install(Harness::Claude, &fixture.config);
+    assert!(
+        matches!(result, Err(InstallError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound)
+    );
+    assert_eq!(fs::read_link(link).unwrap(), missing);
+    assert!(!missing.exists());
+}
+
+#[test]
 fn another_writers_temporary_file_survives() {
     let fixture = Fixture::new();
     let theirs = fixture.write(
