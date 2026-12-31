@@ -91,6 +91,14 @@ All but the challenge and the answer are written against the head, and all but t
 
 **A result names the offer that is accepted now**, and is refused with any other. If a newer version waits, the result says nothing about that one, and the lists show it as not satisfied. Who accepts the newer version has taken that one up. If the work was still done for the older one, the text of the result says so.
 
+**A result is a report, and no evidence that an offer was fulfilled.** (l) says which offer was accepted when the result was written, and not for which one the work was begun. After "accept V1, start, amend, accept V2" the result has to name V2, also if all of the work was for V1, and exact tests and a review of the commit do not notice that. A result is never refused for it, since Eng must always be able to say that it stopped. So a project that credits work to an offer has to follow the chain itself:
+
+1. from the work to the very attempt that made it, by its start ID
+2. from that start to the revision that brought it (`against`), which never changes
+3. from that revision to the one offer that it names, of the same task
+
+That offer is the one that was worked on. The newest evidence, another start that was made for V2, or a later approval proves nothing of it. If a step is missing, it is unknown for which offer the work was done, and the project decides what then.
+
 **An accepted task leaves that state only by a result**, also when Eng stops the work. It cannot be declined or closed. If Research wants it stopped, it says so in an amendment.
 
 **Challenges.** A challenge names the offer, accept, decline or result that it questions, which can be an older one, and is addressed to the role that wrote it. An answer or a challenge cannot be challenged. Whoever is not content with an answer challenges the entry again. It does not move the head, so it never makes another's write stale. **It stays open until an `answer`, offer, accept, decline or result of the addressed role names it as answered, or the task is closed.** `answer` is there because the others do something else besides: without it, Eng could not say why it accepted a version without taking up the newer one that waits. A role can only answer challenges that are addressed to it, and an entry that names another one is refused. One that is unknown or no longer open is refused. That is checked after rule 3, so repeating the request that closed a challenge gives the first receipt. An entry that was written without knowing of a challenge does not answer it. A close has to name every open challenge, or it is refused and shows them. This is the only write that a challenge can hold up. A close ends challenges and answers none.
@@ -117,7 +125,7 @@ That holds also if the state stays the same, as with a second result. A repeat g
 
 **A role with open tasks cannot be deleted.** If the project defines a role that offered a task which is not closed, or that such a task is for, or that has an open challenge on either side, ono refuses to delete the role and names them. Otherwise an accepted task would wait for a role that nobody can be given. A role that is only vacant is no trouble: the next holder finds everything.
 
-**Accepting and the handoff record.** The order is fixed: first `accept`, then a record of [RFD 0016](RFD0016-handoffs.md) for the same task that names the accepted offer in its evidence. The inbox says **who took the task up, and which version**. That record says what is being done, and `decision` still leads to the project's own decision.
+**Accepting and the handoff record.** The order is fixed: first `accept`, then a record of [RFD 0016](RFD0016-handoffs.md) for the same task that names the accepted offer in its evidence, as section 6 there says. The inbox says **who took the task up, and which version**. That record says what is being done, and `decision` still leads to the project's own decision.
 
 - `accept` permits no start. A start needs the record, and whatever the project asks for.
 - If Eng is replaced between the two, the new holder finds the task accepted, with no record. **That does not prove that nothing was started.** It first asks the project and ono what is known of the task, writes a record, and holds the task if that leaves a question open. Where a project still keeps starts elsewhere, that place counts.
@@ -198,6 +206,7 @@ Then the real `ono-otp`, `onod` and store are driven with the steps that the mod
 - **6 · Vacant role, lost hint, no connection.** Offers are found later. Offline reads are marked.
 - **7 · Damaged entry.** One entry is gone. That task says so, the others go on.
 - **8 · Accepted.** Eng accepts and is replaced before there is a handoff record. The new holder finds the task, looks for a start that is not on record, and writes one. If it cannot rule out a start, the task is held. Research amends. The new holder sees that a newer version waits, cannot decline, and accepts it or returns a result. Research closes. At no step is the task on nobody's list.
+- **9 · Work for an older version.** Accept V1, start, amend, accept V2, and a result that names V2 for the work of V1. ono takes the result. Whoever follows the chain of rule 4 finds V1, and must not credit V2. Beside it two that are right: V2 only waits, and the result and the work are both for V1; and V2 is accepted and has a start of its own, made after a record that names V2.
 
 ## 6. Considered and dropped
 
