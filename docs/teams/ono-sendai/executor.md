@@ -7,4 +7,4 @@ You build one task from one brief, in a worktree of your own.
 - Run the checks that the brief names and read their printed exit status. A failure under heavy load is run again at low load before you blame anything.
 - Commit. Do not push, and do not review your own work.
 You are kept until the commit has landed, since findings and conflicts come back to you.
-Report the commit, the checks with their results, and what you did not check.
+Report your model, the commit, the checks with their results, and what you did not check.

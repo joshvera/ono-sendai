@@ -52,7 +52,7 @@ The rest is proposed here. Section 9 lists what the user still has to decide.
 - A lead is a custom role of today with a mark. Its text, holder, last holder and inbox stay where they are.
 - All roles of a project share one set of names, and a spawned role belongs to exactly one lead. So **its name says which lead**.
 - A custom role that is neither stays possible, and works as today.
-- **A session has one lead's role at most.** To give it a second one is refused. A restart gives none back to a successor that has another one by then, and its answer says so. An upgrade keeps the orchestrator's, or else the first by name.
+- **A session has one lead's role at most.** To give it a second one is refused. A restart gives none back to a successor that has another one by then, and its answer says so.
 - **Whoever gets a lead's role belongs to no lead any more**, and the supervision for its former lead goes.
 - A spawned agent, one with a template, can get no fixed role at all. Other custom roles still compose, as in RFD 0018.
 - What a spawned agent has learned ends with it. What has to last, such as a backlog or measurements to compare with, belongs in files or issues. The texts of the roles have to say where.
@@ -66,6 +66,7 @@ type Project = {
     orchestrator: string;                            // one of leads
     leads: Record<string, { vacantSince: number | null; toldVacant: boolean; toldSilence?: number }>;
     spawns: Record<string, Spawn>;                   // not in workerRoles, so nobody can bind one or offer it a task
+    asLeft: { holders: Record<string, string>; digest: string };   // whether an older ono-worker has run since (section 8)
   };
 };
 type Spawn = { lead: string; text: string; max: number; harness?: Harness; model?: string; effort?: Effort };
@@ -117,7 +118,7 @@ ono cannot see which agent calls `agents_create`. It goes by what the call names
 
 - **So a lead has to name the role, or itself.** Its instructions say so (section 6). If it forgets, the agent reports to the orchestrator until `agents_update` with `lead` puts it right. That replaces the supervision for the orchestrator. Signals that wait already stay where they are.
 - More than one of `role`, `lead` and `supervisor` in a call is refused.
-- `agents_update` with `lead` is refused for an agent with a template, since the template says its lead.
+- `agents_update` with `lead` is refused for an agent with a template, since the template says its lead, and for whoever holds a lead.
 - `agents_supervise` stays what it is: one more session that hears of a worker. It does not change whom the worker belongs to.
 - **This is about where reports go, and gives no right.** A wrong name sends reports to the wrong lead and lets nobody do more than today. So it needs no verified caller. Once `ono mcp` can say which session calls, a call from a lead's tab that names nothing can go to that lead by itself.
 - An agent that a *spawned* agent starts belongs to no lead unless the call names one.
@@ -150,7 +151,7 @@ Every place that knows only `{ orchestratorOf }` as a role:
 | `recipient`, `addressee`, `sameTarget` (`draft.ts`) | Know `{ leadOf }`, also for a project that is archived |
 | `isAboutItsReader` (`mailbox.ts`) | A lead does not hear of itself |
 | `place` (`mailbox.ts`), `end` (`roles.ts`) | Mail and supervisions of a session that has ended go to the worker's lead |
-| `promote`, `beginsToRead`, `untell` (`roles.ts`), `untell` (`stuck.ts`) | Run for each lead that is handed over |
+| `promote`, `beginsToRead`, `untell` (`roles.ts`), `untell` (`stuck.ts`) | Run for each lead that is handed over, and when another lead is named as orchestrator. A report of a lead's silence that is dropped unread also clears `toldSilence` |
 | `stuck.ts`, `waiting.ts` | Tell the worker's lead. They skip each prompt for a role today, because its reader would hear of itself. **For a lead other than the orchestrator that is wrong: the orchestrator has to hear of it** |
 | `prompt`, `create`, `wake`, `remove` (`agents.ts`), `update`, `refile`, `assignRole` (`projects.ts`) | The rules above, and the protection from being deleted |
 | `restart.ts`, `upgrade.ts` | The orchestrator's lead counts as one role with two texts |
@@ -250,12 +251,12 @@ A custom role that is neither lead nor spawned has a section of its own, `[roles
 In the same step, and in this order:
 
 1. **The lead that is named as orchestrator goes to the present orchestrator** if nobody holds it. If nobody is the orchestrator, whoever holds that lead becomes it. If both are vacant, the last orchestrator becomes that lead's last holder, so that a restart that is under way still works.
-2. **Another custom role that becomes a lead keeps its holder.** If that holder belonged to a lead or was supervised by the orchestrator, that ends. The orchestrator hears of its trouble, as section 3 says.
+2. **Another custom role that becomes a lead keeps its holder.** If that holder belonged to a lead, that ends, and so does its supervision for the orchestrator's role. The orchestrator hears of its trouble, as section 3 says. A supervision that somebody made for one session by name stays, also if that is the orchestrator's: `agents_unsupervise` ends it. A role that is vacant and has a last holder counts as vacant from this step on.
 3. **An agent that was supervised by the session of a lead now belongs to that lead.** Its supervision becomes one for the lead, with its options. One for the orchestrator goes, since it was there by default. Holders of leads are left out of this: no lead belongs to another.
 4. All other agents belong to no lead and go on reporting to the orchestrator.
 5. Prompts that wait for one of these sessions stay for that session. New ones are for the role.
 
-It is refused, with the names, if
+It is refused in an archived project, as `projects_role` is, and with the names if
 
 - the present orchestrator and the holder of the lead that is named are two sessions,
 - one session would have two leads, or
@@ -299,15 +300,15 @@ A new spec, with two leads, one spawned role each and four sessions:
 - (f) Of each stuck prompt somebody hears who is not its reader, unless it is the orchestrator's own or that role is vacant.
 - (g) No start and no wake goes above `max`.
 - (h) `apply` does all or nothing. A plan from an older team changes nothing.
-- (i) The first team moves no holder, and loses no supervision.
+- (i) The first team moves no holder. Every agent that a role heard of is still heard of by the role that sections 3 and 4 name.
 - (j) The orchestrator is told of each vacancy that lasts, at most once.
-- (k) After `ono team remove` no lead target is left, and no prompt is typed into a second tab.
+- (k) After `ono team remove` no lead target is left, no prompt is typed into a second tab, and the orchestrator supervises each former lead.
 - (l) A project without a team behaves as today.
 - (m) No session has two leads, and none that has one belongs to another.
 - (n) After another lead is named as orchestrator, (a) to (f) hold, and nobody was told anything twice.
 - (o) After any steps of the older code, the upgrade ends in a state in which (a) to (n) hold, and no prompt is gone without a trace.
 
-Each gets a control that breaks without its rule. At least these: the reports of a vacant lead go to the orchestrator; the orchestrator is stored apart and a restart gives back one of the two; a session that is named as supervisor is stored in place of its lead; a prompt for a role is never reported as stuck; `max` does not count agents that are starting; `apply` ignores the digest; an attempt that is out is given to somebody else by `remove`; a restart gives a second lead; the trouble of leads is a stored supervision, and stays as it was when the orchestrator changes; the upgrade keeps a team without looking at what became vacant. Every rule is then driven against the code.
+Each gets a control that breaks without its rule. At least these: the reports of a vacant lead go to the orchestrator; the orchestrator is stored apart and a restart gives back one of the two; a session that is named as supervisor is stored in place of its lead; a prompt for a role is never reported as stuck; `max` does not count agents that are starting; `apply` ignores the digest; an attempt that is out is given to somebody else by `remove`; a restart gives a second lead; the trouble of leads is a stored supervision, and stays as it was when the orchestrator changes; the upgrade keeps a team although the older code has changed something; a removal leaves former leads without a supervision. Every rule is then driven against the code.
 
 `custom-worker-roles.spock` changes where the orchestrator's role moves alone, and `role_texts` where the list and the pair of texts add to the length. `stuck-prompt.spock` and `waiting-prompts.spock` get a second reader.
 
@@ -328,16 +329,19 @@ Until step 4 the team is set with the MCP tool `projects_team_set`.
 - `crates/ono-handoff` reads `orchestrator` and `roleBindings`, which keep their meaning.
 - **An older `ono-worker` cannot read a lead's target. So before a rollback the team is removed from each project**, with `ono team remove` or `projects_team_set` with `team: null`. A setting of `ono-worker` that refuses new teams is turned on first, so that none comes in between. The removal is one step:
   - Leads become plain custom roles with their texts and holders, and the orchestrator stays who it is.
+  - **Each former lead's holder but the orchestrator gets the supervision for the orchestrator that every worker has by default.** None was stored while there was a team.
   - Supervisions, waiting signals and timers of leads become the orchestrator's. A timer's note names the lead that it was for.
   - Prompts for the orchestrator's lead become the orchestrator's, whether they wait or are on their way.
   - Of the other leads, a prompt that is on its way or unconfirmed becomes one for the session that it was sent to, with several attempts that of the latest. A waiting one becomes one for the lead's present holder.
   - It is refused while prompts wait for a vacant lead other than the orchestrator's, and names them: they have to be cancelled, or the lead filled.
   - Templates are dropped, so export the team first. Their agents go on, and are told what is for workers.
 - After that nothing is left that an older one does not know, and nothing that could be out of date when the new one comes back. The team is applied again then.
-- **If somebody rolls back without that**, lead mail stays unread until the new one is back, and the older one may have moved a role meanwhile. The upgrade can refuse nothing, so it always ends in a state that is valid:
-  - If a lead's role is gone, or `Project.orchestrator` is not the holder of the orchestrator's lead, **it removes the team** as above, and `Project.orchestrator` counts. Prompts for a vacant lead go to the shelf, where those for a session that has ended go today, for 7 days.
-  - Otherwise **it keeps the team**. A last holder of the orchestrator's role becomes that of its lead. A lead that has a last holder and no holder is vacant since now, unless that is noted already.
-  - Both are written to the log.
+- **If somebody rolls back without that**, lead mail stays unread until the new one is back, and the older one may have changed what the team rests on. **Then the upgrade removes the team.** It does not try to repair it, so there is one end state:
+  - **How it knows.** With each step the new code keeps `asLeft`: who holds each lead, and a digest of the project's roles, holders and last holders, of which sessions belong to it and have not ended, and of their supervisions. An older one leaves that as it was. When the state is loaded, the two are compared. If they agree, nothing that matters here has changed and the team stays, so an ordinary start changes nothing.
+  - **What it does.** The same as the removal above, with `Project.orchestrator` as the one that counts. It can refuse nothing, so prompts for a vacant lead go to the shelf, where those for a session that has ended go today, for 7 days.
+  - Who held a lead by `asLeft` gets the default supervision too, if it is still in the project, is not the orchestrator and nobody supervises it. The older code took the role away and gave it none.
+  - A supervision for a lead is dropped if its worker is not in the project any more. If the orchestrator then supervises a worker twice, the two become one.
+  - It is written to the log, with the team as it was, so that it can be applied again.
 
 ## 9. Open
 
