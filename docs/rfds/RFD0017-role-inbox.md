@@ -1,9 +1,9 @@
 # RFD 0017: a role's inbox
 
-- Status: Draft, for review. The rules were accepted by an independent critic of another model after four rounds. This text was reviewed, and tightened after that by a second design for the tools: a repeat compares the whole request, a result names the accepted offer, and `read` also reads one task. Those changes were reviewed too. There is no model yet, and nothing is built
+- Status: Draft, for review. The rules were accepted by an independent critic of another model after four rounds. This text was reviewed, and tightened after that by a second design for the tools: a repeat compares the whole request, a result names the accepted offer, and `read` also reads one task. Those changes were reviewed too. A model was written from an earlier version, and is in review. What it found is taken in here, and that is not reviewed yet. Nothing is built
 - Date: 2026-12-30
 - Step 2 of [RFD 0016](RFD0016-handoffs.md). Builds on how a caller is identified in [RFD 0013](RFD0013-report-status.md)
-- Model: `specs/handoff-inbox.spock`, to be written from sections 2 and 4, and reviewed before any code
+- Model: `specs/handoff-inbox.spock`, from sections 2 and 4, reviewed before any code
 - Checked against `main` at `c95ed6c`
 
 ## Summary
@@ -32,25 +32,27 @@ In this text, *Research* is the role that offers and *Eng* the role that the tas
 
 **1. Two places, one job each.**
 
-- The local Git store keeps the **text** of an entry, under its digest, in a ref of its own under `refs/ono-inbox/v1/<project>/`, outside the refs of `ono-handoff`. The project is in the name, since a read without a connection has nothing else that says whose a text is. It is only ever created, and creating the same text again succeeds. It never leaves the machine.
-- `ono-otp` keeps **which entries count, and in what order**: task, kind, digest of the text, the entries and challenges that it names, sender's session and role, operation ID, digest of the whole request. No text.
+- The local Git store keeps each **entry** whole, in a ref of its own under `refs/ono-inbox/v1/<project>/`, outside the refs of `ono-handoff`. The project is in the name, since a read without a connection has nothing else that says whose an entry is. It never leaves the machine.
+- **An entry has one digest, and that is of everything the caller asked for**: project, task, operation ID, the tool, new or amended, both roles, the head, the entries that it names, the challenges that it answers as a set, and the text. So two entries with the same words are still two, and damage to one concerns no other.
+- **An entry is never changed. It can be put right.** If it is there and whole, storing it again does nothing. If it is damaged or gone, it is written anew. That is safe, since only the same contents have that digest. `onod` always looks whether it is whole, and never takes "it is there" for "it is stored".
+- `ono-otp` keeps **which entries count, and in what order**. For each it has the digest and what its checks need: task, tool, both roles, the head, the entry that a challenge questions, the challenges that an entry answers, the offer that a result names, sender's session and role, operation ID. No text.
 - An entry that is only in Git does not count and holds nothing.
 
 **2. A write.**
 
 1. `onod` finds the caller's tab from its process, never from what it says, and checks that the tab's main agent made the call (section 3). In doubt it refuses.
-2. `onod` stores the text durably.
-3. `onod` asks `ono-otp` to commit. In **one transition** `ono-otp` looks up the operation ID, checks that this session holds the needed role now, checks the task's state and, for all but a challenge, that its head is still the one the caller named, appends the entry, and notes a hint for the role that it concerns (rule 4).
+2. `onod` stores the entry durably, and has seen that it is whole.
+3. `onod` asks `ono-otp` to commit. The request names the project, and a session of another one is refused. In **one transition** `ono-otp` looks up the operation ID, checks that this session holds the needed role now and that the project defines the role that a new offer is for, checks the task's state and, for all but a challenge and an answer, that its head is still the one the caller named, appends the entry, and notes a hint for the role that it concerns (rule 4).
 
 A change of role is another transition, so a write is either before it or refused. If anything breaks before step 3, nothing happened, and at worst an unused text is left. If the reply is lost, repeating gives the first receipt.
 
 **3. Repeats.** An operation ID belongs to a task, not to a session, and to all tools of the inbox together.
 
-**The request that is compared is the whole one**, and not only the text: the tool, new or amended, the roles, the head and the entries that it names, the challenges that it answers as a set, and the digest of the text. Otherwise a result with the same text for another offer would get the receipt of the first.
+**What is compared is the digest of the entry**, so the whole request and not only the text. Otherwise a result with the same text for another offer would get the receipt of the first.
 
-- Same ID, session and request: the first receipt, also after the role moved or the session ended. It has no new effect.
+- Same ID, session and request: the first receipt, also after the role moved or the session ended. It has no new effect, and puts the entry right if that was damaged.
 - Same ID with another request, or from another session: refused as a conflict, and never answered with the earlier receipt. This includes a successor after `ono restart`. It reads the inbox and sees what was committed.
-- Not committed before, and the role is gone: refused.
+- Not committed before, and the role is gone: refused. That is only for now: the same request counts if the session gets the role back and the head is still the same.
 
 **4. Entries and states.** A task has one offering role and one home role, which differ. A named role is one that the project defines, or the orchestrator's. A task's **head** is its latest offer, accept, decline or result.
 
@@ -66,14 +68,15 @@ The tools are those of the local MCP server `ono_handoff`. Texts may write `ono_
 | `result` | the home role. Names the accepted offer, which is older than the latest one if a newer version waits | accepted, returned | returned |
 | `close` | the offering role | offered (that withdraws it), declined, returned | closed, for good |
 | `challenge` | a holder of a named role, on an entry of another role | all but closed | unchanged |
+| `answer` | the role that the challenges are addressed to. Names one or more of them | all but closed | unchanged |
 
-All but the challenge are written against the head, and all but the challenge and the close become the new head. Doing the same again corrects or answers. An amended offer after a decline or a result clears the accepted version, so the task has to be accepted anew.
+All but the challenge and the answer are written against the head, and all but those two and the close become the new head. Doing the same again corrects or answers. An amended offer after a decline or a result clears the accepted version, so the task has to be accepted anew.
 
 **A result names the offer that is accepted now**, and is refused with any other. If a newer version waits, the result says nothing about that one, and the lists show it as not satisfied. Who accepts the newer version has taken that one up. If the work was still done for the older one, the text of the result says so.
 
 **An accepted task leaves that state only by a result**, also when Eng stops the work. It cannot be declined or closed. If Research wants it stopped, it says so in an amendment.
 
-**Challenges.** A challenge names the offer, accept, decline or result that it questions, which can be an older one, and is addressed to the role that wrote it. It does not move the head, so it never makes another's write stale. **It stays open until an offer, accept, decline or result of the addressed role names it as answered, or the task is closed.** A role can only answer challenges that are addressed to it. An ID that is unknown, named twice, or no longer open is refused. That is checked after rule 3, so repeating the request that closed a challenge gives the first receipt. An entry that was written without knowing of a challenge does not answer it. A close has to name every open challenge, or it is refused and shows them. This is the only write that a challenge can hold up.
+**Challenges.** A challenge names the offer, accept, decline or result that it questions, which can be an older one, and is addressed to the role that wrote it. It does not move the head, so it never makes another's write stale. **It stays open until an `answer`, offer, accept, decline or result of the addressed role names it as answered, or the task is closed.** `answer` is there because the others do something else besides: without it, Eng could not say why it accepted a version without taking up the newer one that waits. A role can only answer challenges that are addressed to it, and an entry that names another one is refused. An ID that is unknown, named twice, or no longer open is refused. That is checked after rule 3, so repeating the request that closed a challenge gives the first receipt. An entry that was written without knowing of a challenge does not answer it. A close has to name every open challenge, or it is refused and shows them. This is the only write that a challenge can hold up.
 
 **What is open, and for whom.** `inbox` (read, any session of the project) lists by role:
 
@@ -81,7 +84,11 @@ All but the challenge are written against the head, and all but the challenge an
 - declined and returned tasks, for the offering role, until it closes or amends them
 - open challenges, for the role that they are addressed to
 
-So a task that is not closed is always on one role's list. Hints go to the role whose list changed.
+So a task that is not closed always waits for one role. Apart from that, `inbox` shows a role **what it has asked for**, until the task is closed: the tasks that it offered and that wait for the other role, with their state, and its own challenges, with their answers. Nothing there waits for it, and nobody has to confirm that they have read it.
+
+A hint goes to the role for which something new waits, and to the role whose challenge was answered. An accept alone gives none. The offering role sees it when it reads.
+
+**A role with open tasks cannot be deleted.** If the project defines a role that offered a task which is not closed, or that such a task is for, or that has an open challenge on either side, ono refuses to delete the role and names them. Otherwise an accepted task would wait for a role that nobody can be given. A role that is only vacant is no trouble: the next holder finds everything.
 
 **Accepting and the handoff record.** The order is fixed: first `accept`, then a record of [RFD 0016](RFD0016-handoffs.md) for the same task that names the accepted offer in its evidence. The inbox says **who took the task up, and which version**. That record says what is being done, and `decision` still leads to the project's own decision.
 
@@ -90,9 +97,9 @@ So a task that is not closed is always on one role's list. Hints go to the role 
 - The inbox never reads the records, and `ono-handoff` never reads the inbox. A task on both lists is no contradiction: one is about the agreement, the other about the work.
 - Delivery and reading accept nothing.
 
-**5. Reads.** `inbox` lists. (`read` is about the inbox. The handoff record has `status` for that, RFD 0016.) `read` gives either the whole text of one entry by its digest, or the history of one task, also of a closed one: its entries in order, its state, head and challenges. Both are for any session of the project, so a worker or a reviewer can read exactly the version that it was given. A digest is only answered if a committed entry of this project has it. `inbox` takes the order from `ono-otp` and the text from the store. Without a connection writes are refused, and every read shows only the local texts of this project, marked "not verified, may be incomplete". It cannot say which of them count or in what order. Nobody may conclude from it that nothing is open, or that a task does not exist. A text that is missing or does not match its digest is shown as damaged and concerns that task only.
+**5. Reads.** `inbox` lists. (`read` is about the inbox. The handoff record has `status` for that, RFD 0016.) `read` gives either one entry whole, by its digest, or the history of one task, also of a closed one: its entries in order, its state, head and challenges. Both are for any session of the project, so a worker or a reviewer can read exactly the version that it was given. A digest is only answered if a committed entry of this project has it. `inbox` takes the order from `ono-otp` and the text from the store. Without a connection writes are refused, and every read shows only the local entries of this project, marked "not verified, may be incomplete". It cannot say which of them count or in what order. Nobody may conclude from it that nothing is open, or that a task does not exist. An entry that is missing or does not match its digest is shown as damaged. That concerns this task only, and stops nobody from writing on it.
 
-**6. Hints.** One "your inbox changed" for each role, merged, with no text of an entry. A lost one loses nothing, because every start, transfer and normal wake reads the inbox first. It must never go to `unresolved`, where a person has to settle it.
+**6. Hints.** One "your inbox changed" for each role, merged, with no text of an entry. A lost one loses nothing, because every start, transfer and normal wake reads the inbox first. It must never go to `unresolved`, where a person has to settle it. So it is no ordinary wake: one of those goes there after ono has given up on it twice. A hint that ono gives up on is dropped.
 
 ## 3. Which agent in a tab calls
 
@@ -133,24 +140,24 @@ Until its sign is built and checked, writes from a harness are refused.
 
 ## 4. The model
 
-It comes first, and is reviewed by a different model before any code. Git is only "the text is durable, or not".
+It comes first, and is reviewed by a different model before any code. Git is only "the entry is stored and whole, or damaged, or not there".
 
 - **State:** two sessions of which one may end and be replaced, two roles, two tasks with their states, latest and accepted version, stored texts, the committed order, open challenges, hints, requests and replies on their way.
 - **Holds always:**
   - (a) Nothing was committed in a role's name by a session that did not hold it at that step.
-  - (b) One operation has at most one effect.
-  - (c) Every committed entry had a durable text when it was committed. If it is gone later, the task is shown as damaged.
+  - (b) One operation has at most one effect, and an exact repeat gets its first receipt, also if the entry was damaged since.
+  - (c) Every committed entry was stored and whole when `onod` asked for the commit. `ono-otp` knows nothing of texts, so it can be damaged on the way. If it is damaged or gone, now or later, the task is shown as damaged.
   - (d) A connected read shows every task that is not closed to the role it waits for, whatever became of the hints.
   - (e) No crash holds a task, and one task never holds another.
   - (f) A write against an old head never changes the task.
   - (g) An unverified read never says "nothing open".
-  - (h) A challenge never changes the head, so another's write against that head still succeeds, except a close.
+  - (h) A challenge or an answer never changes the head, the state, the accepted offer or a newer one that waits. So another's write against that head still succeeds, except a close after a challenge.
   - (i) An operation ID with another request or from another session is refused.
   - (j) An open challenge ends only by an entry of the addressed role that names it, or by a close that names it.
-  - (k) An accepted task stays accepted until a result, and every task that is not closed is on exactly one role's list, apart from challenges.
+  - (k) An accepted task stays accepted until a result, and every task that is not closed waits for exactly one role, apart from challenges, and the project has that role.
   - (l) A result names the offer that was accepted at that step.
-- **Mutants, each has to break the one named:** believe the role that the caller states, take an ended or archived session for a holder, check and commit in two steps (a); a repeat has a second effect (b); commit before the text is durable (c); list only what had a hint (d); one damaged text fails the whole list (e); ignore the head (f); report an unverified read as empty (g); a challenge moves the head (h); answer an ID that comes with another text, with the same text and another tool, offer or challenge, or from another session, with the earlier receipt (i); a new head ends all challenges (j); a close or a decline takes an accepted task (k); a result may name any offer of the task (l).
-- **Reachable:** a former holder is refused, and accepted again after A → B → A; a write is committed just before a transfer and the new holder sees it; an offer comes while the role is vacant; a reply is lost, the role moves, and the repeat gives the first receipt; a successor repeats it and is refused; a challenge and an amendment cross, and the challenge is still open; a result names the accepted offer while a newer one waits; a damaged text beside a healthy task; a decline and an accept of the same head cross, and one is refused; an accepted task with a newer version waiting, then a result for the older one.
+- **Mutants, each has to break the one named:** believe the role that the caller states, take an ended or archived session for a holder, check and commit in two steps (a); a repeat has a second effect, or is refused because of damage (b); commit before the text is durable, or take a damaged entry for a stored one (c); list only what had a hint (d); one damaged text fails the whole list (e); ignore the head (f); report an unverified read as empty (g); a challenge moves the head, or an answer takes up the newer version (h); answer an ID that comes with another text, with the same text and another tool, offer or challenge, or from another session, with the earlier receipt (i); a new head ends all challenges (j); a close or a decline takes an accepted task, or a role with open tasks is deleted (k); a result may name any offer of the task (l).
+- **Reachable:** a former holder is refused, and accepted again after A → B → A; a write is committed just before a transfer and the new holder sees it; an offer comes while the role is vacant; a reply is lost, the role moves, and the repeat gives the first receipt; a successor repeats it and is refused; a challenge and an amendment cross, and the challenge is still open; a result names the accepted offer while a newer one waits; a damaged text beside a healthy task; a repeat that puts its damaged entry right; Eng answers a challenge while a newer version waits, and the asking role finds the answer; a decline and an accept of the same head cross, and one is refused; an accepted task with a newer version waiting, then a result for the older one.
 
 Then the real `ono-otp`, `onod` and store are driven with the steps that the model picks. The drive has to notice when (a), (b), (c), (i) or (j) is broken in the code.
 

@@ -246,6 +246,6 @@ A spec of its own, with `publish` as one step, since `specs/handoff-store.spock`
 
 ### Open
 
-- Who takes over the tasks of a role that is deleted. The proposal is that a role that owns tasks with a record is not deleted without a person's decision.
+- Who takes over the tasks of a role that is deleted. A role with open tasks in the inbox cannot be deleted (RFD 0017). `ono-otp` does not know which records are of work that is over, so for those the proposal is that a person decides.
 - Whether a first record of a task that is in the inbox has to come from the role that accepted it. `ono-otp` could check that in the same step.
 - How long steps 4 to 6 take together. To be measured with the inbox's commit.
