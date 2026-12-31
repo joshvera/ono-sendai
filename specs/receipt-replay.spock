@@ -1,0 +1,94 @@
+// RFD 0001, "A held tab frees itself". One paste, no prompt hook. The turn ended
+// while onod waited. It gave up offline. The two fresh looks in drive/freeing.spock
+// can free the tab before reconnect, before the receipt's ack, or afterwards.
+//
+// On reconnect the worker hears events, including any ready, BEFORE unresolved.
+// The latter closes its view of the gate. Replies to retries of the old attempt
+// can close it too. Once the worker acknowledges, no more such retries are due.
+const REPEAT_IF_FREE: Bool;
+const REPEAT_IF_HELD: Bool;
+
+struct Replay {
+    freed: Bool,         // The first paste no longer holds the tab.
+    online: Bool,
+    ready: Bool,         // The worker heard ready after the most recent replay.
+    unconfirmed: Bool,   // The worker has put the first message aside.
+    acknowledged: Bool,  // onod has heard the ack.
+    queued: Bool,        // The follow-up still waits eleven minutes after submission.
+    offers: 0..=2,       // How often the worker offered the follow-up to onod.
+    pastes: 1..=2,
+}
+
+impl Replay {
+    action init() -> Replay {
+        Replay {
+            freed: false, online: false, ready: false, unconfirmed: false, acknowledged: false,
+            queued: false, offers: 0, pastes: 1,
+        }
+    }
+    action free_tab(self) -> Replay {
+        require !self.freed;
+        if self.queued {
+            Self { ..self, freed: true, queued: false, offers: self.offers + 1, pastes: 2 }
+        } else { Self { ..self, freed: true, ready: self.online } }
+    }
+    action reconnect(self) -> Replay {
+        require !self.online;
+        Self { ..self, online: true, unconfirmed: true }
+    }
+    action lose_ack(self) -> Replay {
+        require self.online && !self.acknowledged;
+        Self { ..self, online: false, ready: false }
+    }
+    // Drain the replies and the ack, then submit once. With the gate closed a
+    // premature offer is refused. A later ready would have to offer it again.
+    action acknowledge_then_follow_up(self) -> Replay {
+        require self.online && !self.acknowledged;
+        let offer = if self.freed { self.ready || REPEAT_IF_FREE } else { REPEAT_IF_HELD };
+        Self {
+            ..self, ready: false, acknowledged: true, queued: !(offer && self.freed),
+            offers: if offer { 1 } else { 0 },
+            pastes: if offer && self.freed { 2 } else { 1 },
+        }
+    }
+    action next(self) -> Replay {
+        any { self.free_tab(), self.reconnect(), self.lose_ack(), self.acknowledge_then_follow_up() }
+    }
+    fn a_free_tab_takes_the_follow_up(self) -> Bool {
+        !(self.freed && self.acknowledged) || (!self.queued && self.pastes == 2 && self.unconfirmed)
+    }
+    fn no_offer_to_a_held_tab(self) -> Bool { self.freed || self.offers == 0 }
+}
+
+model receipt_replay {
+    const REPEAT_IF_FREE = true;
+    const REPEAT_IF_HELD = false;
+    init = Replay::init;
+    next = Replay::next;
+    deadlock = false;
+    invariants = [Replay::a_free_tab_takes_the_follow_up, Replay::no_offer_to_a_held_tab];
+}
+
+model only_an_untyped_attempt_repeats_ready {
+    ..receipt_replay;
+    const REPEAT_IF_FREE = false;
+    expect = invariant(Replay::a_free_tab_takes_the_follow_up);
+}
+
+model even_a_held_tab_repeats_ready {
+    ..receipt_replay;
+    const REPEAT_IF_HELD = true;
+    expect = invariant(Replay::no_offer_to_a_held_tab);
+}
+
+test replay_drive {
+    model = receipt_replay;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/receipt-replay.mjs";
+    seeds = 48;
+    steps = 12;
+    disabled_every = 4;
+    coverage = strict;
+    expect = ok;
+}

@@ -435,6 +435,32 @@ fn a_turn_that_was_over_when_onod_gave_up_frees_the_tab() {
         assert_eq!((pastes(&h), h.tab.deletions), (2, 0), "{harness:?}");
     }
 }
+
+/// On reconnect the worker hears the events first, then the unresolved receipt. The
+/// latter closes its view of the gate even if the tab has freed itself in the meantime.
+#[test]
+fn a_freed_tab_says_ready_again_after_its_unresolved_receipt_is_acknowledged() {
+    let mut h = ready(Harness::Claude);
+    assert_eq!(h.send("a"), busy(BusyState::Typing));
+    turn(&mut h, Status::Done);
+    h.seconds(12);
+    assert!(is_ready(&h));
+    while let Some(event) = h.s().events().front().cloned() {
+        assert!(h.log.acknowledge("s", &event.id).unwrap());
+    }
+    assert_eq!(h.log.unresolved().collect::<Vec<_>>(), [&key()]);
+    // The worker can ask about the first paste again before it hears the receipt.
+    assert_eq!(h.send("a"), busy(BusyState::Unconfirmed));
+    assert!(h.log.acknowledge_unresolved(&key()).unwrap());
+    assert!(
+        is_ready(&h),
+        "the worker has no fresh ready for the follow-up"
+    );
+    assert_eq!(h.s().receipt(&key()), Some(Receipt::Abandoned));
+    assert_eq!(h.send("b"), busy(BusyState::Typing));
+    assert_eq!((pastes(&h), h.tab.deletions), (2, 0));
+}
+
 #[test]
 fn a_turn_that_did_not_end_with_done_while_onod_waited_frees_nothing() {
     for end in [Status::Error, Status::Idle] {
