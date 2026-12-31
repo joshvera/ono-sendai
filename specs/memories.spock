@@ -1,0 +1,892 @@
+// RFD 0019: memories, short notes that agents keep on purpose and find with `search`. Design: docs/rfds/RFD0019-memories.md.
+//
+// `Rights`: who may change a memory, and what they must have read for it.
+// `Chains`: what the memories say. One is put in another's place, and a person edits, restores, promotes and erases while
+//           agents go on. No fact is lost that nobody gave up.
+//
+// How words leave the file, `recalld redact`, `recalld forget` and running answers are in `memories-erasing.spock`. Each call
+// is one transaction of the one writer of `memory.db`, so it is one action here.
+//
+// A model whose name says what goes wrong leaves one rule out, or reads the RFD's text in another way, and has to fail.
+//
+// Not modeled, so they need tests: ranking, which memories are called similar, limits of length, the redactor, which folder is
+// which repository, and whether a model follows what it reads. That a corrected memory really has the other one's facts is up
+// to the agent, and taken for granted here.
+
+type Id;
+
+const VERSIONS: Int;
+
+// The first is 1. 0 is none.
+type Version = 0..=VERSIONS;
+
+// ─── Who may change what ──────────────────────────────────────────────────────
+
+type Session;
+
+const CHECKS_THE_VERSION: Bool;
+const CHECKS_THE_VERSION_FOR_A_PERSON: Bool;
+const PROTECTS_WHAT_A_PERSON_RETIRED: Bool;
+const EVERYWHERE_IS_THE_PERSONS: Bool;
+const IDS_ARE_NEVER_USED_AGAIN: Bool;
+const LISTS_NAME_THE_VERSION: Bool;
+
+type State =
+    | Absent
+    | Active
+    | Retired
+    | Erased
+
+type Reach =
+    | Repository
+    // Every session on the machine finds these.
+    | EveryRepository
+
+// Another memory with the same ID, after the first one was erased.
+type Life = 0..=1;
+
+// What somebody knows of a memory. `whole` is false if it was only the line, without the detail.
+struct Seen {
+    life: Life,
+    version: Version,
+    whole: Bool,
+}
+
+struct Rights {
+    state: Map<Id, State>,
+    reach: Map<Id, Reach>,
+    life: Map<Id, Life>,
+    version: Map<Id, Version>,
+    // Who made this version. None is a person.
+    by: Map<Id, Option<Session>>,
+    // The one for every repository that was made of it.
+    promoted_to: Map<Id, Option<Id>>,
+    seen: Map<Session, Map<Id, Option<Seen>>>,
+    // What a command has shown to a person. They can take their time before they answer.
+    shown: Map<Id, Option<Seen>>,
+}
+
+impl Rights {
+    action init() -> Rights {
+        Rights {
+            state: {i -> Absent for i: Id},
+            reach: {i -> Repository for i: Id},
+            life: {i -> 0 for i: Id},
+            version: {i -> 0 for i: Id},
+            by: {i -> None for i: Id},
+            promoted_to: {i -> None for i: Id},
+            seen: {s -> {i -> None for i: Id} for s: Session},
+            shown: {i -> None for i: Id},
+        }
+    }
+
+    fn is_there(self, i: Id) -> Bool {
+        self.state[i] in {Active, Retired}
+    }
+
+    fn present(self, i: Id) -> Seen {
+        Seen { life: self.life[i], version: self.version[i], whole: true }
+    }
+
+    // What the daemon can compare: only the number.
+    fn names_the_present_version(self, seen: Option<Seen>, i: Id) -> Bool {
+        match seen {
+            Some(it) => it.version == self.version[i],
+            None => false,
+        }
+    }
+
+    fn knows(self, s: Session, i: Id, what: Seen) -> Map<Session, Map<Id, Option<Seen>>> {
+        self.seen.update(s, self.seen[s].update(i, Some(what)))
+    }
+
+    fn changed(self, i: Id, state: State, by: Option<Session>) -> Rights {
+        Rights {
+            ..self,
+            state: self.state.update(i, state),
+            version: self.version.update(i, self.version[i] + 1),
+            by: self.by.update(i, by),
+            promoted_to: self.promoted_to.update(i, None),
+        }
+    }
+
+    // The answer has the new version, so the session has read that one.
+    fn changed_by(self, s: Session, i: Id, state: State) -> Rights {
+        let now = self.changed(i, state, Some(s));
+        Rights { ..now, seen: now.knows(s, i, now.present(i)) }
+    }
+
+    fn a_session_may_change(self, s: Session, i: Id) -> Bool {
+        self.is_there(i)
+        && self.version[i] < VERSIONS
+        && self.seen[s][i] != None
+        && (!CHECKS_THE_VERSION || self.names_the_present_version(self.seen[s][i], i))
+        && (!PROTECTS_WHAT_A_PERSON_RETIRED || self.state[i] == Active || self.by[i] != None)
+        && (!EVERYWHERE_IS_THE_PERSONS || self.reach[i] != EveryRepository)
+    }
+
+    action a_session_saves(self, s: Session, i: Id, reach: Reach) -> Rights {
+        require self.state[i] == Absent;
+        require !EVERYWHERE_IS_THE_PERSONS || reach == Repository;
+        let now = self.changed_by(s, i, Active);
+        Rights { ..now, reach: self.reach.update(i, reach) }
+    }
+
+    // With `search`, with `open`, or in the answer that refuses an old version.
+    action a_session_reads(self, s: Session, i: Id) -> Rights {
+        require self.is_there(i) && self.seen[s][i] != Some(self.present(i));
+        Rights { ..self, seen: self.knows(s, i, self.present(i)) }
+    }
+
+    // `search` without `queries` has one line each, and so have the similar ones in the answer of `remember`.
+    action a_session_reads_only_the_line(self, s: Session, i: Id) -> Rights {
+        require LISTS_NAME_THE_VERSION && self.state[i] == Active;
+        require !self.names_the_present_version(self.seen[s][i], i);
+        Rights { ..self, seen: self.knows(s, i, Seen { ..self.present(i), whole: false }) }
+    }
+
+    // A retired one is active again.
+    action a_session_corrects(self, s: Session, i: Id) -> Rights {
+        require self.a_session_may_change(s, i);
+        self.changed_by(s, i, Active)
+    }
+
+    action a_session_retires(self, s: Session, i: Id) -> Rights {
+        require self.a_session_may_change(s, i) && self.state[i] == Active;
+        self.changed_by(s, i, Retired)
+    }
+
+    action a_person_is_shown(self, i: Id) -> Rights {
+        require self.is_there(i) && self.shown[i] != Some(self.present(i));
+        Rights { ..self, shown: self.shown.update(i, Some(self.present(i))) }
+    }
+
+    fn a_person_may_change(self, i: Id) -> Bool {
+        self.is_there(i)
+        && self.version[i] < VERSIONS
+        && self.shown[i] != None
+        && (!CHECKS_THE_VERSION_FOR_A_PERSON || self.names_the_present_version(self.shown[i], i))
+    }
+
+    fn answered(self, i: Id) -> Rights {
+        Rights { ..self, shown: self.shown.update(i, None) }
+    }
+
+    action a_person_edits_or_restores(self, i: Id) -> Rights {
+        require self.a_person_may_change(i);
+        self.changed(i, Active, None).answered(i)
+    }
+
+    action a_person_retires(self, i: Id) -> Rights {
+        require self.a_person_may_change(i) && self.state[i] == Active;
+        self.changed(i, Retired, None).answered(i)
+    }
+
+    // A new one with the same text holds everywhere, and stands in the place of the repository's.
+    action a_person_promotes(self, i: Id, copy: Id) -> Rights {
+        require self.a_person_may_change(i);
+        require self.state[i] == Active && self.reach[i] == Repository && self.state[copy] == Absent;
+        let now = self.changed(copy, Active, None).changed(i, Retired, None).answered(i);
+        Rights {
+            ..now,
+            reach: now.reach.update(copy, EveryRepository),
+            promoted_to: now.promoted_to.update(i, Some(copy)),
+        }
+    }
+
+    action a_person_erases(self, i: Id) -> Rights {
+        require self.is_there(i) && self.life[i] == 0 && self.shown[i] != None;
+        require !CHECKS_THE_VERSION_FOR_A_PERSON || self.names_the_present_version(self.shown[i], i);
+        let now = self.answered(i);
+        Rights {
+            ..now,
+            state: self.state.update(i, if IDS_ARE_NEVER_USED_AGAIN { Erased } else { Absent }),
+            reach: self.reach.update(i, Repository),
+            life: self.life.update(i, if IDS_ARE_NEVER_USED_AGAIN { 0 } else { 1 }),
+            version: self.version.update(i, 0),
+            by: self.by.update(i, None),
+            promoted_to: {j -> if j == i || self.promoted_to[j] == Some(i) {
+                None
+            } else {
+                self.promoted_to[j]
+            } for j: Id},
+        }
+    }
+
+    action next(self) -> Rights {
+        any {
+            any s: Session, i: Id {
+                self.a_session_reads(s, i),
+                self.a_session_reads_only_the_line(s, i),
+                self.a_session_corrects(s, i),
+                self.a_session_retires(s, i),
+                any reach: Reach {
+                    self.a_session_saves(s, i, reach)
+                },
+            },
+            any i: Id {
+                self.a_person_is_shown(i),
+                self.a_person_edits_or_restores(i),
+                self.a_person_retires(i),
+                self.a_person_erases(i),
+                any copy: Id {
+                    self.a_person_promotes(i, copy)
+                },
+            },
+        }
+    }
+
+    fn nobody_overwrites_what_they_have_not_read(self, next: Rights) -> Bool {
+        all i: Id {
+            self.is_there(i) && next.is_there(i) && next.version[i] != self.version[i] ==> match next.by[i] {
+                Some(s) => self.seen[s][i] == Some(self.present(i)),
+                None => self.shown[i] == Some(self.present(i)),
+            }
+        }
+    }
+
+    fn nobody_erases_what_they_have_not_read(self, next: Rights) -> Bool {
+        all i: Id { self.is_there(i) && !next.is_there(i) ==> self.shown[i] == Some(self.present(i)) }
+    }
+
+    fn agents_leave_alone_what_is_the_persons(self, next: Rights) -> Bool {
+        all i: Id {
+            next.version[i] != self.version[i] && next.by[i] != None ==>
+                next.reach[i] == Repository && !(self.state[i] == Retired && self.by[i] == None)
+        }
+    }
+
+    // Section 6: "else both would be found, and could come to contradict each other". Only a person can want that.
+    fn no_agent_makes_two_of_a_promoted_one(self, next: Rights) -> Bool {
+        all i: Id {
+            match self.promoted_to[i] {
+                Some(copy) => next.state[i] == Active && next.state[copy] == Active ==> next.by[i] == None,
+                None => true,
+            }
+        }
+    }
+
+    // Witnesses.
+    fn no_promoted_one_comes_back(self, next: Rights) -> Bool {
+        all i: Id { self.promoted_to[i] != None ==> next.state[i] != Active }
+    }
+
+    fn nobody_is_refused_for_an_old_version(self) -> Bool {
+        !(
+            exists s: Session, i: Id {
+                self.is_there(i) && self.seen[s][i] != None && !self.names_the_present_version(self.seen[s][i], i)
+            }
+        )
+    }
+}
+
+model rights {
+    type Id = {m1, m2};
+    type Session = {s1, s2};
+    const VERSIONS = 4;
+    const CHECKS_THE_VERSION = true;
+    const CHECKS_THE_VERSION_FOR_A_PERSON = true;
+    const PROTECTS_WHAT_A_PERSON_RETIRED = true;
+    const EVERYWHERE_IS_THE_PERSONS = true;
+    const IDS_ARE_NEVER_USED_AGAIN = true;
+    const LISTS_NAME_THE_VERSION = false;
+    // Of `Chains`.
+    const SCOPES = {Here};
+    const TWO_TERMINALS = false;
+    const LOOKS_AGAIN = AtAllOfThem;
+    const REPLACEMENT_IS_ACTIVE = true;
+    const REPLACES_IN_ONE_SCOPE = true;
+    const SEARCH_FOLLOWS_THE_CHAIN = true;
+    const PASSES_THE_REPLACEMENT_ON = true;
+    const NAMES_THE_WHOLE_CHAIN = true;
+    const REFUSES_WHAT_IS_BEING_ERASED = true;
+    const ONLY_AGENTS_NAME_A_REPLACEMENT = true;
+    init = Rights::init;
+    next = Rights::next;
+    symmetry = [Id, Session];
+    step_properties = [
+        Rights::nobody_overwrites_what_they_have_not_read,
+        Rights::nobody_erases_what_they_have_not_read,
+        Rights::agents_leave_alone_what_is_the_persons,
+        Rights::no_agent_makes_two_of_a_promoted_one,
+    ];
+    // Versions are used up, or all is erased.
+    deadlock = false;
+}
+
+model the_later_correction_wins {
+    ..rights;
+    const CHECKS_THE_VERSION = false;
+    expect = step_property(Rights::nobody_overwrites_what_they_have_not_read);
+}
+
+model a_person_overwrites_what_changed_meanwhile {
+    ..rights;
+    const CHECKS_THE_VERSION_FOR_A_PERSON = false;
+    step_properties = [Rights::nobody_overwrites_what_they_have_not_read];
+    expect = step_property(Rights::nobody_overwrites_what_they_have_not_read);
+}
+
+model a_person_erases_what_changed_meanwhile {
+    ..rights;
+    const CHECKS_THE_VERSION_FOR_A_PERSON = false;
+    step_properties = [Rights::nobody_erases_what_they_have_not_read];
+    expect = step_property(Rights::nobody_erases_what_they_have_not_read);
+}
+
+model a_list_is_taken_for_the_whole_text {
+    ..rights;
+    const LISTS_NAME_THE_VERSION = true;
+    expect = step_property(Rights::nobody_overwrites_what_they_have_not_read);
+}
+
+model an_erased_ones_id_is_used_again {
+    ..rights;
+    const IDS_ARE_NEVER_USED_AGAIN = false;
+    expect = step_property(Rights::nobody_overwrites_what_they_have_not_read);
+}
+
+model an_agent_can_save_for_every_repository {
+    ..rights;
+    const EVERYWHERE_IS_THE_PERSONS = false;
+    expect = step_property(Rights::agents_leave_alone_what_is_the_persons);
+}
+
+model an_agent_brings_back_what_a_person_retired {
+    ..rights;
+    const PROTECTS_WHAT_A_PERSON_RETIRED = false;
+    expect = step_property(Rights::agents_leave_alone_what_is_the_persons);
+}
+
+model an_agent_brings_back_the_repositorys_half {
+    ..rights;
+    const PROTECTS_WHAT_A_PERSON_RETIRED = false;
+    step_properties = [Rights::no_agent_makes_two_of_a_promoted_one];
+    expect = step_property(Rights::no_agent_makes_two_of_a_promoted_one);
+}
+
+model a_person_can_bring_back_a_promoted_one {
+    ..rights;
+    step_properties = [Rights::no_promoted_one_comes_back];
+    expect = step_property(Rights::no_promoted_one_comes_back);
+}
+
+model a_version_can_be_too_old {
+    ..rights;
+    step_properties = [];
+    invariants = [Rights::nobody_is_refused_for_an_old_version];
+    expect = invariant(Rights::nobody_is_refused_for_an_old_version);
+}
+
+// ─── What they say ────────────────────────────────────────────────────────────
+
+// `Rights` shows that nobody changes what they have not read in its present version. So here an agent that changes a memory
+// has just read it, and so has one that names another with `instead`. All agents are alike.
+
+const SCOPES: Set<Scope>;
+// Whether another command can run while the first one waits for its answer.
+const TWO_TERMINALS: Bool;
+const LOOKS_AGAIN: Looks;
+const REPLACEMENT_IS_ACTIVE: Bool;
+const REPLACES_IN_ONE_SCOPE: Bool;
+const SEARCH_FOLLOWS_THE_CHAIN: Bool;
+const PASSES_THE_REPLACEMENT_ON: Bool;
+const NAMES_THE_WHOLE_CHAIN: Bool;
+const REFUSES_WHAT_IS_BEING_ERASED: Bool;
+const ONLY_AGENTS_NAME_A_REPLACEMENT: Bool;
+
+type Scope =
+    | Here
+    | There
+    | Everywhere
+
+// What a command compares before it does what it has shown.
+type Looks =
+    | OnlyAtItsOwn
+    // "If one of them has changed", and nothing of one that has come since.
+    | AtThoseThatItNamed
+    // The memories that it would name now are those that it has named.
+    | AtAllOfThem
+
+// The one that stands in the place of a retired memory, in the version that whoever retired it had read.
+struct Instead {
+    id: Id,
+    version: Version,
+}
+
+// What is stored of a memory once, for its present version.
+struct Present {
+    active: Bool,
+    instead: Option<Instead>,
+    by_a_person: Bool,
+}
+
+type Command =
+    | Edit
+    | Retire
+    // With an older text.
+    | Restore(Version)
+    | Erase
+
+type Asks =
+    | Nothing
+    // The person has seen this version, and the other memories whose facts may go with it, each in its version.
+    | Shows { command: Command, id: Id, version: Version, told: Map<Id, Version> }
+    // The person said yes, and its ID is in `erasing`.
+    | IsErasing(Id)
+
+struct Chains {
+    // Never changes.
+    scope: Map<Id, Scope>,
+    // The facts in the text of each version. The first is version 1. Empty is a memory that is not there. Each that is saved
+    // begins with the fact of its own name, and an edit can leave a text that has none.
+    texts: Map<Id, Seq<Set<Id>>>,
+    present: Map<Id, Present>,
+    erased: Set<Id>,
+    asks: Asks,
+    // History: facts that somebody saved and nobody gave up. Each is wanted in the scope of the memory of its name.
+    wanted: Set<Id>,
+}
+
+impl Chains {
+    action init() -> Chains {
+        let scope = one_of(maps({i for i: Id}, SCOPES));
+        Chains {
+            scope,
+            texts: {i -> [] for i: Id},
+            present: {i -> Present { active: false, instead: None, by_a_person: false } for i: Id},
+            erased: {},
+            asks: Nothing,
+            wanted: {},
+        }
+    }
+
+    fn version(self, i: Id) -> Int {
+        self.texts[i].len()
+    }
+
+    fn facts(self, i: Id) -> Set<Id> {
+        if self.version(i) == 0 { {} } else { self.texts[i][self.version(i) - 1] }
+    }
+
+    // Whether answers have it, and `remember` finds it.
+    fn is_there(self, i: Id) -> Bool {
+        self.version(i) > 0 && self.asks != IsErasing(i)
+    }
+
+    fn is_active(self, i: Id) -> Bool {
+        self.is_there(i) && self.present[i].active
+    }
+
+    fn covers(self, other: Id, i: Id) -> Bool {
+        self.scope[other] == self.scope[i] || self.scope[other] == Everywhere
+    }
+
+    // Each change is a new version, also if only the state is another one.
+    fn with(self, i: Id, facts: Set<Id>, present: Present) -> Chains {
+        Chains {
+            ..self,
+            texts: self.texts.update(i, self.texts[i].push(facts)),
+            present: self.present.update(i, present),
+        }
+    }
+
+    fn written(self, i: Id, facts: Set<Id>, by_a_person: Bool) -> Chains {
+        let now = self.with(i, facts, Present { active: true, instead: None, by_a_person });
+        Chains { ..now, wanted: if i in facts { self.wanted | {i} } else { self.wanted } }
+    }
+
+    fn retired(self, i: Id, instead: Option<Instead>, by_a_person: Bool) -> Chains {
+        self.with(i, self.facts(i), Present { active: false, instead, by_a_person })
+    }
+
+    fn can_be_changed(self, i: Id) -> Bool {
+        (self.is_there(i) || !REFUSES_WHAT_IS_BEING_ERASED && self.version(i) > 0) && self.version(i) < VERSIONS
+    }
+
+    fn is_open_to_agents(self, i: Id) -> Bool {
+        self.can_be_changed(i) && self.scope[i] != Everywhere && (self.present[i].active || !self.present[i].by_a_person)
+    }
+
+    action an_agent_saves(self, i: Id) -> Chains {
+        require self.version(i) == 0 && !(i in self.erased) && self.scope[i] != Everywhere;
+        self.written(i, {i}, false)
+    }
+
+    // Also a retired one, which is then active again. It can take in what another one says. From itself is any other change.
+    action an_agent_corrects(self, i: Id, from: Id) -> Chains {
+        require self.is_open_to_agents(i);
+        require i == from || self.is_active(from) && (self.scope[from] == self.scope[i] || !REPLACES_IN_ONE_SCOPE);
+        require i == from || !(self.facts(from) <= self.facts(i));
+        self.written(i, self.facts(i) | self.facts(from), false)
+    }
+
+    // Whoever retires a memory without naming another gives up what its text says. The agent has read it. What another memory
+    // still stands for is not given up with it.
+    action an_agent_retires(self, i: Id) -> Chains {
+        require self.is_open_to_agents(i) && self.present[i].active;
+        let given_up = {fact for fact in self.facts(i) if self.last_in_its_place(fact, 2) == i};
+        Chains { ..self.retired(i, None, false), wanted: self.wanted - given_up }
+    }
+
+    // Two say the same. The agent has seen to it that the one that stays has all.
+    action an_agent_puts_another_in_its_place(self, i: Id, other: Id) -> Chains {
+        require self.is_open_to_agents(i) && self.present[i].active;
+        require i != other && self.version(other) > 0 && self.facts(i) <= self.facts(other);
+        require self.is_there(other) || !REFUSES_WHAT_IS_BEING_ERASED;
+        require !REPLACEMENT_IS_ACTIVE || self.present[other].active;
+        require !REPLACES_IN_ONE_SCOPE || self.covers(other, i);
+        self.retired(i, Some(Instead { id: other, version: self.version(other) }), false)
+    }
+
+    // The RFD has no such command. `promote` does it, but only with one for everywhere, which agents cannot retire.
+    action a_person_puts_another_in_its_place(self, i: Id, other: Id) -> Chains {
+        require !ONLY_AGENTS_NAME_A_REPLACEMENT && self.can_be_changed(i);
+        require i != other && self.is_active(i) && self.is_active(other);
+        require self.facts(i) <= self.facts(other) && self.covers(other, i);
+        self.retired(i, Some(Instead { id: other, version: self.version(other) }), true)
+    }
+
+    // A person's commands.
+
+    fn names(self, j: Id, i: Id) -> Bool {
+        match self.present[j].instead {
+            Some(it) => it.id == i,
+            None => false,
+        }
+    }
+
+    // The memories whose `instead` leads to this one. With three memories a chain has two steps.
+    fn led_to(self, i: Id) -> Set<Id> {
+        let direct = {j for j: Id if self.names(j, i)};
+        if NAMES_THE_WHOLE_CHAIN {
+            direct | {j for j: Id if exists k in direct { self.names(j, k) }}
+        } else {
+            direct
+        }
+    }
+
+    fn with_versions(self, those: Set<Id>) -> Map<Id, Version> {
+        {j -> self.version(j) for j in those}
+    }
+
+    action a_command_shows(self, command: Command, i: Id) -> Chains {
+        require self.asks == Nothing && self.is_there(i);
+        require match command {
+            Edit => self.can_be_changed(i),
+            Retire => self.can_be_changed(i) && self.present[i].active,
+            Restore(version) => self.can_be_changed(i) && version > 0 && version <= self.version(i),
+            Erase => true,
+        };
+        let told = self.with_versions(self.led_to(i));
+        Chains { ..self, asks: Shows { command, id: i, version: self.version(i), told } }
+    }
+
+    action the_person_says_no(self) -> Chains {
+        require let Shows { command, id, version, told } = self.asks;
+        Chains { ..self, asks: Nothing }
+    }
+
+    // The person was told of these, so their facts are given up, but for those that the new text has. That another one's goes
+    // was not said.
+    fn given_up(self, i: Id, told: Set<Id>) -> Chains {
+        let still_said = if self.present[i].active { self.facts(i) } else { {} };
+        Chains { ..self, wanted: self.wanted - (({i} | told) - still_said) }
+    }
+
+    fn done(self, command: Command, i: Id, told: Set<Id>) -> Chains {
+        let was = self.present[i];
+        let now = Chains { ..self, asks: Nothing };
+        match command {
+            // The worst that an edit can do to the text.
+            Edit => now.written(i, {}, true).given_up(i, told),
+            Retire => now.retired(i, None, true).given_up(i, told),
+            Restore(version) => now.written(i, self.texts[i][version - 1], true).given_up(i, told),
+            // From now on nothing is shown of it.
+            // Whatever led to it goes on to the one in its own place, if there is one.
+            Erase => Chains {
+                ..self.passed_on(i),
+                asks: IsErasing(i),
+                wanted: self.wanted - {i} - (if self.present[i].instead == None { told } else { {} }),
+            },
+        }
+    }
+
+    action the_person_says_yes(self) -> Chains {
+        require let Shows { command, id, version, told } = self.asks;
+        require self.version(id) == version && match LOOKS_AGAIN {
+            OnlyAtItsOwn => true,
+            AtThoseThatItNamed => all j in told.keys() { self.version(j) == told[j] },
+            AtAllOfThem => self.with_versions(self.led_to(id)) == told,
+        };
+        self.done(command, id, told.keys())
+    }
+
+    action another_command_is_quicker(self, command: Command, i: Id) -> Chains {
+        require TWO_TERMINALS && command != Erase && self.can_be_changed(i);
+        require match command {
+            Edit => true,
+            Retire => self.present[i].active,
+            Restore(version) => version > 0 && version <= self.version(i),
+            Erase => false,
+        };
+        Chains { ..self.done(command, i, self.led_to(i)), asks: self.asks }
+    }
+
+    // It has shown the text. A fact goes nowhere, so nobody else is named.
+    action a_person_promotes(self, i: Id, copy: Id) -> Chains {
+        require self.can_be_changed(i) && self.present[i].active && self.scope[i] != Everywhere;
+        require self.version(copy) == 0 && !(copy in self.erased) && self.scope[copy] == Everywhere;
+        self.written(copy, self.facts(i), true).retired(i, Some(Instead { id: copy, version: 1 }), true)
+    }
+
+    // Each `instead` that names it takes over its own.
+    fn passed_on(self, i: Id) -> Chains {
+        let heir = if PASSES_THE_REPLACEMENT_ON { self.present[i].instead } else { None };
+        Chains {
+            ..self,
+            present: {j -> if self.names(j, i) {
+                Present { ..self.present[j], instead: heir }
+            } else {
+                self.present[j]
+            } for j: Id},
+        }
+    }
+
+    action it_is_deleted(self) -> Chains {
+        require let IsErasing(i) = self.asks;
+        Chains {
+            ..self,
+            texts: self.texts.update(i, []),
+            present: self.present.update(i, Present { active: false, instead: None, by_a_person: false }),
+            erased: self.erased | {i},
+            asks: Nothing,
+        }
+    }
+
+    action next(self) -> Chains {
+        any {
+            any i: Id {
+                self.an_agent_saves(i),
+                self.an_agent_retires(i),
+                any j: Id {
+                    self.an_agent_corrects(i, j),
+                    self.an_agent_puts_another_in_its_place(i, j),
+                    self.a_person_puts_another_in_its_place(i, j),
+                    self.a_person_promotes(i, j),
+                },
+                any command in {Edit, Retire, Erase} | {Restore(v) for v in 1..=VERSIONS} {
+                    self.a_command_shows(command, i),
+                    self.another_command_is_quicker(command, i)
+                },
+            },
+            self.the_person_says_yes(),
+            self.the_person_says_no(),
+            self.it_is_deleted(),
+        }
+    }
+
+    // Whether a session in the scope of this fact finds it.
+    fn found(self, fact: Id) -> Bool {
+        exists i: Id { self.is_active(i) && fact in self.facts(i) && self.covers(i, fact) }
+    }
+
+    fn what_nobody_gave_up_is_found_where_it_was_saved(self) -> Bool {
+        all fact in self.wanted { self.found(fact) }
+    }
+
+    // `search` finds the line that a memory came from, and names the memory, or the last one in its place.
+    fn last_in_its_place(self, i: Id, steps: Int) -> Id {
+        match self.present[i].instead {
+            Some(it) => if steps == 0 { i } else { self.last_in_its_place(it.id, steps - 1) },
+            None => i,
+        }
+    }
+
+    fn an_old_line_leads_to_what_became_of_it(self) -> Bool {
+        all i: Id {
+            let last = self.last_in_its_place(i, if SEARCH_FOLLOWS_THE_CHAIN { 2 } else { 1 });
+            self.is_there(i) && i in self.wanted ==> self.is_active(last) && i in self.facts(last)
+        }
+    }
+
+    fn follows(self, i: Id, start: Id, steps: Int) -> Bool {
+        match self.present[i].instead {
+            Some(it) => it.id == start || steps > 0 && self.follows(it.id, start, steps - 1),
+            None => false,
+        }
+    }
+
+    fn no_chain_is_a_circle(self) -> Bool {
+        all i: Id { !self.follows(i, i, 2) }
+    }
+
+    fn nothing_names_an_erased_one(self) -> Bool {
+        all i: Id {
+            match self.present[i].instead {
+                Some(it) => !(it.id in self.erased) && self.asks != IsErasing(it.id),
+                None => true,
+            }
+        }
+    }
+
+    fn an_agent_retires_it_for_nothing(self, next: Chains, i: Id) -> Bool {
+        self.is_active(i) && !next.present[i].active && !next.present[i].by_a_person && next.present[i].instead == None
+    }
+
+    // The answer names those whose `instead` led to it. Each fact that is gone with it is in one of them, which an agent may
+    // bring back.
+    fn an_agent_can_bring_back_what_it_hid(self, next: Chains) -> Bool {
+        all i: Id {
+            self.an_agent_retires_it_for_nothing(next, i) ==> all fact in self.wanted {
+                fact == i || fact in next.wanted || exists j in self.led_to(i) {
+                    next.is_there(j)
+                    && next.scope[j] != Everywhere
+                    && !next.present[j].by_a_person
+                    && fact in next.facts(j)
+                }
+            }
+        }
+    }
+
+    // Not a rule of the RFD: an agent is told only afterwards.
+    fn an_agent_takes_no_other_memorys_fact_away(self, next: Chains) -> Bool {
+        all i: Id {
+            self.an_agent_retires_it_for_nothing(next, i) ==>
+                all j in self.led_to(i) { j in self.wanted ==> j in next.wanted }
+        }
+    }
+
+    // Witnesses.
+    fn no_chain_has_two_steps(self) -> Bool {
+        !(exists i: Id, j: Id, k: Id { self.names(i, j) && self.names(j, k) && self.is_active(k) })
+    }
+
+    fn no_erased_one_is_taken_over(self, next: Chains) -> Bool {
+        all i: Id {
+            self.asks != IsErasing(i) && next.asks == IsErasing(i) ==>
+                self.present[i].instead == None || self.led_to(i) == {}
+        }
+    }
+
+    fn no_command_is_refused_for_one_that_came_since(self) -> Bool {
+        match self.asks {
+            Shows { command, id, version, told } =>
+                self.version(id) == version ==> self.with_versions(self.led_to(id)) == told,
+            Nothing => true,
+            IsErasing(i) => true,
+        }
+    }
+}
+
+// Two memories with a long history, and a person with two terminals.
+model two_memories {
+    ..rights;
+    const TWO_TERMINALS = true;
+    init = Chains::init;
+    next = Chains::next;
+    symmetry = [Id];
+    invariants = [
+        Chains::what_nobody_gave_up_is_found_where_it_was_saved,
+        Chains::an_old_line_leads_to_what_became_of_it,
+        Chains::no_chain_is_a_circle,
+        Chains::nothing_names_an_erased_one,
+    ];
+    step_properties = [Chains::an_agent_can_bring_back_what_it_hid];
+}
+
+// Chains: one stands in the place of another, and a third in its own.
+model three_memories {
+    ..two_memories;
+    type Id = {m1, m2, m3};
+    const VERSIONS = 3;
+}
+
+// Two repositories, and what holds everywhere.
+model scopes {
+    ..three_memories;
+    const TWO_TERMINALS = false;
+    const SCOPES = {Here, There, Everywhere};
+}
+
+model two_memories_are_put_in_each_others_place {
+    ..two_memories;
+    const REPLACEMENT_IS_ACTIVE = false;
+    expect = invariant(Chains::what_nobody_gave_up_is_found_where_it_was_saved);
+}
+
+model a_memory_is_replaced_by_one_of_another_repository {
+    ..scopes;
+    const REPLACES_IN_ONE_SCOPE = false;
+    expect = invariant(Chains::what_nobody_gave_up_is_found_where_it_was_saved);
+}
+
+model search_names_only_the_next_one {
+    ..three_memories;
+    const SEARCH_FOLLOWS_THE_CHAIN = false;
+    expect = invariant(Chains::an_old_line_leads_to_what_became_of_it);
+}
+
+model erase_breaks_a_chain {
+    ..three_memories;
+    const PASSES_THE_REPLACEMENT_ON = false;
+    expect = invariant(Chains::an_old_line_leads_to_what_became_of_it);
+}
+
+model a_command_names_only_the_nearest {
+    ..three_memories;
+    const NAMES_THE_WHOLE_CHAIN = false;
+    expect = invariant(Chains::what_nobody_gave_up_is_found_where_it_was_saved);
+}
+
+model a_command_looks_only_at_its_own_memory {
+    ..two_memories;
+    const LOOKS_AGAIN = OnlyAtItsOwn;
+    expect = invariant(Chains::what_nobody_gave_up_is_found_where_it_was_saved);
+}
+
+// The RFD's words at 681256d: "if one of them has changed". One that came since is not among them.
+model a_command_looks_only_at_those_that_it_named {
+    ..two_memories;
+    const LOOKS_AGAIN = AtThoseThatItNamed;
+    expect = invariant(Chains::what_nobody_gave_up_is_found_where_it_was_saved);
+}
+
+model one_is_put_behind_what_is_being_erased {
+    ..two_memories;
+    const REFUSES_WHAT_IS_BEING_ERASED = false;
+    expect = invariant(Chains::what_nobody_gave_up_is_found_where_it_was_saved);
+}
+
+// Allowed by the RFD: it is told so afterwards, see the two properties.
+model an_agent_retires_what_another_was_put_behind {
+    ..two_memories;
+    invariants = [];
+    step_properties = [Chains::an_agent_takes_no_other_memorys_fact_away];
+    expect = step_property(Chains::an_agent_takes_no_other_memorys_fact_away);
+}
+
+model a_person_puts_one_behind_another {
+    ..two_memories;
+    const ONLY_AGENTS_NAME_A_REPLACEMENT = false;
+    expect = step_property(Chains::an_agent_can_bring_back_what_it_hid);
+}
+
+model a_chain_can_have_two_steps {
+    ..three_memories;
+    invariants = [Chains::no_chain_has_two_steps];
+    expect = invariant(Chains::no_chain_has_two_steps);
+}
+
+model a_replacement_can_be_taken_over {
+    ..three_memories;
+    invariants = [];
+    step_properties = [Chains::no_erased_one_is_taken_over];
+    expect = step_property(Chains::no_erased_one_is_taken_over);
+}
+
+model a_command_can_be_refused {
+    ..two_memories;
+    invariants = [Chains::no_command_is_refused_for_one_that_came_since];
+    expect = invariant(Chains::no_command_is_refused_for_one_that_came_since);
+}

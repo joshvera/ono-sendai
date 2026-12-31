@@ -773,6 +773,8 @@ If it passes, it is a part that can be left out: without the model, or if it is 
 
 > The user has not agreed to this. Nothing else depends on it, and `recalld` stores nothing for it.
 
+**Since 2026-12-31** notes that are searched are in [RFD 0019](RFD0019-memories.md), and rules that everybody must know stay in `ono`'s texts. This appendix is only about a safer way to write into a role's text, and stays open.
+
 **The problem.** If a person says "remember that we never push on Fridays", this is one more line in the index. It is found only by an agent that searches for it. Nobody searches for a rule that they do not know of.
 
 **`ono` already has the place for it.** A project's role has a durable text ([#100](https://github.com/joshvera/ono-sendai/issues/100), PR #101). It is part of the holder's assignment, and the next holder gets it too. So this belongs to `ono-otp`, and a second store of pinned notes in `recalld` would only compete with it.
@@ -816,4 +818,4 @@ A field `roleNotes` in the project, by role, and one command for it.
 - **Each note costs the holder one more copy of its assignment**, at most 8,000 characters, with its next prompt.
 - **It is a change to `ono-otp`**, so it needs its own model, as an addition to `specs/custom-worker-roles.spock`, and a drive. An older client that does not know `roleNotes` must leave it alone.
 
-Without `ono`, or for an agent that holds no role, there is no `remember`. What was said is found by `search`.
+Notes for all agents, with and without `ono`, are RFD 0019's `remember`.

@@ -1,0 +1,1248 @@
+// RFD 0019: how the words of a memory leave `memory.db`. Design: docs/rfds/RFD0019-memories.md, sections 4 and 6, on top of
+// docs/rfds/RFD0015-recalld.md, sections 4 and 7. What memories say and who may change them is in `memories.spock`.
+//
+// `Wipes`:   `recalld memory erase` and `recalld redact`, beside `remember` and running answers. `recalld` can end at any moment.
+// `Forgets`: `recalld forget` of a session that memories came from, and that may still run.
+// `Begins`:  the first `memory.db` is made, and a lost one is not taken for it.
+// `Answers`: a `search` reads from `memory.db` and from the record and its index, and each has a writer of its own.
+//
+// A model whose name says what goes wrong leaves one rule out, or reads the RFD's text in another way, and has to fail.
+//
+// Not modeled, so they need tests: whether FTS5 and SQLite really leave no byte behind, what the redactor finds, a full disk,
+// and copies elsewhere (exports, backups, transcripts).
+
+type Id;
+
+// ─── Out of the file ──────────────────────────────────────────────────────────
+
+// FTS5 erases words only if it is told the text that they came from.
+const TELLS_FTS5_THE_OLD_TEXT: Bool;
+const WAITS_FOR: Waits;
+const HOLDS_NEW_ANSWERS_BACK: Bool;
+const ERASURE_IS_WRITTEN_DOWN: Bool;
+const STAYS_WRITTEN_DOWN_UNTIL_THE_LOG_IS_EMPTY: Bool;
+const HIDES_WHAT_IS_BEING_ERASED: Bool;
+const REDACTS_ALL_VERSIONS_AT_ONCE: Bool;
+const REDACTS_WHAT_IT_READS_IN_ONE_TRANSACTION: Bool;
+// Also if no memory has older rules.
+const REDACT_ALWAYS_EMPTIES_THE_LOG: Bool;
+const EACH_START_EMPTIES_THE_LOG: Bool;
+const REDACT_LEAVES_OUT_WHAT_IS_BEING_ERASED: Bool;
+const REDACT_LOOKS_AT_RETIRED_ONES: Bool;
+const CAN_END: Bool;
+const REDACTS: Bool;
+const ERASES: Bool;
+
+// What has to be over before the log is emptied.
+type Waits =
+    // `wal_checkpoint(TRUNCATE)` says `busy = 0`: nobody reads from an old snapshot.
+    | OnlyForSnapshots
+    // Also the answers of `search` are out.
+    | ForSearches
+    // Also those of `open`, `export` and `remember` itself, which show texts too.
+    | ForAllAnswers
+
+type Reader =
+    | Search
+    | OtherCall
+
+// The old rules did not find the secret. The new ones find it beside its name, and then everywhere in the same memory.
+type Text =
+    | NamesTheSecret
+    | RepeatsIt
+    | Harmless
+
+struct Memory {
+    // The texts of all its versions. Empty if it is not there.
+    texts: Set<Text>,
+    // That of the present version.
+    present: Text,
+    active: Bool,
+    // The words in FTS5.
+    words: Set<Text>,
+    // Whether `rules` is that of the present redactor.
+    has_new_rules: Bool,
+}
+
+// What the log still has of a memory.
+type Rest =
+    | Nothing
+    | SomeText
+    | TheSecret
+
+type Reading =
+    | Free
+    // From a snapshot. `late` if the call came after a person had asked to erase this one.
+    | Reads { id: Id, secret: Bool, late: Bool }
+    // The snapshot is let go, and the answer is not out yet.
+    | Answers { id: Id, secret: Bool, late: Bool }
+
+// What the running `recalld` knows that it has to do.
+type Work =
+    | NoWork
+    | HasToDelete
+    | HasToEmptyTheLog
+
+type Redacting =
+    | NotNow
+    // The memory that it has read outside of the transaction, or of which it has done a part. Both only without a rule.
+    | GoesOn(Option<Halfway>)
+    | EmptiesTheLog
+
+struct Halfway {
+    id: Id,
+    was: Memory,
+}
+
+struct Wipes {
+    memories: Map<Id, Memory>,
+    log: Map<Id, Rest>,
+    // The table of that name, on the disk.
+    erasing: Set<Id>,
+    work: Map<Id, Work>,
+    redacting: Redacting,
+    readers: Map<Reader, Reading>,
+    // What the person was told. An ID is not used again.
+    asked: Set<Id>,
+    erased: Set<Id>,
+    said_redacted: Bool,
+}
+
+impl Memory {
+    fn without_words(self) -> Set<Text> {
+        if self.active { self.words - {self.present} } else { self.words }
+    }
+
+    fn rest(self) -> Rest {
+        let there = self.texts | self.words;
+        if NamesTheSecret in there || RepeatsIt in there {
+            TheSecret
+        } else {
+            if there == {} { Nothing } else { SomeText }
+        }
+    }
+
+    // What the new rules make of these texts.
+    fn cleaned(self) -> Memory {
+        let finds = NamesTheSecret in self.texts;
+        let texts = if finds { {Harmless} } else { self.texts };
+        let present = if finds { Harmless } else { self.present };
+        let told = if TELLS_FTS5_THE_OLD_TEXT { self.present } else { present };
+        Memory {
+            ..self,
+            texts,
+            present,
+            words: if self.active { (self.words - {told}) | {present} } else { self.words },
+            has_new_rules: true,
+        }
+    }
+
+    // The same with what was read earlier. It writes the texts and the words, and not whether the memory is active.
+    fn cleaned_as_it_was(self, was: Memory) -> Memory {
+        let clean = was.cleaned();
+        Memory {
+            texts: (self.texts - was.texts) | clean.texts,
+            present: if self.present == was.present { clean.present } else { self.present },
+            active: self.active,
+            words: if was.active { (self.words - {was.present}) | {clean.present} } else { self.words },
+            has_new_rules: true,
+        }
+    }
+
+    // The same for only the version that names the secret.
+    fn cleaned_by_half(self) -> Memory {
+        let present = if self.present == NamesTheSecret { Harmless } else { self.present };
+        Memory {
+            ..self,
+            texts: (self.texts - {NamesTheSecret}) | {Harmless},
+            present,
+            words: if self.active { self.without_words() | {present} } else { self.words },
+        }
+    }
+}
+
+fn worse(a: Rest, b: Rest) -> Rest {
+    if a == TheSecret || b == TheSecret { TheSecret } else { if a == SomeText || b == SomeText { SomeText } else { Nothing } }
+}
+
+impl Wipes {
+    action init() -> Wipes {
+        let memories = one_of(maps({i for i: Id}, memories_before_the_new_rules()));
+        Wipes {
+            memories,
+            log: {i -> Nothing for i: Id},
+            erasing: {},
+            work: {i -> NoWork for i: Id},
+            redacting: NotNow,
+            readers: {r -> Free for r: Reader},
+            asked: {},
+            erased: {},
+            said_redacted: false,
+        }
+    }
+
+    fn is_there(self, i: Id) -> Bool {
+        self.memories[i].texts != {}
+    }
+
+    // A transaction writes whole pages, the old text among them.
+    fn written(self, i: Id, now: Memory) -> Wipes {
+        Wipes {
+            ..self,
+            memories: self.memories.update(i, now),
+            log: self.log.update(i, worse(self.log[i], worse(self.memories[i].rest(), now.rest()))),
+        }
+    }
+
+    // `remember`. The new text passed the new rules.
+    action it_is_corrected(self, i: Id) -> Wipes {
+        require self.is_there(i) && !(i in self.erasing);
+        let was = self.memories[i];
+        require !was.active || was.present != Harmless;
+        self.written(
+            i,
+            Memory {
+                ..was,
+                texts: was.texts | {Harmless},
+                present: Harmless,
+                active: true,
+                words: was.without_words() | {Harmless},
+            }
+        )
+    }
+
+    action it_is_retired(self, i: Id) -> Wipes {
+        require self.is_there(i) && !(i in self.erasing) && self.memories[i].active;
+        let was = self.memories[i];
+        self.written(i, Memory { ..was, active: false, words: was.without_words() })
+    }
+
+    // Answers.
+
+    fn somebody_waits_for_an_empty_log(self) -> Bool {
+        self.redacting == EmptiesTheLog || exists i: Id { self.work[i] == HasToEmptyTheLog }
+    }
+
+    action an_answer_begins(self, r: Reader, i: Id) -> Wipes {
+        require self.readers[r] == Free && self.is_there(i);
+        require !HOLDS_NEW_ANSWERS_BACK || !self.somebody_waits_for_an_empty_log();
+        require !HIDES_WHAT_IS_BEING_ERASED || !(i in self.erasing);
+        let secret = self.memories[i].rest() == TheSecret;
+        Wipes { ..self, readers: self.readers.update(r, Reads { id: i, secret, late: i in self.asked }) }
+    }
+
+    action its_snapshot_is_let_go(self, r: Reader) -> Wipes {
+        require let Reads { id, secret, late } = self.readers[r];
+        Wipes { ..self, readers: self.readers.update(r, Answers { id, secret, late }) }
+    }
+
+    action the_answer_is_out(self, r: Reader) -> Wipes {
+        require let Answers { id, secret, late } = self.readers[r];
+        Wipes { ..self, readers: self.readers.update(r, Free) }
+    }
+
+    // `erase`.
+
+    action a_person_erases(self, i: Id) -> Wipes {
+        require ERASES && self.is_there(i) && !(i in self.asked);
+        Wipes {
+            ..self,
+            asked: self.asked | {i},
+            erasing: if ERASURE_IS_WRITTEN_DOWN { self.erasing | {i} } else { self.erasing },
+            work: self.work.update(i, HasToDelete),
+        }
+    }
+
+    action it_is_deleted(self, i: Id) -> Wipes {
+        require self.work[i] == HasToDelete;
+        let was = self.memories[i];
+        let gone = Memory {
+            texts: {},
+            present: Harmless,
+            active: false,
+            words: if TELLS_FTS5_THE_OLD_TEXT { was.without_words() } else { was.words },
+            has_new_rules: true,
+        };
+        Wipes {
+            ..self.written(i, gone),
+            work: self.work.update(i, HasToEmptyTheLog),
+            erasing: if STAYS_WRITTEN_DOWN_UNTIL_THE_LOG_IS_EMPTY { self.erasing } else { self.erasing - {i} },
+        }
+    }
+
+    // `redact`, one memory after the other.
+
+    fn has_old_rules(self, i: Id) -> Bool {
+        self.is_there(i)
+        && !self.memories[i].has_new_rules
+        && !(REDACT_LEAVES_OUT_WHAT_IS_BEING_ERASED && i in self.erasing)
+        && (REDACT_LOOKS_AT_RETIRED_ONES || self.memories[i].active)
+    }
+
+    action a_person_redacts(self) -> Wipes {
+        require REDACTS && self.redacting == NotNow && !self.said_redacted;
+        if REDACT_ALWAYS_EMPTIES_THE_LOG || exists i: Id { self.has_old_rules(i) } {
+            Wipes { ..self, redacting: GoesOn(None) }
+        } else {
+            Wipes { ..self, said_redacted: true }
+        }
+    }
+
+    action one_is_redacted(self, i: Id) -> Wipes {
+        require self.redacting == GoesOn(None) && self.has_old_rules(i);
+        let was = self.memories[i];
+        if REDACTS_ALL_VERSIONS_AT_ONCE && REDACTS_WHAT_IT_READS_IN_ONE_TRANSACTION {
+            self.written(i, was.cleaned())
+        } else {
+            let halfway = Wipes { ..self, redacting: GoesOn(Some(Halfway { id: i, was })) };
+            if REDACTS_ALL_VERSIONS_AT_ONCE { halfway } else { halfway.written(i, was.cleaned_by_half()) }
+        }
+    }
+
+    // Only if that is not one transaction. It still knows the secret, or the memory, from before.
+    action the_other_half_is_redacted(self) -> Wipes {
+        require let GoesOn(halfway) = self.redacting;
+        require let Some(it) = halfway;
+        let i = it.id;
+        let rest = Wipes { ..self, redacting: GoesOn(None) };
+        if !self.is_there(i) { rest } else { rest.written(i, self.memories[i].cleaned_as_it_was(it.was)) }
+    }
+
+    action all_are_redacted(self) -> Wipes {
+        require self.redacting == GoesOn(None) && all i: Id { !self.has_old_rules(i) };
+        Wipes { ..self, redacting: EmptiesTheLog }
+    }
+
+    // Both end in the same way.
+
+    fn holds_the_log(self, r: Reader) -> Bool {
+        match self.readers[r] {
+            Free => false,
+            Reads { id, secret, late } => true,
+            Answers { id, secret, late } => match WAITS_FOR {
+                OnlyForSnapshots => false,
+                ForSearches => r == Search,
+                ForAllAnswers => true,
+            },
+        }
+    }
+
+    action the_log_is_emptied(self) -> Wipes {
+        require self.somebody_waits_for_an_empty_log() && all r: Reader { !self.holds_the_log(r) };
+        let done = {i for i: Id if self.work[i] == HasToEmptyTheLog};
+        Wipes {
+            ..self,
+            log: {i -> Nothing for i: Id},
+            erasing: self.erasing - done,
+            erased: self.erased | done,
+            work: {i -> if i in done { NoWork } else { self.work[i] } for i: Id},
+            said_redacted: self.said_redacted || self.redacting == EmptiesTheLog,
+            redacting: if self.redacting == EmptiesTheLog { NotNow } else { self.redacting },
+        }
+    }
+
+    // Its answers end with it. The next one goes on with what is written down. `redact` waits until a person calls it again.
+    action it_ends_and_starts_again(self) -> Wipes {
+        require CAN_END;
+        require self.redacting != NotNow || exists i: Id { self.work[i] != NoWork };
+        Wipes {
+            ..self,
+            readers: {r -> Free for r: Reader},
+            redacting: NotNow,
+            log: if EACH_START_EMPTIES_THE_LOG { {i -> Nothing for i: Id} } else { self.log },
+            work: {i -> if i in self.erasing {
+                if self.is_there(i) { HasToDelete } else { HasToEmptyTheLog }
+            } else {
+                NoWork
+            } for i: Id},
+        }
+    }
+
+    action goes_on(self) -> Wipes {
+        any {
+            self.the_other_half_is_redacted(),
+            self.all_are_redacted(),
+            self.the_log_is_emptied(),
+            any i: Id {
+                self.it_is_deleted(i),
+                self.one_is_redacted(i)
+            },
+        }
+    }
+
+    action an_answer_goes_on(self, r: Reader) -> Wipes {
+        any { self.its_snapshot_is_let_go(r), self.the_answer_is_out(r) }
+    }
+
+    action next(self) -> Wipes {
+        any {
+            self.goes_on(),
+            self.a_person_redacts(),
+            self.it_ends_and_starts_again(),
+            any i: Id {
+                self.it_is_corrected(i),
+                self.it_is_retired(i),
+                self.a_person_erases(i),
+                any r: Reader {
+                    self.an_answer_begins(r, i)
+                },
+            },
+            any r: Reader {
+                self.an_answer_goes_on(r)
+            },
+        }
+    }
+
+    fn an_answer_has(self, i: Id) -> Bool {
+        exists r: Reader {
+            match self.readers[r] {
+                Free => false,
+                Reads { id, secret, late } => id == i,
+                Answers { id, secret, late } => id == i,
+            }
+        }
+    }
+
+    fn an_answer_has_the_secret(self) -> Bool {
+        exists r: Reader {
+            match self.readers[r] {
+                Free => false,
+                Reads { id, secret, late } => secret,
+                Answers { id, secret, late } => secret,
+            }
+        }
+    }
+
+    fn erased_means_gone(self) -> Bool {
+        all i in self.erased {
+            self.memories[i].rest() == Nothing && self.log[i] == Nothing && !self.an_answer_has(i)
+        }
+    }
+
+    fn redacted_means_gone(self) -> Bool {
+        self.said_redacted ==>
+            !self.an_answer_has_the_secret()
+            && all i: Id { self.memories[i].rest() != TheSecret && self.log[i] != TheSecret }
+    }
+
+    // Section 6, step 1: "no answer that begins after this has anything of it".
+    fn no_later_call_shows_what_is_being_erased(self) -> Bool {
+        all r: Reader {
+            match self.readers[r] {
+                Free => true,
+                Reads { id, secret, late } => !late,
+                Answers { id, secret, late } => !late,
+            }
+        }
+    }
+
+    fn nobody_waits_for_ever_for_an_erasure(self) -> Bool {
+        all i in self.asked - self.erased { self.work[i] != NoWork }
+    }
+
+    fn the_words_are_those_of_the_present_versions(self) -> Bool {
+        all i: Id {
+            let it = self.memories[i];
+            it.words == if it.active { {it.present} } else { {} }
+        }
+    }
+
+    fn an_erasure_ends() -> Temporal {
+        all i: Id { leads_to(fn(w: Wipes) { i in w.asked }, fn(w: Wipes) { i in w.erased }) }
+    }
+
+    fn a_redaction_ends() -> Temporal {
+        leads_to(fn(w: Wipes) { w.redacting != NotNow }, fn(w: Wipes) { w.said_redacted })
+    }
+
+    fn an_erasure_can_always_end() -> Temporal {
+        always(possibly(fn(w: Wipes) { w.asked == w.erased }))
+    }
+
+    // Witnesses.
+    fn nothing_is_erased_beside_a_redaction(self) -> Bool {
+        !(self.said_redacted && self.erased != {} && exists i: Id { self.is_there(i) && self.memories[i].has_new_rules })
+    }
+
+    fn no_answer_is_waited_for(self) -> Bool {
+        !(self.somebody_waits_for_an_empty_log() && self.an_answer_has_the_secret())
+    }
+}
+
+// Every way in which its versions can have a secret that one of them names.
+fn memories_before_the_new_rules() -> Set<Memory> {
+    {Memory {
+        texts,
+        present,
+        active,
+        words: if active { {present} } else { {} },
+        has_new_rules: false,
+    } for texts in {{Harmless}, {NamesTheSecret}, {NamesTheSecret, RepeatsIt}, {NamesTheSecret, Harmless}},
+        present in texts, active: Bool}
+}
+
+model wipes {
+    type Id = {m1, m2};
+    const TELLS_FTS5_THE_OLD_TEXT = true;
+    const WAITS_FOR = ForAllAnswers;
+    const HOLDS_NEW_ANSWERS_BACK = true;
+    const ERASURE_IS_WRITTEN_DOWN = true;
+    const STAYS_WRITTEN_DOWN_UNTIL_THE_LOG_IS_EMPTY = true;
+    const HIDES_WHAT_IS_BEING_ERASED = true;
+    const REDACTS_ALL_VERSIONS_AT_ONCE = true;
+    const REDACTS_WHAT_IT_READS_IN_ONE_TRANSACTION = true;
+    const REDACT_ALWAYS_EMPTIES_THE_LOG = true;
+    const EACH_START_EMPTIES_THE_LOG = true;
+    const REDACT_LEAVES_OUT_WHAT_IS_BEING_ERASED = false;
+    const REDACT_LOOKS_AT_RETIRED_ONES = true;
+    const CAN_END = true;
+    const REDACTS = true;
+    const ERASES = true;
+    // Of `Forgets`.
+    const REFUSES_A_FORGOTTEN_CALLER = true;
+    const REFUSES_A_FORGOTTEN_SOURCE = true;
+    const TOMBSTONE_COMES_FIRST = true;
+    const LISTS_AGAIN = true;
+    // Of `Begins`.
+    const NOTES_IT_AFTER_IT_IS_MADE = true;
+    const REMEMBERS_ONLY_AFTER_THE_NOTE = true;
+    const LOOKS_AT_THE_NOTE = true;
+    // Of `Answers`.
+    const ONE_SNAPSHOT_OF_THE_MEMORIES = true;
+    const SEARCH_GIVES_UP = true;
+    init = Wipes::init;
+    next = Wipes::next;
+    symmetry = [Id];
+    invariants = [
+        Wipes::erased_means_gone,
+        Wipes::redacted_means_gone,
+        Wipes::no_later_call_shows_what_is_being_erased,
+        Wipes::nobody_waits_for_ever_for_an_erasure,
+        Wipes::the_words_are_those_of_the_present_versions,
+    ];
+    // All is erased and redacted.
+    deadlock = false;
+}
+
+// It ends, however answers overlap, if `recalld` stays up.
+model wipes_end {
+    ..wipes;
+    const CAN_END = false;
+    symmetry = [];
+    properties = [Wipes::an_erasure_ends, Wipes::a_redaction_ends];
+    fairness = [
+        weakly_fair(fn(w: Wipes) { w.goes_on() }),
+        all r: Reader { weakly_fair(fn(w: Wipes) { w.an_answer_goes_on(r) }) },
+    ];
+}
+
+model an_erasure_is_never_stuck {
+    ..wipes;
+    type Id = {m1};
+    symmetry = [];
+    properties = [Wipes::an_erasure_can_always_end];
+}
+
+model new_answers_keep_the_log_busy {
+    ..wipes_end;
+    const HOLDS_NEW_ANSWERS_BACK = false;
+    properties = [Wipes::an_erasure_ends];
+    expect = property(Wipes::an_erasure_ends);
+}
+
+model new_answers_keep_redact_waiting {
+    ..wipes_end;
+    const HOLDS_NEW_ANSWERS_BACK = false;
+    properties = [Wipes::a_redaction_ends];
+    expect = property(Wipes::a_redaction_ends);
+}
+
+model an_answer_is_still_on_its_way {
+    ..wipes;
+    const WAITS_FOR = OnlyForSnapshots;
+    expect = invariant(Wipes::erased_means_gone);
+}
+
+model only_searches_are_waited_for {
+    ..wipes;
+    const WAITS_FOR = ForSearches;
+    expect = invariant(Wipes::erased_means_gone);
+}
+
+model redact_waits_only_for_searches {
+    ..wipes;
+    const WAITS_FOR = ForSearches;
+    invariants = [Wipes::redacted_means_gone];
+    expect = invariant(Wipes::redacted_means_gone);
+}
+
+model fts5_is_told_nothing {
+    ..wipes;
+    const TELLS_FTS5_THE_OLD_TEXT = false;
+    expect = invariant(Wipes::the_words_are_those_of_the_present_versions);
+}
+
+model fts5_keeps_what_was_erased {
+    ..wipes;
+    const TELLS_FTS5_THE_OLD_TEXT = false;
+    invariants = [Wipes::erased_means_gone];
+    expect = invariant(Wipes::erased_means_gone);
+}
+
+model a_restart_forgets_the_request {
+    ..wipes;
+    const ERASURE_IS_WRITTEN_DOWN = false;
+    const HIDES_WHAT_IS_BEING_ERASED = false;
+    invariants = [Wipes::nobody_waits_for_ever_for_an_erasure];
+    expect = invariant(Wipes::nobody_waits_for_ever_for_an_erasure);
+}
+
+model a_restart_forgets_the_log {
+    ..wipes;
+    const STAYS_WRITTEN_DOWN_UNTIL_THE_LOG_IS_EMPTY = false;
+    expect = invariant(Wipes::nobody_waits_for_ever_for_an_erasure);
+}
+
+model a_call_shows_what_is_being_erased {
+    ..wipes;
+    const HIDES_WHAT_IS_BEING_ERASED = false;
+    expect = invariant(Wipes::no_later_call_shows_what_is_being_erased);
+}
+
+model redact_does_one_version_after_the_other {
+    ..wipes;
+    const REDACTS_ALL_VERSIONS_AT_ONCE = false;
+    invariants = [Wipes::redacted_means_gone];
+    expect = invariant(Wipes::redacted_means_gone);
+}
+
+// What goes wrong there needs a restart: nobody knows the secret any more.
+model one_version_after_the_other_is_enough_without_a_restart {
+    ..redact_does_one_version_after_the_other;
+    const CAN_END = false;
+    expect = ok;
+}
+
+model redact_writes_back_what_it_read_earlier {
+    ..wipes;
+    const REDACTS_WHAT_IT_READS_IN_ONE_TRANSACTION = false;
+    expect = invariant(Wipes::the_words_are_those_of_the_present_versions);
+}
+
+// The RFD's text at 681256d: "broken off, it goes on with those whose `rules` are older", and each start empties the log. But an
+// erasure that is not done yet can have left the secret in the log, and `redact` finds none with older rules.
+model redact_finds_nothing_left_to_do {
+    ..wipes;
+    const REDACT_ALWAYS_EMPTIES_THE_LOG = false;
+    expect = invariant(Wipes::redacted_means_gone);
+}
+
+model older_rules_are_enough_without_an_erasure {
+    ..redact_finds_nothing_left_to_do;
+    const ERASES = false;
+    expect = ok;
+}
+
+model redact_leaves_out_what_is_being_erased {
+    ..wipes;
+    const REDACT_LEAVES_OUT_WHAT_IS_BEING_ERASED = true;
+    expect = invariant(Wipes::redacted_means_gone);
+}
+
+// If `redact` always empties it, no start has to.
+model no_start_empties_the_log {
+    ..wipes;
+    const EACH_START_EMPTIES_THE_LOG = false;
+}
+
+model redact_leaves_retired_ones_out {
+    ..wipes;
+    const REDACT_LOOKS_AT_RETIRED_ONES = false;
+    expect = invariant(Wipes::redacted_means_gone);
+}
+
+model one_is_erased_and_another_redacted {
+    ..wipes;
+    invariants = [Wipes::nothing_is_erased_beside_a_redaction];
+    expect = invariant(Wipes::nothing_is_erased_beside_a_redaction);
+}
+
+model an_answer_can_be_waited_for {
+    ..wipes;
+    invariants = [Wipes::no_answer_is_waited_for];
+    expect = invariant(Wipes::no_answer_is_waited_for);
+}
+
+// ─── A session is forgotten ───────────────────────────────────────────────────
+
+const REFUSES_A_FORGOTTEN_CALLER: Bool;
+// Whether `remember` also refuses a `source` in a session that was forgotten.
+const REFUSES_A_FORGOTTEN_SOURCE: Bool;
+const TOMBSTONE_COMES_FIRST: Bool;
+// Whether `forget` of a session that is forgotten already still lists its memories.
+const LISTS_AGAIN: Bool;
+
+type Fate =
+    | NotMade
+    | NotAskedAbout
+    | IsAskedAbout
+    | StaysByDecision
+    | IsErased
+
+type Command =
+    | Idle
+    | Begun
+    // The person answers for each that was found.
+    | Asks
+    | SaidDone
+
+struct Forgets {
+    // The memories that came from it or its subagents. They may still run, and save more.
+    fates: Map<Id, Fate>,
+    has_tombstone: Bool,
+    in_the_record: Bool,
+    command: Command,
+}
+
+impl Forgets {
+    action init() -> Forgets {
+        Forgets { fates: {i -> NotMade for i: Id}, has_tombstone: false, in_the_record: true, command: Idle }
+    }
+
+    action the_session_remembers(self, i: Id) -> Forgets {
+        require self.fates[i] == NotMade && !(REFUSES_A_FORGOTTEN_CALLER && self.has_tombstone);
+        Forgets { ..self, fates: self.fates.update(i, NotAskedAbout) }
+    }
+
+    // `source` is an address that the agent has from an earlier search.
+    action another_session_names_a_line_of_it(self, i: Id) -> Forgets {
+        require self.fates[i] == NotMade && !(REFUSES_A_FORGOTTEN_SOURCE && self.has_tombstone);
+        Forgets { ..self, fates: self.fates.update(i, NotAskedAbout) }
+    }
+
+    action a_person_forgets_it(self) -> Forgets {
+        require self.command == Idle;
+        require !self.has_tombstone || LISTS_AGAIN;
+        Forgets { ..self, command: Begun, has_tombstone: self.has_tombstone || TOMBSTONE_COMES_FIRST }
+    }
+
+    action it_lists_the_memories(self) -> Forgets {
+        require self.command == Begun;
+        Forgets {
+            ..self,
+            command: Asks,
+            fates: {i -> if self.fates[i] == NotAskedAbout { IsAskedAbout } else { self.fates[i] } for i: Id},
+        }
+    }
+
+    action the_person_decides(self, i: Id, fate: Fate) -> Forgets {
+        require self.fates[i] == IsAskedAbout && fate in {StaysByDecision, IsErased};
+        Forgets { ..self, fates: self.fates.update(i, fate) }
+    }
+
+    // The session itself goes by RFD 0015, section 7, also after a restart.
+    action it_leaves_the_record(self) -> Forgets {
+        require self.has_tombstone && self.in_the_record;
+        Forgets { ..self, in_the_record: false }
+    }
+
+    action it_sets_the_tombstone_late(self) -> Forgets {
+        require self.command == Asks && !self.has_tombstone;
+        Forgets { ..self, has_tombstone: true }
+    }
+
+    action it_says_done(self) -> Forgets {
+        require self.command == Asks && self.has_tombstone && !self.in_the_record;
+        require all i: Id { self.fates[i] != IsAskedAbout };
+        Forgets { ..self, command: SaidDone }
+    }
+
+    // `recalld`, or the terminal. Whoever was not answered about has to be asked about again.
+    action it_is_broken_off(self) -> Forgets {
+        require self.command in {Begun, Asks};
+        Forgets {
+            ..self,
+            command: Idle,
+            fates: {i -> if self.fates[i] == IsAskedAbout { NotAskedAbout } else { self.fates[i] } for i: Id},
+        }
+    }
+
+    action next(self) -> Forgets {
+        any {
+            self.a_person_forgets_it(),
+            self.it_lists_the_memories(),
+            self.it_sets_the_tombstone_late(),
+            self.it_leaves_the_record(),
+            self.it_says_done(),
+            self.it_is_broken_off(),
+            any i: Id {
+                self.the_session_remembers(i),
+                self.another_session_names_a_line_of_it(i),
+                any fate: Fate {
+                    self.the_person_decides(i, fate)
+                },
+            },
+        }
+    }
+
+    fn all_are_decided(self) -> Bool {
+        all i: Id { self.fates[i] in {NotMade, StaysByDecision, IsErased} }
+    }
+
+    fn done_means_that_all_were_asked_about(self) -> Bool {
+        self.command == SaidDone ==> self.all_are_decided()
+    }
+
+    fn a_person_can_always_decide() -> Temporal {
+        always(possibly(fn(f: Forgets) { f.all_are_decided() }))
+    }
+
+    // Witness.
+    fn it_never_ends_with_one_of_each(self) -> Bool {
+        !(
+            self.command == SaidDone
+            && exists i: Id { self.fates[i] == StaysByDecision }
+            && exists i: Id { self.fates[i] == IsErased }
+        )
+    }
+}
+
+model forgets {
+    ..wipes;
+    init = Forgets::init;
+    next = Forgets::next;
+    invariants = [Forgets::done_means_that_all_were_asked_about];
+    properties = [Forgets::a_person_can_always_decide];
+    symmetry = [];
+}
+
+model a_forgotten_session_goes_on_saving {
+    ..forgets;
+    const REFUSES_A_FORGOTTEN_CALLER = false;
+    properties = [];
+    expect = invariant(Forgets::done_means_that_all_were_asked_about);
+}
+
+// The RFD's text at 681256d.
+model another_session_names_a_forgotten_line {
+    ..forgets;
+    const REFUSES_A_FORGOTTEN_SOURCE = false;
+    properties = [];
+    expect = invariant(Forgets::done_means_that_all_were_asked_about);
+}
+
+model the_memories_are_listed_too_early {
+    ..forgets;
+    const TOMBSTONE_COMES_FIRST = false;
+    properties = [];
+    expect = invariant(Forgets::done_means_that_all_were_asked_about);
+}
+
+model nobody_asks_again_after_a_restart {
+    ..forgets;
+    const LISTS_AGAIN = false;
+    expect = property(Forgets::a_person_can_always_decide);
+}
+
+model one_stays_and_one_goes {
+    ..forgets;
+    properties = [];
+    invariants = [Forgets::it_never_ends_with_one_of_each];
+    expect = invariant(Forgets::it_never_ends_with_one_of_each);
+}
+
+// ─── The first file, and a lost one ───────────────────────────────────────────
+
+const NOTES_IT_AFTER_IT_IS_MADE: Bool;
+const REMEMBERS_ONLY_AFTER_THE_NOTE: Bool;
+const LOOKS_AT_THE_NOTE: Bool;
+
+struct Begins {
+    // `memory.db`, and the note in `record.db` that there is one.
+    is_there: Bool,
+    is_noted: Bool,
+    has_memories: Bool,
+    is_up: Bool,
+    // It says that the file is missing, and `remember` refuses.
+    says_it_is_lost: Bool,
+    // History.
+    memories_were_lost: Bool,
+    was_deleted: Bool,
+    new_one_in_silence: Bool,
+}
+
+impl Begins {
+    action init() -> Begins {
+        Begins {
+            is_there: false,
+            is_noted: false,
+            has_memories: false,
+            is_up: false,
+            says_it_is_lost: false,
+            memories_were_lost: false,
+            was_deleted: false,
+            new_one_in_silence: false,
+        }
+    }
+
+    action it_starts(self) -> Begins {
+        require !self.is_up;
+        Begins { ..self, is_up: true, says_it_is_lost: LOOKS_AT_THE_NOTE && self.is_noted && !self.is_there }
+    }
+
+    action it_ends(self) -> Begins {
+        require self.is_up;
+        Begins { ..self, is_up: false, says_it_is_lost: false }
+    }
+
+    action it_makes_the_file(self) -> Begins {
+        require self.is_up && !self.says_it_is_lost && !self.is_there;
+        require NOTES_IT_AFTER_IT_IS_MADE || self.is_noted;
+        Begins { ..self, is_there: true, new_one_in_silence: self.new_one_in_silence || self.memories_were_lost }
+    }
+
+    action it_notes_the_file(self) -> Begins {
+        require self.is_up && !self.says_it_is_lost && !self.is_noted;
+        require !NOTES_IT_AFTER_IT_IS_MADE || self.is_there;
+        Begins { ..self, is_noted: true }
+    }
+
+    action an_agent_remembers(self) -> Begins {
+        require self.is_up && !self.says_it_is_lost && self.is_there && !self.has_memories;
+        require !REMEMBERS_ONLY_AFTER_THE_NOTE || self.is_noted;
+        Begins { ..self, has_memories: true }
+    }
+
+    // While `recalld` runs, it has the file open.
+    action the_file_is_lost(self) -> Begins {
+        require !self.is_up && self.is_there && !self.was_deleted;
+        Begins {
+            ..self,
+            is_there: false,
+            has_memories: false,
+            memories_were_lost: self.has_memories,
+            was_deleted: true,
+        }
+    }
+
+    action a_person_lets_it_begin_anew(self) -> Begins {
+        require self.is_up && self.says_it_is_lost;
+        Begins { ..self, is_noted: false, says_it_is_lost: false, memories_were_lost: false }
+    }
+
+    action next(self) -> Begins {
+        any {
+            self.it_starts(),
+            self.it_ends(),
+            self.it_makes_the_file(),
+            self.it_notes_the_file(),
+            self.an_agent_remembers(),
+            self.the_file_is_lost(),
+            self.a_person_lets_it_begin_anew(),
+        }
+    }
+
+    fn a_lost_file_is_not_replaced_in_silence(self) -> Bool {
+        !self.new_one_in_silence
+    }
+
+    fn nothing_is_called_lost_that_never_was(self) -> Bool {
+        self.says_it_is_lost ==> self.was_deleted
+    }
+
+    fn it_can_always_remember_again() -> Temporal {
+        always(possibly(fn(b: Begins) { b.has_memories }))
+    }
+}
+
+model begins {
+    ..wipes;
+    init = Begins::init;
+    next = Begins::next;
+    invariants = [Begins::a_lost_file_is_not_replaced_in_silence, Begins::nothing_is_called_lost_that_never_was];
+    properties = [Begins::it_can_always_remember_again];
+    symmetry = [];
+}
+
+model an_empty_one_takes_the_place_of_a_lost_one {
+    ..begins;
+    const LOOKS_AT_THE_NOTE = false;
+    properties = [];
+    expect = invariant(Begins::a_lost_file_is_not_replaced_in_silence);
+}
+
+model the_note_comes_after_the_first_memory {
+    ..begins;
+    const REMEMBERS_ONLY_AFTER_THE_NOTE = false;
+    properties = [];
+    expect = invariant(Begins::a_lost_file_is_not_replaced_in_silence);
+}
+
+model the_note_comes_before_the_file {
+    ..begins;
+    const NOTES_IT_AFTER_IT_IS_MADE = false;
+    properties = [];
+    expect = invariant(Begins::nothing_is_called_lost_that_never_was);
+}
+
+// ─── One answer from two databases ────────────────────────────────────────────
+
+const ONE_SNAPSHOT_OF_THE_MEMORIES: Bool;
+// Whether a search answers with what there is if its pass takes too long.
+const SEARCH_GIVES_UP: Bool;
+
+// One memory, and the line of a session that it came from.
+type Life =
+    | IsActive
+    | IsRetired
+    | IsGone
+
+type Job =
+    | Waiting
+    // It has the writer. New searches still come.
+    | Deletes
+    // New searches are held back, and the running ones are waited for.
+    | Empties
+    | Finished
+
+// What a search has read so far. None is not yet.
+type Step =
+    | NoCall
+    | Called {
+        pass_is_over: Bool,
+        memory: Option<Life>,
+        from: Option<Life>,
+        line: Option<Bool>,
+    }
+
+type Caller =
+    | FirstCaller
+    | SecondCaller
+
+struct Answered {
+    memory: Life,
+    line_is_there: Bool,
+    corrections: 0..=2,
+    // `erase` with the writer of `memory.db`, and `forget` with that of the record.
+    erase: Job,
+    forget: Job,
+    searches: Map<Caller, Step>,
+}
+
+impl Answered {
+    action init() -> Answered {
+        Answered {
+            memory: IsActive,
+            line_is_there: true,
+            corrections: 0,
+            erase: Waiting,
+            forget: Waiting,
+            searches: {c -> NoCall for c: Caller},
+        }
+    }
+
+    action it_is_retired_or_brought_back(self) -> Answered {
+        require self.memory != IsGone && self.corrections < 2 && self.erase == Waiting;
+        Answered {
+            ..self,
+            memory: if self.memory == IsActive { IsRetired } else { IsActive },
+            corrections: self.corrections + 1,
+        }
+    }
+
+    action a_search_comes(self, c: Caller) -> Answered {
+        require self.searches[c] == NoCall && self.erase != Empties && self.forget != Empties;
+        let call = Called { pass_is_over: false, memory: None, from: None, line: None };
+        Answered { ..self, searches: self.searches.update(c, call) }
+    }
+
+    // One writer does the passes and `forget`. After 2 seconds a search goes on without.
+    action its_pass_is_over(self, c: Caller) -> Answered {
+        require let Called { pass_is_over, memory, from, line } = self.searches[c];
+        require !pass_is_over && (SEARCH_GIVES_UP || self.forget in {Waiting, Finished});
+        let call = Called { pass_is_over: true, memory, from, line };
+        Answered { ..self, searches: self.searches.update(c, call) }
+    }
+
+    action it_reads_the_memories(self, c: Caller) -> Answered {
+        require let Called { pass_is_over, memory, from, line } = self.searches[c];
+        require pass_is_over && memory == None;
+        let now = Some(self.memory);
+        let call = Called { pass_is_over, memory: now, from: if ONE_SNAPSHOT_OF_THE_MEMORIES { now } else { from }, line };
+        Answered { ..self, searches: self.searches.update(c, call) }
+    }
+
+    // `from` of a passage, which says whether its memory is active, from a snapshot of its own. Only without the rule.
+    action it_looks_where_passages_came_from(self, c: Caller) -> Answered {
+        require let Called { pass_is_over, memory, from, line } = self.searches[c];
+        require pass_is_over && from == None && !ONE_SNAPSHOT_OF_THE_MEMORIES;
+        let call = Called { pass_is_over, memory, from: Some(self.memory), line };
+        Answered { ..self, searches: self.searches.update(c, call) }
+    }
+
+    action it_reads_the_passages(self, c: Caller) -> Answered {
+        require let Called { pass_is_over, memory, from, line } = self.searches[c];
+        require pass_is_over && line == None;
+        let call = Called { pass_is_over, memory, from, line: Some(self.line_is_there) };
+        Answered { ..self, searches: self.searches.update(c, call) }
+    }
+
+    fn is_complete(self, c: Caller) -> Bool {
+        match self.searches[c] {
+            NoCall => false,
+            Called { pass_is_over, memory, from, line } => memory != None && from != None && line != None,
+        }
+    }
+
+    action it_is_answered(self, c: Caller) -> Answered {
+        require self.is_complete(c);
+        Answered { ..self, searches: self.searches.update(c, NoCall) }
+    }
+
+    action a_person_erases(self) -> Answered {
+        require self.erase == Waiting;
+        Answered { ..self, erase: Deletes }
+    }
+
+    action a_person_forgets(self) -> Answered {
+        require self.forget == Waiting;
+        Answered { ..self, forget: Deletes }
+    }
+
+    action erase_goes_on(self) -> Answered {
+        any {
+            self.the_memory_is_deleted(),
+            self.erase_is_done()
+        }
+    }
+
+    action the_memory_is_deleted(self) -> Answered {
+        require self.erase == Deletes;
+        Answered { ..self, erase: Empties, memory: IsGone }
+    }
+
+    action erase_is_done(self) -> Answered {
+        require self.erase == Empties && all c: Caller { self.searches[c] == NoCall };
+        Answered { ..self, erase: Finished }
+    }
+
+    action forget_goes_on(self) -> Answered {
+        any {
+            self.the_line_is_deleted(),
+            self.forget_is_done()
+        }
+    }
+
+    action the_line_is_deleted(self) -> Answered {
+        require self.forget == Deletes;
+        Answered { ..self, forget: Empties, line_is_there: false }
+    }
+
+    action forget_is_done(self) -> Answered {
+        require self.forget == Empties && all c: Caller { self.searches[c] == NoCall };
+        Answered { ..self, forget: Finished }
+    }
+
+    action a_search_goes_on(self, c: Caller) -> Answered {
+        any {
+            self.its_pass_is_over(c),
+            self.it_reads_the_memories(c),
+            self.it_looks_where_passages_came_from(c),
+            self.it_reads_the_passages(c),
+            self.it_is_answered(c),
+        }
+    }
+
+    action next(self) -> Answered {
+        any {
+            self.it_is_retired_or_brought_back(),
+            self.a_person_erases(),
+            self.a_person_forgets(),
+            self.erase_goes_on(),
+            self.forget_goes_on(),
+            any c: Caller {
+                self.a_search_comes(c),
+                self.a_search_goes_on(c)
+            },
+        }
+    }
+
+    // `from` calls a memory active exactly if that is what `memories` was taken from.
+    fn the_two_parts_agree(self) -> Bool {
+        all c: Caller {
+            match self.searches[c] {
+                NoCall => true,
+                Called { pass_is_over, memory, from, line } => self.is_complete(c) ==> memory == from,
+            }
+        }
+    }
+
+    // What was erased or forgotten before the call is in no part of its answer.
+    fn no_answer_has_what_is_done(self) -> Bool {
+        all c: Caller {
+            match self.searches[c] {
+                NoCall => true,
+                Called { pass_is_over, memory, from, line } =>
+                    (self.erase == Finished ==> memory in {None, Some(IsGone)})
+                    && (self.forget == Finished ==> line in {None, Some(false)}),
+            }
+        }
+    }
+
+    fn both_end() -> Temporal {
+        leads_to(fn(a: Answered) { a.erase == Deletes }, fn(a: Answered) { a.erase == Finished })
+        && leads_to(fn(a: Answered) { a.forget == Deletes }, fn(a: Answered) { a.forget == Finished })
+    }
+
+    fn a_search_is_answered() -> Temporal {
+        all c: Caller {
+            leads_to(fn(a: Answered) { a.searches[c] != NoCall }, fn(a: Answered) { a.searches[c] == NoCall })
+        }
+    }
+
+    // What an answer can still mix, as each database has its own snapshot.
+    fn a_memorys_source_is_always_there(self) -> Bool {
+        all c: Caller {
+            match self.searches[c] {
+                NoCall => true,
+                Called { pass_is_over, memory, from, line } => !(memory == Some(IsActive) && line == Some(false)),
+            }
+        }
+    }
+}
+
+model answers {
+    ..wipes;
+    init = Answered::init;
+    next = Answered::next;
+    invariants = [Answered::the_two_parts_agree, Answered::no_answer_has_what_is_done];
+    properties = [Answered::both_end, Answered::a_search_is_answered];
+    fairness = [
+        weakly_fair(fn(a: Answered) { a.erase_goes_on() }),
+        weakly_fair(fn(a: Answered) { a.forget_goes_on() }),
+        all c: Caller { weakly_fair(fn(a: Answered) { a.a_search_goes_on(c) }) },
+    ];
+    symmetry = [];
+}
+
+model where_passages_came_from_is_read_at_another_moment {
+    ..answers;
+    const ONE_SNAPSHOT_OF_THE_MEMORIES = false;
+    properties = [];
+    fairness = [];
+    expect = invariant(Answered::the_two_parts_agree);
+}
+
+model a_search_waits_for_the_writer_that_waits_for_it {
+    ..answers;
+    const SEARCH_GIVES_UP = false;
+    expect = property(Answered::both_end);
+}
+
+model a_memorys_source_can_be_forgotten {
+    ..answers;
+    properties = [];
+    fairness = [];
+    invariants = [Answered::a_memorys_source_is_always_there];
+    expect = invariant(Answered::a_memorys_source_is_always_there);
+}
