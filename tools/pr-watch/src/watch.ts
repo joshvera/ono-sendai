@@ -2,7 +2,7 @@ import type { Config, HostWatch, Repo } from "#pr-watch/config";
 import { deliverer, remember } from "#pr-watch/deliver";
 import type { DeliverDeps, Pending } from "#pr-watch/deliver";
 import { baseline, broken, diff } from "#pr-watch/diff";
-import { APIS, askRequired, isRateLimit, readDefaultBranch, readPrs, readReset } from "#pr-watch/github";
+import { APIS, askRequired, isRateLimit, readDefaultBranch, readLimits, readPrs } from "#pr-watch/github";
 import type { Api, DefaultBranch, Gh, Pr } from "#pr-watch/github";
 import { SILENT_AFTER, silent } from "#pr-watch/heartbeat";
 import type { State } from "#pr-watch/state";
@@ -56,12 +56,21 @@ export function watcher(
 
   async function failed(key: string, api: Api, error: unknown): Promise<void> {
     if (!isRateLimit(error)) return trouble(key, error);
-    const now = deps.now();
     const iso = (at: number) => new Date(at).toISOString();
-    const reset = await readReset(deps.gh, api, now);
+    const { retry, reset } = await readLimits(deps.gh, api, deps.now, error);
+    const now = deps.now();
+    const calls = api === "core" ? "REST" : "GraphQL";
+    if (retry !== null) {
+      for (const one of APIS) pausedUntil[one] = Math.max(pausedUntil[one], retry);
+      const until = Math.max(retry, reset ?? 0);
+      pausedUntil[api] = until;
+      // At expiry, let other reads go first even if this one is refused every time.
+      refused.set(key, { times: 0, at: now, until });
+      const longer = until > retry ? ` ${calls} calls are used up until ${iso(until)}.` : "";
+      return trouble(key, new Error(`GitHub Retry-After: PR and default branch reads paused until ${iso(retry)}.${longer}`));
+    }
     if (reset !== null) {
       pausedUntil[api] = reset;
-      const calls = api === "core" ? "REST" : "GraphQL";
       return trouble(key, new Error(`GitHub's ${calls} calls of this hour are used up. What needs them is not read before ${iso(reset)}`));
     }
     const times = (refused.get(key)?.times ?? 0) + 1;

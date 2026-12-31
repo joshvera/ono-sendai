@@ -32,8 +32,11 @@ const mutations = {
   revives_what_was_merged: ["diff", 'if (last?.state === "MERGED") return { snapshot: last, wakes: [] };', ""],
 
   asks_the_others_at_once: ["watch", "for (const one of APIS) pausedUntil[one] = Math.max(pausedUntil[one], now + PAUSE_MS);", ""],
-  stops_only_one_api: ["watch", "for (const one of APIS) pausedUntil[one] = Math.max", "for (const one of [api]) pausedUntil[one] = Math.max"],
-  asks_before_the_hour_ends: ["watch", "const reset = await readReset(deps.gh, api, now);", "const reset = null;"],
+  stops_only_one_api: ["watch", "for (const one of APIS) pausedUntil[one] = Math.max(pausedUntil[one], now + PAUSE_MS);", "pausedUntil[api] = now + PAUSE_MS;"],
+  asks_before_the_hour_ends: ["watch", "const { retry, reset } = await readLimits(deps.gh, api, deps.now, error);", "const retry = null, reset = null;"],
+  ignores_the_hint: ["watch", "if (retry !== null) {", "if (false) {"],
+  cuts_rest_short: ["watch", "const until = Math.max(retry, reset ?? 0);", "const until = retry;"],
+  goes_quiet: ["watch", "return trouble(key, new Error(`GitHub Retry-After:", "return; trouble(key, new Error(`GitHub Retry-After:"],
   stops_both_for_one_hour: ["watch", "pausedUntil[api] = reset;", "for (const one of APIS) pausedUntil[one] = reset;"],
   cuts_the_other_hour_short: ["watch", "Math.max(pausedUntil[one], now + PAUSE_MS)", "now + PAUSE_MS"],
   asks_for_the_wrong_hour: ["github", "fields(resources[api], api);", "fields(Object.values(resources).find(one => one.remaining === 0), api);"],

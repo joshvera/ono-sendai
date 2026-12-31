@@ -1,0 +1,142 @@
+// A required-check read gets Retry-After while another PR starts failing.
+// A minute per look. More jobs fail in minute one, the summary settles in
+// minute two. The wait can end before or after either that or the REST hour.
+// pr-watch.spock covers reruns and delivery, pr-rate-limit.spock the fallback
+// when there is no hint. Here even a single extra silent minute matters.
+const USE_HINT: Bool;
+const KEEP_RESET: Bool;
+const REPORT: Bool;
+const COALESCE: Bool;
+
+struct Watch {
+    minute: Int,
+    retry: Int,
+    reset: Int,
+    pulls: Bool,
+    required: Bool,
+    warned: Bool,
+    failures: Int,
+    passed: Bool,
+}
+
+impl Watch {
+    action init() -> Watch {
+        Watch {
+            minute: -1, retry: 0, reset: 0, pulls: false, required: false,
+            warned: false, failures: 0, passed: false,
+        }
+    }
+
+    action limit(self, delay: Int, hour: Int) -> Watch {
+        require self.minute == -1;
+        Self {
+            minute: 0, retry: delay, reset: hour, pulls: true, required: true,
+            warned: REPORT, failures: 1, passed: false,
+        }
+    }
+
+    action look(self) -> Watch {
+        require self.minute >= 0 && self.minute < 14;
+        let now = self.minute + 1;
+        let reads = now >= (if USE_HINT { self.retry } else { 5 });
+        let asks = reads && (!KEEP_RESET || now >= self.reset);
+        Self {
+            ..self, minute: now, pulls: reads, required: asks,
+            failures: self.failures + (if reads && ((now >= 2 && self.failures == 1)
+                || (!COALESCE && now == 1)) { 1 } else { 0 }),
+            passed: self.passed || asks,
+        }
+    }
+
+    action next(self) -> Watch {
+        any {
+            any delay in {1, 2, 12}, hour in {0, 4} { self.limit(delay, hour) },
+            self.look(),
+        }
+    }
+
+    fn no_early_or_late_read(self) -> Bool {
+        self.minute <= 0 || (self.pulls == (self.minute >= self.retry)
+            && self.required == (self.minute >= {self.retry, self.reset}.max()))
+    }
+
+    fn explains_the_pause(self) -> Bool {
+        self.minute < 0 || self.warned
+    }
+
+    fn no_lost_or_extra_news(self) -> Bool {
+        self.minute < 0 || (self.failures == (if self.minute >= 2 && self.minute >= self.retry { 2 } else { 1 })
+            && self.passed == (self.minute >= self.retry && self.minute >= self.reset))
+    }
+}
+
+model hints {
+    const USE_HINT = true;
+    const KEEP_RESET = true;
+    const REPORT = true;
+    const COALESCE = true;
+    init = Watch::init;
+    next = Watch::next;
+    invariants = [Watch::no_early_or_late_read, Watch::explains_the_pause, Watch::no_lost_or_extra_news];
+    deadlock = false;
+}
+
+model guesses_instead {
+    ..hints;
+    const USE_HINT = false;
+    invariants = [Watch::no_early_or_late_read];
+    expect = invariant(Watch::no_early_or_late_read);
+}
+
+model cuts_rest_short {
+    ..hints;
+    const KEEP_RESET = false;
+    invariants = [Watch::no_early_or_late_read];
+    expect = invariant(Watch::no_early_or_late_read);
+}
+
+model goes_quiet {
+    ..hints;
+    const REPORT = false;
+    invariants = [Watch::explains_the_pause];
+    expect = invariant(Watch::explains_the_pause);
+}
+
+model reports_each_shard {
+    ..hints;
+    const COALESCE = false;
+    invariants = [Watch::no_lost_or_extra_news];
+    expect = invariant(Watch::no_lost_or_extra_news);
+}
+
+test hints_drive {
+    model = hints;
+    mode = drive;
+    runtime = node;
+    entry = "tools/pr-watch/drive/retry-after.mjs";
+    seeds = 64;
+    steps = 15;
+    coverage = partial;
+    expect = ok;
+}
+
+test ignores_the_hint {
+    ..hints_drive;
+    args = ["ignores_the_hint"];
+    expect = diverges;
+}
+
+test cuts_rest_short {
+    ..ignores_the_hint;
+    args = ["cuts_rest_short"];
+}
+
+test goes_quiet {
+    ..ignores_the_hint;
+    args = ["goes_quiet"];
+}
+
+test reports_each_shard {
+    ..ignores_the_hint;
+    args = ["tells_each_failure_while_others_run"];
+}

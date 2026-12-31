@@ -2,7 +2,7 @@
 //
 // GitHub has two limits. The calls of an hour can be used up. It counts them for each of its two APIs, and `gh api rate_limit` says when the
 // hour of each ends. Then nothing is asked of that API until then, and the other one goes on. Or there were too many at once, or too costly
-// ones. Some of those limits are for both APIs. GitHub says how long to wait in a header, but `gh pr list` does not pass that on, so pr-watch
+// ones. Some of those limits are for both APIs. With a Retry-After header, see pr-retry-after.spock. Without one, pr-watch
 // has to choose: nothing is asked for five minutes, and what was refused waits ten, then twenty, then forty, until it is answered.
 //
 // It can be that only one read is refused, the most costly one, while the others are answered. So each has a wait of its own, which an answer

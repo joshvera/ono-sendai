@@ -4,8 +4,8 @@ import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
-import { gh } from "../src/github.ts";
-import { MINUTE, REPO } from "./support/hub.mjs";
+import { gh, isRateLimit } from "../src/github.ts";
+import { MINUTE, REPO, START } from "./support/hub.mjs";
 import { setup } from "./support/watch.mjs";
 
 // What gh 2.103.2 printed on stderr, against a server that gave these answers. The one with status 429 also had `Retry-After: 600`. The two
@@ -29,7 +29,7 @@ const SECONDARY = `gh failed (1): ${LIMITS["too many at once, status 403, REST"]
 const USED_UP = { core: `gh failed (1): ${LIMITS["the hour is used up, REST"]}`, graphql: `gh failed (1): ${LIMITS["the hour is used up, status 200, GraphQL"]}` };
 const OTHER = "example/other";
 /** What GH_DEBUG=api puts before each error, in short. */
-const EXCHANGE = "* Request to https://api.github.com/graphql\n< HTTP/2.0 404 Not Found\n< X-Ratelimit-Limit: 5000\n< X-Ratelimit-Remaining: 4000\n< X-Ratelimit-Reset: 4102444800";
+const EXCHANGE = "* Request to https://api.example.test/graphql\n< HTTP/2.0 404 Not Found\n< X-Ratelimit-Limit: 5000\n< X-Ratelimit-Remaining: 4000\n< X-Ratelimit-Reset: 4102444800\n\n{}\n* Request took 2ms";
 
 const isList = args => args[0] === "pr" && args[1] === "list" && args.includes("open");
 const isBranch = args => args[1] === "graphql";
@@ -62,10 +62,10 @@ async function watching(options) {
 }
 
 /** Puts a `gh` first in PATH that prints this on stderr and fails. Like the real one, it takes DEBUG only if GH_DEBUG is not set. */
-async function ghSays(t, words, debug = {}) {
+async function ghSays(t, words, debug = {}, exchange = EXCHANGE) {
   const dir = await mkdtemp(join(tmpdir(), "pr-watch-gh-"));
   await writeFile(join(dir, "words"), `${words}\n`);
-  await writeFile(join(dir, "exchange"), `${EXCHANGE}\n`);
+  await writeFile(join(dir, "exchange"), `${exchange}\n`);
   await writeFile(join(dir, "gh"), `#!/bin/sh\nif [ -n "\${GH_DEBUG-$DEBUG}" ]; then cat "${dir}/exchange" >&2; fi\ncat "${dir}/words" >&2\nexit 1\n`);
   await chmod(join(dir, "gh"), 0o755);
   const before = { PATH: process.env.PATH, GH_DEBUG: process.env.GH_DEBUG, DEBUG: process.env.DEBUG };
@@ -381,4 +381,159 @@ test("a used-up hour is printed once, with which API it is and when it ends", as
   const end = new Date(it.hub.now + 20 * MINUTE).toISOString();
   await it.minutes(19, () => true);
   assert.deepEqual(it.said, [`${REPO} required checks: GitHub's REST calls of this hour are used up. What needs them is not read before ${end}`]);
+});
+
+// Only gh's failed response headers count. Neither earlier exchanges, the
+// request, the body, nor inherited debug output may choose a deadline.
+async function refusedOnce(t, { headers, status = 429, words = "HTTP 429: Too Many Requests", where = isList }) {
+  const it = await watching({ defaultBranch: true, passWhenRequired: true });
+  it.hub.checks(7, { build: "SUCCESS" });
+  const exchange = [
+    "* Request to https://api.example.test",
+    "> Authorization: private-example",
+    "< HTTP/2.0 200 OK",
+    "< Retry-After: 8888",
+    "", "{}", "* Request took 5ms",
+    "* Request to https://api.example.test",
+    "< HTTP/2.0 " + status,
+    ...headers.map(field => "< " + field),
+    "", '{"title":"private-example","message":"Retry-After: 9999"}', "* Request took 2ms",
+  ].join("\n");
+  await ghSays(t, words, { DEBUG: "api" }, exchange);
+  const answer = it.hub.gh;
+  let refused = false;
+  it.hub.gh = async args => {
+    if (refused || !where(args)) return answer(args);
+    refused = true;
+    it.hub.calls.push(args);
+    return gh(args);
+  };
+  it.restart();
+  it.said.length = 0;
+  it.hub.calls = [];
+  await it.poll();
+  assert.equal(it.fine, false);
+  assert.doesNotMatch(it.said.join(), /private-example|Authorization|Request took/);
+  return it;
+}
+
+for (const [name, where] of [["pr list", isList], ["default branch", isBranch], ["required checks", isRest]]) {
+  test(name + " respects a short Retry-After down to the second and reports the blind interval once", async t => {
+    const it = await refusedOnce(t, { headers: ["rEtRy-AfTeR: 91", "X-RateLimit-Remaining: 3"], where });
+    const end = it.hub.now + 91_000;
+    assert.ok(!it.hub.calls.some(args => args[1] === "rate_limit"), "no probe inside the pause");
+    it.hub.calls = [];
+    it.hub.now = end - 1;
+    assert.equal(await it.watcher.poll(), false);
+    assert.deepEqual(it.hub.calls, []);
+    assert.equal(it.said.length, 1);
+    assert.match(it.said[0], /Retry-After/);
+    assert.ok(it.said[0].includes(new Date(end).toISOString()));
+    it.hub.now = end;
+    assert.equal(await it.watcher.poll(), true);
+    assert.ok(it.hub.calls.some(where));
+    assert.equal(it.log.filter(e => e.event === "checks-pass").length, 1);
+  });
+}
+
+test("a long Retry-After outlasts the fallback cap, without losing failures that appear meanwhile", async t => {
+  const it = await refusedOnce(t, { headers: ["Retry-After: 3000"] });
+  it.hub.checks(7, { a: "FAILURE", b: null });
+  assert.deepEqual(await it.minutes(49, () => true), []);
+  assert.match((await it.poll()).join(), /^7 checks-fail-/);
+  assert.deepEqual(await it.poll(), []);
+});
+
+test("a Retry-After date takes precedence over a shorter reset when both limits apply", async t => {
+  const end = START + 10 * MINUTE;
+  const it = await refusedOnce(t, { headers: [
+    "Retry-After: " + new Date(end).toUTCString(), "X-RateLimit-Remaining: 0", "X-RateLimit-Reset: " + (end / 1_000 - 180),
+  ] });
+  assert.deepEqual(await it.minutes(7, isList), [7]);
+});
+
+test("a second refusal cannot hide the other repository after each Retry-After", async t => {
+  const it = await watching({ others: { [OTHER]: "p2" } });
+  await ghSays(t, "HTTP 429: Too Many Requests", {}, "< HTTP/2.0 429\n< Retry-After: 120\n\n{}\n* Request took 2ms");
+  const answer = it.hub.gh;
+  it.hub.gh = async args => {
+    if (!isList(args) || args.includes(OTHER)) return answer(args);
+    it.hub.calls.push(args);
+    return gh(args);
+  };
+  it.restart();
+  await it.poll();
+  assert.deepEqual(await it.minutes(6, args => isList(args) && args.includes(OTHER)), [2, 4, 6]);
+});
+
+test("a Retry-After on the quota probe itself counts from its answer", async t => {
+  const it = await watching();
+  await ghSays(t, "HTTP 429: Too Many Requests", {}, "< HTTP/2.0 429\n< Retry-After: 120\n\n{}\n* Request took 2ms");
+  const answer = it.hub.gh;
+  it.hub.gh = async args => {
+    if (args[1] !== "rate_limit") return answer(args);
+    it.hub.now += 20_000;
+    return gh(args);
+  };
+  it.hub.refuse = args => isList(args) ? SECONDARY : null;
+  it.restart();
+  await it.poll();
+  it.hub.refuse = () => null;
+  const deadline = it.hub.now + 2 * MINUTE;
+  assert.ok(it.said.at(-1).includes(new Date(deadline).toISOString()));
+  it.hub.calls = [];
+  it.hub.now = deadline - 1;
+  assert.equal(await it.watcher.poll(), false);
+  assert.deepEqual(it.hub.calls, []);
+  it.hub.now = deadline;
+  assert.equal(await it.watcher.poll(), true);
+});
+
+test("a response from an earlier page cannot delay a later network failure", async t => {
+  await ghSays(t, "error connecting to api.example.test", {}, [
+    "* Request to https://api.example.test", "< HTTP/2.0 429", "< Retry-After: 900", "", "{}", "* Request took 2ms",
+    "* Request to https://api.example.test", "> Authorization: private-example", "* Request took 1ms",
+  ].join("\n"));
+  await assert.rejects(gh(["pr", "list"]), error => {
+    assert.equal(isRateLimit(error), false);
+    assert.equal(error.message, "gh failed (1): error connecting to api.example.test");
+    return true;
+  });
+});
+
+test("an exhausted REST hour can last longer than Retry-After without delaying GraphQL", async t => {
+  const end = START + 12 * MINUTE;
+  const it = await refusedOnce(t, {
+    where: isRest, status: 403, words: "gh: Forbidden (HTTP 403)",
+    headers: ["Retry-After: 120", "X-RateLimit-Remaining: 0", "X-RateLimit-Reset: " + end / 1_000],
+  });
+  assert.deepEqual(await it.minutes(1, () => true), []);
+  assert.deepEqual(await it.minutes(1, isList), [1]);
+  assert.ok(!it.hub.calls.some(isRest));
+  assert.deepEqual(await it.minutes(6, isRest), []);
+  assert.deepEqual(await it.poll(), ["7 checks-pass"]);
+});
+
+test("the exhausted response's reset is authoritative even when the probe would disagree", async t => {
+  const end = START + 6 * MINUTE;
+  const it = await refusedOnce(t, {
+    status: 200, words: "GraphQL: API rate limit already exceeded",
+    headers: ["X-RateLimit-Remaining: 0", "X-RateLimit-Reset: " + end / 1_000],
+  });
+  assert.deepEqual(await it.minutes(3, isList), [3]);
+});
+
+for (const value of ["-1", "9.5", "123seconds", "99999999999999999999"]) {
+  test("a malformed Retry-After uses the reported fallback: " + value, async t => {
+    const it = await refusedOnce(t, { headers: ["Retry-After: " + value] });
+    assert.deepEqual(await it.minutes(10, isList), [10]);
+    assert.ok(it.said[0].includes(new Date(START + 13 * MINUTE).toISOString()));
+  });
+}
+
+test("a permission error with ordinary quota headers and a body mentioning Retry-After stays an ordinary error", async t => {
+  const it = await refusedOnce(t, {
+    status: 403, words: "gh: Forbidden (HTTP 403)", headers: ["X-RateLimit-Remaining: 22", "X-RateLimit-Reset: 4102444800"],
+  });
+  assert.deepEqual(await it.minutes(1, isList), [1]);
 });

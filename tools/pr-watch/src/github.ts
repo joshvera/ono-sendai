@@ -47,7 +47,7 @@ export type Gh = (args: readonly string[]) => Promise<string>;
 const RATE_LIMIT = /\bAPI rate limit (?:already )?exceeded|\bsecondary rate limit\b|\babuse detection mechanism\b|\bHTTP 429\b/i;
 
 /** Whether a call failed because GitHub was asked too much. Every other trouble, also another 403, is no reason to ask less. */
-export const isRateLimit = (error: unknown): boolean => error instanceof Error && RATE_LIMIT.test(error.message);
+export const isRateLimit = (error: unknown): boolean => error instanceof Limited || error instanceof Error && RATE_LIMIT.test(error.message);
 
 /** GitHub counts the calls of an hour for each. `gh pr` uses GraphQL, and `gh api` REST, which is called core here. */
 export const APIS = ["core", "graphql"] as const;
@@ -58,31 +58,80 @@ const LONGEST_RESET_MS = 60 * 60_000;
 /** How far the clock here may be ahead of GitHub's. */
 const MOST_AHEAD_MS = 60_000;
 
-/**
- * When the calls of the hour come back that are used up for this API, in ms since 1970. Null if they are not used up, or if that cannot be
- * read. To ask costs no call. After a limit on too many calls at once, GitHub says how long to wait only in the header Retry-After, which `gh`
- * does not print.
- */
-export async function readReset(run: Gh, api: Api, now: number): Promise<number | null> {
+function resetAt(end: number, now: number): number | null {
+  // If they are used up after the end, the clock here is ahead, and it is over soon.
+  const until = end > now ? end : end + MOST_AHEAD_MS;
+  return until > now ? Math.min(until, now + LONGEST_RESET_MS) : null;
+}
+
+class Limited extends Error {
+  retryAfter?: string;
+  reset?: number;
+}
+
+// GitHub sends seconds. Also accept the HTTP date form, but not the many
+// other things Date.parse takes for dates, such as a negative number.
+function retryAt(value: string | undefined, now: number): number | null {
+  if (!value) return null;
+  if (/^\d+$/.test(value)) {
+    const until = now + Number(value) * 1_000;
+    return Number.isFinite(new Date(until).getTime()) ? until : null;
+  }
+  const date = new Date(value);
+  return date.getTime() > now && date.toUTCString() === value ? date.getTime() : null;
+}
+
+/** A secondary limit may apply to both APIs. Only the exhausted API waits for its hour, even when both headers are present. */
+export async function readLimits(run: Gh, api: Api, clock: () => number, error: unknown) {
+  if (error instanceof Limited) {
+    const now = clock();
+    const retry = retryAt(error.retryAfter, now);
+    const reset = error.reset === undefined ? null : resetAt(error.reset, now);
+    if (retry !== null || reset !== null) return { retry, reset };
+  }
+  // Only probe if the refusal gave no usable deadline. This call can itself hit a secondary limit.
   try {
     const resources = fields(fields(json(await run(["api", "rate_limit"]), "rate_limit"), "rate_limit").resources, "resources");
     const { remaining, reset } = fields(resources[api], api);
-    if (integer(0)(remaining, `${api}.remaining`) > 0) return null;
-    const end = integer(0)(reset, `${api}.reset`) * 1_000;
-    // If they are used up after the end, the clock here is ahead, and it is over soon.
-    const until = end > now ? end : end + MOST_AHEAD_MS;
-    return until > now ? Math.min(until, now + LONGEST_RESET_MS) : null;
-  } catch {
-    return null;
+    const empty = integer(0)(remaining, `${api}.remaining`) === 0;
+    return { retry: null, reset: empty ? resetAt(integer(0)(reset, `${api}.reset`) * 1_000, clock()) : null };
+  } catch (probe) {
+    return { retry: probe instanceof Limited ? retryAt(probe.retryAfter, clock()) : null, reset: null };
   }
 }
 
+// gh pr list/view hide response headers. Keep the exchange private, including
+// on timeout or truncation. Only the final response's header block counts.
+function failure(code: string | number, stderr: string): Error {
+  const lines = stderr.trim().split(/\r?\n/);
+  const end = lines.findLastIndex(line => line.startsWith("* Request took "));
+  const diagnostic = lines[end + 1] ?? "";
+  const message = `gh failed (${code}): ${/^[*<>]/.test(diagnostic) ? "request failed" : diagnostic}`;
+  const request = lines.findLastIndex(line => line.startsWith("* Request to "));
+  const start = lines.findIndex((line, i) => i > request && /^< HTTP\/[\d.]+ \d{3}\b/.test(line));
+  if (start < 0) return new Error(message);
+  const status = lines[start]?.split(" ")[2];
+  const headers = new Map<string, string>();
+  for (const line of lines.slice(start + 1)) {
+    const pair = /^< ([\w-]+):\s*(.*)$/.exec(line);
+    if (!pair?.[1]) break;
+    headers.set(pair[1].toLowerCase(), pair[2]?.trim() ?? "");
+  }
+  const retry = headers.get("retry-after");
+  const empty = headers.get("x-ratelimit-remaining") === "0";
+  if (!RATE_LIMIT.test(message) && status !== "429" && !(status === "403" && (retry || empty))) return new Error(message);
+  const limit = new Limited(message);
+  if (retry) limit.retryAfter = retry;
+  const reset = headers.get("x-ratelimit-reset");
+  if (empty && reset && /^\d+$/.test(reset) && Number.isSafeInteger(Number(reset) * 1_000)) limit.reset = Number(reset) * 1_000;
+  return limit;
+}
+
 export const gh: Gh = args => new Promise((resolve, reject) => {
-  // With GH_DEBUG or DEBUG, stderr would begin with the whole exchange instead of the error. An empty GH_DEBUG turns off both.
-  const env = { ...process.env, GH_DEBUG: "" };
+  const env = { ...process.env, GH_DEBUG: "api", GH_FORCE_TTY: "", NO_COLOR: "1" };
   execFile("gh", args, { env, maxBuffer: 64 * 1024 * 1024, timeout: 60_000 }, (error, stdout, stderr) => {
     if (error === null) resolve(stdout);
-    else reject(new Error(`gh failed (${error.code ?? "stopped"}): ${stderr.trim().split("\n")[0] ?? ""}`));
+    else reject(failure(error.code ?? "stopped", stderr));
   });
 });
 

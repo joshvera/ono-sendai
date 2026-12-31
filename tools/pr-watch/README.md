@@ -271,21 +271,25 @@ because starting over would lose what happened meanwhile without a word.
 pr-watch, your agents and you share GitHub's limits. When a look at pull requests or at the default branch is refused because of one, the news comes later, but
 none is lost, because nothing is written down about a look that failed. The refusal is printed with the time of the next try. Host-watch and a message that is owed go on.
 
-- **The calls of the hour are used up**: GitHub counts them for GraphQL and for REST, and only what needs the one that is used up waits until its
-  hour ends. Pull requests and the default branch are read over GraphQL. Over REST there is only [what a base branch requires](#passing-only-with-the-required-checks),
-  so without REST calls just the passes wait for that. `gh api rate_limit` says when the hour ends, and costs nothing. If it is just over by your
-  clock, but not by GitHub's, the next look tries again, or the one after it.
-- **Too many calls at once**: nothing is read for 5 minutes, because some of these limits are for both. What was refused waits 10 minutes, then
-  20, then 40 each time, until it is answered. After each pause, the others are read first, and then what was refused the longest ago. So
-  however many are always refused, they do not stop the others, whose answers do not shorten their waits either.
+- **GitHub gives a retry time** in `Retry-After`, as seconds or an HTTP date. Polling of pull requests, required checks and the default branch
+  pauses until then. The first look at or after that time tries again, with the refused read last. This can be shorter or longer than the
+  fallback below. The warning on stderr gives the deadline and says if the exhausted API will have to wait longer.
+- **The calls of the hour are used up**. GitHub counts them separately for GraphQL and REST. Only the exhausted API waits for its reset.
+  Pull requests and the default branch use GraphQL. REST reads what a base branch requires, so only passes that need it wait for REST.
+  A reset counts when the response says zero calls remain. If neither header gives a usable deadline, pr-watch tries `gh api rate_limit`.
+  If the hour is just over by your clock, the next look tries again, or the one after it.
+- **No deadline is known**. Both APIs pause for 5 minutes, because some limits apply to both. What was refused waits 10 minutes, then
+  20, then 40 each time, until it is answered. After each pause, other reads go first, then what was refused the longest ago. The warning
+  gives both the shared pause and the wait for that read.
 
-GitHub also says how long to wait, in the header `Retry-After`. **pr-watch does not know it**: `gh pr list` does not show the headers of an answer.
-So it can ask again before that time is over, but at most once in 5 minutes.
+`gh pr list` and `gh pr view` normally hide headers. pr-watch captures `GH_DEBUG=api` in memory to read the failed response headers.
+The trace can include private data. It is discarded, never written to the wake log or sent to an agent. If the CLI omits the headers,
+the ordinary limit message still triggers the fallback.
 
 Any other trouble, such as no network, a 404 or another 403, is no limit: the next look tries again. `run-watch` does not wait either, but
 [reads nothing](#run-watch-when-a-workflow-run-ends) while few calls are left. After a restart, the first look asks at once.
 
-[The rules](../../specs/pr-rate-limit.spock) are replayed against this code.
+[The fallback](../../specs/pr-rate-limit.spock) and [explicit deadlines alongside growing failures](../../specs/pr-retry-after.spock) are replayed against this code.
 
 ## Is it worth it?
 
