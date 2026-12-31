@@ -1,0 +1,845 @@
+// RFD 0016, section 6, item 3: a start S that the product has proved, by a prompt that was still `unconfirmed` when the session A
+// that the record names ended. `assess` holds it for good today. When may that hold be lifted?
+//
+// The rule: only if the answers show that S was begun AND that no further copy of S can be delivered to anybody. What became of the
+// prompt stays unknown. If one of the two is not shown, the hold stays.
+//
+// What shows that no copy can come:
+// - A has ended. An ended session never lives again, and one that is resumed is another session with another ID.
+// - S was for A alone. A prompt to the orchestrator is for whoever has the role when it is delivered, unless it was sent with
+//   delivery `turn`. Such a prompt can be `unconfirmed` in the tab of a later holder while A has ended, and it goes to the next one
+//   when the role moves again.
+//
+// **`agents_get` of A and a later `agents_submission` that still says `unconfirmed` do not show the second.** That was the candidate
+// in docs/research/2026-12-30-handoff-models.md. `lifts_on_the_end_and_unconfirmed` breaks it. The two answers are the same, field
+// by field, for a prompt that can never come again and for one that ono is about to give to the next holder
+// (`the_same_answers_and_nothing_can_come`, `the_same_answers_and_it_comes_again`).
+//
+// So with what ono answers today only a prompt with delivery `turn` can be cleared (`unconfirmed_start`). For any other, ono would
+// have to say for whom it is (`if_ono_says_whom`). That field does not exist: it is a proposal, and no code has it.
+//
+// ─── What was probed, at 062801f ───
+//
+// Can S reach anybody once A has ended and S still says `unconfirmed`? "Run" is the shipped state machine and tools, with a made-up
+// onod, as in crates/ono-handoff/fixtures/probe.mjs. "Read" is the code only.
+//
+// | Path | For A alone | For the role | Where |
+// |---|---|---|---|
+// | A's own tab | no, read | no, read | an ended session refuses it: crates/onod/src/delivery/input.rs:252, tests/delivery.rs:63 |
+// | A's conversation, resumed | no, run | yes, run, if it gets the role | ono-otp/src/agents.ts:115, restart.ts:60 |
+// | The role's next holder | no, run | yes, run | ono-otp/src/agents.ts:192, roles.ts:25, mailbox.ts:200 |
+// | The present holder, by a person's Resend | no, run | yes, run | ono-otp/src/mailbox.ts:182 |
+// | A copy that is in the present holder's tab already | there is none | yes, read | ono-otp/src/mailbox.ts:141 waits for that |
+// | The copy that ono keeps for 7 days | no, run | none is kept | ono-otp/src/mailbox.ts:54, alarm.ts:28: it only expires |
+// | A person decides after the end, or a late answer comes | no, run | no, run | ono-otp/src/host.ts:70, mailbox.ts:152 |
+// | The same request is sent again | no, run | no, run | ono-otp/src/agents.ts:184 |
+// | onod starts again | no, read | no, read | crates/onod/src/log/mod.rs:53: it leaves ended sessions alone |
+// | The worker starts again, or the connection does | no: connection run, worker read | the same | ono-otp/src/host.ts:387, ono-worker/src/store.ts:97 |
+// | A process that lives on after onod said that A ended | not shown | not shown | crates/onod/src/delivery/status.rs:9, and `/bg` in RFD 0010, section 2a |
+//
+// Two more things that the answers do not tell:
+// - `agents_get` says `archived` of an ended session and also of one that is being deleted and still lives (ono-otp/src/queries.ts:55,
+//   agents.ts:170). A person can still have S sent to that one again. So `archived` is no proof of an end, and to archive A takes the
+//   proof away (`an_archived_one_stays_held`).
+// - Once A is erased, both answers are `unknownAgent`, and a prompt to the role still goes to its next holder.
+//
+// ─── The model ───
+//
+// Begins with: S noted in the record and not sent yet. A lives and may be the orchestrator, or B is. A custom role is the second case,
+// since a prompt to its holder stays with that session.
+//
+// Steps: S is sent, delivered, typed, taken, heard of, given up, sent again by a person, or said to be read. The role moves and
+// becomes vacant. Sessions end. One more session opens. A is archived, that fails, and A is erased. A reader asks ono about A and
+// about S, each once and in either order, and assesses once. All the rest goes on after that.
+//
+// `Next` is a session that opens later: A's conversation resumed, or another agent. ono treats them alike. `ono restart` resumes and
+// gives the role in one step, which is two steps here.
+//
+// What a caller sees is `agent`, `reply` and `found`. All other fields are what is the case.
+//
+// Taken for granted:
+// - When ono says that a session has ended, its process and what was typed there are gone. `an_end_that_is_none` drops that, and the
+//   rule fails. No answer of ono can show it.
+// - The product's proof is right, unless it has evidence for the opposite as well. It is about S in any tab, not about the one of A.
+// - ono does not lose or restore its own state, and onod does not lose its files.
+//
+// Not here: which answers count and for which moment (specs/handoff-answers.spock), every other state of the prompt and what a cancel
+// or a refusal does (specs/handoff-recovery.spock), the tabs of a parked worker (RFD 0014: nothing in ono-otp adds one yet, and then
+// "A has ended" has to mean the worker), two agents that both have S, and progress. That a resumed conversation has S in its
+// transcript, if A took it, is no delivery and is not here either.
+//
+// Checked with leostera/spock at 9784224fdf4fd72933bd4075d03534c3e40c3e04 (0.21.0) and with the released v0.18.0, which
+// tools/spock/ensure-spock.mjs pins, with the same results. The four models without an `expect` were checked in full, each with
+// 8,978,668 states at depth 28: up to 3 moves of the role, 2 decisions and 3 sessions. That proves nothing of longer histories.
+//
+// **There is no drive**, since `assess` has no such rule yet. tools/spock/discover.mjs finds every file in specs/, so
+// `node tools/spock/check.mjs` and CI check these models. Its list of drives is written by hand, and nothing reports a spec that is
+// missing there: `spock test` on this file finds no `test` block and exits with 0. So a passing run says nothing about the code.
+// Whoever builds the rule has to add a drive here and a line there.
+
+const MOVES: Int;
+// Times that a person decides about S.
+const DECISIONS: Int;
+// The world. If not, a process can live on after ono said that its session has ended.
+const AN_END_IS_AN_END: Bool;
+// ono's answer about S has a field for whom it is. Today it has none.
+const ONO_SAYS_WHOM: Bool;
+// Each is a part of the rule. A control turns one off.
+const NEEDS_THE_END: Bool;
+const ARCHIVED_IS_NO_END: Bool;
+const HEEDS_THE_ROLE: Bool;
+const NEEDS_UNCONFIRMED: Bool;
+// Only for the candidate: `agents_submission` was asked for after `agents_get` had said that A has ended.
+const NEEDS_THE_ORDER: Bool;
+const NOT_FOUND_HOLDS: Bool;
+const NEEDS_A_PROOF: Bool;
+const A_MATCH_IN_PART_IS_NO_PROOF: Bool;
+const HEEDS_WHAT_SPEAKS_AGAINST_IT: Bool;
+const THE_OUTCOME_STAYS_UNKNOWN: Bool;
+
+type Session =
+    | A
+    | B
+    | Next
+
+type Whom =
+    | ForA
+    | ForTheRole
+
+type Status =
+    | Unsent
+    | Queued
+    | Unconfirmed
+    // Reported as taken, or a person said so.
+    | Delivered
+    | Cancelled
+
+type Attempt =
+    | NoAttempt
+    | OnItsWay
+    | Pasted
+
+// `agents_get` of A.
+type Agent =
+    | NotAsked
+    | Lives
+    | HasEnded
+    | IsArchived
+    | NoSuchAgent
+
+struct Told {
+    status: Status,
+    is_turn: Bool,
+    whom: Option<Whom>,
+}
+
+// `agents_submission` of A and S.
+type Reply =
+    | Unread
+    | Says(Told)
+    | NotFound
+
+type Prompt =
+    | Unknown
+    | Taken
+
+// What the product has on this very attempt.
+struct Evidence {
+    proof: Bool,
+    // That it never ran and never can.
+    against: Bool,
+    in_part: Bool,
+}
+
+struct Found {
+    evidence: Evidence,
+    prompt: Prompt,
+    is_lifted: Bool,
+}
+
+struct Start {
+    // ─── ono ───
+    // Of the orchestrator role.
+    holder: Option<Session>,
+    live: Set<Session>,
+    has_opened: Bool,
+    moves: 0..=MOVES,
+    decisions: 0..=DECISIONS,
+    is_turn: Bool,
+    whom: Whom,
+    status: Status,
+    attempts: Map<Session, Attempt>,
+    is_archived: Bool,
+    is_erased: Bool,
+    // ─── What is the case ───
+    // In its tab, and not taken yet.
+    typed: Set<Session>,
+    // Some agent took S and began.
+    ran: Bool,
+    // ─── The reader ───
+    agent: Agent,
+    reply: Reply,
+    is_in_order: Bool,
+    found: Option<Found>,
+    // Whom ono gave S to, and who took it, after the hold was lifted.
+    #given_after: Set<Session>,
+    #taken_after: Set<Session>,
+    // Whether nothing could come any more when the reader assessed, lifted or not, and whether something came all the same.
+    #was_over: Bool,
+    #came_after_that: Bool,
+}
+
+impl Start {
+    action init() -> Start {
+        any is_orchestrator: Bool,
+        is_turn: Bool {
+            Start {
+                holder: if is_orchestrator { Some(A) } else { Some(B) },
+                live: {A, B},
+                has_opened: false,
+                moves: 0,
+                decisions: 0,
+                is_turn,
+                whom: if is_orchestrator && !is_turn { ForTheRole } else { ForA },
+                status: Unsent,
+                attempts: {s -> NoAttempt for s: Session},
+                is_archived: false,
+                is_erased: false,
+                typed: {},
+                ran: false,
+                agent: NotAsked,
+                reply: Unread,
+                is_in_order: false,
+                found: None,
+                #given_after: {},
+                #taken_after: {},
+                #was_over: false,
+                #came_after_that: false,
+            }
+        }
+    }
+
+    // ─── ono and the machine ─────────────────────────────────────────────────
+
+    fn recipient(self) -> Option<Session> {
+        let to = match self.whom {
+            ForA => Some(A),
+            ForTheRole => self.holder,
+        };
+        match to {
+            Some(s) => if s in self.live { to } else { None },
+            None => None,
+        }
+    }
+
+    fn is_lifted(self) -> Bool {
+        match self.found {
+            Some(f) => f.is_lifted,
+            None => false,
+        }
+    }
+
+    // For whom it is was settled when it was sent, so the role has not moved before that.
+    action send(self) -> Start {
+        require self.status == Unsent && A in self.live;
+        Self {
+            ..self,
+            status: Queued,
+            whom: if self.holder == Some(A) && !self.is_turn { ForTheRole } else { ForA },
+        }
+    }
+
+    action deliver(self) -> Start {
+        require let Some(to) = self.recipient();
+        require self.status == Queued && self.attempts[to] == NoAttempt;
+        Self {
+            ..self,
+            attempts: self.attempts.update(to, OnItsWay),
+            #given_after:
+                if self.is_lifted() { self.#given_after | {to} } else { self.#given_after },
+            #came_after_that: self.#came_after_that || self.#was_over,
+        }
+    }
+
+    action the_machine_types(self, s: Session) -> Start {
+        require self.attempts[s] == OnItsWay && s in self.live;
+        Self {
+            ..self,
+            attempts: self.attempts.update(s, Pasted),
+            typed: self.typed | {s},
+        }
+    }
+
+    // Also long after ono has given up on it.
+    action agent_takes(self, s: Session) -> Start {
+        require s in self.typed;
+        Self {
+            ..self,
+            typed: self.typed - {s},
+            ran: true,
+            #taken_after:
+                if self.is_lifted() { self.#taken_after | {s} } else { self.#taken_after },
+            #came_after_that: self.#came_after_that || self.#was_over,
+        }
+    }
+
+    // Only of the tab that S is for by now. A person can say so as well, and be wrong.
+    action ono_hears_of_it(self) -> Start {
+        require let Some(s) = self.recipient();
+        require self.status == Queued
+        && self.attempts[s] == Pasted
+        && !(s in self.typed)
+        || self.status == Unconfirmed && (!(s in self.typed) || self.decisions < DECISIONS);
+        Self {
+            ..self,
+            status: Delivered,
+            decisions: if s in self.typed { self.decisions + 1 } else { self.decisions },
+        }
+    }
+
+    // onod abandoned the attempt, was restarted beside it, or has not answered for a day.
+    action ono_gives_up(self, s: Session) -> Start {
+        require self.status in {Queued, Unconfirmed} && self.attempts[s] != NoAttempt;
+        Self {
+            ..self,
+            attempts: self.attempts.update(s, NoAttempt),
+            status: if self.recipient() == Some(s) { Unconfirmed } else { self.status },
+        }
+    }
+
+    // It waits again for whoever it is for now. Once nobody can have it, ono takes no decision.
+    action person_resends(self) -> Start {
+        require self.status == Unconfirmed
+        && self.decisions < DECISIONS
+        && self.recipient() != None;
+        Self {
+            ..self,
+            status: Queued,
+            decisions: self.decisions + 1,
+        }
+    }
+
+    // What was unconfirmed with the holder before waits for the next one.
+    fn is_held_by(self, to: Option<Session>) -> Start {
+        let is_released = self.whom == ForTheRole && self.status == Unconfirmed;
+        Start {
+            ..self,
+            holder: to,
+            status: if is_released { Queued } else { self.status },
+        }
+    }
+
+    action role_moves(self, to: Option<Session>) -> Start {
+        require self.moves < MOVES && self.holder != to;
+        require match to {
+            Some(s) => s in self.live,
+            None => true,
+        };
+        Self {
+            ..self.is_held_by(to),
+            moves: self.moves + 1,
+        }
+    }
+
+    action another_session_opens(self) -> Start {
+        require !self.has_opened;
+        Self {
+            ..self,
+            has_opened: true,
+            live: self.live | {Next},
+        }
+    }
+
+    action session_ends(self, s: Session, lives_on: Bool) -> Start {
+        require s in self.live && (lives_on ==> !AN_END_IS_AN_END && s in self.typed);
+        let now = if self.holder == Some(s) { self.is_held_by(None) } else { self };
+        let is_over = self.whom == ForA && s == A && self.status == Queued;
+        Start {
+            ..now,
+            live: self.live - {s},
+            typed: if lives_on { self.typed } else { self.typed - {s} },
+            attempts: self.attempts.update(s, NoAttempt),
+            status:
+                if !is_over {
+                    now.status
+                } else if self.attempts[A] == NoAttempt {
+                    Cancelled
+                } else {
+                    Unconfirmed
+                },
+        }
+    }
+
+    // `agents_delete`. ono marks a session that lives as archived first, and its machine closes the tab later.
+    action a_is_archived(self) -> Start {
+        require !self.is_archived && !self.is_erased && self.holder != Some(A);
+        Self {
+            ..self,
+            is_archived: true,
+        }
+    }
+
+    action the_machine_cannot_close_it(self) -> Start {
+        require self.is_archived && A in self.live;
+        Self {
+            ..self,
+            is_archived: false,
+        }
+    }
+
+    action a_is_erased(self) -> Start {
+        require !(A in self.live) && !self.is_erased;
+        Self {
+            ..self,
+            is_erased: true,
+        }
+    }
+
+    // ─── The reader ──────────────────────────────────────────────────────────
+
+    action ask_about_a(self) -> Start {
+        require self.agent == NotAsked && self.found == None;
+        Self {
+            ..self,
+            agent:
+                if self.is_erased {
+                    NoSuchAgent
+                } else if self.is_archived {
+                    IsArchived
+                } else if A in self.live {
+                    Lives
+                } else {
+                    HasEnded
+                },
+        }
+    }
+
+    action ask_about_the_prompt(self) -> Start {
+        require self.reply == Unread && self.found == None;
+        Self {
+            ..self,
+            reply:
+                if self.is_erased || self.status == Unsent {
+                    NotFound
+                } else {
+                    Says(Told {
+                        status: self.status,
+                        is_turn: self.is_turn,
+                        whom: if ONO_SAYS_WHOM { Some(self.whom) } else { None },
+                    })
+                },
+            is_in_order: self.agent == HasEnded,
+        }
+    }
+
+    fn shows_that_a_has_ended(self) -> Bool {
+        self.agent == HasEnded || self.agent == IsArchived && !ARCHIVED_IS_NO_END || !NEEDS_THE_END
+    }
+
+    // Whether the answers show that nobody can get another copy.
+    fn shows_that_none_can_come(self) -> Bool {
+        match self.reply {
+            Unread => false,
+            NotFound => !NOT_FOUND_HOLDS,
+            Says(told) => self.shows_that_a_has_ended()
+            && (told.is_turn || told.whom == Some(ForA) || !HEEDS_THE_ROLE)
+            && (told.status == Unconfirmed || !NEEDS_UNCONFIRMED)
+            && (self.is_in_order || !NEEDS_THE_ORDER),
+        }
+    }
+
+    fn shows_that_it_began(self, e: Evidence) -> Bool {
+        (e.proof || e.in_part && !A_MATCH_IN_PART_IS_NO_PROOF || !NEEDS_A_PROOF)
+        && !(e.against && HEEDS_WHAT_SPEAKS_AGAINST_IT)
+    }
+
+    // What is wrong is only there beside what is right. A match in part can be about something else.
+    action assess(self, proof: Bool, against: Bool, in_part: Bool) -> Start {
+        require self.found == None;
+        require (proof ==> self.ran || against) && (against ==> !self.ran || proof);
+        let evidence = Evidence { proof, against, in_part };
+        let is_lifted = self.shows_that_none_can_come() && self.shows_that_it_began(evidence);
+        Self {
+            ..self,
+            found:
+                Some(Found {
+                    evidence,
+                    prompt: if is_lifted && !THE_OUTCOME_STAYS_UNKNOWN { Taken } else { Unknown },
+                    is_lifted,
+                }),
+            #was_over: !self.can_still_come(),
+        }
+    }
+
+    action next(self) -> Start {
+        any {
+            self.send(),
+            self.deliver(),
+            self.ono_hears_of_it(),
+            self.person_resends(),
+            any s: Session {
+                self.the_machine_types(s),
+                self.agent_takes(s),
+                self.ono_gives_up(s),
+                self.role_moves(Some(s)),
+                any lives_on: Bool {
+                    self.session_ends(s, lives_on)
+                },
+            },
+            self.role_moves(None),
+            self.another_session_opens(),
+            self.a_is_archived(),
+            self.the_machine_cannot_close_it(),
+            self.a_is_erased(),
+            self.ask_about_a(),
+            self.ask_about_the_prompt(),
+            any proof: Bool,
+            against: Bool,
+            in_part: Bool {
+                self.assess(proof, against, in_part)
+            },
+        }
+    }
+
+    // ─── What has to hold ────────────────────────────────────────────────────
+
+    fn found_all(self, holds: fn(Found) -> Bool) -> Bool {
+        match self.found {
+            Some(f) => holds(f),
+            None => true,
+        }
+    }
+
+    // These two look at what happens after the hold was lifted, and not at what was said.
+    fn what_is_lifted_is_given_to_nobody(self) -> Bool {
+        self.#given_after == {}
+    }
+
+    fn what_is_lifted_is_taken_by_nobody(self) -> Bool {
+        self.#taken_after == {}
+    }
+
+    // Whether anything that ono, a machine or a person does can still bring S to an agent.
+    fn can_still_come(self) -> Bool {
+        self.status in {Unsent, Queued, Unconfirmed}
+        && (self.whom == ForTheRole || A in self.live)
+        || self.typed != {}
+        || (
+            exists s: Session {
+                self.attempts[s] == OnItsWay && s in self.live
+            }
+        )
+    }
+
+    // The same without waiting for it to happen.
+    fn what_is_lifted_can_never_come(self) -> Bool {
+        self.is_lifted() ==> !self.can_still_come()
+    }
+
+    // That `can_still_come` leaves no way out.
+    fn what_cannot_come_does_not_come(self) -> Bool {
+        !self.#came_after_that
+    }
+
+    fn what_is_lifted_had_begun(self) -> Bool {
+        self.is_lifted() ==> self.ran
+    }
+
+    fn the_outcome_is_unknown(self) -> Bool {
+        self.found_all(fn(f: Found) { f.prompt == Unknown })
+    }
+
+    // The rule once more, from the side of the reader: whatever is not shown holds.
+    fn what_is_not_shown_holds(self) -> Bool {
+        self.found_all(
+            fn(f: Found) {
+                self.agent != HasEnded
+                || self.reply in {Unread, NotFound}
+                || !f.evidence.proof
+                || f.evidence.against
+                ==> !f.is_lifted
+            }
+        )
+    }
+
+    fn what_is_for_the_role_holds(self) -> Bool {
+        self.whom == ForTheRole ==> !self.is_lifted()
+    }
+
+    // For the controls: which way it came.
+    fn no_later_session_gets_it(self) -> Bool {
+        !(Next in self.#given_after)
+    }
+
+    fn no_later_session_gets_it_once_a_is_erased(self) -> Bool {
+        !(Next in self.#given_after && self.agent == NoSuchAgent)
+    }
+
+    fn the_present_holder_does_not_get_it_again(self) -> Bool {
+        !(B in self.#given_after && self.holder == Some(B) && self.moves == 1)
+    }
+
+    fn a_does_not_get_it_again(self) -> Bool {
+        !(A in self.#given_after)
+    }
+
+    // ─── Witnesses: each says that something never happens, and it does ──────
+
+    fn nothing_is_ever_lifted(self) -> Bool {
+        !self.is_lifted()
+    }
+
+    fn none_is_lifted_beside_a_new_holder(self) -> Bool {
+        !(self.is_lifted() && self.holder == Some(Next) && self.is_turn)
+    }
+
+    // A was the orchestrator, S was a `turn`, and the role has moved on.
+    fn no_turn_to_the_orchestrator_is_lifted(self) -> Bool {
+        !(self.is_lifted() && self.is_turn && self.moves == 0 && self.holder == None)
+    }
+
+    fn none_is_lifted_if_a_was_asked_about_last(self) -> Bool {
+        !(self.is_lifted() && !self.is_in_order)
+    }
+
+    fn no_other_delivery_is_lifted(self) -> Bool {
+        !(self.is_lifted() && !self.is_turn)
+    }
+
+    // What the reader is told in each of the two histories that follow, to the last field. S has a proof in both.
+    fn is_told_that_it_ended_unconfirmed(self) -> Bool {
+        self.agent == HasEnded
+        && self.is_in_order
+        && self.reply == Says(Told { status: Unconfirmed, is_turn: false, whom: None })
+        && self.found == Some(Found {
+            evidence: Evidence { proof: true, against: false, in_part: false },
+            prompt: Unknown,
+            is_lifted: false,
+        })
+    }
+
+    fn not_so_if_nothing_can_come(self) -> Bool {
+        !(self.is_told_that_it_ended_unconfirmed() && !self.can_still_come())
+    }
+
+    fn not_so_if_it_is_on_its_way(self) -> Bool {
+        !(
+            self.is_told_that_it_ended_unconfirmed() && self.holder == Some(Next)
+            && self.attempts[Next] == OnItsWay
+        )
+    }
+
+    // The price. A has ended, S was for A alone and had begun, and A was archived before anybody asked.
+    fn no_archived_one_stays_held(self) -> Bool {
+        self.found_all(
+            fn(f: Found) {
+                !(
+                    self.agent == IsArchived
+                    && !(A in self.live)
+                    && self.reply == Says(Told { status: Unconfirmed, is_turn: true, whom: None })
+                    && f.evidence.proof
+                    && !f.evidence.against
+                    && !f.is_lifted
+                )
+            }
+        )
+    }
+}
+
+// What ono answers today. Only a `turn` can be cleared.
+model unconfirmed_start {
+    const MOVES = 3;
+    const DECISIONS = 2;
+    const AN_END_IS_AN_END = true;
+    const ONO_SAYS_WHOM = false;
+    const NEEDS_THE_END = true;
+    const ARCHIVED_IS_NO_END = true;
+    const HEEDS_THE_ROLE = true;
+    const NEEDS_UNCONFIRMED = true;
+    const NEEDS_THE_ORDER = false;
+    const NOT_FOUND_HOLDS = true;
+    const NEEDS_A_PROOF = true;
+    const A_MATCH_IN_PART_IS_NO_PROOF = true;
+    const HEEDS_WHAT_SPEAKS_AGAINST_IT = true;
+    const THE_OUTCOME_STAYS_UNKNOWN = true;
+    init = Start::init;
+    next = Start::next;
+    invariants = [
+        Start::what_is_lifted_is_given_to_nobody,
+        Start::what_is_lifted_is_taken_by_nobody,
+        Start::what_is_lifted_can_never_come,
+        Start::what_is_lifted_had_begun,
+        Start::the_outcome_is_unknown,
+        Start::what_is_not_shown_holds,
+        Start::what_is_for_the_role_holds,
+    ];
+    deadlock = false;
+}
+
+// The proposal: the answer about S says for whom it is.
+model if_ono_says_whom {
+    ..unconfirmed_start;
+    const ONO_SAYS_WHOM = true;
+}
+
+// With the end of A and "for A alone" the state of the prompt adds nothing to the safety, and neither does the order of the two
+// questions, which no model but the candidate asks for.
+model whatever_the_state_is {
+    ..if_ono_says_whom;
+    const NEEDS_UNCONFIRMED = false;
+}
+
+// `what_is_lifted_can_never_come` and the witnesses go by `can_still_come`. This shows that it can be relied on.
+model nothing_comes_once_it_cannot {
+    ..unconfirmed_start;
+    invariants = [Start::what_cannot_come_does_not_come];
+}
+
+// ─── Controls. In each one a part of the rule is off, and what it protects has to fail ───
+
+// The mutant that the research note asks for: A has ended and the role has moved.
+model lifts_on_the_end_alone {
+    ..unconfirmed_start;
+    const HEEDS_THE_ROLE = false;
+    const NEEDS_UNCONFIRMED = false;
+    invariants = [Start::no_later_session_gets_it];
+    expect = invariant(Start::no_later_session_gets_it);
+}
+
+// The candidate of the research note, with its order. Redelivery to the role's next holder, or to A's conversation resumed.
+model lifts_on_the_end_and_unconfirmed {
+    ..unconfirmed_start;
+    const HEEDS_THE_ROLE = false;
+    const NEEDS_THE_ORDER = true;
+    invariants = [Start::no_later_session_gets_it];
+    expect = invariant(Start::no_later_session_gets_it);
+}
+
+// The same without another move: a person has it sent again to the holder who has it unconfirmed.
+model lifts_it_before_a_person_resends_it {
+    ..unconfirmed_start;
+    const HEEDS_THE_ROLE = false;
+    const NEEDS_THE_ORDER = true;
+    invariants = [Start::the_present_holder_does_not_get_it_again];
+    expect = invariant(Start::the_present_holder_does_not_get_it_again);
+}
+
+// The same without ono: the copy is in the holder's tab already.
+model lifts_it_before_the_holder_takes_it {
+    ..unconfirmed_start;
+    const HEEDS_THE_ROLE = false;
+    const NEEDS_THE_ORDER = true;
+    invariants = [Start::what_is_lifted_is_taken_by_nobody];
+    expect = invariant(Start::what_is_lifted_is_taken_by_nobody);
+}
+
+model lifts_it_while_a_lives {
+    ..unconfirmed_start;
+    const NEEDS_THE_END = false;
+    invariants = [Start::a_does_not_get_it_again];
+    expect = invariant(Start::a_does_not_get_it_again);
+}
+
+model takes_archived_for_ended {
+    ..unconfirmed_start;
+    const ARCHIVED_IS_NO_END = false;
+    invariants = [Start::a_does_not_get_it_again];
+    expect = invariant(Start::a_does_not_get_it_again);
+}
+
+model takes_not_found_for_over {
+    ..unconfirmed_start;
+    const NOT_FOUND_HOLDS = false;
+    invariants = [Start::no_later_session_gets_it_once_a_is_erased];
+    expect = invariant(Start::no_later_session_gets_it_once_a_is_erased);
+}
+
+model lifts_it_without_a_proof {
+    ..unconfirmed_start;
+    const NEEDS_A_PROOF = false;
+    invariants = [Start::what_is_lifted_had_begun];
+    expect = invariant(Start::what_is_lifted_had_begun);
+}
+
+model takes_a_match_in_part_for_a_proof {
+    ..unconfirmed_start;
+    const A_MATCH_IN_PART_IS_NO_PROOF = false;
+    invariants = [Start::what_is_lifted_had_begun];
+    expect = invariant(Start::what_is_lifted_had_begun);
+}
+
+model ignores_what_speaks_against_it {
+    ..unconfirmed_start;
+    const HEEDS_WHAT_SPEAKS_AGAINST_IT = false;
+    invariants = [Start::what_is_lifted_had_begun];
+    expect = invariant(Start::what_is_lifted_had_begun);
+}
+
+// This one shows only that the rule is there. It shows no harm that would come without it.
+model takes_the_proof_for_the_outcome {
+    ..unconfirmed_start;
+    const THE_OUTCOME_STAYS_UNKNOWN = false;
+    invariants = [Start::the_outcome_is_unknown];
+    expect = invariant(Start::the_outcome_is_unknown);
+}
+
+// ─── A limit, and no control: the rule is whole, and the world is not as it is taken to be ───
+
+// onod has said that A ended, and the process with the text lives on. No answer shows it.
+model an_end_that_is_none {
+    ..unconfirmed_start;
+    const AN_END_IS_AN_END = false;
+    invariants = [Start::what_is_lifted_is_taken_by_nobody];
+    expect = invariant(Start::what_is_lifted_is_taken_by_nobody);
+}
+
+// ─── Witnesses ───
+
+model a_start_is_lifted {
+    ..unconfirmed_start;
+    invariants = [Start::nothing_is_ever_lifted];
+    expect = invariant(Start::nothing_is_ever_lifted);
+}
+
+model a_start_is_lifted_beside_a_new_holder {
+    ..unconfirmed_start;
+    invariants = [Start::none_is_lifted_beside_a_new_holder];
+    expect = invariant(Start::none_is_lifted_beside_a_new_holder);
+}
+
+model a_turn_to_the_orchestrator_is_lifted {
+    ..unconfirmed_start;
+    invariants = [Start::no_turn_to_the_orchestrator_is_lifted];
+    expect = invariant(Start::no_turn_to_the_orchestrator_is_lifted);
+}
+
+model the_order_of_the_questions_is_free {
+    ..unconfirmed_start;
+    invariants = [Start::none_is_lifted_if_a_was_asked_about_last];
+    expect = invariant(Start::none_is_lifted_if_a_was_asked_about_last);
+}
+
+model another_delivery_is_lifted_if_ono_says_whom {
+    ..if_ono_says_whom;
+    invariants = [Start::no_other_delivery_is_lifted];
+    expect = invariant(Start::no_other_delivery_is_lifted);
+}
+
+// The price today: this one is held for good, and nothing can come.
+model the_same_answers_and_nothing_can_come {
+    ..unconfirmed_start;
+    invariants = [Start::not_so_if_nothing_can_come];
+    expect = invariant(Start::not_so_if_nothing_can_come);
+}
+
+model the_same_answers_and_it_comes_again {
+    ..unconfirmed_start;
+    invariants = [Start::not_so_if_it_is_on_its_way];
+    expect = invariant(Start::not_so_if_it_is_on_its_way);
+}
+
+model an_archived_one_stays_held {
+    ..unconfirmed_start;
+    invariants = [Start::no_archived_one_stays_held];
+    expect = invariant(Start::no_archived_one_stays_held);
+}
