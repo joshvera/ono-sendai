@@ -79,6 +79,7 @@ const largeSpecs = [
   "specs/handoff-record-commit.spock",
   "specs/handoff-recovery.spock",
   "specs/handoff-store.spock",
+  "specs/memories.spock",
   "specs/ono-otp.spock",
   "specs/pr-bundles.spock",
   "specs/role-timer.spock",
