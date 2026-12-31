@@ -310,14 +310,21 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
       return undefined;
     case "agents_delete":
       if (result.type === "failed") {
+        // Several calls can be closing the same session. Only the last failure can
+        // restore its roles or make it eligible for a role that a pending erase would wipe.
+        for (const other of draft.next.pendingHostCommands.values()) {
+          if (other.command.name === "agents_delete" && workerOfCommand(other) === worker) return undefined;
+        }
         draft.session(worker, { archived: false });
         tell(draft, worker);
         silence.renew(draft, worker);
-      } else if (command.args.mode === "erase") {
+      } else {
         const target = draft.next.sessions.get(worker);
         if (!target) return undefined;
-        if (target.ended) erase(draft, worker);
-        else draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(request, { ...pending, confirmed: true });
+        // A successful archive also keeps the session suspended until its end.
+        if (!target.ended) {
+          draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(request, { ...pending, confirmed: true });
+        } else if (command.args.mode === "erase") erase(draft, worker);
       }
       return undefined;
     case "agents_configure":
@@ -353,13 +360,13 @@ export function erase(draft: Draft, session: string): void {
   draft.next.pendingConfirmations = draft.next.pendingConfirmations.filter(key => key.session !== session);
 }
 
-/** Consume a successful erase once the final signals have been stored. */
+/** Consume successful deletes once the final signals have been stored. */
 export function eraseEnded(draft: Draft, session: string): void {
   for (const pending of draft.next.pendingHostCommands.values()) {
     if (workerOfCommand(pending) !== session || pending.command.name !== "agents_delete") continue;
-    if (pending.confirmed && pending.command.args.mode === "erase") {
+    if (pending.confirmed) {
       draft.next.pendingHostCommands = without(draft.next.pendingHostCommands, pending.request);
-      erase(draft, session);
+      if (pending.command.args.mode === "erase") erase(draft, session);
     }
   }
 }

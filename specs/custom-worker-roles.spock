@@ -3353,12 +3353,12 @@ test from_above_drive {
     model = from_above;
     args = ["from_above"];
     seeds = 256;
-    disabled_every = 1;
+    disabled_every = 2;
 }
 
-test token_can_assign {
+test token_is_the_viewer {
     ..from_above_drive;
-    args = ["from_above", "token_can_assign"];
+    args = ["from_above", "token_is_the_viewer"];
     expect = diverges;
 }
 
@@ -3378,12 +3378,6 @@ test holder_cannot_resign {
     ..from_above_drive;
     args = ["from_above", "holder_cannot_resign"];
     expect = refused_enabled;
-}
-
-test holder_can_transfer {
-    ..from_above_drive;
-    args = ["from_above", "holder_can_transfer"];
-    expect = diverges;
 }
 
 test suspended_has_a_vote {
@@ -3434,8 +3428,15 @@ test anybody_can_archive {
     expect = diverges;
 }
 
-test anybody_can_drop_a_role {
+// The same Closing while one of two deletes has failed and the other still waits.
+test from_above_repeat_drive {
     ..from_above_drive;
-    args = ["from_above", "anybody_can_drop_a_role"];
+    args = ["from_above_repeat"];
+    seeds = 64;
+}
+
+test first_failure_restores_roles {
+    ..from_above_repeat_drive;
+    args = ["from_above_repeat", "first_failure_restores_roles"];
     expect = diverges;
 }

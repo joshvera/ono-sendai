@@ -65,8 +65,10 @@ test("the worker checks the speaking host, current tab and project on each write
   assert.match(await ask(boss.session, give), /forbidden/);
   assert.equal(await ask(member.session, give), null);
   assert.equal((await read()).orchestrator.id, member.agentId);
+  assert.equal(await ask(member.session, role(boss.agentId)), null);
   assert.equal(await ask(member.session, { name: "projects_update", arguments: { projectId, archived: true } }), null);
   assert.match(await ask(member.session, { name: "projects_move", arguments: { projectId: null, sessions: [member.agentId] } }), /forbidden/);
+  assert.match(await ask(member.session, { name: "projects_move", arguments: { projectId: null, sessions: [boss.agentId] } }), /forbidden/);
 });
 
 test("a tab can change roles only in its own project and a closed tab loses its proof", async t => {
@@ -123,4 +125,65 @@ test("control: protecting projects_move alone lets projects_create take a role",
     ["ono-otp/src/projects.ts", "checkRemoval(draft, source, id)", "projectId && !draft.before.projects.has(projectId) ? undefined : checkRemoval(draft, source, id)"]);
   await cloud.tool("projects_create", { name: "New", sessions: [member.agentId, boss.agentId] });
   assert.equal((await read()).orchestrator, "vacant");
+});
+
+test("control: a holder allowed more than resignation can transfer a custom role to another session", async t => {
+  const { cloud, member, boss, ask, role, read } = await broken(t, "holder can transfer",
+    ["ono-otp/src/role-changes.ts", "to === null && holderOf", "holderOf"]);
+  await cloud.asViewer("projects_role", role(member.agentId).arguments);
+  assert.equal(await ask(member.session, role(boss.agentId)), null);
+  assert.equal((await read()).roleBindings.build.id, boss.agentId);
+});
+
+test("control: taking the host from the named tab lets another host hand over its project", async t => {
+  const { cloud, boss, member, promote, ask, read } = await broken(t, "claimed host",
+    ["ono-worker/src/account.ts", "this.#changeRole(socket, host, message)",
+      "this.#changeRole(socket, workerOf(this.#machine.state, message.session).host, message)"]);
+  assert.equal(await ask(boss.session, promote(member.agentId), await cloud.host("linux")), null);
+  assert.equal((await read()).orchestrator.id, member.agentId);
+});
+
+test("control: trusting a stored orchestrator lets a suspended tab strip another session of its role", async t => {
+  const { cloud, projectId, boss, member, role, ask, read } = await broken(t, "suspended orchestrator",
+    ["ono-otp/src/role-changes.ts", "holderOf(before, project, ORCHESTRATOR)", "storedIn(before.projects.get(project)).held.get(ORCHESTRATOR)"]);
+  await cloud.asViewer("projects_role", role(member.agentId).arguments);
+  await cloud.asViewer("projects_update", { projectId, archived: true });
+  const move = { name: "projects_move", arguments: { projectId: null, sessions: [member.agentId] } };
+  assert.equal(await ask(boss.session, move), null);
+  await cloud.tool("projects_update", { projectId, archived: false });
+  assert.equal((await read()).roleBindings.build, undefined);
+});
+
+for (const [action, mutation, call] of [
+  ["deleting the vacant role", ["ono-otp/src/projects.ts", "checkChange(draft, old.id, role, null)", "undefined"],
+    ({ projectId }) => ["projects_update", { projectId, workerRoles: { build: null } }]],
+  ["clearing the vacant role", ["ono-otp/src/projects.ts", "checkChange(draft, projectId, role, targetId)",
+    "targetId === null ? undefined : checkChange(draft, projectId, role, targetId)"],
+    ({ role }) => ["projects_role", role(null).arguments]],
+  ["erasing the ended session", ["ono-otp/src/agents.ts", '(!session.ended || mode === "erase")', "!session.ended"],
+    ({ member }) => ["agents_delete", { agentId: member.agentId, mode: "erase" }]],
+]) {
+  test("control: the token wipes the last holder by " + action + " without permission", async t => {
+    const state = await broken(t, action, mutation);
+    const { cloud, member, role, onod } = state;
+    await cloud.asViewer("projects_role", role(member.agentId).arguments);
+    member.end();
+    await acknowledged(onod);
+    const [before] = await cloud.stored("projects");
+    assert.equal(before.lastHolders.build, member.session);
+    await cloud.tool(...call(state));
+    const [after] = await cloud.stored("projects");
+    assert.equal(after.lastHolders?.build, undefined);
+  });
+}
+
+test("control: counting only current roles lets a token archive the project before a restart", async t => {
+  const { cloud, projectId, boss, onod } = await broken(t, "archive before restart",
+    ["ono-otp/src/projects.ts", "!old.archived && fields.archived", "!old.archived && fields.archived && storedIn(old).held.size > 0"]);
+  boss.end();
+  await acknowledged(onod);
+  await cloud.tool("projects_update", { projectId, archived: true });
+  const [stored] = await cloud.stored("projects");
+  assert.equal(stored.lastHolders.orchestrator, boss.session);
+  assert.equal(stored.archived, true);
 });

@@ -18,7 +18,7 @@ const make = model === "supervision" || model === "once" ? (await import("./supe
   : model === "one_copy" ? (await import("./copies.mjs")).oneCopy
   : model === "role_instructions" ? await import("./role-instructions.mjs").then(({ roleInstructions }) => () => roleInstructions({ texts: 2 }))
   : model === "custom_worker_roles" ? await import("./custom-worker-roles.mjs").then(({ customWorkerRoles }) => customWorkerRoles)
-  : model === "from_above" ? (await import("./from-above.mjs")).fromAbove
+  : model.startsWith("from_above") ? await import("./from-above.mjs").then(({ fromAbove }) => () => fromAbove(model === "from_above_repeat"))
   : model.startsWith("role_holder") ? await import("./role-holder.mjs").then(({ roleHolder }) => seed => roleHolder({ model, seed }))
   : model.startsWith("role_texts") ? await import("./role-texts.mjs").then(({ roleTexts }) => seed => roleTexts({ model, seed }))
   : alarms[model] ? await import("./role-timer.mjs").then(({ roleTimer }) => () => roleTimer(alarms[model]))

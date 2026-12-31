@@ -6,7 +6,7 @@ import { HOST } from "./world.ts";
 const called = new Set(["give", "take_away", "delete", "move_out", "archive_project", "erase", "delete_role"]);
 const read = (entries, key) => new Map(entries).get(key)?.Some;
 
-export function fromAbove() {
+export function fromAbove(repeat) {
   const roles = roleHolder({});
   const { three } = roles;
   const observe = (before, actor, given) => {
@@ -39,6 +39,15 @@ export function fromAbove() {
         // A refusal must leave every observable field alone.
         state = { ...state, roles: roles.snapshot() };
         return false;
+      }
+      // Two requests can implement one Closing. A failure while the other is pending
+      // must still project to Closing. Only the last failure is deletion_fails.
+      if (repeat && action === "delete") {
+        const [name] = rest;
+        three.w.caller = "viewer";
+        if (!three.command("agents_delete", { agentId: three.ids[name], mode: "archive" }) || !three.deletion_fails(name)) {
+          throw new Error("could not fail the first of two deletes");
+        }
       }
       state = observe(state.roles, by.Agent ?? by.TokenOnly, action === "give" ? rest : []);
       return true;

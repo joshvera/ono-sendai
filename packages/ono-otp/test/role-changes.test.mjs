@@ -144,3 +144,36 @@ test("a project without protected roles, plain text changes and deletion of a wo
   allow("mcp", "agents_delete", { agentId: other, mode: "erase" });
   allow("mcp", "projects_update", { projectId: a.project("Empty"), archived: true });
 });
+
+test("a failed delete does not open the way to giving a role to a worker that a token is still erasing", () => {
+  const { a, other, project, build } = team();
+  a.caller = "mcp";
+  assert.ok(a.run("agents_delete", { agentId: other, mode: "archive" }));
+  const [archive] = a.sent("host_command");
+  assert.ok(a.run("agents_delete", { agentId: other, mode: "erase" }));
+  const [erase] = a.sent("host_command");
+  a.must({ type: "host_result", request: archive.request, session: other, result: { type: "failed", reason: "busy" } });
+  a.caller = "viewer";
+  assert.equal(a.run("projects_role", build(other)), false, "gave a role while an earlier erase could still wipe it");
+  assert.equal(a.refused, "session_ended");
+  a.must({ type: "host_result", request: erase.request, session: other, result: { type: "failed", reason: "busy" } });
+  assert.ok(a.run("projects_role", build(other)));
+  a.end(other);
+  assert.equal(project().lastHolders.build, other);
+});
+
+for (const mode of ["archive", "erase"]) {
+  test("a failed second delete cannot give a closing holder its say back after successful " + mode, () => {
+    const { a, worker, build, deny, project } = team();
+    assert.ok(a.run("agents_delete", { agentId: worker, mode }));
+    const [first] = a.sent("host_command");
+    assert.ok(a.run("agents_delete", { agentId: worker, mode: "archive" }));
+    const [second] = a.sent("host_command");
+    a.must({ type: "host_result", request: first.request, session: worker, result: { type: "ok" } });
+    a.must({ type: "host_result", request: second.request, session: worker, result: { type: "failed", reason: "busy" } });
+    deny(agent(worker), "projects_role", build(null));
+    a.end(worker);
+    assert.equal(project().lastHolders?.build, mode === "archive" ? worker : undefined);
+    assert.equal(a.state.pendingHostCommands.size, 0);
+  });
+}
