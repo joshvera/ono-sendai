@@ -1,5 +1,9 @@
 //! What one session has named as secret, in all of its lines. No secret here is a real one.
-use ono_harnesses::history::redact::Secrets;
+use ono_harnesses::{
+    assignment_text,
+    event::{Assignment, Role},
+    history::redact::Secrets,
+};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 
@@ -321,4 +325,65 @@ fn any_line_stays_json_with_all_other_bytes() {
         }
     }
     assert!(changed > 2_000, "{changed}");
+}
+
+/// Which project and role a session had can only be found in these lines later on.
+#[test]
+fn the_assignment_of_onod_stays_but_for_a_secret_in_its_instructions() {
+    const ID: &str = "5e1f0c2a-7b3d-4c19-9a40-d3b1c7e2f605.project.0";
+    let names = ["ono-sendai", "token", "auth token:", "API key", "key=value"];
+    let roles = ["critic", "password", "api-key", "secret_keeper", "session"];
+    for (name, custom) in names
+        .into_iter()
+        .flat_map(|name| roles.map(|role| (name, role)))
+    {
+        let heading = format!("For the {custom} role only:");
+        let block = assignment_text(
+            &Assignment {
+                role: Role::Worker,
+                project_id: Some(ID.to_owned()),
+                project_name: Some(name.to_owned()),
+                // `customHeading` in ono-otp's assignment.ts writes the heading.
+                instructions: format!(
+                    "Log in with password: Tr0ub4dor&3xyz\n\n{heading}\nKeep notes."
+                ),
+                revision: 3,
+            },
+            Some("mcp__ono__report_status"),
+        );
+        let clean = block.replace("Tr0ub4dor&3xyz", "[REDACTED:named-secret]");
+        for line in [
+            format!("Project: {name} ({ID})"),
+            "Role: worker".into(),
+            heading,
+        ] {
+            assert!(clean.lines().any(|l| l == line), "{line:?} in {clean}");
+        }
+
+        // As a harness writes it: typed ahead of a prompt, and as a hook's output, which is JSON.
+        let typed = |block: &str| {
+            let text = format!("[ono 0123456789ab]\n{block}\nGo on.\n[/ono 0123456789ab]");
+            json!({ "type": "user", "message": { "content": text } }).to_string()
+        };
+        let hook = |block: &str| {
+            let output = json!({ "hookSpecificOutput": { "additionalContext": block } });
+            json!({ "type": "attachment", "stdout": output.to_string() }).to_string()
+        };
+        // Later lines name the project too, and the secret once more.
+        let call = json!({ "name": "agents_create", "input": { "projectId": ID } }).to_string();
+        let login = json!({ "command": "login Tr0ub4dor&3xyz" }).to_string();
+        assert_eq!(
+            lines(&[typed(&block), hook(&block), call.clone(), login]),
+            [
+                typed(&clean),
+                hook(&clean),
+                call,
+                json!({ "command": "login [REDACTED:named-secret]" }).to_string(),
+            ]
+        );
+
+        let mut secrets = Secrets::new();
+        secrets.gather_text(&block);
+        assert_eq!(secrets.redact_text(&block), clean);
+    }
 }
