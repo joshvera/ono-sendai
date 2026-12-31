@@ -17,6 +17,7 @@ enum Form {
     Header,
     Inline,
     Nested,
+    Multiline,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +60,13 @@ fn inspect(
         Form::Header => format!("[mcp_servers.ono]\n{args}\n{env}\nenabled = {enabled}"),
         Form::Inline => format!("mcp_servers.ono = {fields}"),
         Form::Nested => format!("mcp_servers = {{ ono = {fields} }}"),
+        Form::Multiline => format!(
+            r#"instructions = """Say "hi""""
+[mcp_servers.ono]
+url = '''
+{address}'''
+enabled = {enabled}"#
+        ),
     };
     fs::write(file, text)?;
     let found = match mcp::find(Harness::Codex, file, URL)? {

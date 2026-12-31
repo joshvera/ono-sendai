@@ -1,5 +1,5 @@
 // Compile an isolated copy of ono-harnesses with one fault in it, and run its adapter for
-// specs/assignment-block.spock. The checkout stays as it is.
+// specs/assignment-block.spock or specs/codex-mcp.spock. The checkout stays as it is.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -8,11 +8,18 @@ const files = {
   context: "crates/ono-harnesses/src/context.rs",
   history: "crates/ono-harnesses/src/history/mod.rs",
   agy: "crates/ono-harnesses/src/agy.rs",
+  mcp: "crates/ono-harnesses/src/mcp.rs",
 };
 const linked = "behind_block(text).unwrap_or(text).to_owned()";
 const unlinked = "None => without_assignment(prompt.text),";
 // [module, unique expression, replacement]
 const rules = {
+  // Treat literal strings anywhere in an inline server as addresses, including its environment.
+  mcp_environment: ["mcp", "for member in items(body, ',') {", `if let [name] = fields {
+            let server = servers.entry(name.clone()).or_default();
+            server.addresses.extend(body.split("'").skip(1).step_by(2).map(str::to_owned));
+        }
+        for member in items(body, ',') {`],
   // The escape.
   a_close_is_not_escaped: ["context", "let name = name.strip_prefix('/').unwrap_or(name).trim_start();", ""],
   an_open_is_not_escaped: ["context", "let is_ours = name\n", "let is_ours = after.trim_start().starts_with('/') && name\n"],
@@ -73,7 +80,8 @@ for (const entry of readdirSync(crate + "/src", { recursive: true, withFileTypes
   }
   put(path, source);
 }
-put(`${crate}/examples/${example}.rs`, read(crate + "/examples/assignment_block.rs"));
+const adapter = moduleName === "mcp" ? "codex_mcp" : "assignment_block";
+put(`${crate}/examples/${example}.rs`, read(`${crate}/examples/${adapter}.rs`));
 const run = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
   "--target-dir", resolve("target/ono-harnesses-drive/build"), "-p", name, "--example", example],
   { stdio: "inherit", env: { ...process.env, RUSTFLAGS: "-Awarnings" } });

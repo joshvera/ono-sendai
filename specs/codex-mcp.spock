@@ -1,11 +1,13 @@
-// Codex can spell the same server three ways. An environment value that
+// Codex can spell the same server several ways. An environment value that
 // contains the endpoint or the text "enabled = false" changes neither answer.
 const READS_FIELDS: Bool;
 type Form =
     | Header
     | Inline
     | Nested
+    | Multiline
 type Result =
+    | Absent
     | Elsewhere
     | Disabled
     | Present
@@ -37,7 +39,7 @@ impl Doctor {
     }
 
     fn only_the_servers_address_counts(self) -> Bool {
-        (self.found == Elsewhere) == !self.points_here &&
+        self.found != Absent && (self.found == Elsewhere) == !self.points_here &&
         (self.found == Present) == (self.points_here && self.enabled)
     }
 }
@@ -65,4 +67,12 @@ test codex_mcp {
     steps = 16;
     coverage = strict;
     expect = ok;
+}
+
+test counts_the_environment_as_an_address {
+    ..codex_mcp;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["mcp_environment"];
+    expect = diverges;
 }

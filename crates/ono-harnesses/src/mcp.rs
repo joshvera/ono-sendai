@@ -170,12 +170,60 @@ fn inside(value: &str, left: char, right: char) -> Option<&str> {
 }
 
 fn string(value: &str) -> Option<String> {
+    if let Some(literal) = multiline(value, "'''") {
+        return Some(literal.to_owned());
+    }
+    if let Some(basic) = multiline(value, "\"\"\"") {
+        return multiline_basic(basic);
+    }
     if let Some(literal) = inside(value, '\'', '\'') {
         return Some(literal.to_owned());
     }
     // As with quoted keys in dotted_key, decode basic strings including
     // escaped quotes, backslashes and Unicode escapes.
     serde_json::from_str(value).ok()
+}
+
+fn multiline<'a>(value: &'a str, delimiter: &str) -> Option<&'a str> {
+    let body = value.strip_prefix(delimiter)?.strip_suffix(delimiter)?;
+    // TOML drops just the newline immediately after the opening quotes.
+    Some(
+        body.strip_prefix("\r\n")
+            .or_else(|| body.strip_prefix('\n'))
+            .unwrap_or(body),
+    )
+}
+
+fn multiline_basic(mut body: &str) -> Option<String> {
+    let mut text = String::new();
+    while let Some((plain, escaped)) = body.split_once('\\') {
+        text.push_str(plain);
+        // Only an unescaped backslash at the end of the line folds whitespace.
+        let rest = escaped.trim_start_matches([' ', '\t']);
+        if rest.starts_with('\n') || rest.starts_with("\r\n") {
+            body = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+            continue;
+        }
+        let mut chars = escaped.chars();
+        let escape = chars.next()?;
+        body = chars.as_str();
+        text.push(match escape {
+            '"' | '\\' => escape,
+            'b' => '\u{8}',
+            't' => '\t',
+            'n' => '\n',
+            'f' => '\u{c}',
+            'r' => '\r',
+            'u' | 'U' => {
+                let (hex, tail) = body.split_at_checked(if escape == 'u' { 4 } else { 8 })?;
+                body = tail;
+                char::from_u32(u32::from_str_radix(hex, 16).ok()?)?
+            }
+            _ => return None,
+        });
+    }
+    text.push_str(body);
+    Some(text)
 }
 
 /// Top-level lines of a document, or comma-separated members of a table
@@ -202,6 +250,12 @@ fn items(text: &str, separator: char) -> impl Iterator<Item = &str> {
                         }
                         if chars.as_str().starts_with(triple) {
                             chars.nth(1);
+                            // A run of four or five quotes ends with the delimiter.
+                            for _ in 0..2 {
+                                if chars.as_str().starts_with(c) {
+                                    chars.next();
+                                }
+                            }
                             break;
                         }
                     }
@@ -336,6 +390,56 @@ args = [
         ];
         let actual = cases.map(|(text, _)| found(Harness::Codex, "inline", Some(text), URL));
         assert_eq!(actual, cases.map(|(_, expected)| expected));
+    }
+
+    #[test]
+    fn quotes_at_the_end_of_multiline_strings_do_not_hide_the_next_table() {
+        for instructions in [
+            r#""""Say "hi"""""#,
+            r#""""two quotes""""""#,
+            "'''it''''",
+            "'''two quotes'''''",
+        ] {
+            let text = format!("instructions = {instructions}\n[mcp_servers.ono]\nurl = '{URL}'");
+            assert_eq!(
+                found(Harness::Codex, "quotes", Some(&text), URL),
+                McpServer::Present,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_reads_multiline_addresses_in_urls_and_arguments() {
+        use McpServer::*;
+        for (field, expected) in [
+            ("url = '''https://ono.test/mcp'''", Present),
+            (r#"url = """https://ono.test/mcp""""#, Present),
+            (r#"url = """https://ono.test\U0000002fmcp""""#, Present),
+            ("args = ['''\r\nhttps://ono.test/mcp''']", Present),
+            (
+                r#"args = ["""
+https://ono.\
+   test\u002fmcp"""]
+enabled = false"#,
+                Disabled,
+            ),
+            ("url = '''https://ono.test/mcp''''", Elsewhere),
+            (r#"url = """https://ono.test/mcp""""""#, Elsewhere),
+            ("url = '''https://ono.test/mcp\n'''", Elsewhere),
+            (
+                r#"url = """https://ono.test/\\
+mcp""""#,
+                Elsewhere,
+            ),
+        ] {
+            let text = format!("[mcp_servers.ono]\n{field}");
+            assert_eq!(
+                found(Harness::Codex, "multiline", Some(&text), URL),
+                expected,
+                "{text}"
+            );
+        }
     }
 
     #[test]
