@@ -1022,6 +1022,14 @@ test closing_drive {
     coverage = strict;
 }
 
+// A guard is still there for a moment after its job, and switch.sh finds it. No job is over before its guard is gone.
+test a_slow_guard_drive {
+    ..closing_drive;
+    seeds = 16;
+    args = ["none", "2", "1"];
+    coverage = partial;
+}
+
 test a_killed_program_drive {
     ..switch_drive;
     model = a_killed_program;

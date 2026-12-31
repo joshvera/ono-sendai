@@ -3,7 +3,8 @@
 //
 // Every process stops at each point that the model names, until the driver lets it go on. Most of these points are programs that the
 // scripts call anyway (sleep, id). For the others, a line is put into the copies of drain.sh and switch.sh that run here.
-// The first argument is the name of a rule that is broken in these copies, or `none`. The second one says how many switches there are.
+// The first argument is the name of a rule that is broken in these copies, or `none`. The second one says how many switches there are,
+// and the third one how many seconds a guard is still there after the files of its job are gone.
 import { spawn } from "node:child_process";
 import { accessSync, appendFileSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,6 +40,7 @@ const rules = {
 const here = resolve(import.meta.dirname, "..");
 const fault = process.argv[2] === "none" ? undefined : process.argv[2];
 const SWITCHES = Number(process.argv[3] ?? 2);
+const GUARD_STAYS = Number(process.argv[4] ?? 0);
 if (fault !== undefined && !Object.hasOwn(rules, fault)) throw new Error("no rule is called " + fault);
 function replaceOnce(source, before, after) {
   if (source.split(before).length !== 2) throw new Error("not there, or not once: " + before);
@@ -114,10 +116,11 @@ HEAVY_JOB="${queue} $DRIVE_CALL" "$@" &
 echo $! > "$job/command"
 command=$!
 (
-  while [ -d "$job" ]; do
+  while [ -d "$job" ] && [ ! -e "$job/unguarded" ]; do
     if [ "$(cat "$job/state" 2> /dev/null)" = leftover ] && { [ -e "$job/released" ] || [ -z "$(ls "$job/members")" ]; }; then rm -rf "$job"; fi
     /bin/sleep 0.01
   done
+  /bin/sleep ${GUARD_STAYS}
 ) 2> /dev/null &
 echo $! > "$job/guard"
 wait $command
@@ -316,7 +319,21 @@ class World {
     if (call.stage === undefined) throw new Error("the model does not name " + where);
     call.seen = "None";
     call.missed = false;
+    if (is(call.stage, "Runs")) call.guard = await this.guardOf(call);
+    if (call.stage === "Done") await this.guardEnds(call);
     await this.leave(call);
+  }
+
+  async guardOf(call) {
+    const file = join(this.job(call.stage.Runs.toLowerCase(), call.name), "guard");
+    const pid = () => (existsSync(file) ? Number(readFileSync(file, "utf8")) : 0);
+    await until("it has a guard", () => pid() > 0);
+    return pid();
+  }
+
+  /** The files of its job go first. Until its process is gone too, switch.sh finds it by its name, and is right to. */
+  async guardEnds(call) {
+    if (call.guard) await until("the guard ends", () => !runs(call.guard));
   }
 
   end(call, { code, signal }, where) {
@@ -344,7 +361,7 @@ class World {
     rmSync(join(outer, "members", call.name), { force: true });
     const { stage } = this.calls[name];
     if (!(is(stage, "Leaves") || is(stage, "Remains")) || this.hasLeft(outer)) return;
-    if (is(stage, "Leaves")) await until("the guard ends", () => !existsSync(outer));
+    if (is(stage, "Leaves")) await this.guardEnds(this.calls[name]);
     this.calls[name].stage = "Done";
   }
 
@@ -391,12 +408,12 @@ class World {
     if (!is(call.stage, "Runs")) return;
     const { Runs: queue } = call.stage;
     const job = this.job(queue.toLowerCase(), call.name);
-    const pid = name => Number(readFileSync(join(job, name), "utf8"));
-    await until("it has a guard", () => existsSync(join(job, "guard")) && pid("guard") > 0);
-    call.orphan = pid("command");
-    process.kill(pid("guard"), "SIGKILL");
+    call.orphan = Number(readFileSync(join(job, "command"), "utf8"));
+    // It ends by itself. A signal could leave a fork of it behind that still has its name.
+    writeFileSync(join(job, "unguarded"), "");
     call.child.kill("SIGKILL");
     await until("its program is gone", () => call.exit);
+    await this.guardEnds(call);
     call.stage = { Unguarded: queue };
   }
 
@@ -404,7 +421,7 @@ class World {
     if (!is(call.stage, "Leaves")) return;
     const job = this.job(call.stage.Leaves.toLowerCase(), call.name);
     writeFileSync(join(job, "released"), "");
-    await until("the guard ends", () => !existsSync(job));
+    await this.guardEnds(call);
     call.stage = "Done";
     await this.leave(call);
   }
