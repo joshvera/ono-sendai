@@ -44,6 +44,8 @@ export const transition: Transition = (state, input, context) => {
   const heard = fromHost(state, input);
   const error = heard ? apply(draft, heard) : undefined;
   if (error) return { ok: false, error: refusalTo(input, error) };
+  // First of all, since it changes what waits, and for whom: a prompt opens a tab, or it fails and somebody is to be told.
+  parking.resume(draft);
   // Before anything is sent, so that no alert is sent that is over. dispatch then gives up on attempts that are too old.
   stuck.sync(draft);
   dispatch(draft);

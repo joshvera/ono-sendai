@@ -247,6 +247,8 @@ impl Host {
         Self {
             ..self,
             tab: self.tab.update(w, IsClosed),
+            // What stood in the way went with the tab (specs/idle-parking-upkeep.spock).
+            free: self.free.update(w, true),
             cold: self.cold || self.seen[w] == 0 && self.free[w],
         }.it_is_settled()
     }

@@ -8,7 +8,7 @@ import { labelOf } from "#otp/label";
 import { forget } from "#otp/mailbox";
 import { waitsFor } from "#otp/queries";
 import { end, store } from "#otp/roles";
-import { addTab, ownerOf, tabOf, workerOfCommand } from "#otp/tabs";
+import { addTab, forgetComposer, ownerOf, tabOf, workerOfCommand } from "#otp/tabs";
 
 // Lane 4 owns rollout. Neither a project write nor a value left in storage can enable it yet.
 const AVAILABLE = false;
@@ -57,7 +57,21 @@ function couldPark(draft: Draft, session: Session): boolean {
   return true;
 }
 
-/** One outstanding close per host, oldest deadline first. The next input, including its answer, looks again. */
+/** Mail for a worker without a tab opens one, or fails. Before anything is sent, or nobody would hear of a failure until the next input. */
+export function resume(draft: Draft): void {
+  for (const session of draft.next.sessions.values()) {
+    const { id, compute, archived } = session;
+    if (compute !== "parked" || archived || !draft.online(id)) continue;
+    if (!draft.next.mailbox.some(({ target, source }) => source.type === "prompt" && "session" in target && target.session === id)) continue;
+    const refusal = reopen(draft, session);
+    if (refusal) failed(draft, session, draft.id("request"), refusal.reason);
+  }
+}
+
+/**
+ * One outstanding close per host, oldest deadline first. The next input, including its answer, looks again. This is the end of a
+ * transition, so it changes no mail and no reader: nothing after it would look at them.
+ */
 export function check(draft: Draft): void {
   const busy = new Set<string>();
   const due = new Map<string, Session>();
@@ -65,12 +79,6 @@ export function check(draft: Draft): void {
     const { id, host, parkAt, compute } = session;
     if (compute === "parking") {
       busy.add(host);
-      continue;
-    }
-    if (compute === "parked" && !session.archived && draft.online(id)
-      && draft.next.mailbox.some(({ target, source }) => source.type === "prompt" && "session" in target && target.session === id)) {
-      const refusal = reopen(draft, session);
-      if (refusal) failed(draft, session, draft.id("request"), refusal.reason);
       continue;
     }
     if (!couldPark(draft, session)) {
@@ -126,6 +134,7 @@ export function life(draft: Draft, session: Session, event: Event["event"]): voi
 }
 
 function parked(draft: Draft, id: string): void {
+  forgetComposer(draft, id);
   draft.session(id, { compute: "parked", ready: false, parkAt: undefined, blocks: new Map(), activeTurn: null });
 }
 

@@ -3,13 +3,16 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { patch } from "../drive/mutations.mjs";
 patch("before rollout", ["parking", "const AVAILABLE = false;", "const AVAILABLE = true;"]);
-const { answer, parking, pending, ready, say, worker } = await import("../drive/parking-world.mjs");
+const { answer, change, end, features, minute, parked, parking, pending, ready, say, worker } =
+  await import("../drive/parking-world.mjs");
 const { isInTurn } = await import("#otp/queries");
+const { waitsOn } = await import("#otp/queued");
 const { completed } = await import("./helpers.mjs");
 
 const refuse = a => answer(a, pending(a, "agents_park"), "a new turn has begun");
 const stuck = (a, requestId) => a.state.stuck.get("prompt." + JSON.stringify([a.worker, requestId]));
 const silentSignals = a => a.state.mailbox.filter(({ source }) => source.kind === "silent" && source.worker === a.worker);
+const failures = a => a.state.mailbox.filter(({ source }) => source.kind === "failed" && source.worker === a.worker);
 
 // ─── A turn that begins before onod has answered ─────────────────────────────
 
@@ -71,4 +74,65 @@ test("a prompt behind a turn that began during a park is not stuck at the compos
   // Without the turn it is.
   say(a, completed(worker(a).activeTurn));
   assert.equal(stuck(a, "next").cause, "composer");
+});
+
+// ─── A prompt for a worker without a tab ─────────────────────────────────────
+
+const cannotRestore = () => {
+  const a = parked();
+  change(a, { requested: { model: "large", effort: "high" } });
+  return a;
+};
+const withoutEffort = features.filter(feature => feature !== "effort");
+const isTold = a => {
+  const { text } = a.delivery();
+  assert.match(text, /could not reopen the worker/);
+  assert.equal(a.state.sessions.get(a.orchestrator).ready, false);
+};
+
+test("a prompt that cannot reopen its worker wakes a ready orchestrator in the same step, and is stuck no more", () => {
+  const a = cannotRestore();
+  a.online("h", withoutEffort);
+  a.ready(a.orchestrator);
+  a.prompt(a.worker, "job");
+  assert.equal(a.response.submission.status, "failed");
+  isTold(a);
+  assert.equal(failures(a).length, 1);
+  assert.equal(a.state.stuck.size, 0);
+  assert.deepEqual(a.sent("alarm").filter(({ at }) => at === a.clock + 5 * minute), []);
+});
+
+test("mail that waited for an offline host fails on the connection, with the same consequences", () => {
+  const a = cannotRestore();
+  a.ready(a.orchestrator);
+  a.offline();
+  a.prompt(a.worker, "first");
+  a.prompt(a.worker, "second");
+  assert.equal(stuck(a, "first").cause, "offline");
+  a.online("h", withoutEffort);
+  assert.deepEqual([a.status("first"), a.status("second")], ["failed", "failed"]);
+  isTold(a);
+  assert.equal(a.state.stuck.size, 0);
+});
+
+test("nothing that onod said of the composer outlasts the tab", () => {
+  const a = parking();
+  a.must({ type: "composer_refusal", session: a.worker, refused: true });
+  a.must({ type: "tab_holds", host: "h", holds: [{ state: "held", key: { session: a.worker, hold: "text" } }] });
+  a.must({ type: "clear", clear: { session: a.worker, hold: "text" } });
+  a.must({ type: "clear_failed", key: { session: a.worker, attempt: "typed" } });
+  end(a);
+  assert.equal(worker(a).compute, "parked");
+  const { refusals, uncleared, pendingClears, failedClears } = a.state;
+  assert.deepEqual([refusals.size, uncleared.length, pendingClears.length, failedClears.size], [0, 0, 0, 0]);
+});
+
+test("a new tab does not answer for the composer of the old one", () => {
+  const a = parking();
+  a.must({ type: "composer_refusal", session: a.worker, refused: true });
+  end(a);
+  a.prompt(a.worker, "job");
+  assert.equal(worker(a).compute, "resuming");
+  assert.equal(stuck(a, "job").cause, null);
+  assert.deepEqual(waitsOn(a.state, a.worker, "job"), { reason: "resuming" });
 });

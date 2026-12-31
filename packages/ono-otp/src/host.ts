@@ -12,7 +12,7 @@ import { end, setProject, tell } from "#otp/roles";
 import { settleDoubt } from "#otp/runs";
 import * as silence from "#otp/silence";
 import * as stuck from "#otp/stuck";
-import { dropTab, workerOfCommand } from "#otp/tabs";
+import { dropTab, hasTab, workerOfCommand } from "#otp/tabs";
 import * as waiting from "#otp/waiting";
 
 // ─── Answers to deliveries ───────────────────────────────────────────────────
@@ -109,7 +109,8 @@ export function clear(draft: Draft, asked: Clear): Refusal {
 // ─── Reports ─────────────────────────────────────────────────────────────────
 
 function gate(draft: Draft, session: string, open: boolean): void {
-  if (draft.next.sessions.get(session)?.ended) return;
+  const known = draft.next.sessions.get(session);
+  if (known && !hasTab(known)) return;
   draft.session(session, { ready: open });
   if (open) silence.over(draft, session);
 }
@@ -131,14 +132,14 @@ function retireSettle(draft: Draft, key: Clear): void {
 /** A tab has at most one attempt in the way and one hold. A newer one replaces it. */
 function show(draft: Draft, hold: ActiveHold): void {
   const session = draft.next.sessions.get(hold.key.session);
-  if (!session || session.ended) return;
+  if (!session || !hasTab(session)) return;
   draft.next.uncleared = [...draft.next.uncleared.filter(other =>
     other.key.session !== hold.key.session || (other.state === "held") !== (hold.state === "held")), hold];
 }
 
 function refuse(draft: Draft, id: string, refused: boolean): void {
   const session = draft.next.sessions.get(id);
-  if (refused === draft.next.refusals.has(id) || !session || session.ended) return;
+  if (refused === draft.next.refusals.has(id) || !session || !hasTab(session)) return;
   draft.next.refusals = refused ? new Map(draft.next.refusals).set(id, draft.now) : without(draft.next.refusals, id);
 }
 
@@ -241,7 +242,10 @@ export function report(draft: Draft, input: HostReport): Refusal {
       return undefined;
     case "tab_holds":
       draft.next.uncleared = replaceHostHolds(draft.next, input)
-        .filter(({ key }) => !draft.next.sessions.get(key.session)?.ended);
+        .filter(({ key }) => {
+          const session = draft.next.sessions.get(key.session);
+          return !session || hasTab(session);
+        });
       return undefined;
     case "tab_hold":
       if (input.state === "freed") {
