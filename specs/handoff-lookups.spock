@@ -296,6 +296,16 @@ impl Machine {
         }
     }
 
+    // A successful lookup after completion is the only path that can
+    // expose a read that writes a record. Do not leave it to chance.
+    action finished_lookup(self) -> Machine {
+        if self.mate.has_finished {
+            self.asks(Mac, Asker, Mine, WhichPrompt(Mate))
+        } else {
+            self.finishes_a_prompt(Mate)
+        }
+    }
+
     action next(self) -> Machine {
         any {
             any question: Question {
@@ -404,6 +414,11 @@ model look_ups {
         Machine::whoever_is_refused_leaves_no_trace,
     ];
     deadlock = false;
+}
+
+model finished_lookup {
+    ..look_ups;
+    next = Machine::finished_lookup;
 }
 
 model look_ups_by_one_who_stays {
@@ -556,8 +571,16 @@ test whoever_has_ended_is_unknown_drive {
     expect = diverges;
 }
 
-test a_look_up_makes_a_record_drive {
+test finished_lookup_drive {
     ..look_ups_drive;
+    model = finished_lookup;
+    seeds = 1;
+    steps = 2;
+    disabled_every = 0;
+}
+
+test a_look_up_makes_a_record_drive {
+    ..finished_lookup_drive;
     args = ["look_ups", "a_look_up_makes_a_record"];
     expect = diverges;
 }
