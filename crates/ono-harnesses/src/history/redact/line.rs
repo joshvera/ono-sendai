@@ -101,7 +101,9 @@ impl<'a> Quoted<'a> {
             return marked(text);
         };
         let marks = Marks::of(&name);
-        if marks.is_empty() || text.len() < SHORTEST {
+        // Decide on a lookup before the synthetic quotes or a short sample can
+        // cut it in two. Its arguments can still name secrets of their own.
+        if marks.is_empty() || text.len() < SHORTEST || more::is_call(text.trim()) {
             return marked(text);
         }
         // Keep the text rules for e.g. cookies and individual tokens in descriptions.

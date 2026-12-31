@@ -1417,12 +1417,12 @@ type Form =
     | Assigned
     // `postgres://u:…@db.test/x`
     | InUrl
-    // A password or a cookie, and once more behind it.
+    // A password, a cookie or a key inside a call, and once more behind it.
     | Repeated
     // `cache key: …`
     | OpenKey
     | Bare
-    // Only in JSON: a password, x-auth-token or credential, and a field named by the value.
+    // Only in JSON: a password, x-auth-token, credential or authorization, and a field named by the value.
     | Field
     | FieldName
 

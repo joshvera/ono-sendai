@@ -74,16 +74,24 @@ impl Piece {
             Form::Repeated if self.value == Value::Phrase => {
                 format!("Cookie: sid={value}; Path=/\nso it is {value}.")
             }
+            Form::Repeated if self.value == Value::Random => {
+                format!("key=lookup(key={value})\nso it is {value}.")
+            }
             Form::Repeated => format!("PASSWORD={value} run\nso it is {value}."),
             Form::OpenKey => format!("cache key: {value}"),
-            Form::Bare => format!("It said\n{value} here."),
+            Form::Bare => format!("https://git.test:8443/org/repo/commit@main\n{value} here."),
+            Form::Field if self.value == Value::Marked => {
+                return json!({ "Authorization": format!("CustomScheme {value}"), "n": 1 })
+                    .to_string();
+            }
             Form::Field => {
                 let name = match self.value {
                     Value::Word | Value::Phrase => "x-auth-token",
                     Value::Random => "credential",
                     _ => "password",
                 };
-                return json!({ "n": 1.50, name: value, "z": "\n" }).to_string();
+                return json!({ "key": "items[0].getValue(42)", name: value, "z": "\n" })
+                    .to_string();
             }
             Form::FieldName => return json!({ "a": [{ value: "\\" }] }).to_string(),
         };
@@ -109,8 +117,8 @@ impl Piece {
             Kind::InResult => secrets.redact_text(&written),
         };
         let is_json = self.kind == Kind::InResult || serde_json::from_str::<Json>(&out).is_ok();
-        let labels =
-            ["named-secret", "url-password", "cookie"].map(|rule| format!("[REDACTED:{rule}]"));
+        let labels = ["named-secret", "url-password", "cookie", "authorization"]
+            .map(|rule| format!("[REDACTED:{rule}]"));
         if !is_json {
             Seen::InPart
         } else if out == written {

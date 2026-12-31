@@ -190,7 +190,9 @@ Each row is a test in `crates/ono-harnesses`.
 | A cookie with a passphrase | hidden only in its header | remembered by the same rule as a password |
 | `x-auth-token`, `access-token`, `access-key`, `private-key` | a short value could stay | treated like the names with underscores |
 | Brackets inside a password | mistaken for a placeholder | taken out with the rest of the password, including in URLs |
-| A quote or line break in a JSON token | the token or its end could stay | the decoded string gives the end, including after an authorization scheme |
+| A quote or line break in a JSON token | the token or its end could stay | the decoded string gives the end, including in `Authorization` with or without a scheme |
+| A lookup such as `items[0].getValue(42)` in a JSON field called `key` | the lookup could disappear throughout the session | calls and lookups stay. A secret inside one goes, leaving its surrounding brackets |
+| An email address or `@ref` in a URL with a port | the port and part of the path could disappear | a host and port keep their path, query and fragment. A password after a username can still begin with digits and a slash |
 | A message in `password_hint` that begins with a token | taken out to the end | the token goes and the message stays |
 | A label from before | `[REDACTED:named-secret]: x` took out `x` | a label names no secret, so `recalld redact` does not take out what stands behind one |
 

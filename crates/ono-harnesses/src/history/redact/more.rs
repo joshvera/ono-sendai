@@ -18,7 +18,7 @@
 //!   if no backslash joins them.
 
 use super::{
-    Counts, LABEL, LastRun, Marks, SURE_NAMES, Span, VAGUE_NAMES, after_user, begins_word,
+    Counts, LABEL, LastRun, Marks, SURE_NAMES, Span, VAGUE_NAMES, after_user, begins_word, is_host,
     is_in_label, is_name, is_quote, is_word, names_no_secret, run,
 };
 
@@ -139,7 +139,6 @@ pub(super) fn field(
     value: &str,
     begins: bool,
 ) -> Option<Span> {
-    let special = |b: u8| !b.is_ascii_graphic() || is_quote(b) || b"(){}[]<>".contains(&b);
     if value.len() < 8 || (!begins && !value.bytes().any(special)) || is_described(name) {
         return None;
     }
@@ -150,13 +149,24 @@ pub(super) fn field(
         rule,
         named: true,
     };
-    if lower.ends_with("authorization") {
-        let text = value.trim_start();
-        let (scheme, rest) = text.split_once([' ', '\t'])?;
+    let header = lower.ends_with("authorization") || (in_list && lower.ends_with("authorizations"));
+    if header && let Some((scheme, rest)) = value.trim_start().split_once([' ', '\t']) {
         let credential = rest.trim_start_matches([' ', '\t']);
-        return (SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s))
-            && is_authorization(credential))
-        .then(|| span(value.len() - credential.len(), "authorization"));
+        let known = SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s));
+        if known {
+            return is_authorization(credential)
+                .then(|| span(value.len() - credential.len(), "authorization"));
+        }
+        // An unfamiliar scheme needs a token, not just words following a space.
+        // A tab can also be inside a raw credential.
+        if scheme.bytes().all(is_name) {
+            if is_template(credential, true) {
+                return None;
+            }
+            if is_vague_secret(credential) {
+                return Some(span(value.len() - credential.len(), "authorization"));
+            }
+        }
     }
     let has_name = |names: &[&str]| {
         names.iter().filter(|known| marks.has(known)).any(|known| {
@@ -169,7 +179,7 @@ pub(super) fn field(
         })
     };
     let sure = has_name(SURE_NAMES) || has_name(&["passphrase", "_pass"]);
-    let vague = !sure && has_name(VAGUE_NAMES);
+    let vague = !sure && (header || has_name(VAGUE_NAMES));
     if !sure && !vague {
         return None;
     }
@@ -178,29 +188,86 @@ pub(super) fn field(
     if begins {
         return Some(span(0, "named-secret"));
     }
-    if is_usual(value.trim()) || is_enclosed(value.trim()) {
+    if is_usual(value.trim()) || is_template(value.trim(), true) {
         return None;
     }
-    let secret = if sure {
-        !value.is_ascii() || value.contains(char::is_whitespace) || !is_template(value, true)
-    } else {
-        // Quotes and line breaks can also split random letters without a digit.
-        let letters = || {
-            let mut sample = beginning(value, 0, value.len()).to_owned();
-            sample.retain(|c| !c.is_ascii() || !special(c as u8));
-            is_jumbled(&sample)
-        };
-        value.len() >= 16 && !value.contains(' ') && (Counts::of(value).is_random(3.5) || letters())
-    };
-    secret.then(|| span(0, "named-secret"))
+    (sure || is_vague_secret(value)).then(|| span(0, "named-secret"))
 }
 
-/// `<your password>`, `${{ secrets.PASSWORD }}` and what was taken out before.
-fn is_enclosed(value: &str) -> bool {
-    let value = value.trim_start_matches(['$', '%']);
-    [('(', ')'), ('{', '}'), ('[', ']'), ('<', '>')]
-        .iter()
-        .any(|(open, close)| value.starts_with(*open) && value.ends_with(*close))
+fn special(b: u8) -> bool {
+    !b.is_ascii_graphic() || is_quote(b) || b"(){}[]<>".contains(&b)
+}
+
+fn is_vague_secret(value: &str) -> bool {
+    // Quotes and line breaks can also split random letters without a digit.
+    let letters = || {
+        let mut sample = beginning(value, 0, value.len()).to_owned();
+        sample.retain(|c| !c.is_ascii() || !special(c as u8));
+        is_jumbled(&sample)
+    };
+    value.len() >= 16 && !value.contains(' ') && (Counts::of(value).is_random(3.5) || letters())
+}
+
+/// Consume just one bracketed group. Two separate pairs need not enclose a placeholder.
+fn after_group(value: &str) -> Option<&str> {
+    let open = *value.as_bytes().first()?;
+    let close = match open {
+        b'(' => b')',
+        b'{' => b'}',
+        b'[' => b']',
+        b'<' => b'>',
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    for (at, b) in value.bytes().enumerate() {
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&value[at + 1..]);
+            }
+        }
+    }
+    None
+}
+
+/// Calls and indexing, including chains like `items[0].getValue(42)`.
+pub(super) fn is_call(mut value: &str) -> bool {
+    loop {
+        let head = run(value, 0, |b| b.is_ascii_alphabetic() || b == b'_');
+        if head == 0 {
+            return false;
+        }
+        value = &value[head..];
+        while !value.starts_with(LABEL)
+            && let Some(rest) = after_group(value)
+        {
+            if rest.is_empty() {
+                return true;
+            }
+            value = rest;
+        }
+        let Some(next) = value.strip_prefix('.') else {
+            return false;
+        };
+        value = next;
+    }
+}
+
+/// A bounded sample may end inside a named argument. Only apply this to
+/// truncated samples, since an unmatched bracket can belong to a password.
+fn starts_named_call(sample: &str) -> bool {
+    let Some((head, args)) = sample.split_once('(') else {
+        return false;
+    };
+    let name = run(args, 0, is_name);
+    name > 0
+        && args[name..].starts_with('=')
+        && !head.is_empty()
+        && head
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b"_.".contains(&b))
 }
 
 /// Where the addresses in a text have their fields. Only there does a `&` end a value.
@@ -240,32 +307,6 @@ pub(super) fn is_whole(text: &str, secret: &str, at: usize) -> bool {
     begins && (!is_word(bytes[end - 1]) || bytes.get(end).is_none_or(|b| !is_word(*b)))
 }
 
-/// Finds where values end. Those without quotes that end at one place are read once.
-struct Ends<'a> {
-    urls: &'a Urls,
-    last: LastRun,
-}
-
-impl<'a> Ends<'a> {
-    fn new(urls: &'a Urls) -> Self {
-        Self {
-            urls,
-            last: LastRun::default(),
-        }
-    }
-
-    /// The value begins at `from`, and is known to go on until `at`.
-    fn of(&mut self, text: &str, from: usize, at: usize) -> usize {
-        match quote_before(text, from) {
-            Some(quote) => quoted_end(text, from, at, quote),
-            None => {
-                let is_in_url = self.urls.has(from);
-                self.last.end(at, |at| bare_end(text, at, is_in_url))
-            }
-        }
-    }
-}
-
 fn quote_before(text: &str, from: usize) -> Option<char> {
     let before = text[..from].chars().next_back();
     before.filter(|c| matches!(c, '"' | '\'' | '`'))
@@ -298,6 +339,10 @@ fn quoted_end(text: &str, from: usize, at: usize, quote: char) -> usize {
 /// A separator is a part of the value if more of it comes right after. In `a=b&c=d` that
 /// is the next field if it is in a URL, and in `Key<Name>` a type.
 fn bare_end(text: &str, at: usize, is_in_url: bool) -> usize {
+    bare_until(text, at, is_in_url, text.len())
+}
+
+fn bare_until(text: &str, at: usize, is_in_url: bool, limit: usize) -> usize {
     let mut open = [0usize; 3];
     let is_end = |(length, c): &(usize, char)| {
         let rest = &text[at + length + c.len_utf8()..];
@@ -325,8 +370,8 @@ fn bare_end(text: &str, at: usize, is_in_url: bool) -> usize {
             _ => !is_part(*c),
         }
     };
-    let end = text[at..].char_indices().find(is_end);
-    end.map_or(text.len(), |(length, _)| at + length)
+    let end = text[at..limit].char_indices().find(is_end);
+    end.map_or(limit, |(length, _)| at + length)
 }
 
 /// What was cut off at a separator from a value that was found.
@@ -334,14 +379,16 @@ fn rests(text: &str, urls: &Urls, found: &[Span], spans: &mut Vec<Span>) {
     let is_cut = |span: &&Span| matches!(span.rule, "named-secret" | "authorization");
     let mut found: Vec<_> = found.iter().filter(is_cut).collect();
     found.sort_by_key(|span| span.from);
-    let mut ends = Ends::new(urls);
-    // One inside of the last has the same end, and says nothing new.
+    // Extensions already covered by a longer span need no second scan.
     let mut done = 0;
     for span in found {
         if span.from < done {
             continue;
         }
-        let to = ends.of(text, span.from, span.to);
+        let to = match quote_before(text, span.from) {
+            Some(quote) => quoted_end(text, span.from, span.to, quote),
+            None => bare_end(text, span.to, urls.has(span.from)),
+        };
         if to > span.to {
             done = to;
             spans.push(Span { to, ..*span });
@@ -354,7 +401,7 @@ fn url_passwords(text: &str, spans: &mut Vec<Span>) {
     let mut last = LastRun::default();
     let mut done = 0;
     for (at, sign) in text.match_indices("://") {
-        if at < done {
+        if at < done || is_host(text, at) {
             continue;
         }
         let is_part = |b: u8| b.is_ascii_graphic() && !is_quote(b) && !matches!(b, b'<' | b'>');
@@ -366,12 +413,9 @@ fn url_passwords(text: &str, spans: &mut Vec<Span>) {
         // Multiple schemes can precede the same @. Never rescan their common tail.
         let to = last.end(from, |from| run(text, from, |b| is_part(b) && b != b'@'));
         let password = &text[from..to];
-        let Some((first, after)) = password.split_once('/') else {
-            continue;
-        };
-        // A path segment starting with @ is common in package registries.
-        let is_port = (after.is_empty() || after.ends_with('/')) && first.parse::<u16>().is_ok();
-        if text[to..].starts_with('@') && !is_port && !is_template(beginning(text, from, to), true)
+        if text[to..].starts_with('@')
+            && password.contains('/')
+            && !is_template(beginning(text, from, to), true)
         {
             done = to;
             spans.push(Span {
@@ -431,7 +475,26 @@ struct Assigned<'a> {
     /// Empty in `--name value`.
     sign: &'a str,
     from: usize,
-    to: usize,
+    /// None if the bare value goes beyond the sample.
+    to: Option<usize>,
+    in_url: bool,
+}
+
+/// Only a run of plain characters is independent of the starting bracket depth
+/// and URL context. A rejected assignment may be followed by many nested ones,
+/// so stop at the sample limit until we know we need the whole value.
+fn bare_sample(text: &str, from: usize, in_url: bool, plain: &mut LastRun) -> Option<usize> {
+    let start = plain.end(from, |at| {
+        run(text, at, |b| is_name(b) || matches!(b, b'=' | b':'))
+    });
+    // One byte of lookahead for a trailing period.
+    let limit = text.ceil_char_boundary((from + BEGINNING + 1).min(text.len()));
+    let to = bare_until(text, start.min(limit), in_url, limit);
+    (to < limit || limit == text.len()).then(|| without_period(text, from, to))
+}
+
+fn without_period(text: &str, from: usize, to: usize) -> usize {
+    to - usize::from(text[from..to].ends_with('.'))
 }
 
 fn named_values(text: &str, lower: &str, marks: Marks, urls: &Urls, spans: &mut Vec<Span>) {
@@ -448,7 +511,7 @@ fn named_values(text: &str, lower: &str, marks: Marks, urls: &Urls, spans: &mut 
             .iter()
             .filter(|known| marks.has(known) && has_room(known))
         {
-            let mut ends = Ends::new(urls);
+            let mut plain = LastRun::default();
             let mut done = 0;
             for (at, _) in lower.match_indices(known) {
                 if is_in_label(text, at) {
@@ -483,13 +546,19 @@ fn named_values(text: &str, lower: &str, marks: Marks, urls: &Urls, spans: &mut 
                     if from < done {
                         continue;
                     }
-                    let mut to = ends.of(text, from, from);
-                    let is_bare = quote_before(text, from).is_none();
-                    if is_bare && text[from..to].ends_with('.') {
-                        to -= 1;
-                    }
-                    let value = beginning(text, from, to);
-                    if value.len() < least || is_template(value, !is_bare) || is_path(value) {
+                    let quote = quote_before(text, from);
+                    let is_bare = quote.is_none();
+                    let in_url = urls.has(from);
+                    let to = match quote {
+                        Some(q) => Some(quoted_end(text, from, from, q)),
+                        None => bare_sample(text, from, in_url, &mut plain),
+                    };
+                    let value = beginning(text, from, to.unwrap_or(text.len()));
+                    if value.len() < least
+                        || is_template(value, !is_bare)
+                        || is_path(value)
+                        || (to.is_none() && starts_named_call(value))
+                    {
                         continue;
                     }
                     let assigned = Assigned {
@@ -499,6 +568,7 @@ fn named_values(text: &str, lower: &str, marks: Marks, urls: &Urls, spans: &mut 
                         sign,
                         from,
                         to,
+                        in_url,
                     };
                     let is_random = has_digit(value) && Counts::of(value).is_random(entropy);
                     let is_secret = if is_session {
@@ -513,6 +583,7 @@ fn named_values(text: &str, lower: &str, marks: Marks, urls: &Urls, spans: &mut 
                                 && assigned.is_literal(value, is_bare))
                     };
                     if is_secret && (is_session || !is_described(rest)) {
+                        let to = assigned.end();
                         done = to;
                         spans.push(Span {
                             from,
@@ -573,6 +644,13 @@ fn places(text: &str, begin: usize, name: usize) -> impl Iterator<Item = (&str, 
 }
 
 impl Assigned<'_> {
+    fn end(&self) -> usize {
+        self.to.unwrap_or_else(|| {
+            let to = bare_end(self.text, self.from, self.in_url);
+            without_period(self.text, self.from, to)
+        })
+    }
+
     /// Whether the value itself stands here, and not a variable, a type or a sentence.
     /// This does not ask if it looks random, so it is only for names that are sure.
     fn is_literal(&self, value: &str, is_bare: bool) -> bool {
@@ -584,14 +662,18 @@ impl Assigned<'_> {
         if !value.is_ascii() || is_usual(value) || is_variable(value) || is_name_of_one {
             return false;
         }
-        let next = text.as_bytes().get(self.to).copied();
         if !is_bare {
             // Prose that quotes code: "It checks the password: `validateLogin`". Without
             // the other quote it is the first word of a sentence.
             let is_code = text[..self.from].ends_with('`')
                 && value.bytes().all(is_word)
                 && value.contains(|c: char| c == '_' || c.is_ascii_uppercase());
-            return !is_code && next.is_some_and(is_quote);
+            return !is_code
+                && text
+                    .as_bytes()
+                    .get(self.end())
+                    .copied()
+                    .is_some_and(is_quote);
         }
         if has_mark(value) {
             return true;
@@ -623,10 +705,9 @@ impl Assigned<'_> {
         // The rest is only for a line of a config.
         let mut line = before.bytes().rev();
         let first = line.find(|b| !matches!(b, b' ' | b'\t' | b'-' | b'*'));
-        // Other names on the line can have values with the same end, and must not read the
-        // spaces behind it again.
+        // Only the first name of a line may read to the end of a rejected bare value.
         let is_line = first.is_none_or(|b| b == b'\n') && {
-            let after = text[self.to..].trim_start_matches([' ', '\t']);
+            let after = text[self.end()..].trim_start_matches([' ', '\t']);
             after.is_empty() || after.starts_with(['\n', '\r', '#'])
         };
         let is_plain = is_one_word && !value.ends_with("ed");
@@ -803,19 +884,15 @@ pub(super) fn is_template(value: &str, is_quoted: bool) -> bool {
     let value = value.trim_start_matches(['$', '%']);
     // Keep enclosing placeholders and calls like getPassword(). Brackets
     // inside a generated credential are ordinary punctuation.
-    if is_enclosed(value) || value.starts_with(LABEL) {
+    if value.starts_with(LABEL) || after_group(value) == Some("") {
         return true;
     }
     if !is_quoted && (value.starts_with(SEPARATORS) || value.starts_with(['$', '%'])) {
         return true;
     }
-    if let Some(at) = value.find(['(', '[', '{', '<']) {
-        let (head, tail) = value.split_at(at);
-        let is_code = head
-            .bytes()
-            .all(|b| b.is_ascii_alphabetic() || b"_.".contains(&b));
-        return (is_code && is_enclosed(tail) && !tail.starts_with(LABEL))
-            || (!is_quoted && head.is_empty() && !has_digit(value));
+    if value.contains(['(', '[', '{', '<']) {
+        return is_call(value)
+            || (!is_quoted && value.starts_with(['(', '[', '{', '<']) && !has_digit(value));
     }
     value.bytes().all(|b| b"*xX.".contains(&b))
 }

@@ -24,7 +24,7 @@ use std::{
 
 /// The version of the rules. Each change of a rule raises it, so that it is known what was
 /// redacted by older ones.
-pub const RULES: u32 = 2;
+pub const RULES: u32 = 3;
 
 /// Letters and digits, and these as well.
 struct Token {
@@ -634,6 +634,44 @@ fn json_web_tokens(text: &str, spans: &mut Vec<Span>) {
     }
 }
 
+/// A path, query or fragment can contain an email address or an @ref.
+/// Before a slash, a number can also begin a password (e.g. `u:2026/abc@db.test`).
+/// Only treat it as a port with evidence of a host.
+fn is_host(text: &str, colon: usize) -> bool {
+    let address = &text[colon + 3..];
+    if address.starts_with('[') {
+        // None of an IPv6 literal's colons separates a username and password.
+        let close = run(address, 1, |b| {
+            b.is_ascii_hexdigit() || matches!(b, b':' | b'.')
+        });
+        return address[close..].starts_with(']') && address[1..close].contains(':');
+    }
+    let end = run(address, 0, is_name);
+    let Some(rest) = address[end..].strip_prefix(':') else {
+        return false;
+    };
+    let digits = run(rest, 0, |b| b.is_ascii_digit());
+    let path = &rest[digits..];
+    let host = &address[..end];
+    if !path.starts_with(['/', '?', '#']) || rest[..digits].parse::<u16>().is_err() {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost") || host.contains('.') {
+        return true;
+    }
+    // A web registry can also have a single-label host. Require evidence
+    // of a path there, or `user:2026/pass@host` would expose its password.
+    let scheme = &text.as_bytes()[..colon];
+    let web = |name: &[u8]| {
+        scheme.len() >= name.len() && scheme[scheme.len() - name.len()..].eq_ignore_ascii_case(name)
+    };
+    let path_end = run(path, 0, |b| b == b'/' || is_name(b));
+    (web(b"http") || web(b"https"))
+        && (path.starts_with(['?', '#'])
+            || path.starts_with("/@")
+            || path[1..path_end].contains('/'))
+}
+
 /// A prior pass can have replaced the user with a label. Its colon
 /// belongs to the user, even when a password follows it.
 fn after_user(text: &str, mut at: usize, is_user: impl Fn(u8) -> bool) -> Option<usize> {
@@ -653,6 +691,9 @@ fn after_user(text: &str, mut at: usize, is_user: impl Fn(u8) -> bool) -> Option
 fn url_passwords(text: &str, spans: &mut Vec<Span>) {
     for (at, _) in text.match_indices("://") {
         let begin = at + 3;
+        if is_host(text, at) {
+            continue;
+        }
         let end = run(text, begin, |b| {
             !b.is_ascii_whitespace() && !matches!(b, b'/' | b'"' | b'\'' | b'`' | b'<' | b'>')
         });
@@ -1250,6 +1291,8 @@ mod tests {
         let with_end = [("x ", long.as_str(), " ")];
         let repeated = [
             ("", "password="),
+            ("", "password=get(password="),
+            ("", "key=items[0].lookup(key="),
             ("", "PASSWORD="),
             ("", "password"),
             ("", "password:a&"),
@@ -1373,6 +1416,8 @@ mod tests {
             "?password=a1b2c3d4&",
             "a1B2c3d4&password=",
             "password: a1B2c3d4 ",
+            "password=get(password=",
+            "key=items[0].lookup(key=",
             "cache key",
             "public key: ",
             "[REDACTED:key",

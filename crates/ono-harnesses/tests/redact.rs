@@ -35,6 +35,186 @@ fn hides_and_remembers(name: &str, before: &str, value: &str, after: &str, rule:
 }
 
 #[test]
+fn calls_and_lookups_in_fields_are_not_session_secrets() {
+    for value in [
+        "getUserKey(1234567890)",
+        "getPassword(2026)",
+        "env[AUTH_TOKEN_12345]",
+        "lookup(session_id_42)",
+        "items[0].getValue(42)",
+        "fn(a1,b2,c3,d4,e5)",
+        "lookup(env[AUTH_TOKEN_12345])",
+        "${AUTH_TOKEN_12345}",
+    ] {
+        for name in ["key", "token", "auth", "credential", "creds", "password"] {
+            let named = json!({name: value}).to_string();
+            let echo = json!({"text": value}).to_string();
+            let input = [named, echo];
+            assert_eq!(lines(&input), input);
+        }
+    }
+}
+
+#[test]
+fn quotes_inside_a_call_do_not_turn_its_prefix_into_a_credential() {
+    for name in ["key", "password", "auth", "token"] {
+        for value in [
+            r#"lookup(session_id_42,"user")"#,
+            r#"settings["AUTH_TOKEN_12345"]"#,
+        ] {
+            let input = json!({name: value});
+            assert_eq!(line(input.clone()), input.to_string());
+        }
+    }
+    hides_and_remembers(
+        "password",
+        "get(password=\"",
+        "a1B2c3d4e5F6g7H8",
+        "\")",
+        "named-secret",
+    );
+}
+
+#[test]
+fn two_pairs_of_brackets_do_not_enclose_one_placeholder() {
+    for value in [
+        "[a1B2c3d4]x[e5F6g7H8]",
+        "(Tr0ub4dor)+(12345)",
+        "{a1B2c3d4}!{e5F6g7H8}",
+        "letters(x=a1B2c3d4",
+    ] {
+        hides_and_remembers("password", "", value, "", "named-secret");
+        hides_and_remembers("text", "postgres://u:", value, "@db.test/x", "url-password");
+        hides_and_remembers("text", "Cookie: id=", value, "; Path=/", "cookie");
+    }
+}
+
+#[test]
+fn a_secret_nested_in_a_lookup_leaves_the_outer_delimiters() {
+    for (before, after) in [
+        ("password=get(password=", ") after"),
+        ("password=env[password=", "] after"),
+        ("password=get{password=", "} after"),
+        ("key=lookup(key=", ") after"),
+        ("key=lookup(key=get(key=", ")) after"),
+    ] {
+        for value in ["a1B2c3d4e5F6g7H8", "a1B2c3d4(x)e5F6g7H8"] {
+            hides_and_remembers("text", before, value, after, "named-secret");
+        }
+    }
+    hides_and_remembers(
+        "text",
+        "password=get(password=",
+        "a1B2c3d4",
+        ") after",
+        "named-secret",
+    );
+}
+
+#[test]
+fn a_lookup_can_close_beyond_the_sample_used_to_check_randomness() {
+    let value = "a1B2c3d4e5F6g7H8".repeat(20);
+    hides_and_remembers("text", "key=lookup(key=", &value, ") after", "named-secret");
+    let input = json!({"credential": format!("lookup({value})")});
+    assert_eq!(line(input.clone()), input.to_string());
+}
+
+#[test]
+fn only_the_inner_value_is_in_the_url() {
+    hides_and_remembers(
+        "text",
+        "password=$base?password=",
+        "a1B2c3d4",
+        "&page=2",
+        "named-secret",
+    );
+}
+
+#[test]
+fn a_port_and_public_path_with_an_at_sign_stay_in_the_session() {
+    for url in [
+        "http://localhost:8080/api/users/alice@example.test",
+        "http://127.0.0.1:3000/v1/accounts/bob@test.test",
+        "https://git.test:8443/org/repo/commit@main",
+        "https://LOCALHOST:8080/users/alice@example.test",
+        "http://[::1]:8080/api/users/alice@example.test",
+        "http://[::1]/api/users/alice@example.test",
+        "http://registry:8080/path/@scope/package",
+        "https://git.test:8443?user=alice@example.test",
+        "https://git.test:8443#commit@main",
+    ] {
+        let named = json!({"text": url}).to_string();
+        let echo = url.rsplit_once('@').unwrap().0.rsplit_once(':').unwrap().1;
+        let input = [named, json!({"text": echo}).to_string()];
+        assert_eq!(lines(&input), input);
+        assert_eq!(Secrets::new().redact_text(url), url);
+    }
+}
+
+#[test]
+fn numeric_parts_and_a_trailing_slash_can_belong_to_a_url_password() {
+    hides_and_remembers(
+        "text",
+        "https://user:",
+        "2026/MyS3cr3tP4ss",
+        "@db.test/x",
+        "url-password",
+    );
+    for value in ["8080/MyS3cr3tP4ss/", "2026/a1B2/c3d4", "70000/a1B2c3d4/"] {
+        hides_and_remembers(
+            "text",
+            "postgres://user:",
+            value,
+            "@db.test/x",
+            "url-password",
+        );
+    }
+}
+
+#[test]
+fn raw_authorization_uses_the_decoded_token_even_without_a_scheme() {
+    for value in [
+        "a1B2c3d4\"e5F6g7H8",
+        "a1B2c3d4e5\nf6G7h8J9k0",
+        "a1B2c3d4\te5F6g7H8",
+        "a1B2c3d4\\e5F6g7H8",
+        "a1B2c3d4e5F6g7H8\"i9J0",
+    ] {
+        for name in ["Authorization", "proxy-AUTHORIZATION"] {
+            hides_and_remembers(name, "", value, "", "named-secret");
+        }
+    }
+}
+
+#[test]
+fn a_custom_scheme_names_just_its_credential() {
+    for scheme in ["CustomScheme ", "Other-Scheme\t", "OAuth  "] {
+        for value in [
+            "a1B2c3d4\"e5F6g7H8",
+            "a1B2c3d4e5\nf6G7h8J9k0",
+            "a1B2c3d4e5F6g7H8",
+        ] {
+            hides_and_remembers("Authorization", scheme, value, "", "authorization");
+        }
+    }
+    for value in [
+        "CustomScheme getUserKey(1234567890)",
+        "information about requests",
+    ] {
+        let input = json!({"Authorization": value});
+        assert_eq!(line(input.clone()), input.to_string());
+    }
+}
+
+#[test]
+fn a_tab_before_a_lookup_does_not_make_a_header_a_raw_token() {
+    for scheme in ["Bearer", "CustomScheme"] {
+        let input = json!({"Authorization": format!("{scheme}\tenv[AUTH_TOKEN_12345]")});
+        assert_eq!(line(input.clone()), input.to_string());
+    }
+}
+
+#[test]
 fn brackets_inside_a_credential_are_not_placeholders() {
     for value in [
         "Tr0ub4dor(1)",
