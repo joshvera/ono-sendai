@@ -38,6 +38,9 @@ impl Default for Claude {
 #[derive(Deserialize)]
 struct Payload {
     background_tasks: Option<Vec<Value>>,
+    /// Not durable ones, which no hook lists. Whatever else it is one day, the rest of
+    /// the hook still counts.
+    session_crons: Option<Value>,
     hook_event_name: String,
     session_id: String,
     transcript_path: Option<PathBuf>,
@@ -176,8 +179,12 @@ impl HarnessAdapter for Claude {
         }
         match name {
             "Stop" => {
+                let jobs = common.background_tasks.as_ref().map(Vec::is_empty);
+                let crons = common.session_crons.as_ref().and_then(Value::as_array);
+                // One that is not there says nothing.
+                parsed.left_nothing = jobs == Some(true) && crons.is_some_and(Vec::is_empty);
                 parsed.moment = Moment::Stopped {
-                    background: common.background_tasks.is_some_and(|jobs| !jobs.is_empty()),
+                    background: jobs == Some(false),
                 }
             }
             "SessionStart" => {

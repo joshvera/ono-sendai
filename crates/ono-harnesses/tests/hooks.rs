@@ -960,3 +960,34 @@ fn only_main_stops_with_background_work_arm_a_rest() {
         assert!(matches!(agy.moment(&child), Moment::Foreign { .. }));
     }
 }
+
+/// The lists are Claude Code's own, so they are raw JSON here.
+#[test]
+fn only_two_empty_lists_say_that_a_stop_left_nothing_behind() {
+    let cron = json!([{"id": "8c0a94f1", "schedule": "7 3 * * *", "recurring": true}]);
+    let job = json!([{"id": "a5d2664228f937b02", "type": "subagent", "status": "running"}]);
+    let empty = || Some(json!([]));
+    let cases = [
+        (empty(), empty(), true),
+        (Some(cron), empty(), false),
+        (empty(), Some(job), false),
+        (None, empty(), false),
+        (empty(), None, false),
+        (None, None, false),
+        (Some(Value::Null), empty(), false),
+        (Some(json!({})), empty(), false),
+    ];
+    for (crons, jobs, left_nothing) in cases {
+        let mut stop = case("hooks-claude.jsonl", "stop");
+        let payload = stop.payload.as_object_mut().unwrap();
+        for (name, list) in [("session_crons", &crons), ("background_tasks", &jobs)] {
+            payload.remove(name);
+            payload.extend(list.clone().map(|list| (name.to_owned(), list)));
+        }
+        let hook = parse(&Claude::default(), &stop);
+        assert_eq!(hook.left_nothing(), left_nothing, "{crons:?} {jobs:?}");
+    }
+    let mut subagents = case("hooks-claude.jsonl", "stop");
+    subagents.payload["agent_id"] = json!("a5d2664228f937b02");
+    assert!(!parse(&Claude::default(), &subagents).left_nothing());
+}

@@ -26,6 +26,7 @@ pub struct Hook {
     pub(crate) origin: Option<Origin>,
     pub(crate) native: Option<String>,
     pub(crate) failure: Option<Report>,
+    pub(crate) left_nothing: bool,
 }
 
 #[derive(Debug)]
@@ -145,7 +146,14 @@ impl Hook {
             origin: None,
             native: None,
             failure: None,
+            left_nothing: false,
         })
+    }
+
+    /// Whether the agent says, as it stops, that no job of its own runs and that no cron
+    /// and no wakeup is set. Only Claude Code says so (RFD 0014).
+    pub fn left_nothing(&self) -> bool {
+        self.left_nothing
     }
 
     /// Whether an older conversation goes on, perhaps in another tab than before.
