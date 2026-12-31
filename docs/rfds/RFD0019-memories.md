@@ -192,15 +192,16 @@ An agent gets the task, with `search`, `open` and `remember`, and no other right
 
 ## 8. What the model checks
 
-An agent that did not write this text wrote the models from it. All 64 end as expected with Spock v0.18.0: 13 are checked in full, the others leave out a rule, read the text in another way, or show that an interesting case happens.
+An agent that did not write this text wrote the models from it. All 68 end as expected with Spock v0.18.0: 16 are checked in full, the others leave out a rule, read the text in another way, or show that an interesting case happens.
 
 | Model | States | Checks |
 |---|--:|---|
 | **[`specs/memories.spock`](../../specs/memories.spock)** | | |
 | `rights` | 77,847 | Two agents, a person and two memories: who may change what, and what they must have read |
-| `two_memories` | 185,178 | The same two over 4 versions, with a second terminal of the person |
-| `three_memories` | 660,862 | Chains of `instead`, with edits, `restore`, `promote` and erasing |
-| `scopes` | 1,057,965 | Three memories in two repositories and everywhere |
+| `two_memories` | 164,231 | The same two over 4 versions, with a second terminal of the person |
+| `three_memories` | 577,533 | Chains of `instead`, with edits, `restore`, `promote` and erasing |
+| `scopes` | 963,017 | Three memories in two repositories and everywhere |
+| `rights_for_longer`, `two_memories_for_longer`, `three_memories_for_longer` | 241,909, 2,900,008 and 1,883,811 | The same with longer histories, since an earlier model stopped one version short of a lost fact. They found nothing new |
 | **[`specs/memories-erasing.spock`](../../specs/memories-erasing.spock)** | | |
 | `wipes`, `wipes_end` | 104,556 and 148,839 | `erase` and `redact` beside `remember` and two running answers, with `recalld` ending at any moment, and that both come to an end |
 | `forgets` | 109 | Forgetting a session that memories came from, and that may still run |
@@ -216,7 +217,7 @@ An agent that did not write this text wrote the models from it. All 64 end as ex
 | Lists give no version | a detail is overwritten that nobody read |
 | Only a person saves for everywhere | an agent's text reaches every project |
 | What a person retired is closed to agents | it comes back |
-| `instead` names an active one that covers the scope | the fact is gone |
+| `instead` names an active one that covers the scope, in the version that was read | the fact is gone |
 | `from` goes to the end of the chain | it names a memory that does not have the fact |
 | A command works its list out again | an agent puts another memory behind the one that is retired, and its fact goes without a word |
 | Erasing names those that lead to it over several steps | the same |
@@ -226,9 +227,9 @@ An agent that did not write this text wrote the models from it. All 64 end as ex
 | The tombstone comes before the list, and a forgotten `source` is refused | a memory from the forgotten session stays |
 | The file, then the note, then the first memory | see section 2 |
 
-**What the bounds leave out:** chains of more than three memories, more than 4 versions, and more than two answers at once. That a corrected memory really has the other one's facts is up to the agent, and the models assume it.
+**What the bounds leave out:** chains of more than three memories, more than 5 versions of two memories or 8 changes to three, and more than two answers at once. That a corrected memory really has the other one's facts is up to the agent, and the models assume it.
 
-**Not in the models, so they need tests:** that `instead` is refused with an old version, ranking, limits, the redactor itself, whether SQLite and FTS5 leave no byte behind, migration of `memory.db`, and what a model does with what it reads.
+**Not in the models, so they need tests:** ranking, limits, the redactor itself, whether SQLite and FTS5 leave no byte behind, migration of `memory.db`, and what a model does with what it reads.
 
 ## 9. How it is tested
 

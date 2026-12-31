@@ -301,6 +301,8 @@ model rights {
     const NAMES_THE_WHOLE_CHAIN = true;
     const REFUSES_WHAT_IS_BEING_ERASED = true;
     const ONLY_AGENTS_NAME_A_REPLACEMENT = true;
+    const CHECKS_THE_VERSION_OF_THE_REPLACEMENT = true;
+    const CHANGES_IN_ALL = None;
     init = Rights::init;
     next = Rights::next;
     symmetry = [Id, Session];
@@ -394,6 +396,9 @@ const PASSES_THE_REPLACEMENT_ON: Bool;
 const NAMES_THE_WHOLE_CHAIN: Bool;
 const REFUSES_WHAT_IS_BEING_ERASED: Bool;
 const ONLY_AGENTS_NAME_A_REPLACEMENT: Bool;
+const CHECKS_THE_VERSION_OF_THE_REPLACEMENT: Bool;
+// Another bound than VERSIONS: how many changes there are in all, so that one memory can have many. None: not counted.
+const CHANGES_IN_ALL: Option<Int>;
 
 type Scope =
     | Here
@@ -408,16 +413,11 @@ type Looks =
     // The memories that it would name now are those that it has named.
     | AtAllOfThem
 
-// The one that stands in the place of a retired memory, in the version that whoever retired it had read.
-struct Instead {
-    id: Id,
-    version: Version,
-}
-
 // What is stored of a memory once, for its present version.
 struct Present {
     active: Bool,
-    instead: Option<Instead>,
+    // The one that stands in the place of a retired memory.
+    instead: Option<Id>,
     by_a_person: Bool,
 }
 
@@ -446,6 +446,8 @@ struct Chains {
     asks: Asks,
     // History: facts that somebody saved and nobody gave up. Each is wanted in the scope of the memory of its name.
     wanted: Set<Id>,
+    // Only counted if there is a bound for it.
+    changes: Int,
 }
 
 impl Chains {
@@ -458,6 +460,14 @@ impl Chains {
             erased: {},
             asks: Nothing,
             wanted: {},
+            changes: 0,
+        }
+    }
+
+    fn can_go_on(self) -> Bool {
+        match CHANGES_IN_ALL {
+            Some(most) => self.changes < most,
+            None => true,
         }
     }
 
@@ -488,6 +498,7 @@ impl Chains {
             ..self,
             texts: self.texts.update(i, self.texts[i].push(facts)),
             present: self.present.update(i, present),
+            changes: if CHANGES_IN_ALL == None { 0 } else { self.changes + 1 },
         }
     }
 
@@ -496,12 +507,13 @@ impl Chains {
         Chains { ..now, wanted: if i in facts { self.wanted | {i} } else { self.wanted } }
     }
 
-    fn retired(self, i: Id, instead: Option<Instead>, by_a_person: Bool) -> Chains {
+    fn retired(self, i: Id, instead: Option<Id>, by_a_person: Bool) -> Chains {
         self.with(i, self.facts(i), Present { active: false, instead, by_a_person })
     }
 
     fn can_be_changed(self, i: Id) -> Bool {
         (self.is_there(i) || !REFUSES_WHAT_IS_BEING_ERASED && self.version(i) > 0) && self.version(i) < VERSIONS
+            && self.can_go_on()
     }
 
     fn is_open_to_agents(self, i: Id) -> Bool {
@@ -509,7 +521,7 @@ impl Chains {
     }
 
     action an_agent_saves(self, i: Id) -> Chains {
-        require self.version(i) == 0 && !(i in self.erased) && self.scope[i] != Everywhere;
+        require self.can_go_on() && self.version(i) == 0 && !(i in self.erased) && self.scope[i] != Everywhere;
         self.written(i, {i}, false)
     }
 
@@ -529,14 +541,23 @@ impl Chains {
         Chains { ..self.retired(i, None, false), wanted: self.wanted - given_up }
     }
 
+    // What the agent has read of the one that is to stay: the present text, or without the check any earlier one.
+    fn has_been_read_with(self, other: Id, facts: Set<Id>) -> Bool {
+        if CHECKS_THE_VERSION_OF_THE_REPLACEMENT {
+            facts <= self.facts(other)
+        } else {
+            exists v in 1..=self.version(other) { facts <= self.texts[other][v - 1] }
+        }
+    }
+
     // Two say the same. The agent has seen to it that the one that stays has all.
     action an_agent_puts_another_in_its_place(self, i: Id, other: Id) -> Chains {
         require self.is_open_to_agents(i) && self.present[i].active;
-        require i != other && self.version(other) > 0 && self.facts(i) <= self.facts(other);
+        require i != other && self.version(other) > 0 && self.has_been_read_with(other, self.facts(i));
         require self.is_there(other) || !REFUSES_WHAT_IS_BEING_ERASED;
         require !REPLACEMENT_IS_ACTIVE || self.present[other].active;
         require !REPLACES_IN_ONE_SCOPE || self.covers(other, i);
-        self.retired(i, Some(Instead { id: other, version: self.version(other) }), false)
+        self.retired(i, Some(other), false)
     }
 
     // The RFD has no such command. `promote` does it, but only with one for everywhere, which agents cannot retire.
@@ -544,14 +565,14 @@ impl Chains {
         require !ONLY_AGENTS_NAME_A_REPLACEMENT && self.can_be_changed(i);
         require i != other && self.is_active(i) && self.is_active(other);
         require self.facts(i) <= self.facts(other) && self.covers(other, i);
-        self.retired(i, Some(Instead { id: other, version: self.version(other) }), true)
+        self.retired(i, Some(other), true)
     }
 
     // A person's commands.
 
     fn names(self, j: Id, i: Id) -> Bool {
         match self.present[j].instead {
-            Some(it) => it.id == i,
+            Some(it) => it == i,
             None => false,
         }
     }
@@ -637,7 +658,7 @@ impl Chains {
     action a_person_promotes(self, i: Id, copy: Id) -> Chains {
         require self.can_be_changed(i) && self.present[i].active && self.scope[i] != Everywhere;
         require self.version(copy) == 0 && !(copy in self.erased) && self.scope[copy] == Everywhere;
-        self.written(copy, self.facts(i), true).retired(i, Some(Instead { id: copy, version: 1 }), true)
+        self.written(copy, self.facts(i), true).retired(i, Some(copy), true)
     }
 
     // Each `instead` that names it takes over its own.
@@ -698,7 +719,7 @@ impl Chains {
     // `search` finds the line that a memory came from, and names the memory, or the last one in its place.
     fn last_in_its_place(self, i: Id, steps: Int) -> Id {
         match self.present[i].instead {
-            Some(it) => if steps == 0 { i } else { self.last_in_its_place(it.id, steps - 1) },
+            Some(it) => if steps == 0 { i } else { self.last_in_its_place(it, steps - 1) },
             None => i,
         }
     }
@@ -712,7 +733,7 @@ impl Chains {
 
     fn follows(self, i: Id, start: Id, steps: Int) -> Bool {
         match self.present[i].instead {
-            Some(it) => it.id == start || steps > 0 && self.follows(it.id, start, steps - 1),
+            Some(it) => it == start || steps > 0 && self.follows(it, start, steps - 1),
             None => false,
         }
     }
@@ -724,7 +745,7 @@ impl Chains {
     fn nothing_names_an_erased_one(self) -> Bool {
         all i: Id {
             match self.present[i].instead {
-                Some(it) => !(it.id in self.erased) && self.asks != IsErasing(it.id),
+                Some(it) => !(it in self.erased) && self.asks != IsErasing(it),
                 None => true,
             }
         }
@@ -866,6 +887,13 @@ model an_agent_retires_what_another_was_put_behind {
     expect = step_property(Chains::an_agent_takes_no_other_memorys_fact_away);
 }
 
+// An agent has read that the other one has all, and a person takes a fact out of it before the agent retires this one.
+model a_replacement_has_changed_since_it_was_read {
+    ..two_memories;
+    const CHECKS_THE_VERSION_OF_THE_REPLACEMENT = false;
+    expect = invariant(Chains::what_nobody_gave_up_is_found_where_it_was_saved);
+}
+
 model a_person_puts_one_behind_another {
     ..two_memories;
     const ONLY_AGENTS_NAME_A_REPLACEMENT = false;
@@ -889,4 +917,27 @@ model a_command_can_be_refused {
     ..two_memories;
     invariants = [Chains::no_command_is_refused_for_one_that_came_since];
     expect = invariant(Chains::no_command_is_refused_for_one_that_came_since);
+}
+
+// ─── Whether the bounds hide something ────────────────────────────────────────
+
+// A loss can need more versions than a model has. These have more of them, and otherwise the same rules.
+model rights_for_longer {
+    ..rights;
+    const VERSIONS = 5;
+}
+
+model two_memories_for_longer {
+    ..two_memories;
+    const VERSIONS = 5;
+}
+
+// Three with 4 versions each are more than 31 million states. So here all changes are counted together, and one memory can have
+// most of them. The person has one terminal. Checked once with 9 changes too, when `instead` still
+// had a version: 10,754,759 states, and nothing new.
+model three_memories_for_longer {
+    ..three_memories;
+    const VERSIONS = 6;
+    const TWO_TERMINALS = false;
+    const CHANGES_IN_ALL = Some(8);
 }
