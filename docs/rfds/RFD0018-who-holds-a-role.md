@@ -1,11 +1,11 @@
 # RFD 0018: who holds a role
 
-- Status: Reviewed on 2026-12-31, apart from what the user decided on that day: option C in section 4, and that roles compose (section 2). Both were reviewed once, and changed after that: what a session is told now fits on every path (sections 2 and 3), and archiving the project follows the rule for the last holder (section 4). That is for review. Nothing is built
+- Status: Reviewed on 2026-12-31, apart from what the user decided on that day: option C in section 4, and that roles compose (section 2). Both were reviewed once, and changed after that: what a session is told now fits on every path (sections 2 and 3), and archiving the project follows the rule for the last holder (section 4). A1 is built, and not reviewed or deployed yet: sections 1 to 3 say "today" of the code before it. Nothing of A2 is built
 - Date: 2026-12-30
 - Two parts that can be reviewed, built and landed apart:
   - **A1, sections 1 to 3: what "holds the role" means.** It needs to know nothing of who calls, and comes first
   - **A2, section 4: who may change a role.** The user chose option C. It only refuses steps that A1 allows, and changes nothing in A1
-- Model: the sections A1 (`role_holder`, and `role_texts` for the lengths) and A2 (`who_may_change`) of [`specs/custom-worker-roles.spock`](../../specs/custom-worker-roles.spock). What is above them there is still the shipped code
+- Model: the sections A1 (`role_holder`, and `role_texts` for the lengths) and A2 (`who_may_change`) of [`specs/custom-worker-roles.spock`](../../specs/custom-worker-roles.spock). What is above them there has the texts of two custom roles, and what `onod` is sent. All of it but A2 is driven against the code
 - Checked against `main` at `c95ed6c`, and again at `90e6899`. "Tried" means a script that drove the real `ono-otp`, with `onod` and the clock made up
 
 ## Summary
@@ -100,6 +100,31 @@ Not before this is reviewed, and after the branch that is changing `roles.ts` no
    - **A custom role that names a session of another project, or none.** It clears one custom role of a session that moves, and leaves a second one. The upgrade drops it.
    - **More roles than fit.** It checks each role alone when a text changes. And when it makes a worker with two custom roles the orchestrator, it takes only one of them away. The upgrade goes through what is stored, suspended or not: each session keeps the orchestrator's role, then the custom ones by name, each if it still fits. Any other is vacant, without a last holder, since its session has not ended. Its session is told so with the new assignment, `projects_get` shows the role as vacant, and the rollback note says to look for such roles and to give them anew.
 7. The first model of the spec changes with it (`end`, `erase`, `wake`, `restart`), and `role_holder` gets a drive, with at least these mutants of the code: an ended session still holds a custom role, the last holder is taken for the current one, a restart takes the role from a new holder, one for each row of the second table above, and those for roles that compose: `promote` takes the custom role away, only one role is told, a restart gives back only one, the upgrade leaves a role with a session that has moved, and each of the checks of the length is left out: the new holder, the former orchestrator, a changed text, also for a suspended role, the restart and the upgrade. The shipped part of the spec says that a session has one custom role and an orchestrator none, so `ONE_ROLE_PER_WORKER` and `PROMOTE_VACATES_CUSTOM_ROLE` go there, with their controls. `specs/handoff-recovery.spock` and its drive say that a custom role goes on naming an ended session, so they change too.
+
+### Versions and rollback
+
+Only `ono-worker` is deployed, with `ono-otp` and `ono-mcp` in it. `onod`, `ono` and `ono-web` need nothing, before or after: an assignment is what it was, and `onod` ignores the new `roles` in the answer to a restart. So the rule that `ono-worker` goes first when something on the wire changes is kept by itself.
+
+| | |
+|---|---|
+| Before the deploy | Let each `ono restart` finish. An orchestrator that has ended before the upgrade has no last holder, so its restart opens the conversation without the role. The answer says so, and `projects_orchestrate` gives it by hand |
+| At the deploy | A custom role of an ended session is vacant, with that session as its last holder. Whoever has a suspended role is told that nobody has it now |
+| MCP clients | An ended, archived or suspended holder is not named any more. `expectedSession` with an ended session is refused: for a vacant role it is `null` |
+| `crates/ono-handoff` | Reads the answers of both. An older one still names a custom holder that has ended, so it goes on asking `agents_get` |
+| Rollback | The older code reads all that is stored, and keeps `lastHolders` as it was. It tells an orchestrator nothing of its custom roles from the next change on, takes the first custom role from a session that becomes the orchestrator, and again prompts the orchestrator of an archived project. A role whose holder ended before the rollback stays vacant, and `ono restart` gives back only what the older code finds: the orchestrator's role, by what the session was told last |
+| Forward again | The upgrade puts right what it can see (point 6). **By hand, for each project with custom roles:** |
+| | 1. Was a role taken away while the older one ran, or given to somebody who has lost it since? Then `ono restart` of the last holder from before would give it back. `projects_role` with `session: null` forgets that one. For the orchestrator's role there is no such call: give it to somebody, or erase the ended session |
+| | 2. Is a custom role vacant that somebody had? The upgrade drops what does not fit, and a role of a session that has moved. Shorten a text if need be, and give it anew with `projects_role` |
+| | 3. Was a restart under way? Finish it by hand, as at the deploy |
+
+The older one was tried with states from here: 9,384 random steps of the code of `0ba99f8` beside what the drive of `role_texts` takes for it, and 1,600 upgrades of what it had left. There was no difference.
+
+### What the code does that is not said above
+
+- **An attempt at a prompt to the orchestrator that is out when the project is archived stays with that session.** If it went back to the mailbox, it could be typed again into the same tab once the project is back.
+- **Whoever is restarted gets nothing if its successor had the role and ended by itself.** The successor is the last holder then, and the one to restart.
+- `restored` cannot tell "somebody had it since" from "it ended before the upgrade". Its sentence names both.
+- The viewer shows an archived project without an orchestrator.
 
 ## 4. A2: who may change a role
 

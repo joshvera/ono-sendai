@@ -63,12 +63,16 @@ stop its clock. Two have to help: `connect()` lets a report wait after a reconne
 wake is written, `withPrompts()` adds what is true then. An event `<message>.waiting.<project>` in a wake stands for a prompt it names. `toldWaits` has those of which
 the role's holder has taken a wake, and `catchingUp` the hosts that have just come back. A wake with such words is dropped on `Busy` and written anew.
 
+`holders.ts` (RFD 0018) says who holds a role. Whoever only asks calls `holderOf` or `rolesOf`, which say nobody for a role that is suspended:
+its session is being deleted, or its project is archived. A step that clears a role, or refuses because somebody has it, goes by what is
+stored (`storedFor`, `rolesStoredFor`), or that role would come back to a session that is gone. `lastHolders` is for `ono restart` alone.
+
 ## Drive models
 
 From the repository root:
 
 ```sh
-"$(node tools/spock/ensure-spock.mjs)" test packages/ono-otp/drive/*.spock specs/supervision-v2.spock specs/wake-batching.spock specs/role-timer.spock specs/stuck-prompt.spock specs/waiting-prompts.spock specs/failure-causes.spock specs/one-copy.spock specs/role-instructions.spock
+"$(node tools/spock/ensure-spock.mjs)" test packages/ono-otp/drive/*.spock specs/supervision-v2.spock specs/wake-batching.spock specs/role-timer.spock specs/stuck-prompt.spock specs/waiting-prompts.spock specs/failure-causes.spock specs/one-copy.spock specs/role-instructions.spock specs/custom-worker-roles.spock
 ```
 
 Spock picks steps, `drive/fixtures.ts` turns them into inputs, and every field is read back from the state or the effects.
@@ -90,6 +94,7 @@ fails if it no longer occurs exactly once.
 | `specs/failure-causes.spock` | itself, through `drive/causes.mjs` | Everything onod does to find a cause, failed attempts, wakes that are given up on, a handover while a wake is open |
 | `specs/one-copy.spock` | itself, through `drive/copies.mjs` | Every reason to refuse but `working`, `settled` and `cleared` (as `confirmed`), a socket that is replaced without a break, attempts that are given up on, links, time, the end of the session |
 | `specs/role-instructions.spock` | itself, through `drive/role-instructions.mjs` | The exact words, the project's name, the limit on the length, adoptions, and how `onod` brings the text into the conversation (`specs/assignment.spock`) |
+| `specs/custom-worker-roles.spock` | itself, through `drive/custom-worker-roles.mjs`, `drive/role-holder.mjs` and `drive/role-texts.mjs` | Who may change a role (its part A2, not built), adoptions, and what an older `ono-worker` tells anybody after a rollback. Its steps are done by hand on what is stored |
 | `placement` | `specs/placement.spock` | A person dragging a tab: ono-otp never hears of it |
 
 Each model is a bounded projection, and none covers what crosses two of them:
@@ -97,7 +102,7 @@ Each model is a bounded projection, and none covers what crosses two of them:
 - `delivery` follows one tab. The successor's tab never opens, so no second attempt wins there.
 - `cancel` has one session, so no handover comes between a link and its answer.
 - `holds` starts each reconnect without attempts, so no settle or clear is open across it.
-- No model erases a session or gives one reader two supervisions.
+- Only `specs/custom-worker-roles.spock` erases a session, and no model gives one reader two supervisions.
 - `mailbox` has no wake that is given up on, and in `wake-batching` every event arrives once and in order.
 
 `test/races.test.mjs` and `test/wakes.test.mjs` cover those orders. `disabled_every` samples steps the host could not have sent, and

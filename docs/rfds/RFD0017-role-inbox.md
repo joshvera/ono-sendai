@@ -24,7 +24,7 @@ In this text, *Research* is the role that offers and *Eng* the role that the tas
 |---|---|---|
 | Who calls | `callTool(otp, params)` gets no caller, and all agents of an account share the `mcp` token | Writes go through `ono mcp` and `onod` only, not through the remote endpoint |
 | Requests from a host | `ono restart` and `ono settle` go from `onod` to `ono-worker`, which finds the worker by its current tab (`#workerOn`) | The inbox goes the same way, also for a worker with several tabs |
-| Who holds a role | An orchestrator's role becomes vacant when its session ends. A custom role still names the ended session, and `ono restart` needs that | "Holds the role" means: is bound, has not ended or been archived, and the project is not archived. Hints use the same test |
+| Who holds a role | An orchestrator's role becomes vacant when its session ends. So does a custom role since [RFD 0018](RFD0018-who-holds-a-role.md), which stores the last holder apart for `ono restart` | "Holds the role" means: is bound, has not ended or been archived, and the project is not archived. Hints use the same test |
 | Handoff records | They always have a decision and an acceptance reference, and refuse unknown fields | An offer has no decision yet, so an entry is a format of its own |
 | Launch | No harness starts `ono mcp` yet. RFD 0013 plans it (lane 6) for the agents that `onod` starts, without Codex and Pi, and its server has only `report_status` | The inbox needs that launch, a second server `ono_handoff` beside the one for reports, and Codex. That server exists by now, with the two tools that read the records (RFD 0016, section 6), and nothing starts it |
 

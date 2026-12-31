@@ -109,8 +109,8 @@ Where the RFD is silent, the model has the choice that seemed to be meant:
 | `ono-otp` takes one input after the other, and stores the state before a reply leaves | `Machine.apply` in `ono-worker/src/machine.ts` |
 | What a replaced connection still says is dropped. So a call that is made again cannot be overtaken by its earlier self. Otherwise one that was refused could still count later | `webSocketMessage` and `#connect` in `account.ts` |
 | Only a worker's current tab stands for it | `#workerOn` in `account.ts`, `workerOf` in `tabs.ts` |
-| A session has one role at most in a project | `promote` in `roles.ts`, `assignRole` in `projects.ts` |
-| After the end of its session, the orchestrator's role is vacant and a custom role still names it | `end` in `roles.ts` |
+| A session has one role at most in a project. **Not so any more since [RFD 0018](../rfds/RFD0018-who-holds-a-role.md)**: roles compose, and the model has yet to follow | `promote` in `roles.ts`, `assignRole` in `projects.ts` |
+| After the end of its session, the orchestrator's role is vacant and a custom role still names it. Since RFD 0018 both are vacant, which the model has in it | `end` in `roles.ts` |
 | A session that is being deleted is archived first, also with a custom role, and is live again if that fails | `remove` in `agents.ts`, `hostResult` in `host.ts` |
 | A session that goes to another project loses its role in the same step, a custom one as well | `refile` in `projects.ts` |
 | Archiving a project leaves its roles as they are | `update` in `projects.ts` |

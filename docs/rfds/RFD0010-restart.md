@@ -97,7 +97,7 @@ It waits `--wait` seconds for each session (default 600, at most 3600). The chec
 1. **Look** (section 3).
 2. **Close** the tab through Rex.
 3. **Wait for the end**, up to 3 minutes (Rex can keep a closed tab for one or two), and for the worker to acknowledge it. Ending vacates the role, and its mail waits.
-4. **Ask the worker** to restore it. This is one step of `ono-otp`, so nothing comes between: it wakes the conversation as `agents_wake` does and, if the role is vacant and the project is not archived, gives it to the new session, without the supervision of itself that a wake would leave. `onod` gets the assignment as orchestrator along with the command that opens the tab, long before the agent can ask for it. If somebody else has the role by now, the conversation is still reopened, as a worker. If somebody else has already woken it, that session gets the vacant role. Asking twice finds the session that the first opened, so `onod` asks again if the connection breaks.
+4. **Ask the worker** to restore it. This is one step of `ono-otp`, so nothing comes between: it wakes the conversation as `agents_wake` does and, if nobody has had the role since (RFD 0018) and the project is not archived, gives it to the new session, without the supervision of itself that a wake would leave. `onod` gets the assignment as orchestrator along with the command that opens the tab, long before the agent can ask for it. If somebody else has the role by now, the conversation is still reopened, as a worker. If somebody else has already woken it, that session gets the vacant role. Asking twice finds the session that the first opened, so `onod` asks again if the connection breaks.
 5. **Wait for the new session** to come up, up to 2 minutes, asking the worker meanwhile whether it still has it (a failed open drops it, and the role with it): Rex has a status of it and it does not wait for a person. It may be at work already, on the mail that waited.
 
 From step 2 on, `onod` finishes by itself, whether or not `ono` is still there, and writes the outcome to its log.
@@ -141,5 +141,5 @@ Two drive tests replay models against the shipped code, and each has mutants of 
 - `--fresh` (a new conversation).
 - Restarting workers.
 - Recovery across a restart of `onod`: the restart is not stored. Doing it by hand is two tool calls, and the message says which.
-- Remembering who vacated a role. A restart fills a vacancy. If somebody took the role and lost it again during the few seconds of the restart, it still does.
+- ~~Remembering who vacated a role.~~ Since [RFD 0018](RFD0018-who-holds-a-role.md) it is remembered: a restart gives a role back only if nobody has had it since, and gives back custom roles as well.
 - The same Rex tab or place. The new tab goes where `agents_wake` puts it.

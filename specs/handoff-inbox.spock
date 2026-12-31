@@ -30,9 +30,9 @@
 // - What a replaced connection still says is dropped (`webSocketMessage`). So a call that was cut and is made again over the next
 //   connection cannot be overtaken by its earlier self. If it could, one that was refused could still count later.
 // - A session has at most one role in a project (`promote`, `assignRole`), and loses it in the step that moves it to another project
-//   (`refile` in projects.ts).
-// - A custom role goes on naming a session that has ended or is being deleted, and the orchestrator's becomes vacant with the end
-//   (`end` in roles.ts). Here the binding always stays, and `role_becomes_vacant` can come next. That has both in it.
+//   (`refile` in projects.ts). NOT SO ANY MORE since RFD 0018: a session can have several, and this has yet to follow.
+// - A custom role went on naming a session that has ended, and the orchestrator's became vacant with the end (`end` in roles.ts). Since
+//   RFD 0018 both become vacant. Here the binding always stays, and `role_becomes_vacant` can come next. That has all of it in it.
 // - A session whose deletion fails is not archived any more (`hostResult`), and a project can come back too.
 // - A role that is bound can not be deleted (`applyRolePatch`). That one with open tasks can not either is new.
 //

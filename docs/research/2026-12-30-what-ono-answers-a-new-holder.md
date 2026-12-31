@@ -3,6 +3,7 @@
 Somebody takes over a role, with no transcript of the holder before. The record of the work says that a prompt was sent. What do `projects_get` and `agents_submission` say of the role and of that prompt, and what does it prove?
 
 - Date: 2026-12-30, at `efe87e1`. Asked again at `41c1b7c`, ono gave the same answers
+- Since RFD 0018 ([A1](../rfds/RFD0018-who-holds-a-role.md)) finding 4 is over: a role that the project defines becomes vacant with the end of its session too, and `revision` rises. An `ono-worker` from before it still answers as below, so `ono-handoff` goes on asking for both answers
 - For `crates/ono-handoff`
 - How: [`probe.mjs`](../../crates/ono-handoff/fixtures/probe.mjs) drives the shipped state machine (`ono-otp`), the worker's queries (`AccountOtp`) and the tools (`ono-mcp`). onod, the clock and the store are made up, so this says nothing of what onod itself reports. One call to a deployed ono confirmed `unknownAgent`. Every other answer here is from the probe
 
