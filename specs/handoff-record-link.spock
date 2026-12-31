@@ -1,5 +1,6 @@
-// RFD 0016 §§6,9 and RFD 0017 §3. Executable boundary histories for
-// handoff-record-commit and handoff-late-start. Each action starts fresh.
+// RFD 0016 §§6,9 and RFD 0017 §3. Account and Host are isolated boundary
+// probes. Commits and Roster below keep worker state. Relay (record-commit),
+// Readback (late-start) and Calls (record-calls) drive protocol histories.
 type Observation = | Quiet | Advertised | Denied | Empty | Written | Single | Stale | Missing | Repaired | Lost | Held | Verified | Unverified | Committed
 type AccountCase = | ALegacy | AModern | AForeign | AMoved | AOldTab | AReader | ARole | AOwner | AParent | ARevision | ARepeat | AReused | AWaiting | AClosed | AOther | AIndependent | APhantom | AAccepted | APreview | AWake | AScope | ACount | AWaitingCount | AFull
 const ACCOUNTBUG: Set<AccountCase>;
@@ -71,6 +72,7 @@ impl Account {
 }
 
 model account {
+    const PREVIEW_FAULT = {};
     const ACCOUNTBUG = {};
     const HOSTBUG = {};
     init = Account::init;
@@ -444,6 +446,7 @@ impl Host {
 }
 
 model host {
+    const PREVIEW_FAULT = {};
     const ACCOUNTBUG = {};
     const HOSTBUG = {};
     init = Host::init;
@@ -848,6 +851,7 @@ impl Commits {
 }
 
 model commits {
+    const PREVIEW_FAULT = {};
     const ACCOUNTBUG = {};
     const HOSTBUG = {};
     init = Commits::init;
@@ -904,5 +908,132 @@ model sequence_parent {
 test sequence_parent {
     ..sequence_drive;
     args = ["sequence", "record_ignores_parent"];
+    expect = diverges;
+}
+
+// Empty role instructions make the preview the only text that can change.
+// A closed task can still have a record. Lose that role and even that
+// preview must be removed from the former holder's assignment.
+type Peer = | Both | RecordsOnly | InboxOnly
+type Decoration = | Absent | Bare | Waiting | RecordOnly | WaitingAndRecord | IdleList | Broken
+type PreviewFault = | RetainClosed | IgnoreInbox | IgnoreRecords | SilentTransfer | StaleHolder
+const PREVIEW_FAULT: Set<PreviewFault>;
+
+struct Roster {
+    peer: Peer, first: Bool, closed: Bool, recorded: Bool,
+    wake: Decoration, assigned: Decoration, cleared: Bool,
+}
+
+impl Roster {
+    action init() -> Roster {
+        Self { peer: Both, first: true, closed: false, recorded: false,
+            wake: Waiting, assigned: Absent, cleared: false }
+    }
+    fn refresh(self, moved: Bool) -> Roster {
+        let shows = (self.peer != RecordsOnly || IgnoreInbox in PREVIEW_FAULT)
+            && (self.peer != InboxOnly || IgnoreRecords in PREVIEW_FAULT);
+        let view = if !shows { Bare }
+            else if !self.closed { if self.recorded { WaitingAndRecord } else { Waiting } }
+            else if self.recorded { RecordOnly }
+            else if RetainClosed in PREVIEW_FAULT { IdleList } else { Bare };
+        let tell = moved && view != Bare && !(SilentTransfer in PREVIEW_FAULT);
+        Self { ..self, wake: view, assigned: if tell { view } else { Absent },
+            cleared: tell && !(StaleHolder in PREVIEW_FAULT) }
+    }
+    action reconnect(self, to: Peer) -> Roster {
+        Self { ..self, peer: to }.refresh(false)
+    }
+    action transfer(self) -> Roster {
+        Self { ..self, first: !self.first }.refresh(true)
+    }
+    action close_task(self) -> Roster {
+        require !self.closed;
+        Self { ..self, closed: true }.refresh(false)
+    }
+    action save_record(self) -> Roster {
+        require self.peer == Both && !self.recorded;
+        Self { ..self, recorded: true }.refresh(false)
+    }
+    action next(self) -> Roster {
+        any { self.transfer(), self.close_task(), self.save_record(),
+            any to: Peer { self.reconnect(to) } }
+    }
+    fn negotiated(self) -> Bool { self.peer == Both || self.wake == Bare }
+    fn open_or_owned(self) -> Bool {
+        self.peer == Both && self.closed ==> self.wake == (if self.recorded { RecordOnly } else { Bare })
+    }
+    fn replace_both(self, next: Roster) -> Bool {
+        self.first != next.first && next.wake != Bare ==> next.assigned == next.wake && next.cleared
+    }
+}
+
+model roster {
+    const ACCOUNTBUG = {};
+    const HOSTBUG = {};
+    const PREVIEW_FAULT = {};
+    init = Roster::init;
+    next = Roster::next;
+    invariants = [Roster::negotiated, Roster::open_or_owned];
+    step_properties = [Roster::replace_both];
+}
+test preview_history {
+    model = roster;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-worker/drive/preview.mjs";
+    coverage = strict;
+    steps = 18;
+    seeds = 20;
+    shrink = false;
+    expect = ok;
+}
+model closed_in_preview {
+    ..roster;
+    const PREVIEW_FAULT = {RetainClosed};
+    expect = invariant(Roster::open_or_owned);
+}
+test closed_in_preview {
+    ..preview_history;
+    args = ["closed_in_preview"];
+    expect = diverges;
+}
+model preview_without_inbox {
+    ..roster;
+    const PREVIEW_FAULT = {IgnoreInbox};
+    expect = invariant(Roster::negotiated);
+}
+test preview_without_inbox {
+    ..preview_history;
+    args = ["preview_without_inbox"];
+    expect = diverges;
+}
+model preview_without_records {
+    ..roster;
+    const PREVIEW_FAULT = {IgnoreRecords};
+    expect = invariant(Roster::negotiated);
+}
+test preview_without_records {
+    ..preview_history;
+    args = ["preview_without_records"];
+    expect = diverges;
+}
+model silent_transfer {
+    ..roster;
+    const PREVIEW_FAULT = {SilentTransfer};
+    expect = step_property(Roster::replace_both);
+}
+test silent_transfer {
+    ..preview_history;
+    args = ["silent_transfer"];
+    expect = diverges;
+}
+model stale_holder {
+    ..roster;
+    const PREVIEW_FAULT = {StaleHolder};
+    expect = step_property(Roster::replace_both);
+}
+test stale_holder {
+    ..preview_history;
+    args = ["stale_holder"];
     expect = diverges;
 }

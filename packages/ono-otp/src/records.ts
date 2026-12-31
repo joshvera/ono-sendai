@@ -68,14 +68,16 @@ export function publish(state: State, call: RecordCommit): ReturnType<Transition
 export function preview(state: State, id: string): string {
   const session = state.sessions.get(id);
   const project = session?.assignment.projectId;
-  if (!project || !session || !state.hosts.get(session.host)?.features?.includes("records")) return "";
+  if (!project || !session) return "";
+  const features = state.hosts.get(session.host)?.features;
+  if (!features?.includes("inbox") || !features.includes("records")) return "";
   const roles = rolesOf(state, session);
   if (!roles.length) return "";
   const names = new Set<string>();
   let due = 0;
   let records = 0;
   for (const [task, book] of tasks(state, project)) {
-    if (!roles.some(role => visible(book, role))) continue;
+    if (book.status === "closed" || !roles.some(role => visible(book, role))) continue;
     const waiting = waitsFor(book);
     if (waiting && roles.includes(waiting)) due += 1;
     for (const question of book.questions.values()) if (roles.includes(question.to)) due += 1;

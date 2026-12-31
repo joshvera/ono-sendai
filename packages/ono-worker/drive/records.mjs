@@ -18,7 +18,7 @@ const mutations = {
   rechecks_role_on_retry: ["records", "return reply(written);", 'return refuse("role");'],
   changes_request_at_head: ["records", "old.request !== request", "false"],
   record_on_waiting_offer: ["records", "if (book && (book.status", "if (book?.accepted && (book.status"],
-  record_after_close: ["records", 'book.status === "closed" || ', ""],
+  record_after_close: ["records", 'book.status === "closed" || !book.accepted', "!book.accepted"],
   record_for_old_offer: ["records", " || book.accepted !== offer", ""],
   demands_inbox_for_all: ["records", "!book && offer !== null", "!book"],
   takes_unoffered_start: ["records", "!book && offer !== null", "false"],
