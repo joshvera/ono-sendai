@@ -11,7 +11,8 @@
 // `Family`: a session, its subagent, and the subagent's own. The person forgets the first.
 // `Reads`:  several searches at once while the file grows. Which lines each has to see, also of the sessions that it only
 //           counts, and what two readers would do. All wordings of one search are one search here: they wait for one pass.
-// `Roles`:  whose sessions a search covers if it says nothing of that: the caller's role, through `/clear` and handovers.
+// `Roles`:  whose lines a search covers if it says nothing of that: those of the caller's project, its own roles first, while
+//           sessions are cleared, move to another project, and gain and lose roles.
 //
 // A line is a number here, and a later line has a greater one. Lines are whole: the end of a file behind its last line
 // feed is not read. One action of `recalld` is at most one transaction in one of its two databases, and a crash can come
@@ -532,9 +533,14 @@ model store {
     const COUNTS_SAY_SO_TOO = true;
     const CONVERSATIONS = 3;
     const THE_CALL_NAMES_ITS_CONVERSATION = true;
-    const JOURNAL_COMES_FIRST = true;
-    const JOURNAL_FOLLOWS_A_CLEAR = true;
-    const JOURNAL_KEEPS_FORMER_HOLDERS = true;
+    const SCOPE_IS_READ_AFTER_THE_PASS = true;
+    const TOLD_AGAIN_AFTER_A_CLEAR = true;
+    const COUNTS_BY_THE_PLACE = true;
+    const BLOCK_NAMES_ALL_ROLES = true;
+    const QUOTES_DO_NOT_COUNT = true;
+    const SUBAGENT_KEEPS_ITS_START = true;
+    const SAID = 1;
+    const TWO_TABS = true;
     init = Store::init;
     next = Store::next;
     invariants = [
@@ -1793,28 +1799,64 @@ model a_search_can_come_during_a_pass {
     expect = invariant(Reads::no_search_waits_for_a_second_pass);
 }
 
-// ─── Whose sessions a search covers ──────────────────────────────────────────
+// ─── Whose lines a search covers ─────────────────────────────────────────────
 
 const CONVERSATIONS: Int;
+const SAID: Int;
+const TWO_TABS: Bool;
 const THE_CALL_NAMES_ITS_CONVERSATION: Bool;
-const JOURNAL_COMES_FIRST: Bool;
-const JOURNAL_FOLLOWS_A_CLEAR: Bool;
-const JOURNAL_KEEPS_FORMER_HOLDERS: Bool;
+const SCOPE_IS_READ_AFTER_THE_PASS: Bool;
+const TOLD_AGAIN_AFTER_A_CLEAR: Bool;
+const COUNTS_BY_THE_PLACE: Bool;
+const BLOCK_NAMES_ALL_ROLES: Bool;
+const QUOTES_DO_NOT_COUNT: Bool;
+const SUBAGENT_KEEPS_ITS_START: Bool;
 
 type Tab =
     | Left
     | Right
 
 type Role =
-    | Director
+    | Orchestrator
     | Critic
+
+type Project =
+    | Ours
+    | Theirs
 
 type Conversation = 1..=CONVERSATIONS;
 
-type Scope =
-// The project of the caller, or the repository that it works in. Other sessions than those of a role.
-    | ItsProject
-    | Of(Role)
+struct Told {
+    project: Option<Project>,
+    // Several at once are possible (RFD 0018). A plain worker has none.
+    roles: Set<Role>,
+}
+
+const NOTHING: Told = Told { project: None, roles: {} };
+
+type Kind =
+    // Of the agent, its tools or the person.
+    | Plain
+    // The assignment, where `onod` told it: in a hook's text, or at the start of a prompt that it typed.
+    | Told_by_onod
+    // An assignment in any other place, such as a transcript that somebody pasted.
+    | Quoted
+
+struct Said {
+    kind: Kind,
+    // What the block says, if there is one.
+    block: Told,
+    // History: what the agent had been told when this line was written.
+    heard: Told,
+}
+
+struct Subagent {
+    parent: Conversation,
+    // How many lines the parent had when it began.
+    at: 0..=SAID,
+    // History: what its parent had been told then. Nobody tells it of a change.
+    heard: Told,
+}
 
 struct Roles {
     // The harness's own ID of the conversation in each tab. `/clear` begins another one.
@@ -1822,15 +1864,12 @@ struct Roles {
     // The one in which the tab's MCP server was started. It goes on after `/clear`.
     started: Map<Tab, Conversation>,
     begun: Conversation,
-    // The role that the agent has been told of.
-    told: Map<Tab, Option<Role>>,
-    // Of which `onod` has yet to tell the agent, or the journal.
-    pending: Map<Tab, Option<Role>>,
-    // What `onod` has written down: every conversation that held a role, and what each holds now.
-    journal: Set<(Conversation, Role)>,
-    holds: Map<Conversation, Option<Role>>,
-    // History: which conversations have held a role and known it.
-    held: Set<(Conversation, Role)>,
+    // What the agent has been told. `ono` can have decided something else meanwhile: that is not a state here, since it
+    // changes nothing until the agent hears of it.
+    told: Map<Tab, Told>,
+    // The transcripts.
+    lines: Map<Conversation, Seq<Said>>,
+    subagent: Option<Subagent>,
 }
 
 impl Roles {
@@ -1839,129 +1878,149 @@ impl Roles {
             here: {t -> if t == Left { 1 } else { 2 } for t: Tab},
             started: {t -> if t == Left { 1 } else { 2 } for t: Tab},
             begun: 2,
-            told: {t -> None for t: Tab},
-            pending: {t -> None for t: Tab},
-            journal: {},
-            holds: {c -> None for c: Conversation},
-            held: {},
+            told: {t -> NOTHING for t: Tab},
+            lines: {c -> [] for c: Conversation},
+            subagent: None,
         }
     }
 
-    fn written(self, c: Conversation, role: Role) -> Roles {
-        let others = {(d, r) for (d, r) in self.journal if r != role};
+    fn with_a_block(self, t: Tab, c: Conversation, told: Told) -> Roles {
+        let block = if BLOCK_NAMES_ALL_ROLES || !(Orchestrator in told.roles) {
+            told
+        } else {
+            Told { ..told, roles: {Orchestrator} }
+        };
+        let line = Said { kind: Told_by_onod, block, heard: told };
         Roles {
             ..self,
-            journal:
-                (if JOURNAL_KEEPS_FORMER_HOLDERS { self.journal } else { others }) | {(c, role)},
-            holds: self.holds.update(c, Some(role)),
+            told: self.told.update(t, told),
+            lines: self.lines.update(c, self.lines[c].push(line)),
         }
     }
 
-    fn known(self, t: Tab, role: Role) -> Roles {
-        Roles {
-            ..self,
-            told: self.told.update(t, Some(role)),
-            held: self.held | {(self.here[t], role)},
+    fn has_room(self, t: Tab) -> Bool {
+        self.lines[self.here[t]].len() < SAID && (TWO_TABS || t == Left)
+    }
+
+    // Between two turns or within one. The harness puts the text into the conversation and into the transcript. If it drops
+    // the hook's answer, or the person types something else, neither happens. Two agents can both have heard that they hold
+    // a role, if the one who lost it has not heard so yet.
+    action the_agent_is_told(self, t: Tab, project: Option<Project>, roles: Set<Role>) -> Roles {
+        require self.has_room(t);
+        let told = Told { project, roles };
+        require self.told[t] != told;
+        self.with_a_block(t, self.here[t], told)
+    }
+
+    action a_line_is_added(self, t: Tab, kind: Kind) -> Roles {
+        require self.has_room(t) && kind != Told_by_onod;
+        let c = self.here[t];
+        let block = if kind == Quoted { Told { project: Some(Theirs), roles: {Critic} } } else { NOTHING };
+        let line = Said { kind, block, heard: self.told[t] };
+        Self { ..self, lines: self.lines.update(c, self.lines[c].push(line)) }
+    }
+
+    // Up to the first hook of the new conversation, in which the agent is told again.
+    action person_clears(self, t: Tab) -> Roles {
+        require self.begun < CONVERSATIONS && (TWO_TABS || t == Left);
+        let c = self.begun + 1;
+        let now = Roles { ..self, begun: c, here: self.here.update(t, c) };
+        if TOLD_AGAIN_AFTER_A_CLEAR && self.told[t] != NOTHING {
+            now.with_a_block(t, c, self.told[t])
+        } else {
+            now
         }
     }
 
-    // `ono` gives the tab a role that nobody holds.
-    action role_is_given(self, t: Tab, role: Role) -> Roles {
-        require self.pending[t] == None && self.told[t] != Some(role);
-        require all u: Tab {
-            self.told[u] != Some(role) && self.pending[u] != Some(role)
-        };
-        let now = Roles {
-            ..self,
-            pending: self.pending.update(t, Some(role)),
-        };
-        if JOURNAL_COMES_FIRST { now.written(self.here[t], role) } else { now.known(t, role) }
-    }
-
-    action the_rest_follows(self, t: Tab) -> Roles {
-        require let Some(role) = self.pending[t];
-        let now = Roles {
-            ..self,
-            pending: self.pending.update(t, None),
-        };
-        if JOURNAL_COMES_FIRST { now.known(t, role) } else { now.written(self.here[t], role) }
-    }
-
-    action role_is_taken_back(self, t: Tab) -> Roles {
-        require self.pending[t] == None && self.told[t] != None;
+    // It writes its lines from now on, also after its parent has heard something else.
+    action a_subagent_begins(self, t: Tab) -> Roles {
+        require self.subagent == None && (TWO_TABS || t == Left);
+        let c = self.here[t];
         Self {
             ..self,
-            told: self.told.update(t, None),
-            holds: self.holds.update(self.here[t], None),
-        }
-    }
-
-    // Up to the first hook of the new conversation, in which the agent hears of its role again. In Claude Code and Codex
-    // that is the start hook, in `agy` and Pi the one ahead of the first call to the model. In between no agent can search.
-    action person_clears(self, t: Tab) -> Roles {
-        require self.pending[t] == None && self.begun < CONVERSATIONS;
-        let c = self.begun + 1;
-        let now = Roles {
-            ..self,
-            begun: c,
-            here: self.here.update(t, c),
-        };
-        match self.told[t] {
-            Some(role) => if JOURNAL_FOLLOWS_A_CLEAR {
-                now.written(c, role).known(t, role)
-            } else {
-                now.known(t, role)
-            },
-            None => now,
+            subagent: Some(Subagent { parent: c, at: self.lines[c].len(), heard: self.told[t] }),
         }
     }
 
     action next(self) -> Roles {
         any t: Tab {
-            self.the_rest_follows(t),
-            self.role_is_taken_back(t),
+            self.a_line_is_added(t, Plain),
+            self.a_line_is_added(t, Quoted),
             self.person_clears(t),
-            any role: Role {
-                self.role_is_given(t, role)
+            self.a_subagent_begins(t),
+            self.the_agent_is_told(t, None, {}),
+            // A plain worker, one role, and two at once. In the other project a role of the same name.
+            any roles in {{}, {Orchestrator}, {Orchestrator, Critic}} {
+                self.the_agent_is_told(t, Some(Ours), roles)
             },
+            self.the_agent_is_told(t, Some(Theirs), {Critic}),
         }
     }
 
-    // What `recalld` makes of a search from this tab that names no scope.
-    fn scope(self, t: Tab) -> Scope {
-        let caller = if THE_CALL_NAMES_ITS_CONVERSATION { self.here[t] } else { self.started[t] };
-        match self.holds[caller] {
-            Some(role) => Of(role),
-            None => ItsProject,
-        }
+    // What `recalld` takes a line for, if the first `count` lines of its conversation have been read, itself among them.
+    fn taken_for(self, c: Conversation, count: Int) -> Told {
+        let blocks = {i for i in 0..self.lines[c].len() if i < count && (
+            self.lines[c][i].kind == Told_by_onod || !QUOTES_DO_NOT_COUNT && self.lines[c][i].kind == Quoted
+        )};
+        if blocks == {} { NOTHING } else { self.lines[c][blocks.max()].block }
     }
 
-    fn a_holder_searches_its_own_role(self) -> Bool {
-        all t: Tab {
-            match self.told[t] {
-                Some(role) => self.pending[t] != None
-                && JOURNAL_COMES_FIRST
-                || self.scope(t) == Of(role),
-                None => true,
+    // Whose lines a search from this tab covers that names no scope: those of this project, or of the repository if there
+    // is none. Lines of these roles come first. The harness has written all lines by then, and the pass has read them
+    // (`Reads`). Before the pass the last one can be missing.
+    fn caller(self, t: Tab) -> Told {
+        let c = if THE_CALL_NAMES_ITS_CONVERSATION { self.here[t] } else { self.started[t] };
+        let all_of_it = self.lines[c].len();
+        self.taken_for(c, if SCOPE_IS_READ_AFTER_THE_PASS { all_of_it } else { all_of_it - 1 })
+    }
+
+    fn a_search_covers_the_callers_project_and_roles(self) -> Bool {
+        all t: Tab { self.caller(t) == self.told[t] }
+    }
+
+    // So no line of another project is taken for one of this, and each role has the lines of all who ever held it.
+    fn each_line_counts_for_what_its_agent_was_told(self) -> Bool {
+        all c: Conversation {
+            all i in 0..self.lines[c].len() {
+                self.taken_for(c, if COUNTS_BY_THE_PLACE { i + 1 } else { SAID }) == self.lines[c][i].heard
             }
         }
     }
 
-    fn nobody_else_gets_a_role(self) -> Bool {
-        all t: Tab {
-            self.told[t] == None && self.pending[t] == None ==> self.scope(t) == ItsProject
+    fn a_subagent_counts_for_what_its_parent_had_been_told(self) -> Bool {
+        match self.subagent {
+            Some(s) => self.taken_for(s.parent, if SUBAGENT_KEEPS_ITS_START { s.at } else { SAID }) == s.heard,
+            None => true,
         }
     }
 
-    fn a_role_covers_all_who_held_it(self) -> Bool {
-        self.held <= self.journal
+    // Witness: a session with lines in two projects.
+    fn no_session_moves(self) -> Bool {
+        !(
+            exists c: Conversation {
+                exists i in 0..self.lines[c].len() {
+                    exists j in 0..self.lines[c].len() {
+                        self.lines[c][i].kind == Plain
+                        && self.lines[c][j].kind == Plain
+                        && self.lines[c][i].heard.project == Some(Ours)
+                        && self.lines[c][j].heard.project == Some(Theirs)
+                    }
+                }
+            }
+        )
     }
 
-    // Witness: a role with two holders one after the other, the second after a `/clear`.
+    // Witness: a role with lines in both tabs, and in one of them also after a `/clear`.
     fn no_role_goes_to_another_tab(self) -> Bool {
         !(
             exists role: Role {
-                (1, role) in self.held && (2, role) in self.held && (3, role) in self.held
+                all c in {1, 2, 3} {
+                    exists i in 0..self.lines[c].len() {
+                        self.lines[c][i].kind == Plain
+                        && self.lines[c][i].heard.project == Some(Ours)
+                        && role in self.lines[c][i].heard.roles
+                    }
+                }
             }
         )
     }
@@ -1969,39 +2028,73 @@ impl Roles {
 
 model roles {
     ..store;
-    const CONVERSATIONS = 4;
+    const SAID = 2;
     init = Roles::init;
     next = Roles::next;
     invariants = [
-        Roles::a_holder_searches_its_own_role,
-        Roles::nobody_else_gets_a_role,
-        Roles::a_role_covers_all_who_held_it,
+        Roles::a_search_covers_the_callers_project_and_roles,
+        Roles::each_line_counts_for_what_its_agent_was_told,
+        Roles::a_subagent_counts_for_what_its_parent_had_been_told,
     ];
     step_properties = [];
+    // The transcripts are full.
+    deadlock = false;
+}
+
+// What a line counts for is a matter of its own conversation, so longer ones need only one tab.
+model roles_in_a_longer_session {
+    ..roles;
+    const CONVERSATIONS = 2;
+    const SAID = 5;
+    const TWO_TABS = false;
 }
 
 model the_server_names_the_conversation_it_began_in {
     ..roles;
     const THE_CALL_NAMES_ITS_CONVERSATION = false;
-    expect = invariant(Roles::a_holder_searches_its_own_role);
+    expect = invariant(Roles::a_search_covers_the_callers_project_and_roles);
 }
 
-model the_agent_hears_of_its_role_first {
+model the_scope_is_read_before_the_pass {
     ..roles;
-    const JOURNAL_COMES_FIRST = false;
-    expect = invariant(Roles::a_holder_searches_its_own_role);
+    const SCOPE_IS_READ_AFTER_THE_PASS = false;
+    expect = invariant(Roles::a_search_covers_the_callers_project_and_roles);
 }
 
-model a_clear_is_not_written_down {
+model the_agent_is_not_told_again_after_a_clear {
     ..roles;
-    const JOURNAL_FOLLOWS_A_CLEAR = false;
-    expect = invariant(Roles::a_holder_searches_its_own_role);
+    const TOLD_AGAIN_AFTER_A_CLEAR = false;
+    expect = invariant(Roles::a_search_covers_the_callers_project_and_roles);
 }
 
-model only_the_last_holder_is_known {
+model a_quoted_assignment_counts {
     ..roles;
-    const JOURNAL_KEEPS_FORMER_HOLDERS = false;
-    expect = invariant(Roles::a_role_covers_all_who_held_it);
+    const QUOTES_DO_NOT_COUNT = false;
+    expect = invariant(Roles::a_search_covers_the_callers_project_and_roles);
+}
+
+model the_block_names_one_role_of_several {
+    ..roles;
+    const BLOCK_NAMES_ALL_ROLES = false;
+    expect = invariant(Roles::a_search_covers_the_callers_project_and_roles);
+}
+
+model a_session_counts_as_a_whole_for_its_last_project {
+    ..roles;
+    const COUNTS_BY_THE_PLACE = false;
+    expect = invariant(Roles::each_line_counts_for_what_its_agent_was_told);
+}
+
+model a_subagent_follows_its_parent {
+    ..roles;
+    const SUBAGENT_KEEPS_ITS_START = false;
+    expect = invariant(Roles::a_subagent_counts_for_what_its_parent_had_been_told);
+}
+
+model a_session_can_move_to_another_project {
+    ..roles_in_a_longer_session;
+    invariants = [Roles::no_session_moves];
+    expect = invariant(Roles::no_session_moves);
 }
 
 model a_role_can_go_from_tab_to_tab {

@@ -1,6 +1,6 @@
 # RFD 0015: `recalld`, a memory of past sessions on the machine
 
-- Status: Draft. Section 6 (wordings, hits of one session) and section 14 (a reranker) were changed after the reranker's test. A review of that asked for corrections, and they are made and not yet checked. The readers of step 1 are written. Their review found that a session can be in several files at once and that `agy` names no folder, and sections 2 to 7 now answer that. Not reviewed again
+- Status: Draft. Section 6 (wordings, hits of one session) and section 14 (a reranker) were changed after the reranker's test. A review of that asked for corrections, and they are made and not yet checked. The readers of step 1 are written. Their review found that a session can be in several files at once and that `agy` names no folder, and sections 2 to 7 now answer that. Not reviewed again. Section 12 (projects and roles) was rewritten on 2026-12-31 after the user decided idea 8, and is accepted
 - Date: 2026-12-30
 - Issue: [#103](https://github.com/joshvera/ono-sendai/issues/103)
 - Models: [`specs/recalld.spock`](../../specs/recalld.spock)
@@ -26,7 +26,7 @@ An agent cannot look up what was said or done in an earlier session, and the har
 
 | Now | Later, and not to be prepared for |
 |---|---|
-| Step 1: the redactor, and readers for all four harnesses | Step 4: `onod`'s journal of roles, and searching by role or `ono` project |
+| Step 1: the redactor, and readers for all four harnesses | Step 4: the names of roles in `onod`'s assignment, and searching by role or `ono` project |
 | Step 2: the daemon, the record, `status`, `forget`, `redact` | Step 5: `scan` (SQL for agents) |
 | Step 3: the index by keywords, `recalld mcp`, `search`, `open`, `scope` | Step 6: vectors or a reranker, if a test on the queries that agents really send speaks for them |
 
@@ -321,7 +321,7 @@ So whoever wants to know the parent asks the reader, and does not look for a fie
 | `open` | `address`; optional `before`, `after`, `as`: `"text"` (if nothing is said) or `"lines"` | what is around the address, up to 20,000 characters, and the address to go on from. `text` is the events as plain text, with one short line ahead of each: number, time, source, tool, and the address of its long result. `lines` is the stored lines |
 | `scope` | nothing | who the caller is taken for and why, what its search covers, how many sessions that is, how many are behind, and the machine's name |
 
-- **`scope`** is `"session"` (the caller's, with its subagents), `"repository"` or `"all"`. **If nothing is said, it is the repository** of the caller's session, with all its worktrees, and without a repository the folder (for a session of `agy`, see "Where a session worked" in section 2). Every answer says which was used and how much there is beyond it, and the tool's description says to widen. Step 4 adds `"role"` and `"project"`.
+- **`scope`** is `"session"` (the caller's, with its subagents), `"repository"` or `"all"`. **If nothing is said, it is the repository** of the caller's session, with all its worktrees, and without a repository the folder (for a session of `agy`, see "Where a session worked" in section 2). Every answer says which was used and how much there is beyond it, and the tool's description says to widen. Step 4 adds `"role"` and `"project"`, and makes the project the default for a session that is in one (section 12).
 - **Up to four wordings in one call.** The tool's description asks for them: different words for the same thing, such as those that the text itself would have used. It also names what FTS5 understands: phrases in quotation marks, `AND`, `OR`, `NOT`, parentheses, and `*` at the end of a word.
 - **Each wording is first run as it was written.** If FTS5 calls it a syntax error, or it finds nothing in the scope, it is run as words: quoted for FTS5, without stop words, joined by OR, and with what stands in quotation marks as one phrase. So no wording fails for its syntax, and `asWords` names those that were run so. Both are ranked by `bm25`. The best 50 of each wording are joined by reciprocal rank fusion (k = 60), and if two are equal, the newer one comes first.
 - **They are one search:** one pass, one snapshot of each database, one answer. For `forget` and `redact` it is running until that answer is out, text of the hits included (section 7).
@@ -448,7 +448,7 @@ Each of these was in an earlier draft. Without it there is less to build, and le
 
 ## 10. What the model checks
 
-[`specs/recalld.spock`](../../specs/recalld.spock) has six parts. All of its 44 models end as expected.
+[`specs/recalld.spock`](../../specs/recalld.spock) has six parts. All of its 49 models end as expected.
 
 | Model | States | Checks |
 |---|--:|---|
@@ -458,7 +458,8 @@ Each of these was in an earlier draft. Without it there is less to build, and le
 | `family` | 178 | A session, its subagent and the subagent's own. Files come and go, and the first is forgotten |
 | `reads` | 85,931 | Two searches while files grow, in their scope and beyond it |
 | `two_readers` | 1,753,018 | Two daemons at once, which the lock prevents |
-| `roles` | 37,032 | Step 4: two tabs, two roles, `/clear` and handovers |
+| `roles` | 553,739 | Step 4: two tabs, two projects, several roles at once, `/clear`, moves, handovers, quoted blocks and a subagent |
+| `roles_in_a_longer_session` | 63,452 | The same with one tab and more lines. Rewinds, files and generations of subagents are in `specs/recalld-roles.spock` (section 12) |
 
 Each rule was left out once, and the model then fails:
 
@@ -484,7 +485,7 @@ Each rule was left out once, and the model then fails:
 | An answer says that it is behind, and so does the count beyond the scope | the same, and a zero that is not true |
 | The transaction checks where the pass began (matters only with two daemons, which the lock prevents) | a line is indexed twice |
 
-Four more rules are about `roles` (section 12). Ten models show that the interesting cases happen, such as a session that is forgotten while its index is half full. `store` was also checked once with 4 lines (18,261 states) and once with 2 rewrites (27,703).
+Seven more rules are about `roles` (section 12). Ten models show that the interesting cases happen, such as a session that is forgotten while its index is half full. `store` was also checked once with 4 lines (18,261 states) and once with 2 rewrites (27,703).
 
 **Not modeled:** the redactor's rules, parsing, ranking, a full disk, copies in other sessions, and the bytes that SQLite leaves behind. These need tests. The models take a job's transactions for whole, and allow the losses that section 2 names. The models of vectors in the last draft (`ed60157`) are gone with them. Step 6 needs them again.
 
@@ -538,30 +539,126 @@ Vectors are to be tested again on the queries that agents really send (section 1
 
 # Part 2: later, or not decided
 
-## 12. Roles (step 4)
+## 12. Projects and roles (step 4)
 
-With the journal, `scope` can also be `"role"`, `"project"` or the name of a role in the caller's project. **A holder of a role searches the role's sessions if it says nothing**, and `beyond` has a count for the project as well. An orchestrator whose workers did the work finds little in its own role's sessions. Then the answer has, for example, `beyond: {project: {hits: 14, behind: 1}, all: {hits: 31, behind: 3}}`. Whether agents then widen is not known. Idea 8 is the better answer.
+Decided by the user on 2026-12-31 (idea 8): **a holder of a role searches its whole project, and its own role's hits come first.** This replaces the decision of the day before, the role's sessions alone. They also allowed `ono-worker` to send the names of the roles to `onod`. The rest is a proposal. It was reviewed at `468eb02` and `61bebc7` (REVISE both times) and changed after each. The first draft had `onod` write a journal of who was told what, and that is gone: the transcripts say it already. It was accepted at `7f96da7`.
 
-`recalld` knows nothing of `ono`'s projects, so it has to be told. **Whoever gives out roles writes a journal, and `recalld` reads it.** Neither has to run for the other.
+**One test in step 1 is for this step:** the redactor leaves the project, the ID and the roles of an assignment as they are, in both forms of the block. Else they are gone from the record for good. Nothing else in steps 1 to 3 changes. All lines are in the record, with `onod`'s assignments among them. Step 4 is a new version of the index, which is then filled again (section 4).
 
-```json
-{"at":"2026-12-30T09:12:03Z","session":"claude-4f1c…","project":"44fd…","projectName":"ono-sendai","role":"critic","holds":true}
+### What a search covers
+
+| The caller | If it says no scope | Comes first |
+|---|---|---|
+| holds one or more roles in a project | the project | hits of any role that it holds now, its former holders included |
+| is a plain worker in a project | the project | nothing |
+| has no project | the repository, as in step 3 | nothing |
+| is unknown | the repository of the folder, as in step 3 | nothing |
+
+- **`scope` can also be** `"project"`, or `"role"`: all roles that the caller holds, alone.
+- **Another project's lines are never in these scopes.** They are found with `"all"` only, or with `"repository"` if two projects work in one. Each hit names its project and roles, if any are known, and `beyond` counts what lies outside.
+- **What belongs to no project is not in the scope either**, and is never filed under a guess. It is little: in the repository with the most text here, sessions without a project have 75 of 5,175 MB.
+
+Why the project and not the role: in the two largest projects here, the orchestrators' own sessions have 6 to 10% of the text (eight days up to 2026-12-31, without Claude Code's subagents). A search in the role alone would have missed what the workers did.
+
+### How much the role counts
+
+**Of the answer's hits, up to four of the caller's own roles come first, in their order. Then come all others by rank**, further ones of its roles among them. With a `limit` below 8 it is half of it. Only passages among the first 20 of the whole project's ranking take part, all wordings together and after the limits for one session, so a poor hit does not come up only for its role.
+
+- **Why not a weight in the ranking:** it would need a number that nobody can explain, and no data to choose it from exist yet.
+- **Why not all of them first:** an orchestrator writes about everything that its workers do. Its many short mentions would fill the answer, ahead of the session where it was done.
+- **What it costs:** the best hit of another role can go from the first place to the fifth. The test below measures that.
+- **The four and the 20 are guesses.**
+
+### Who was told what
+
+**`onod` tells an agent its assignment in an `<ono-assignment>` block, and the harness writes that into the transcript.** So the transcript has it, at the line from which on it holds. `recalld` reads it there, and `onod` has nothing to write down.
+
+Measured on 2026-12-31, by comparing with what `onod` has noted in its own state: of 1,654 sessions for which it had noted a revision, 1,653 have the block with that revision in their transcript. In the one other, Claude Code's hook had succeeded and only the older revision is there. Why is not known.
+
+**One line is missing in the block: the names of the roles.** Today it says `Role: orchestrator` or `Role: worker`, and a custom role shows only in a heading of the instructions. So it gets a line of its own, for a session that holds any:
+
+```text
+Role: worker
+Roles in this project: critic, research
+Project: ono-sendai (44fd…)
 ```
 
-- **`onod` writes it**, one line for each change of an assignment, also for a plain worker, whose `role` is `worker`. So `recalld` also knows a project's sessions. It is written to a file in `onod`'s own directory, whether or not `recalld` is installed. `recalld install` notes the path. Another program could have a journal of its own.
-- **Before the agent hears of its role.** `onod` syncs the line and then hands over the assignment. The other way round, the agent could search before the journal knows it. If the line cannot be written, the agent still gets its assignment, and its searches cover its repository.
-- **After `/clear`** the conversation has another ID. `onod` learns it from the first hook and writes a line before it answers. In Claude Code and Codex that is the start hook. `agy` and Pi have none, but their first hook comes before the first call to the model, so the agent cannot have searched yet. If `onod` is not running, the line is missing, and the search covers the project's repository.
-- **Former holders stay.** A role covers every session that ever held it, with their subagents. That is the point: a new holder finds what the last one knew.
-- **`ono-worker` has to send the role's name.** An `Assignment` has only `orchestrator` or `worker`, and a custom role's name stands in the text of its instructions. So `Assignment` gets an optional field `customRole`. An older `onod` ignores it.
-- **Sessions from before the journal** can be found by the `<ono-assignment>` block in their transcript, where `onod` puts it. They are marked `inferred: true`. A block that is quoted somewhere else does not count.
+- **`ono-worker` sends the names** in an optional list `roles` of the `Assignment`, and `onod` writes the line. An older `onod` ignores the list. [RFD 0018](RFD0018-who-holds-a-role.md) needs no change of `onod` for roles to compose, and this is a separate, later one.
+- **It has the custom roles only.** `Role:` goes on saying `orchestrator` or `worker`, and an orchestrator that is also a critic has both lines.
+- **The names count for the limit** of the assignment's length, which `ono-otp` checks. Whoever builds this looks first whether a project here is so near the limit that it would be refused then.
 
-An orchestrator is a role in this sense. **A plain worker holds none, and its search covers its project.** Without a project it covers the repository of its folder, with all its worktrees (by git's common directory), and else the folder.
+### A line counts for what its agent had been told
 
-A role goes by the project's ID and the role's name, as in `ono`, which has no way to rename one: a new name is a new role there too. The old one can be searched by its name.
+**Not the session as a whole.** A session can move to another project, and gain and lose roles. What it wrote before stays with the old project.
 
-A role can have been held on another machine, and `onod` here does not know of it. So every answer names the machine.
+**Each line follows another one, and counts for the same as that one, until a block changes it.** By place in the conversation, and not by time. What the agent had not heard yet does not count, whatever `ono` had decided.
 
-In the model, `roles` fails without each of these: the call names its conversation, and not the server's environment (after `/clear` the scope is wrong); the journal is written before the agent hears of its role; it follows `/clear`; and former holders stay in it.
+- **A hook's block counts from the prompt that it came with,** if it stands behind a prompt and no line of the agent is between. The harnesses write the prompt first: in Claude Code, 521 of 843 blocks in eight days stand behind a prompt in this way. Else a prompt that begins a turn in a new project would count for the old one. In the middle of a turn, a block counts from its own line on. If a person goes back to the prompt and the block behind it is given up, the prompt keeps counting for the block, and the next line counts for what counted ahead of the prompt.
+- **After a rewind** the next line follows the last one that still stands, and not the one ahead of it in the file. What was given up keeps what it counted for. If the assignment itself was given up, the one before it counts again, since that is what the agent has in front of it.
+- **In Pi** each entry names the one that it follows. That is used, also when a person goes back to a branch that they had left.
+- **In Codex** a rewind begins another file, often without a block. Its first line follows the last line with a smaller number that still stands in the session's earlier files, as `open` puts them together (section 6). A file that begins with number 0 follows nothing. The newest file is indexed first, so what its lines count for is worked out again when an earlier one is there.
+- **`index.db` has a table for it:** `told (session, source, line, block, project, roles)`, with a row wherever it changes from one line of a file to the next.
+  - `block` is the line on which the block stands, if that is behind the prompt whose row this is. Else nobody could tell, after a rewind to that prompt, that its value came from a line that was given up.
+  - Each block has a row, also if it changes nothing. In Codex an earlier file can be indexed later and change what this one begins with, and the block still ends that.
+  - What a file begins with is not in the table. It is looked up through `indexed`, so no row is written again when an earlier file comes.
+  - Which line another one follows is the reader's to say, also when it goes on in the middle of a file. So its state is there again, or it reads the file from the beginning.
+- **A block has all of it.** `Project: none` ends the project and its roles.
+- **After `/clear`, a resume and a compaction** `onod` tells the agent again, and the block stands at the start of the new conversation. If a person goes on with a conversation by hand, outside `ono`, its last assignment goes on to count: the agent still has it in front of it. The same holds for a fork, which begins with a copy of the conversation.
+- **A subagent counts for what its parent had been told when it began**, also if the parent hears something else meanwhile. The parent's place is that of the call that started it. If a harness does not say which one, it is the last line not later than the subagent's first. That is wrong if the parent is told something between its call and that line, and `agy` writes whole seconds, which makes it a bit more likely. It is left at that: it needs a new assignment in the same moment. A subagent of a subagent goes up to the first session in the same way. Pi names no parent, so there a subagent belongs to no project.
+- **A subagent that has a block of its own** counts for that one from there on. None was seen to have one.
+- **A subagent that searches** holds its parent's roles, as they were when it began.
+- **A long result in a file of its own** counts for the line that names it, and for no project if none does.
+- **The order of indexing does not matter.** A subagent or a result is often indexed before its parent, since the newest file comes first. What it counts for is worked out again when the parent is there.
+- **Former holders stay.** A role covers every line that anybody wrote while holding it. That is the point: a new holder finds what the last one knew.
+- **The caller's scope is read after the pass** that brings in its own last lines (section 4), in all files of its session, and before them those of its parent and the parent's own, up to the first. Else the first search after a new assignment, or by a new subagent, would have the old scope or none. In Codex the file that began last says what counts now. Whether a person can go on in an older one is not known. If so, it has to be the file that was written last, and a test finds out before this is built. If the pass was not done in time, the answer says `complete: false`, and the scope is the one that was known.
+
+This is rare, but it happens: of about 1,850 sessions with an assignment one had been in two projects, two had been taken out of theirs, and 16 had changed roles.
+
+**Only a block that `onod` put there counts:** at the beginning of a hook's text, or of a prompt that it typed, as `typed_block` in `context.rs` finds it. In Pi it is an entry with `customType` `ono-assignment`, and no other `custom_message`. 700 files of Codex have one that is only quoted, such as the transcript that a `guardian` session is given to judge. A person or agent who copies a whole typed prompt can still file lines wrongly. The scope is for finding things and protects nothing: each agent can search `"all"`.
+
+**Codex can move a hook's long text to a file.** Then the block would not be in the transcript. In eight days that did not happen: all of its 1,405 blocks are there with their end, in texts of up to 13,357 characters. The step has a test with the longest assignment that `ono-otp` allows, and a block without an end counts for nothing.
+
+**Blocks from before the new line** name the project, and `orchestrator` or `worker`. Custom roles are not guessed from the headings, since the instructions are a person's text and can have the same words. So an older holder of such a role is found in the project, and not in its role.
+
+A role goes by the project's ID and the role's name, as in `ono`, which has no way to rename one: a new name is a new role there too. A role can have been held on another machine, and nothing here knows of it. So every answer names the machine.
+
+### What the model checks
+
+`roles` has two tabs, two projects with a role of the same name, two roles that one session can hold at once, `/clear`, moves, handovers, quoted blocks and a subagent. Agents are told between turns or within one. `roles_in_a_longer_session` has one tab and more lines. They hold three rules: **a search covers what its caller has been told. Each line counts for what its agent had been told when it was written. A subagent counts for what its parent had been told when it began.**
+
+| Without this | What goes wrong |
+|---|---|
+| The call names its conversation, and not the server's environment | after `/clear`, the search has the old conversation's scope |
+| The scope is read after the pass | the first search after a new assignment has the old scope |
+| The agent is told again after `/clear` | the search has no project |
+| Quoted blocks do not count | a pasted transcript moves the session to its project |
+| The block names all roles | the search leaves out one of the caller's |
+| A line counts by its place | a session's old lines move with it |
+| A subagent keeps what it began with | its lines move with its parent |
+
+**A second file, [`specs/recalld-roles.spock`](../../specs/recalld-roles.spock), checks which line follows which,** against what the agent had in front of it. An agent that did not write this text wrote it. All 30 models end as expected.
+
+| Model | States | Checks |
+|---|--:|---|
+| `rewinds_in_one_file`, `steps_of_agy` | 685,995 each | Claude Code and `agy`: several rewinds, also past an assignment |
+| `branches_of_pi` | 3,723,997 | Pi, also back to a branch that was left |
+| `several_files_of_codex`, `files_in_any_order` | 685,995 and 222,337 | A rewind begins another file, and the files are indexed in any order |
+| `subagents`, `one_subagent_for_longer` | 318,159 and 4,802,127 | Three generations, indexed in any order, and each can search |
+| `rows_for_steps`, `rows_for_branches`, `rows_for_several_files` | 74,141, 212,125 and 222,337 | That the table `told` is enough to work it out, in `agy`, Pi and Codex |
+
+They have up to 5 lines in a session and two different assignments. Without one of these rules they fail: a line follows the last one that stands. A hook's block counts from its prompt, and a line behind such a prompt does not take it over once it is given up. Files and subagents are worked out again when an earlier one comes. The pass brings in all sessions up to the first.
+
+**Not for a model, so they need tests** with recordings of each harness: the form of the block and its place beside the prompt, resumed and forked conversations, long results, and the ranking.
+
+### How the four are tested
+
+After the trial of step 3 and two weeks with the new line, on the real searches of callers that held a role: at least 100 of orchestrators and, if there are as many, 100 of custom roles, chosen before anything is ranked. **The two are counted apart**, since the preference may help one and hurt the other.
+
+1. **Three arms** over the same candidates: no preference, up to four first, and all of the role first.
+2. **Judged as in section 14:** the first 8 of all arms, put together and shuffled. The judge does not know the arm, nor whose passage it is.
+3. **What counts is the place of the first right passage** (the mean of 1/place in the first 8), since a preference mostly changes the order. How often one is among the first 3 and the first 8 is reported too.
+4. **Rule, fixed before it runs:** the user chose the preference, so it stays unless "no preference" is better with a 95% interval above 0. Then the user decides again, with the numbers. If no difference shows, that is what the report says, and not that the preference helps. 100 searches show only a large one.
+5. **Counted besides:** hits labelled with a project that their session had not been told of. One is a bug.
 
 ## 13. `scan` (step 5)
 
@@ -616,16 +713,15 @@ If it passes, it is a part that can be left out: without the model, or if it is 
 
 > **None of these is part of the design.** They go beyond the decisions of 2026-12-30 (issue #103) or against them, and wait for the user. One that is accepted moves into part 1. One that is refused moves to "Alternatives" with the reason.
 
-"Critic" is the disagreeable reviewer of the first drafts. The numbers are those of the earlier drafts. **Decided since:** 2 (no model, until a test on real queries speaks for one), 6 (`redact`), 16 (long results), 22 (no ATIF output) and 23 (several wordings in one search) are in the design. 20 and 21 (sessions as a directory of Markdown, and a trial of that) are refused.
+"Critic" is the disagreeable reviewer of the first drafts. The numbers are those of the earlier drafts. **Decided since:** 8 (the project, with the caller's own roles first, section 12), 2 (no model, until a test on real queries speaks for one), 6 (`redact`), 16 (long results), 22 (no ATIF output) and 23 (several wordings in one search) are in the design. 20 and 21 (sessions as a directory of Markdown, and a trial of that) are refused.
 
 | | Idea | What it is | What it costs | Recommendation |
 |---|---|---|---|---|
 | 1 | **Notes for a role** | `remember` as a field `roleNotes` beside the role's text in `ono`, with one command to add or remove a note. The next holder gets them without asking, also on another machine. `recalld` stores nothing for it. Details in the appendix | A change to `ono-otp` and `ono-mcp`, with model and drive. Notes leave the machine, and take room in the 8,000 characters | **Yes, and soon.** It is the cheapest answer to the half of #103 that search leaves open |
 | 3 | **Codex's `guardian` sessions count as the harness's own** | Codex has a second model check what an agent may do, in sessions of its own. They made 77% of the week's prompts and answers, and are marked in their first line. They would be recorded, but searched only with `kinds: ["system"]`, and get no vectors | A search does not show why Codex refused something, unless it asks for it | Yes. It is known now what they are |
 | 4 | **`forget --source`** | Also deletes the harness's own file. Without it, the original with its secrets stays until the harness deletes it | `recalld` would write to a directory that is not its own, and the session could not be resumed | Yes, only when asked for, and never while the session runs |
-| 5 | **A journal of typed prompts** | A prompt that `onod` typed for another agent looks like a person's in the transcript. `onod` would write down the time and SHA-256 of each, and `recalld` could mark them | One more synced write in `onod` for each prompt, and a file that grows | Yes, after the journal of roles works |
+| 5 | **A journal of typed prompts** | A prompt that `onod` typed for another agent looks like a person's in the transcript. `onod` would write down the time and SHA-256 of each, and `recalld` could mark them | One more synced write in `onod` for each prompt, and a file that grows | Yes, after step 4. It would be the only journal: that of roles is not needed (section 12) |
 | 7 | **A briefing for the next holder** (critic) | After a session, a model writes down decisions, dead ends and open ends, each with its address and with what it replaces. A new holder is given a short text of them | A model's call for each session, in the cloud or with a second local model. What it misses or gets wrong is believed. The first article that #103 cites found no gain from such notes over searching the log with strong models | Not yet. Notes (idea 1) first, and idea 19 instead of this where the old holder can still be asked |
-| 8 | **The project before the role** (critic) | **Against the decision for the role's sessions as the default.** A holder searches its project, and its role's sessions come first in the ranking. An orchestrator then finds what its workers did, since it gives nearly all work to them | More hits that have nothing to do with the role. How much the role counts has to be tried out | Yes, at least for the orchestrator. Until then `beyond` says what the role's sessions lack |
 | 9 | **`scan` from the first day** (critic) | **Against "later".** Agents get read-only SQL together with `search`. The articles that #103 cites tested SQL and FTS5 on the raw log, and the second one also vectors by the 0.6B model | The views are a contract from the first day, and need limits for time and size. Forgotten sessions must not be in them | Yes, right after `search`. It is what the evidence is about |
 | 10 | **`ask`: a small agent that searches** (critic) | One call starts a cheap model that tries several queries and answers with addresses. In the second article, models that wrote their own search programs did 7 to 16 points better, on 15 tasks | Seconds and tokens for each question, and a model's account or a local model. It reads text that nobody has checked | Later, on top of `scan` |
 | 11 | **Signs of how it ended** (critic) | Each passage is marked with plain facts: the command failed, the turn was interrupted or rewound, a commit followed. They are a filter, and later may count in the ranking | A reader for each harness, and wrong guesses. "The person corrected the agent" cannot be told safely | Failed, interrupted and rewound as a filter: yes. Ranking by it: only after a test |
@@ -639,13 +735,12 @@ If it passes, it is a part that can be left out: without the model, or if it is 
 
 ## 16. Questions for the user
 
-**None of these holds up steps 1 to 3.** Decided on 2026-12-30: the record is one SQLite file, `rusqlite` and `zstd` may be added, and a search takes up to four wordings (idea 23).
+**None of these holds up steps 1 to 3.** Decided on 2026-12-30: the record is one SQLite file, `rusqlite` and `zstd` may be added, and a search takes up to four wordings (idea 23). Decided on 2026-12-31, for step 4: `ono-worker` may send the names of a session's roles to `onod`, and a holder searches its project with its own roles first (idea 8). They also allowed `onod` a journal of roles, which is not needed any more (section 12).
 
 | Decide | Question | If nothing is decided |
 |---|---|---|
 | Before the first import | Import all history, or start now? The oldest files are the next to be deleted | all is imported, about 7 GB on the measured Mac |
 | Before step 3 | Idea 3: do Codex's `guardian` sessions count as the harness's own? | they are searched like any session |
-| Before step 4 | May `ono-worker` send the custom role's name to `onod`, and may `onod` write the journal? Idea 8: the project before the role? | the scope stays the repository |
 | Any time, not a part of `recalld` | Ideas 1 (notes), 18 (checks), 19 (handover) | the other half of #103 stays open |
 
 ## 17. What it does not do, and what is open

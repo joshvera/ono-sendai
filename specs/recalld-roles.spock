@@ -1,0 +1,910 @@
+// RFD 0015, section 12: for which project and roles a line of a transcript counts. Design: docs/rfds/RFD0015-recalld.md.
+//
+// `Follows`: one session. Which line each one follows after rewinds, in the way in which each harness writes them down, and
+//            where a block begins to count.
+// `Rows`:    whether the table `told` is enough to work that out again when an earlier file is indexed after a later one.
+// `Parents`: a session, its subagent and the subagent's own. They are indexed in any order, and each can search.
+//
+// `Roles` in `recalld.spock` has the rest: several tabs, `/clear`, handovers, quoted blocks, and that a block names all roles.
+// Here a block is only one of a few different ones, or says `Project: none`.
+//
+// The history that the rules are compared with is what the agent had in front of it. No rule reads it.
+//
+// A model whose name says what goes wrong leaves one rule out, or reads the RFD's text in another way, and has to fail.
+//
+// Not modeled, so they need tests with recordings of each harness: how a block and a rewind look, and which numbers and times
+// the lines have. Nor two blocks behind one prompt, and a person who goes on in an older file of Codex.
+
+// What a block says: a project and all roles in it.
+type Told;
+
+const LINES: Int;
+
+// ─── Which line follows which ─────────────────────────────────────────────────
+
+const HARNESS: Harness;
+const A_LINE_FOLLOWS: Rule;
+const A_HOOK_COUNTS_FROM_ITS_PROMPT: Bool;
+const A_PROMPT_PASSES_ITS_HOOK_ON: Bool;
+// Whether files are indexed one by one, in any order. Else all lines are there.
+const FILES_COME_ONE_BY_ONE: Bool;
+const FILES_ARE_WORKED_OUT_AGAIN: Bool;
+
+// How a harness writes down that a person went back.
+type Harness =
+    // Claude Code goes on in the same file. The reader gives up all lines behind the one that the person went back to.
+    | GivesUpLines
+    // Each entry of Pi names the one that it follows.
+    | NamesTheOneBefore
+    // Codex begins another file, with the number at which it goes on.
+    | BeginsAnotherFile
+    // `agy`: its steps begin again at the one that was given up. The reader takes the first line that this rewind gives up,
+    // and what an earlier rewind gave up can stand right ahead of it.
+    | BeginsItsStepsAgain
+
+type Rule =
+    | TheLastThatStands
+    | TheOneAheadInTheFile
+    // Of the lines that this rewind gave up. An earlier rewind can have given that one up too.
+    | TheOneAheadOfTheGap
+
+// The first is 1. 0 is before all of them.
+type Line = 0..=LINES;
+
+type File = 1..=LINES;
+
+type What =
+    | Prompt
+    // A prompt that `onod` typed, with the block at its beginning.
+    | TypedWith(Option<Told>)
+    | HookSays(Option<Told>)
+    | OfTheAgent
+
+struct Written {
+    what: What,
+    file: File,
+    // Codex's number in the session.
+    number: Line,
+    // Claude Code and `agy`: the lines from this one on, up to the present one, were given up.
+    gives_up_from: Option<Line>,
+    // Only Pi has it in the file.
+    after: Line,
+    // History: what the agent had in front of it once this was there, and what this line was dealt with for.
+    in_front: Option<Told>,
+    dealt_with_for: Option<Told>,
+}
+
+impl Written {
+    fn leaves(self, j: Line) -> Bool {
+        match self.gives_up_from {
+            Some(from) => from > j,
+            None => true,
+        }
+    }
+}
+
+struct Follows {
+    // In the order in which they were written.
+    lines: Seq<Written>,
+    // The last one that the agent has in front of it. After a rewind that is not the last one written.
+    here: Line,
+    // Only if files come one by one: what each file that is indexed begins with, as it is stored in the index.
+    begins_with: Map<File, Option<Option<Told>>>,
+}
+
+fn block_of(what: What) -> Option<Option<Told>> {
+    match what {
+        Prompt => None,
+        OfTheAgent => None,
+        TypedWith(told) => Some(told),
+        HookSays(told) => Some(told),
+    }
+}
+
+impl Follows {
+    action init() -> Follows {
+        Follows { lines: [], here: 0, begins_with: {f -> None for f: File} }
+    }
+
+    fn knows(self) -> Option<Told> {
+        if self.here == 0 { None } else { self.lines[self.here - 1].in_front }
+    }
+
+    fn last_file(self) -> Int {
+        if self.lines.len() == 0 { 1 } else { self.lines[self.lines.len() - 1].file }
+    }
+
+    action a_line_is_written(self, what: What) -> Follows {
+        let count = self.lines.len();
+        require count < LINES;
+        // One hook of `onod` for a prompt, and none if it typed the block.
+        require match what {
+            HookSays(told) => self.here == 0 || block_of(self.lines[self.here - 1].what) == None,
+            Prompt => true,
+            TypedWith(told) => true,
+            OfTheAgent => self.here != 0,
+        };
+        let went_back = self.here != count;
+        let in_front = match block_of(what) {
+            Some(told) => told,
+            None => self.knows(),
+        };
+        let line = Written {
+            what,
+            file: if HARNESS == BeginsAnotherFile && went_back { self.last_file() + 1 } else { self.last_file() },
+            number: if HARNESS != BeginsAnotherFile || self.here == 0 { 0 } else { self.lines[self.here - 1].number + 1 },
+            gives_up_from: if !went_back {
+                None
+            } else {
+                match HARNESS {
+                    GivesUpLines => Some(self.here + 1),
+                    BeginsItsStepsAgain => Some({j for j in self.here + 1..=count if self.is_in_front(j, count)}.min()),
+                    NamesTheOneBefore => None,
+                    BeginsAnotherFile => None,
+                }
+            },
+            after: self.here,
+            in_front,
+            dealt_with_for: in_front,
+        };
+        // The agent has read the hook's text before it deals with the prompt.
+        let is_for_the_prompt = match what {
+            HookSays(told) => count > 0 && !went_back && self.lines[count - 1].what == Prompt,
+            Prompt => false,
+            TypedWith(told) => false,
+            OfTheAgent => false,
+        };
+        let lines = if is_for_the_prompt {
+            self.lines.update(count - 1, Written { ..self.lines[count - 1], dealt_with_for: in_front })
+        } else {
+            self.lines
+        };
+        Follows { ..self, lines: lines.push(line), here: count + 1 }
+    }
+
+    fn is_in_front(self, i: Line, from: Line) -> Bool {
+        from != 0 && (i == from || self.is_in_front(i, self.lines[from - 1].after))
+    }
+
+    // To any line that the agent has in front of it, or to the very beginning. In Pi also to a branch that was left.
+    action a_person_goes_back(self, i: Line) -> Follows {
+        require self.here == self.lines.len() && i < self.here;
+        require i == 0 || HARNESS == NamesTheOneBefore || self.is_in_front(i, self.here);
+        Follows { ..self, here: i }
+    }
+
+    // What `recalld` makes of the files.
+
+    // Whether line `j` was not given up by any line from there up to line `i`.
+    fn stands(self, j: Line, i: Line, files: Set<File>) -> Bool {
+        all k in j + 1..=i {
+            let line = self.lines[k - 1];
+            match HARNESS {
+                GivesUpLines => line.leaves(j),
+                BeginsItsStepsAgain => line.leaves(j),
+                // A file of the same session that began later begins with its number or a smaller one.
+                BeginsAnotherFile => line.file == self.lines[j - 1].file
+                    || !(line.file in files)
+                    || self.lines[k - 2].file == line.file
+                    || line.number > self.lines[j - 1].number,
+                NamesTheOneBefore => true,
+            }
+        }
+    }
+
+    fn the_last_that_stands(self, i: Line, files: Set<File>) -> Line {
+        ({0} | {j for j in 1..i if self.lines[j - 1].file in files && self.stands(j, i, files)}).max()
+    }
+
+    fn follows(self, i: Line, files: Set<File>) -> Line {
+        let is_first_of_its_file = i == 1 || self.lines[i - 2].file != self.lines[i - 1].file;
+        match A_LINE_FOLLOWS {
+            TheOneAheadInTheFile => if is_first_of_its_file { 0 } else { i - 1 },
+            TheOneAheadOfTheGap => match self.lines[i - 1].gives_up_from {
+                Some(from) => from - 1,
+                None => i - 1,
+            },
+            TheLastThatStands => match HARNESS {
+                NamesTheOneBefore => self.lines[i - 1].after,
+                GivesUpLines => self.the_last_that_stands(i, files),
+                BeginsItsStepsAgain => self.the_last_that_stands(i, files),
+                BeginsAnotherFile => if is_first_of_its_file { self.the_last_that_stands(i, files) } else { i - 1 },
+            },
+        }
+    }
+
+    // The block behind a prompt, if it came with it: it is the next line, and follows the prompt.
+    fn hook_of(self, i: Line, files: Set<File>) -> Option<Option<Told>> {
+        if self.lines[i - 1].what != Prompt || i == self.lines.len() || self.follows(i + 1, files) != i {
+            None
+        } else {
+            match self.lines[i].what {
+                HookSays(told) => Some(told),
+                Prompt => None,
+                TypedWith(told) => None,
+                OfTheAgent => None,
+            }
+        }
+    }
+
+    // What counts behind this line.
+    fn counts_behind(self, i: Line, files: Set<File>) -> Option<Told> {
+        if i == 0 {
+            None
+        } else {
+            match block_of(self.lines[i - 1].what) {
+                Some(told) => told,
+                None => match if A_PROMPT_PASSES_ITS_HOOK_ON { self.hook_of(i, files) } else { None } {
+                    Some(told) => told,
+                    None => self.counts_behind(self.follows(i, files), files),
+                },
+            }
+        }
+    }
+
+    // What this line itself counts for.
+    fn counts_for(self, i: Line, files: Set<File>) -> Option<Told> {
+        match if A_HOOK_COUNTS_FROM_ITS_PROMPT { self.hook_of(i, files) } else { None } {
+            Some(told) => told,
+            None => self.counts_behind(i, files),
+        }
+    }
+
+    // The index, file by file.
+
+    fn indexed(self) -> Set<File> {
+        {f for f: File if self.begins_with[f] != None}
+    }
+
+    fn first_of(self, f: File) -> Line {
+        {i for i in 1..=self.lines.len() if self.lines[i - 1].file == f}.min()
+    }
+
+    action a_file_is_indexed(self, f: File) -> Follows {
+        require FILES_COME_ONE_BY_ONE && self.begins_with[f] == None;
+        require exists i in 1..=self.lines.len() { self.lines[i - 1].file == f };
+        let files = self.indexed() | {f};
+        Follows {
+            ..self,
+            begins_with: {g -> if g == f || g in files && FILES_ARE_WORKED_OUT_AGAIN {
+                Some(self.counts_behind(self.follows(self.first_of(g), files), files))
+            } else {
+                self.begins_with[g]
+            } for g: File},
+        }
+    }
+
+    // As the index has it: the last block ahead in the file, or what the file begins with.
+    fn is_stored_for(self, i: Line) -> Option<Told> {
+        let f = self.lines[i - 1].file;
+        let blocks = {j for j in self.first_of(f)..=i if block_of(self.lines[j - 1].what) != None};
+        let behind = if blocks == {} {
+            match self.begins_with[f] {
+                Some(told) => told,
+                None => None,
+            }
+        } else {
+            match block_of(self.lines[blocks.max() - 1].what) {
+                Some(told) => told,
+                None => None,
+            }
+        };
+        match self.hook_of(i, {g for g: File}) {
+            Some(told) => told,
+            None => behind,
+        }
+    }
+
+    action next(self) -> Follows {
+        any {
+            self.a_line_is_written(Prompt),
+            self.a_line_is_written(OfTheAgent),
+            any told in {None} | {Some(t) for t: Told} {
+                self.a_line_is_written(TypedWith(told)),
+                self.a_line_is_written(HookSays(told))
+            },
+            any i: Line {
+                self.a_person_goes_back(i)
+            },
+            any f: File {
+                self.a_file_is_indexed(f)
+            },
+        }
+    }
+
+    fn each_line_counts_for_what_the_agent_had_in_front_of_it(self) -> Bool {
+        all i in 1..=self.lines.len() { self.counts_for(i, {f for f: File}) == self.lines[i - 1].dealt_with_for }
+    }
+
+    // The harness has written the call before the tool runs. In Codex that is in the file that began last.
+    fn a_search_has_the_scope_that_the_agent_was_told(self) -> Bool {
+        self.lines.len() > 0 && self.here == self.lines.len() ==>
+            self.counts_behind(self.here, {f for f: File}) == self.knows()
+    }
+
+    fn the_order_of_the_files_does_not_matter(self) -> Bool {
+        (all i in 1..=self.lines.len() { self.lines[i - 1].file in self.indexed() }) ==>
+            all i in 1..=self.lines.len() { self.is_stored_for(i) == self.lines[i - 1].dealt_with_for }
+    }
+
+    // Witnesses.
+    fn no_earlier_block_counts_again(self) -> Bool {
+        !(
+            exists i in 1..=self.lines.len() {
+                self.lines[i - 1].what == OfTheAgent
+                && self.lines[i - 1].dealt_with_for != None
+                && exists j in 1..i {
+                    block_of(self.lines[j - 1].what) != None
+                    && self.lines[j - 1].in_front != self.lines[i - 1].dealt_with_for
+                    && !self.is_in_front(j, i)
+                }
+            }
+        )
+    }
+
+    fn no_prompt_counts_for_a_block_behind_it(self) -> Bool {
+        all i in 1..=self.lines.len() { self.lines[i - 1].dealt_with_for == self.lines[i - 1].in_front }
+    }
+}
+
+model rewinds_in_one_file {
+    type Told = {a, b};
+    const LINES = 5;
+    const HARNESS = GivesUpLines;
+    const A_LINE_FOLLOWS = TheLastThatStands;
+    const A_HOOK_COUNTS_FROM_ITS_PROMPT = true;
+    const A_PROMPT_PASSES_ITS_HOOK_ON = false;
+    const FILES_COME_ONE_BY_ONE = false;
+    const FILES_ARE_WORKED_OUT_AGAIN = true;
+    // Of `Rows`.
+    const A_ROW_FOR = EachChangeAndEachBlock;
+    const A_ROW_SAYS_WHERE_ITS_BLOCK_STANDS = true;
+    // Of `Parents`.
+    const SESSIONS = 3;
+    const PLACE = TheCall;
+    const CLOCK = Coarse;
+    const TIMES = 1;
+    const FIRST_LINE_COMES_AT_ONCE = false;
+    const CHILDREN_ARE_WORKED_OUT_AGAIN = true;
+    const PASS_BRINGS_IN = AllUpToTheFirst;
+    init = Follows::init;
+    next = Follows::next;
+    symmetry = [Told];
+    invariants = [
+        Follows::each_line_counts_for_what_the_agent_had_in_front_of_it,
+        Follows::a_search_has_the_scope_that_the_agent_was_told,
+    ];
+    // The transcript is full.
+    deadlock = false;
+}
+
+model steps_of_agy {
+    ..rewinds_in_one_file;
+    const HARNESS = BeginsItsStepsAgain;
+}
+
+model branches_of_pi {
+    ..rewinds_in_one_file;
+    const HARNESS = NamesTheOneBefore;
+}
+
+model several_files_of_codex {
+    ..rewinds_in_one_file;
+    const HARNESS = BeginsAnotherFile;
+}
+
+model files_in_any_order {
+    ..several_files_of_codex;
+    const LINES = 4;
+    const FILES_COME_ONE_BY_ONE = true;
+    invariants = [Follows::the_order_of_the_files_does_not_matter];
+}
+
+model a_line_follows_the_one_ahead_of_it {
+    ..rewinds_in_one_file;
+    const A_LINE_FOLLOWS = TheOneAheadInTheFile;
+    expect = invariant(Follows::each_line_counts_for_what_the_agent_had_in_front_of_it);
+}
+
+// The second of two rewinds.
+model a_line_follows_the_one_ahead_of_the_gap {
+    ..steps_of_agy;
+    const A_LINE_FOLLOWS = TheOneAheadOfTheGap;
+    expect = invariant(Follows::each_line_counts_for_what_the_agent_had_in_front_of_it);
+}
+
+model a_branch_follows_the_one_ahead_of_it {
+    ..branches_of_pi;
+    const A_LINE_FOLLOWS = TheOneAheadInTheFile;
+    expect = invariant(Follows::each_line_counts_for_what_the_agent_had_in_front_of_it);
+}
+
+model a_later_file_of_codex_follows_nothing {
+    ..several_files_of_codex;
+    const A_LINE_FOLLOWS = TheOneAheadInTheFile;
+    expect = invariant(Follows::each_line_counts_for_what_the_agent_had_in_front_of_it);
+}
+
+model a_hook_counts_only_from_its_own_line {
+    ..rewinds_in_one_file;
+    const A_HOOK_COUNTS_FROM_ITS_PROMPT = false;
+    expect = invariant(Follows::each_line_counts_for_what_the_agent_had_in_front_of_it);
+}
+
+// The RFD's words at 3b05194: "each line follows another one, and counts for the same as that one". That is not so for a line
+// that follows a prompt whose block was given up.
+model a_line_counts_for_the_same_as_a_prompt_without_its_block {
+    ..rewinds_in_one_file;
+    const A_PROMPT_PASSES_ITS_HOOK_ON = true;
+    expect = invariant(Follows::each_line_counts_for_what_the_agent_had_in_front_of_it);
+}
+
+model a_later_file_keeps_what_it_was_first_taken_for {
+    ..files_in_any_order;
+    const FILES_ARE_WORKED_OUT_AGAIN = false;
+    expect = invariant(Follows::the_order_of_the_files_does_not_matter);
+}
+
+model an_earlier_block_can_count_again {
+    ..rewinds_in_one_file;
+    invariants = [Follows::no_earlier_block_counts_again];
+    expect = invariant(Follows::no_earlier_block_counts_again);
+}
+
+model a_block_can_stand_behind_its_prompt {
+    ..rewinds_in_one_file;
+    invariants = [Follows::no_prompt_counts_for_a_block_behind_it];
+    expect = invariant(Follows::no_prompt_counts_for_a_block_behind_it);
+}
+
+// ─── The table ────────────────────────────────────────────────────────────────
+
+const A_ROW_FOR: RowFor;
+const A_ROW_SAYS_WHERE_ITS_BLOCK_STANDS: Bool;
+
+type RowFor =
+    // "A row wherever it changes from one line of a file to the next."
+    | EachChange
+    // Also for a block that says the same as what counted ahead of it.
+    | EachChangeAndEachBlock
+
+struct Row {
+    told: Option<Told>,
+    // The line of the block, if that stands behind the prompt that it counts for. Otherwise the row's own line.
+    from: Line,
+}
+
+// Which line another one follows is not in the table: the first one of a file of Codex has it from `indexed`, with each file's
+// first number and time, and the others from the reader. What a file begins with is not stored, but looked up in the file that
+// it goes on from.
+struct Rows {
+    talk: Follows,
+    indexed: Set<File>,
+    rows: Map<Line, Option<Row>>,
+}
+
+impl Rows {
+    action init() -> Rows {
+        let talk = Follows::init();
+        Rows { talk, indexed: {}, rows: {i -> None for i: Line} }
+    }
+
+    fn file(self, i: Line) -> File {
+        self.talk.lines[i - 1].file
+    }
+
+    fn row_of(self, i: Line) -> Option<Row> {
+        let there = {j for j in 1..=i if self.file(j) == self.file(i) && self.rows[j] != None};
+        if there == {} { None } else { self.rows[there.max()] }
+    }
+
+    fn file_begins_with(self, f: File) -> Option<Told> {
+        self.counts_behind(self.talk.follows(self.talk.first_of(f), self.indexed))
+    }
+
+    fn counts_for(self, i: Line) -> Option<Told> {
+        match self.row_of(i) {
+            Some(row) => row.told,
+            None => self.file_begins_with(self.file(i)),
+        }
+    }
+
+    // Whoever follows a prompt does not follow the block behind it.
+    fn counts_behind(self, i: Line) -> Option<Told> {
+        if i == 0 {
+            None
+        } else {
+            match self.row_of(i) {
+                Some(row) => if A_ROW_SAYS_WHERE_ITS_BLOCK_STANDS && row.from > i {
+                    self.counts_behind(self.talk.follows(i, self.indexed))
+                } else {
+                    row.told
+                },
+                None => self.file_begins_with(self.file(i)),
+            }
+        }
+    }
+
+    fn with_row(self, i: Line, told: Option<Told>, from: Line) -> Rows {
+        Rows { ..self, rows: self.rows.update(i, Some(Row { told, from })) }
+    }
+
+    fn with_line(self, i: Line) -> Rows {
+        let block = block_of(self.talk.lines[i - 1].what);
+        let has_to = A_ROW_FOR == EachChangeAndEachBlock && block != None;
+        let told = match block {
+            Some(told) => told,
+            None => self.counts_behind(self.talk.follows(i, self.indexed)),
+        };
+        if i > 1 && self.file(i - 1) == self.file(i) && self.talk.hook_of(i - 1, self.indexed) != None {
+            if has_to || self.counts_for(i - 1) != told { self.with_row(i - 1, told, i) } else { self }
+        } else {
+            // Without a row of its own it has the one ahead of it in the file.
+            if has_to || self.counts_for(i) != told { self.with_row(i, told, i) } else { self }
+        }
+    }
+
+    fn with_lines(self, f: File, i: Int) -> Rows {
+        if i > self.talk.lines.len() {
+            self
+        } else {
+            let now = if self.file(i) == f { self.with_line(i) } else { self };
+            now.with_lines(f, i + 1)
+        }
+    }
+
+    action a_file_is_indexed(self, f: File) -> Rows {
+        require !(f in self.indexed) && exists i in 1..=self.talk.lines.len() { self.file(i) == f };
+        Rows { ..self, indexed: self.indexed | {f} }.with_lines(f, 1)
+    }
+
+    // A file that is indexed already goes on in the index.
+    action the_talk_goes_on(self) -> Rows {
+        let talk = self.talk.next();
+        let now = Rows { ..self, talk };
+        let count = talk.lines.len();
+        if count > self.talk.lines.len() && talk.lines[count - 1].file in self.indexed {
+            now.with_lines(talk.lines[count - 1].file, count)
+        } else {
+            now
+        }
+    }
+
+    action next(self) -> Rows {
+        any {
+            self.the_talk_goes_on(),
+            any f: File {
+                self.a_file_is_indexed(f)
+            },
+        }
+    }
+
+    fn the_rows_are_enough(self) -> Bool {
+        (all i in 1..=self.talk.lines.len() { self.file(i) in self.indexed }) ==>
+            all i in 1..=self.talk.lines.len() { self.counts_for(i) == self.talk.lines[i - 1].dealt_with_for }
+    }
+}
+
+model rows_for_several_files {
+    ..several_files_of_codex;
+    const LINES = 4;
+    init = Rows::init;
+    next = Rows::next;
+    invariants = [Rows::the_rows_are_enough];
+}
+
+model rows_for_steps {
+    ..rows_for_several_files;
+    const HARNESS = BeginsItsStepsAgain;
+}
+
+model rows_for_branches {
+    ..rows_for_several_files;
+    const HARNESS = NamesTheOneBefore;
+}
+
+// The RFD's text at 3b05194 is enough as long as a session is one file.
+model a_row_only_for_a_change_in_one_file {
+    ..rows_for_steps;
+    const A_ROW_FOR = EachChange;
+}
+
+model a_row_only_for_a_change_among_branches {
+    ..rows_for_branches;
+    const A_ROW_FOR = EachChange;
+}
+
+// But a block of a later file can say what that file was taken to begin with, and an earlier file changes that.
+model a_row_only_for_a_change_in_several_files {
+    ..rows_for_several_files;
+    const A_ROW_FOR = EachChange;
+    expect = invariant(Rows::the_rows_are_enough);
+}
+
+model a_row_does_not_say_where_its_block_stands {
+    ..rows_for_steps;
+    const A_ROW_SAYS_WHERE_ITS_BLOCK_STANDS = false;
+    expect = invariant(Rows::the_rows_are_enough);
+}
+
+// ─── Subagents ────────────────────────────────────────────────────────────────
+
+const SESSIONS: Int;
+const PLACE: Place;
+const CLOCK: Clock;
+const TIMES: Int;
+// Whether nothing is written between the call that starts a subagent and the subagent's first line.
+const FIRST_LINE_COMES_AT_ONCE: Bool;
+const CHILDREN_ARE_WORKED_OUT_AGAIN: Bool;
+const PASS_BRINGS_IN: BringsIn;
+
+// The first is the session, the second its subagent, the third the subagent's own.
+type Session = 1..=SESSIONS;
+
+type Time = 0..=TIMES;
+
+// How the parent's place is found.
+type Place =
+    | TheCall
+    // The parent's last line that is not later than the subagent's first.
+    | TheTime
+
+type Clock =
+    // Several lines can have the same time.
+    | Coarse
+    | EachLineLater
+
+// What the pass of a search reads before the caller's scope is looked up, besides the caller's own lines.
+type BringsIn =
+    | NothingElse
+    | ItsParent
+    | AllUpToTheFirst
+
+struct Said {
+    // None is any other line.
+    block: Option<Option<Told>>,
+    time: Time,
+    // History.
+    heard: Option<Told>,
+}
+
+struct Parents {
+    time: Time,
+    lines: Map<Session, Seq<Said>>,
+    // How many lines the parent had, with the call. None if it has not begun.
+    called_at: Map<Session, Option<Line>>,
+    // The index: how many lines it has, and what each session begins with.
+    indexed: Map<Session, Line>,
+    begins_with: Map<Session, Option<Told>>,
+}
+
+impl Parents {
+    action init() -> Parents {
+        Parents {
+            time: 0,
+            lines: {s -> [] for s: Session},
+            called_at: {s -> if s == 1 { Some(0) } else { None } for s: Session},
+            indexed: {s -> 0 for s: Session},
+            begins_with: {s -> None for s: Session},
+        }
+    }
+
+    // What the agent of this session has been told, by its own blocks or before it began.
+    fn knows(self, s: Session) -> Option<Told> {
+        if self.lines[s].len() > 0 {
+            self.lines[s][self.lines[s].len() - 1].heard
+        } else {
+            match self.called_at[s] {
+                Some(at) => if s == 1 || at == 0 { None } else { self.lines[s - 1][at - 1].heard },
+                None => None,
+            }
+        }
+    }
+
+    fn is_waited_for(self) -> Bool {
+        FIRST_LINE_COMES_AT_ONCE && exists s: Session { s != 1 && self.called_at[s] != None && self.lines[s].len() == 0 }
+    }
+
+    action a_line_is_written(self, s: Session, block: Option<Option<Told>>) -> Parents {
+        require self.called_at[s] != None && self.lines[s].len() < LINES;
+        require !self.is_waited_for() || self.lines[s].len() == 0 && s != 1;
+        require CLOCK == Coarse || self.time < TIMES;
+        let time = if CLOCK == Coarse { self.time } else { self.time + 1 };
+        let heard = match block {
+            Some(told) => told,
+            None => self.knows(s),
+        };
+        Parents { ..self, time, lines: self.lines.update(s, self.lines[s].push(Said { block, time, heard })) }
+    }
+
+    action time_passes(self) -> Parents {
+        require CLOCK == Coarse && self.time < TIMES;
+        Parents { ..self, time: self.time + 1 }
+    }
+
+    // The parent's last line is the call.
+    action a_subagent_begins(self, s: Session) -> Parents {
+        require s != 1 && self.called_at[s] == None && self.lines[s - 1].len() > 0 && !self.is_waited_for();
+        Parents { ..self, called_at: self.called_at.update(s, Some(self.lines[s - 1].len())) }
+    }
+
+    // What `recalld` makes of it.
+
+    // What the first `count` lines of a session say, if the index has them.
+    fn stored_for(self, s: Session, count: Int) -> Option<Told> {
+        let blocks = {i for i in 0..count if self.lines[s][i].block != None};
+        if blocks == {} {
+            self.begins_with[s]
+        } else {
+            match self.lines[s][blocks.max()].block {
+                Some(told) => told,
+                None => None,
+            }
+        }
+    }
+
+    fn found_place(self, s: Session) -> Int {
+        match PLACE {
+            TheCall => match self.called_at[s] {
+                Some(at) => at,
+                None => 0,
+            },
+            TheTime => if self.lines[s].len() == 0 {
+                0
+            } else {
+                {i for i in 0..self.lines[s - 1].len() if self.lines[s - 1][i].time <= self.lines[s][0].time}.len()
+            },
+        }
+    }
+
+    fn worked_out(self, s: Session) -> Parents {
+        if s == 1 || self.indexed[s] == 0 {
+            self
+        } else {
+            let at = self.found_place(s);
+            let told = if self.indexed[s - 1] < at { None } else { self.stored_for(s - 1, at) };
+            Parents { ..self, begins_with: self.begins_with.update(s, told) }
+        }
+    }
+
+    fn worked_out_from(self, s: Session) -> Parents {
+        let now = self.worked_out(s);
+        if s == SESSIONS || !CHILDREN_ARE_WORKED_OUT_AGAIN { now } else { now.worked_out_from(s + 1) }
+    }
+
+    fn with_the_lines_of(self, s: Session) -> Parents {
+        Parents { ..self, indexed: self.indexed.update(s, self.lines[s].len()) }.worked_out_from(s)
+    }
+
+    action a_session_is_indexed(self, s: Session) -> Parents {
+        require self.indexed[s] < self.lines[s].len();
+        self.with_the_lines_of(s)
+    }
+
+    action next(self) -> Parents {
+        any {
+            self.time_passes(),
+            any s: Session {
+                self.a_subagent_begins(s),
+                self.a_session_is_indexed(s),
+                any block in {None, Some(None)} | {Some(Some(t)) for t: Told} {
+                    self.a_line_is_written(s, block)
+                },
+            },
+        }
+    }
+
+    // As soon as the session and all above it are indexed, whatever came first.
+    fn the_order_of_indexing_does_not_matter(self) -> Bool {
+        all s: Session {
+            (all t in 1..=s { self.indexed[t] == self.lines[t].len() }) ==>
+                all i in 0..self.lines[s].len() { self.stored_for(s, i + 1) == self.lines[s][i].heard }
+        }
+    }
+
+    fn after_the_pass(self, s: Session) -> Parents {
+        if s == 1 || PASS_BRINGS_IN == NothingElse {
+            self.with_the_lines_of(s)
+        } else {
+            if s == 2 || PASS_BRINGS_IN == ItsParent {
+                self.with_the_lines_of(s - 1).with_the_lines_of(s)
+            } else {
+                self.after_the_pass(s - 1).with_the_lines_of(s)
+            }
+        }
+    }
+
+    // The call is in its transcript when the search comes.
+    fn a_search_has_the_scope_that_its_caller_was_told(self) -> Bool {
+        all s: Session {
+            self.lines[s].len() > 0 ==>
+                self.after_the_pass(s).stored_for(s, self.lines[s].len()) == self.knows(s)
+        }
+    }
+
+    // Witness: the parent hears something else while the subagent of its subagent works.
+    fn no_parent_moves_meanwhile(self) -> Bool {
+        !(
+            self.lines[SESSIONS].len() > 0
+            && self.knows(SESSIONS) != None
+            && self.knows(1) != None
+            && self.knows(1) != self.knows(SESSIONS)
+            && all s: Session { self.lines[s][0].block == None || s == 1 }
+        )
+    }
+}
+
+model subagents {
+    ..rewinds_in_one_file;
+    const LINES = 2;
+    const TIMES = 0;
+    init = Parents::init;
+    next = Parents::next;
+    invariants = [
+        Parents::the_order_of_indexing_does_not_matter,
+        Parents::a_search_has_the_scope_that_its_caller_was_told,
+    ];
+}
+
+model one_subagent_for_longer {
+    ..subagents;
+    const LINES = 4;
+    const SESSIONS = 2;
+}
+
+model a_subagent_keeps_what_it_was_first_taken_for {
+    ..subagents;
+    const CHILDREN_ARE_WORKED_OUT_AGAIN = false;
+    expect = invariant(Parents::the_order_of_indexing_does_not_matter);
+}
+
+model a_new_subagent_searches_without_its_parent {
+    ..subagents;
+    const PASS_BRINGS_IN = NothingElse;
+    invariants = [Parents::a_search_has_the_scope_that_its_caller_was_told];
+    expect = invariant(Parents::a_search_has_the_scope_that_its_caller_was_told);
+}
+
+model a_subagents_subagent_searches_without_the_first {
+    ..subagents;
+    const PASS_BRINGS_IN = ItsParent;
+    invariants = [Parents::a_search_has_the_scope_that_its_caller_was_told];
+    expect = invariant(Parents::a_search_has_the_scope_that_its_caller_was_told);
+}
+
+// `agy` writes whole seconds.
+model an_assignment_in_the_same_second {
+    ..one_subagent_for_longer;
+    const PLACE = TheTime;
+    const LINES = 2;
+    const TIMES = 1;
+    const FIRST_LINE_COMES_AT_ONCE = true;
+    invariants = [Parents::the_order_of_indexing_does_not_matter];
+    expect = invariant(Parents::the_order_of_indexing_does_not_matter);
+}
+
+// Also with exact times, if the parent hears something between its call and the subagent's first line.
+model an_assignment_before_the_subagents_first_line {
+    ..one_subagent_for_longer;
+    const PLACE = TheTime;
+    const LINES = 3;
+    const CLOCK = EachLineLater;
+    const TIMES = 6;
+    invariants = [Parents::the_order_of_indexing_does_not_matter];
+    expect = invariant(Parents::the_order_of_indexing_does_not_matter);
+}
+
+model exact_times_are_enough_if_the_first_line_comes_at_once {
+    ..one_subagent_for_longer;
+    const PLACE = TheTime;
+    const LINES = 3;
+    const CLOCK = EachLineLater;
+    const TIMES = 6;
+    const FIRST_LINE_COMES_AT_ONCE = true;
+}
+
+model a_parent_can_move_while_its_subagents_work {
+    ..subagents;
+    invariants = [Parents::no_parent_moves_meanwhile];
+    expect = invariant(Parents::no_parent_moves_meanwhile);
+}
