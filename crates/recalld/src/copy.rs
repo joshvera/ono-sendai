@@ -1,8 +1,8 @@
 //! A pass keeps only the current session's new lines in memory. Discovery
 //! groups by the reader's identity, never by a file name supplied in text.
 use crate::{
-    Record, Result,
-    files::{self, Input, Stamp},
+    Error, Record, Result,
+    files::{self, Input, Missed, Stamp},
     parts,
     read::{self, Cursor, Position, Scan},
 };
@@ -10,22 +10,69 @@ use ono_harnesses::{
     event::Harness,
     history::{full::About, redact::Secrets},
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use std::{
     collections::{HashMap, HashSet},
+    fmt::{self, Display},
     os::unix::ffi::OsStrExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
+/// What a session has named, and what of its files need not be read again
+/// because of that. One is worth nothing without the other, so they are
+/// dropped together.
 #[derive(Default)]
 pub(crate) struct Memory {
     pub secrets: Secrets,
     cursors: HashMap<PathBuf, Cursor>,
+    /// Second copies, and long results that were changed after they were stored.
+    settled: HashMap<PathBuf, Stamp>,
+    /// The sources whose names are in here. A file can be away, or shut, when
+    /// another one of its session is copied.
+    heard: HashSet<i64>,
 }
 
+impl Memory {
+    fn settle(&mut self, input: &Input) {
+        self.settled.insert(input.path.clone(), input.stamp);
+    }
+
+    /// Whether it has read the file that is at the path now.
+    pub fn follows(&self, path: &Path) -> bool {
+        self.cursors.get(path).is_some_and(|c| c.is_of(path))
+    }
+
+    pub fn passes_over(&self, path: &Path) -> bool {
+        self.settled.contains_key(path)
+    }
+}
+
+/// A file that belongs to no session of the record: one that has not said whose
+/// it is, or one of a forgotten session. No secret is gathered from either.
 pub(crate) struct Skipped {
     stamp: Stamp,
     waiting: bool,
+}
+
+/// The caller wants the pass to end. Any other error can be one session's alone.
+#[derive(Debug)]
+struct Stopped(Error);
+
+impl Display for Stopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for Stopped {}
+
+/// Whether the next session would fail as well, as on a full disk.
+pub(crate) fn concerns_all(error: &Error) -> bool {
+    error.is::<Stopped>()
+        || matches!(
+            error.downcast_ref(),
+            Some(rusqlite::Error::SqliteFailure(e, _))
+                if !matches!(e.code, ErrorCode::ConstraintViolation | ErrorCode::TooBig)
+        )
 }
 
 /// The writer may stop between jobs without keeping uncommitted inputs.
@@ -33,16 +80,33 @@ pub(crate) struct Skipped {
 pub enum Point {
     Reading,
     Gathered,
+    /// What was stored is clean. The log still has the old text.
+    Rewritten,
     Cleaned,
     Stored,
+    /// A subagent of a forgotten session is forgotten as well.
+    Forgotten,
 }
 
 type Poll<'a> = dyn FnMut(&Record, Point) -> Result<()> + 'a;
+
+/// Whose a file is.
+struct Whose {
+    name: String,
+    parent: Option<String>,
+    changed: bool,
+}
 
 struct Group {
     parent: Option<String>,
     inputs: Vec<Input>,
     changed: bool,
+    trouble: Option<&'static str>,
+}
+
+enum Visit {
+    Done,
+    WaitsForParent,
 }
 
 // A partially committed source has no settled file identity. This also
@@ -75,7 +139,11 @@ impl Record {
         self.progress.folder_lookup_errors = 0;
         self.progress.waiting_for_parent = 0;
         self.progress.last_error = None;
-        let result = self.copy_files(poll);
+        let mut poll = |record: &Self, at| poll(record, at).map_err(|e| Stopped(e).into());
+        let result = self.copy_files(&mut poll).map_err(|e| {
+            e.downcast()
+                .map_or_else(|other| other, |stopped: Box<Stopped>| stopped.0)
+        });
         if let Err(e) = &result {
             self.progress.last_error = Some(e.to_string());
         } else {
@@ -84,90 +152,107 @@ impl Record {
         result
     }
 
+    /// The pass goes on without it, and the next one tries again.
+    fn leave_behind(&mut self, what: impl Display, error: &Error) {
+        let error = || format!("{what}: {error}");
+        self.progress.last_error.get_or_insert_with(error);
+    }
+
     fn copy_files(&mut self, poll: &mut Poll<'_>) -> Result<()> {
         if self.pending_delete {
             self.recover()?;
         }
-        if self.progress.waiting_for_readers {
+        if self.log_has_old_text {
             self.checkpoint()?;
         }
-        let inputs = self.roots.list()?;
-        let present: HashSet<_> = inputs.iter().map(|i| &i.path).collect();
-        self.skipped.retain(|path, _| present.contains(path));
-        for memory in self.sessions.values_mut() {
-            memory.cursors.retain(|path, _| present.contains(path));
+        let listing = self.roots.list();
+        let (inputs, mut missed) = (listing.inputs, listing.missed);
+        for (path, error) in &listing.errors {
+            self.leave_behind(path.display(), error);
+        }
+        let mut settled = HashMap::new();
+        {
+            let present: HashSet<_> = inputs.iter().map(|i| &i.path).collect();
+            self.skipped.retain(|path, _| present.contains(path));
+            for memory in self.sessions.values_mut() {
+                let before = memory.cursors.len();
+                memory.cursors.retain(|path, _| present.contains(path));
+                if memory.cursors.len() != before {
+                    // What was a second copy can be the only one now.
+                    memory.settled.clear();
+                }
+                memory.settled.retain(|path, _| present.contains(path));
+                settled.extend(memory.settled.iter().map(|(p, s)| (p.clone(), *s)));
+            }
         }
         let mut groups: HashMap<String, Group> = HashMap::new();
         let mut newest = Vec::new();
+        let mut unread = 0;
         self.progress.behind = inputs.len();
-        for input in inputs {
+        for mut input in inputs {
             poll(self, Point::Reading)?;
             self.progress.behind -= 1;
+            if settled.get(&input.path) == Some(&input.stamp) {
+                continue;
+            }
             if let Some(skip) = self
                 .skipped
                 .get(&input.path)
                 .filter(|s| s.stamp == input.stamp)
             {
-                self.progress.waiting_for_parent += usize::from(skip.waiting);
+                if skip.waiting {
+                    self.progress.waiting_for_parent += 1;
+                    missed.file(&input);
+                }
                 continue;
             }
             self.skipped.remove(&input.path);
-            let stored: Option<(String, Option<String>)> = self
-                .db
-                .query_row(
-                    "SELECT s.name,s.parent FROM source f JOIN session s ON f.session=s.id
-                 WHERE f.path=? AND f.size=? AND f.mtime=? ORDER BY f.id DESC LIMIT 1",
-                    params![
-                        input.path.as_os_str().as_bytes(),
-                        input.stamp.size,
-                        input.stamp.mtime
-                    ],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let changed = stored.is_none();
-            let (name, parent) = if let Some(known) = stored {
-                known
-            } else {
-                let about = if let Some(a) = input.result_about() {
-                    Some(a)
-                } else {
-                    read::scan(&input, None, true, &mut || poll(self, Point::Reading))?
-                        .about(&input)
-                };
-                let Some(about) = about else {
+            let whose = match self.identify(&mut input, poll) {
+                Ok(Some(whose)) => whose,
+                Ok(None) => {
                     self.progress.waiting_for_parent += 1;
+                    missed.file(&input);
                     self.skip(&input, true);
                     continue;
-                };
-                let prefix = files::prefix(input.harness);
-                (
-                    format!("{prefix}-{}", about.session),
-                    about.parent.map(|id| format!("{prefix}-{id}")),
-                )
+                }
+                Err(e) if concerns_all(&e) => return Err(e),
+                Err(e) => {
+                    unread += 1;
+                    missed.file(&input);
+                    self.leave_behind(input.path.display(), &e);
+                    continue;
+                }
             };
-            let group = groups.entry(name.clone()).or_insert_with(|| {
-                newest.push(name);
+            let group = groups.entry(whose.name.clone()).or_insert_with(|| {
+                newest.push(whose.name);
                 Group {
-                    parent: parent.clone(),
+                    parent: whose.parent.clone(),
                     inputs: vec![],
                     changed: false,
+                    trouble: None,
                 }
             });
-            if group.parent != parent {
-                return Err("inconsistent session parent".into());
+            if group.parent != whose.parent {
+                group.trouble = Some("its files name different parents");
             }
-            group.changed |= changed;
+            group.changed |= whose.changed;
             group.inputs.push(input);
         }
-        self.progress.behind = groups.values().filter(|g| g.changed).count();
+        self.progress.behind = unread + groups.values().filter(|g| g.changed).count();
+        let parents: HashMap<_, _> = groups
+            .iter()
+            .map(|(name, group)| (name.clone(), group.parent.clone()))
+            .collect();
         // A child cannot be copied before a present parent has had its turn.
         // Walk up explicitly, so even a cyclic input cannot exhaust the stack.
         for name in newest {
-            let mut stack = Vec::new();
+            let mut stack: Vec<(String, Group)> = Vec::new();
             let mut next = Some(name);
             while let Some(name) = next {
                 let Some(group) = groups.remove(&name) else {
+                    if let Some((_, first)) = stack.iter_mut().find(|(n, _)| *n == name) {
+                        first.trouble = Some("cycle in session parents");
+                    }
                     break;
                 };
                 next = group.parent.clone();
@@ -177,28 +262,120 @@ impl Record {
                 if !group.changed {
                     continue;
                 }
-                if self.forgotten(&name)? {
-                    for input in &group.inputs {
-                        self.skip(input, false);
+                let files = group.inputs.len();
+                match self.visit(&name, group, &parents, &missed, poll) {
+                    Ok(Visit::Done) => {}
+                    Ok(Visit::WaitsForParent) => self.progress.waiting_for_parent += files,
+                    Err(e) if concerns_all(&e) => return Err(e),
+                    Err(e) => {
+                        self.leave_behind(&name, &e);
+                        continue;
                     }
-                } else if group
-                    .parent
-                    .as_deref()
-                    .map(|p| self.forgotten(p))
-                    .transpose()?
-                    .unwrap_or(false)
-                {
-                    self.inherit_forget(&name)?;
-                    for input in &group.inputs {
-                        self.skip(input, false);
-                    }
-                } else {
-                    self.copy_session(&name, group, poll)?;
                 }
                 self.progress.behind -= 1;
             }
         }
         Ok(())
+    }
+
+    /// None as long as the file does not say it.
+    fn identify(&self, input: &mut Input, poll: &mut Poll<'_>) -> Result<Option<Whose>> {
+        let stored = self
+            .db
+            .query_row(
+                "SELECT s.name,s.parent FROM source f JOIN session s ON f.session=s.id
+                 WHERE f.path=? AND f.size=? AND f.mtime=? ORDER BY f.id DESC LIMIT 1",
+                params![
+                    input.path.as_os_str().as_bytes(),
+                    input.stamp.size,
+                    input.stamp.mtime
+                ],
+                |r| {
+                    Ok(Whose {
+                        name: r.get(0)?,
+                        parent: r.get(1)?,
+                        changed: false,
+                    })
+                },
+            )
+            .optional()?;
+        if stored.is_some() {
+            return Ok(stored);
+        }
+        let about = match input.about() {
+            Some(about) => Some(about),
+            None => read::scan(input, None, true, &mut || poll(self, Point::Reading))?.about(input),
+        };
+        let prefix = files::prefix(input.harness);
+        Ok(about.map(|about| Whose {
+            name: format!("{prefix}-{}", about.session),
+            parent: about.parent.map(|id| format!("{prefix}-{id}")),
+            changed: true,
+        }))
+    }
+
+    fn visit(
+        &mut self,
+        name: &str,
+        group: Group,
+        parents: &HashMap<String, Option<String>>,
+        missed: &Missed,
+        poll: &mut Poll<'_>,
+    ) -> Result<Visit> {
+        if self.forgotten(name)? {
+            for input in &group.inputs {
+                self.skip(input, false);
+            }
+            return Ok(Visit::Done);
+        }
+        if let Some(parent) = &group.parent {
+            if self.forgotten(parent)? {
+                self.inherit_forget(name)?;
+                for input in &group.inputs {
+                    self.skip(input, false);
+                }
+                poll(self, Point::Forgotten)?;
+                return Ok(Visit::Done);
+            }
+            if group.trouble.is_none()
+                && !self.recorded(parent)?
+                && self.is_undecided(parent, &group, parents, missed)
+            {
+                return Ok(Visit::WaitsForParent);
+            }
+        }
+        if let Some(trouble) = group.trouble {
+            return Err(trouble.into());
+        }
+        self.copy_session(name, group, missed, poll)?;
+        Ok(Visit::Done)
+    }
+
+    fn recorded(&self, name: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session WHERE name=?)",
+            [name],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The parent is not in the record, though a file of it is there. If another
+    /// session began the parent, that one can have been forgotten, or is
+    /// forgotten later, and then nothing would lead from it to the child.
+    fn is_undecided(
+        &self,
+        parent: &str,
+        group: &Group,
+        parents: &HashMap<String, Option<String>>,
+        missed: &Missed,
+    ) -> bool {
+        match parents.get(parent) {
+            Some(above) => above.is_some(),
+            None => group.inputs.first().is_some_and(|input| {
+                let id = parent.split_once('-').map_or(parent, |(_, id)| id);
+                missed.may_have(input.harness, id)
+            }),
+        }
     }
 
     fn skip(&mut self, input: &Input, waiting: bool) {
@@ -211,32 +388,63 @@ impl Record {
         );
     }
 
-    fn copy_session(&mut self, name: &str, group: Group, poll: &mut Poll<'_>) -> Result<()> {
+    fn copy_session(
+        &mut self,
+        name: &str,
+        group: Group,
+        missed: &Missed,
+        poll: &mut Poll<'_>,
+    ) -> Result<()> {
         // Taking, rather than borrowing, makes every early exit discard staged
         // secrets and cursors, including an interruption while gathering.
         let mut memory = self.sessions.remove(name).unwrap_or_default();
+        self.copy_new(&mut memory, name, group, missed, poll)?;
+        self.sessions.insert(name.to_owned(), memory);
+        Ok(())
+    }
+
+    fn copy_new(
+        &mut self,
+        memory: &mut Memory,
+        name: &str,
+        group: Group,
+        missed: &Missed,
+        poll: &mut Poll<'_>,
+    ) -> Result<()> {
         let mut sources = load_sources(&self.db, name)?;
         let present: HashMap<_, _> = group
             .inputs
             .iter()
             .map(|i| (i.path.clone(), i.stamp))
             .collect();
+        // Its names are not in the record any more, nor in memory.
+        if let Some(input) = group.inputs.first()
+            && sources.iter().any(|s| {
+                !memory.heard.contains(&s.id)
+                    && !present.contains_key(&s.path)
+                    && missed.covers(input.harness, &s.path)
+            })
+        {
+            return Err("another file of it was not read, and can name a secret".into());
+        }
         let mut batch = Vec::new();
         let mut found = false;
+        let mut returned = false;
         let mut fresh = false;
         let mut additions = Vec::new();
         // If two copies diverge, the first can claim their shared cursor.
         // Retain both prefixes until we can tell which needs a new source.
         let multiple = group.inputs.iter().filter(|i| i.result.is_none()).count() > 1;
-        for input in group.inputs {
+        for mut input in group.inputs {
             // Results are immutable once complete. A different length is
             // conclusive. A change of path or time alone is not.
             if let Some(file) = &input.result
-                && sources.iter().any(|s| {
+                && let Some(stored) = sources.iter().find(|s| {
                     s.name == *file && s.stamp != INCOMPLETE && s.position.bytes != input.stamp.size
                 })
             {
-                self.skip(&input, false);
+                memory.heard.insert(stored.id);
+                memory.settle(&input);
                 continue;
             }
             let previous = memory.cursors.remove(&input.path).filter(|c| {
@@ -245,7 +453,23 @@ impl Record {
                         .iter()
                         .any(|s| s.path == input.path && s.position == c.position)
             });
-            let mut scan = read::scan(&input, previous, false, &mut || poll(self, Point::Reading))?;
+            let scan = read::scan(&mut input, previous, false, &mut || {
+                poll(self, Point::Reading)
+            });
+            let mut scan = match scan {
+                Ok(scan) => scan,
+                // What it names is known, so the others need not wait for it.
+                Err(e)
+                    if !concerns_all(&e)
+                        && sources
+                            .iter()
+                            .any(|s| s.path == input.path && memory.heard.contains(&s.id)) =>
+                {
+                    self.leave_behind(input.path.display(), &e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let Some(about) = scan.about(&input) else {
                 return Err("session identity disappeared".into());
             };
@@ -260,12 +484,22 @@ impl Record {
             let old = matching(&sources, &input, &scan);
             if let Some(stored) = old {
                 if input.result.is_some() && !scan.contains(stored.position) {
+                    // Other bytes. A replacement cannot change either the
+                    // record or the names we gather. If only a part was
+                    // stored, the rest of the original is gone for good.
                     if stored.stamp == INCOMPLETE {
-                        return Err("incomplete long result was rewritten".into());
+                        self.db.execute(
+                            "UPDATE source SET path=?,size=?,mtime=? WHERE id=?",
+                            params![
+                                input.path.as_os_str().as_bytes(),
+                                input.stamp.size,
+                                input.stamp.mtime,
+                                stored.id
+                            ],
+                        )?;
                     }
-                    // Equal length, different bytes. A replacement cannot
-                    // change either the record or the names we gather.
-                    self.skip(&input, false);
+                    memory.heard.insert(stored.id);
+                    memory.settle(&input);
                     continue;
                 }
                 scan.resume(stored.position)?;
@@ -278,7 +512,7 @@ impl Record {
             } else {
                 scan.offset(lines)?
             };
-            gather(
+            returned |= gather(
                 &mut memory.secrets,
                 input.result.is_some(),
                 &scan.text[..split],
@@ -297,8 +531,13 @@ impl Record {
             )?;
         }
         poll(self, Point::Gathered)?;
+        // A file can have been away while lines of another one were stored.
+        // Nobody knows that after a restart, so then they are looked through.
+        found |= returned && sources.len() > 1;
         if fresh && !sources.is_empty() && (found || self.older(name)?) {
+            self.log_has_old_text = true;
             parts::clean(&mut self.db, name, &mut memory.secrets)?;
+            poll(self, Point::Rewritten)?;
             self.checkpoint()?;
             poll(self, Point::Cleaned)?;
         }
@@ -322,9 +561,10 @@ impl Record {
         }
         for p in batch {
             let original = matching(&sources, &p.input, &p.scan);
+            memory.heard.extend(original.map(|s| s.id));
             if duplicates.contains(&p.input.path) || original.is_some_and(|s| !chosen.insert(s.id))
             {
-                self.skip(&p.input, false);
+                memory.settle(&p.input);
                 continue;
             }
             if let Some(source) = original
@@ -332,7 +572,7 @@ impl Record {
                 && source.path != p.input.path
                 && present.get(&source.path) == Some(&source.stamp)
             {
-                self.skip(&p.input, false);
+                memory.settle(&p.input);
                 continue;
             }
             let serial = sources.iter().filter(|s| !s.name.ends_with(".txt")).count();
@@ -340,11 +580,11 @@ impl Record {
             if let Some(source) = source {
                 sources.retain(|s| s.id != source.id);
                 chosen.insert(source.id);
+                memory.heard.insert(source.id);
                 sources.push(source);
             }
             memory.cursors.insert(p.input.path, p.scan.cursor);
         }
-        self.sessions.insert(name.to_owned(), memory);
         Ok(())
     }
 

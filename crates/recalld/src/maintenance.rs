@@ -1,4 +1,4 @@
-use crate::{Record, Result, files, parts};
+use crate::{Record, Result, copy::concerns_all, files, parts};
 use ono_harnesses::history::redact::RULES;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -136,6 +136,7 @@ impl Record {
     }
 
     fn delete(&mut self, names: &[String]) -> Result<()> {
+        self.log_has_old_text = true;
         let tx = self.db.transaction()?;
         for name in names {
             tx.execute("DELETE FROM session WHERE name=?", [name])?;
@@ -173,11 +174,18 @@ impl Record {
     /// A committed deletion is not a completed request while an older snapshot
     /// pins the WAL. The socket worker waits for true before replying.
     pub fn checkpoint(&mut self) -> Result<bool> {
-        let busy: i64 = self
-            .db
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-        self.progress.waiting_for_readers = busy != 0;
-        Ok(busy == 0)
+        let (busy, left, copied): (i64, i64, i64) =
+            self.db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+        if left < 0 {
+            return Err("record.db is not in WAL mode".into());
+        }
+        let is_empty = busy == 0 && left == copied;
+        self.progress.waiting_for_readers = !is_empty;
+        self.log_has_old_text &= !is_empty;
+        Ok(is_empty)
     }
 
     pub(crate) fn older(&self, name: &str) -> Result<bool> {
@@ -199,13 +207,25 @@ impl Record {
             .query_map([RULES], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut changed = 0;
+        let mut failed = None;
         for name in names {
+            // An error drops what was gathered, as in a pass.
             let mut memory = self.sessions.remove(&name).unwrap_or_default();
-            changed += parts::clean(&mut self.db, &name, &mut memory.secrets)?;
-            self.sessions.insert(name, memory);
+            self.log_has_old_text = true;
+            match parts::clean(&mut self.db, &name, &mut memory.secrets) {
+                Ok(lines) => {
+                    changed += lines;
+                    self.sessions.insert(name, memory);
+                }
+                Err(e) if concerns_all(&e) => return Err(e),
+                // The others are not worse for it.
+                Err(e) => {
+                    failed.get_or_insert_with(|| format!("{name}: {e}"));
+                }
+            }
             between(self)?;
         }
         self.wait_for_checkpoint(between)?;
-        Ok(changed)
+        failed.map_or(Ok(changed), |reason| Err(reason.into()))
     }
 }

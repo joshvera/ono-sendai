@@ -1,6 +1,6 @@
 mod support;
 use recalld::{Point, Record};
-use std::fs;
+use std::{fs, os::unix::ffi::OsStrExt};
 use support::*;
 
 #[test]
@@ -52,6 +52,66 @@ fn an_interrupted_read_does_not_mark_the_earlier_copy_clean() {
     record.pass().unwrap();
     assert!(!home.text("claude-early").contains(VALUE));
     assert_eq!(home.text("claude-early").lines().count(), 2);
+}
+
+#[test]
+fn a_second_copy_is_read_again_once_its_names_are_out_of_memory() {
+    for copy in ["shorter", "archived"] {
+        for redacts in [false, true] {
+            let home = Home::new();
+            let first = home.codex("twice", "first", &format!("{}\nhi\n", named()));
+            let text = fs::read_to_string(&first).unwrap();
+            if copy == "shorter" {
+                home.codex("twice", "second", &format!("{}\n", named()));
+            } else {
+                home.write(".codex/archived_sessions/second.jsonl", &text);
+            }
+            let mut record = home.record();
+            record.pass().unwrap();
+            assert_eq!(home.scalar("SELECT count(*) FROM source"), 1);
+
+            // Only the second copy still says that it is a secret.
+            fs::remove_file(&first).unwrap();
+            home.codex("twice", "third", &format!("{VALUE}\n"));
+            record
+                .pass_with(&mut |_, at| match at {
+                    Point::Gathered => Err("interrupted".into()),
+                    _ => Ok(()),
+                })
+                .unwrap_err();
+            if redacts {
+                // This makes a new memory, which has only what the record says.
+                old(&home);
+                record.redact(&mut |_| Ok(())).unwrap();
+            }
+            record.pass().unwrap();
+            // A shorter one cannot be told from a new file any more, so it is
+            // stored as well. Twice is better than never.
+            let sources = if copy == "shorter" { 3 } else { 2 };
+            assert_eq!(home.scalar("SELECT count(*) FROM source"), sources);
+            assert!(!home.text("codex-twice").contains(VALUE), "{copy}");
+            home.absent(VALUE);
+        }
+    }
+}
+
+#[test]
+fn a_second_copy_takes_the_place_of_a_file_that_is_gone() {
+    let home = Home::new();
+    let first = home.codex("twice", "first", "one\n");
+    let second = home.write(
+        ".codex/archived_sessions/second.jsonl",
+        fs::read(&first).unwrap(),
+    );
+    let mut record = home.record();
+    record.pass().unwrap();
+    fs::remove_file(&first).unwrap();
+    record.pass().unwrap();
+    let path: Vec<u8> = home
+        .db()
+        .query_row("SELECT path FROM source", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(path, second.as_os_str().as_bytes());
 }
 
 #[test]

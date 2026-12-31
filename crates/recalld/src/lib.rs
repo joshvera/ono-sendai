@@ -4,6 +4,7 @@ mod db;
 mod files;
 mod maintenance;
 mod parts;
+mod probe;
 mod read;
 pub mod service;
 pub use copy::Point;
@@ -44,6 +45,8 @@ pub struct Record {
     opened: Instant,
     initial_bytes: u64,
     pending_delete: bool,
+    /// Something was taken out of the record, and the log not emptied since.
+    log_has_old_text: bool,
     _lock: File,
 }
 
@@ -90,6 +93,7 @@ impl Record {
             opened: Instant::now(),
             db,
             pending_delete: false,
+            log_has_old_text: false,
             _lock: lock,
             directory,
             roots: files::Roots::new(home)?,

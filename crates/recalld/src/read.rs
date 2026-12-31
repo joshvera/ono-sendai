@@ -11,6 +11,7 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
+    path::Path,
 };
 
 const MAX: usize = 16 * 1024 * 1024;
@@ -27,6 +28,11 @@ pub(crate) struct Cursor {
 }
 
 impl Cursor {
+    pub fn is_of(&self, path: &Path) -> bool {
+        path.symlink_metadata()
+            .is_ok_and(|m| (m.dev(), m.ino()) == self.id)
+    }
+
     pub fn begins_with(&self, pos: Position) -> bool {
         pos.lines.checked_sub(1).and_then(|i| self.prefixes.get(i)) == Some(&pos.hash)
     }
@@ -71,9 +77,10 @@ impl Scan {
     }
 
     pub fn about(&self, input: &Input) -> Option<About> {
-        input
-            .result_about()
-            .or_else(|| self.cursor.reader.as_ref()?.about().cloned())
+        match &self.cursor.reader {
+            Some(reader) => reader.about().cloned(),
+            None => input.about(),
+        }
     }
 
     pub fn contains(&self, pos: Position) -> bool {
@@ -192,7 +199,7 @@ fn matches_prefix(
 }
 
 pub(crate) fn scan(
-    input: &Input,
+    input: &mut Input,
     previous: Option<Cursor>,
     probe: bool,
     poll: &mut dyn FnMut() -> Result<()>,
@@ -209,6 +216,7 @@ pub(crate) fn scan(
         });
     }
     let mut file = input.open()?;
+    let input = &*input;
     let meta = file.metadata()?;
     let id = (meta.dev(), meta.ino());
     let size = input.stamp.size;
@@ -248,9 +256,6 @@ pub(crate) fn scan(
         if Stamp::of(&file.metadata()?) != input.stamp {
             return Err("result changed during read".into());
         }
-        return Ok(scan);
-    }
-    if probe && scan.about(input).is_some() {
         return Ok(scan);
     }
     let limited = (&file).take(

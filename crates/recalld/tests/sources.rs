@@ -264,6 +264,40 @@ fn the_first_complete_parent_and_late_metadata_come_from_real_readers() {
 }
 
 #[test]
+fn worktrees_share_a_repository_also_behind_a_link() {
+    let home = Home::new();
+    let main = home.0.join("disk/main");
+    let private = main.join(".git/worktrees/side");
+    fs::create_dir_all(&private).unwrap();
+    fs::write(private.join("commondir"), "../..\n").unwrap();
+    symlink(home.0.join("disk"), home.0.join("link")).unwrap();
+    // Git writes the path by which the person went there.
+    let side = home.0.join("side");
+    fs::create_dir_all(&side).unwrap();
+    let linked = home.0.join("link/main/.git/worktrees/side");
+    fs::write(side.join(".git"), format!("gitdir: {}\n", linked.display())).unwrap();
+    // The directory itself can be a link as well.
+    let other = home.0.join("other");
+    fs::create_dir_all(&other).unwrap();
+    symlink(&private, other.join(".git")).unwrap();
+    for (id, folder) in [("main", &main), ("side", &side), ("other", &other)] {
+        let first = json!({"type":"user","cwd":folder,"message":{"content":"one"}});
+        home.claude(id, &format!("{first}\n"));
+    }
+    home.record().pass().unwrap();
+    let repositories: Vec<String> = home
+        .db()
+        .prepare("SELECT repository FROM session")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let shared = main.join(".git").to_string_lossy().into_owned();
+    assert_eq!(repositories, vec![shared; 3]);
+}
+
+#[test]
 fn once_copied_a_rewritten_long_result_cannot_hold_up_the_pass() {
     let home = Home::new();
     let transcript = home.claude("main", "first\n");
@@ -339,7 +373,8 @@ fn a_pass_never_records_a_partial_prefix_while_an_input_is_rewritten() {
         });
         assert!(reads >= 2);
         if replacement == "rewrite" {
-            assert!(pass.is_err());
+            pass.unwrap();
+            assert!(record.status().unwrap().progress.last_error.is_some());
             assert_eq!(home.scalar("SELECT count(*) FROM source"), 0);
             record.pass().unwrap();
             assert_eq!(
@@ -394,17 +429,19 @@ fn a_long_result_that_grows_during_the_read_must_wait_until_it_is_finished() {
     let path = home.result("growing", "unfinished.txt", "before\n");
     let mut record = home.record();
     let mut reads = 0;
-    let result = record.pass_with(&mut |_, at| {
-        if at == Point::Reading {
-            reads += 1;
-            if reads == 2 {
-                append(&path, "after");
+    record
+        .pass_with(&mut |_, at| {
+            if at == Point::Reading {
+                reads += 1;
+                if reads == 2 {
+                    append(&path, "after");
+                }
             }
-        }
-        Ok(())
-    });
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(reads, 2);
-    assert!(result.is_err());
+    assert!(record.status().unwrap().progress.last_error.is_some());
     assert_eq!(home.scalar("SELECT count(*) FROM source"), 0);
     age(&path);
     record.pass().unwrap();

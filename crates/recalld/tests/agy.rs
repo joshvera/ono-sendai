@@ -48,6 +48,8 @@ fn the_database_parent_is_resolved_separately_and_late_folders_reach_descendants
         let mut record = home.record();
         record.pass().unwrap();
         assert_eq!(record.status().unwrap().missing_folder, 3);
+        // In the first turn there is no database yet.
+        assert_eq!(record.status().unwrap().progress.folder_lookup_errors, 0);
         let db = Connection::open(home.0.join(DATABASE)).unwrap();
         db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries(conversation_id,workspace_uris); PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
         db.execute(
@@ -69,6 +71,30 @@ fn the_database_parent_is_resolved_separately_and_late_folders_reach_descendants
         );
         assert_eq!(record.status().unwrap().progress.folder_lookup_errors, 0);
         assert_eq!(home.0.join(format!("{DATABASE}-wal")).exists(), live);
+    }
+}
+
+#[test]
+fn a_folder_that_agy_has_not_written_is_no_failed_lookup() {
+    for row in [
+        "",
+        "INSERT INTO conversation_summaries VALUES('top',NULL)",
+        "INSERT INTO conversation_summaries VALUES('top','[]')",
+    ] {
+        let home = Home::new();
+        home.agy("top", FIRST);
+        Connection::open(home.0.join(DATABASE))
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE conversation_summaries(conversation_id,workspace_uris);
+                 INSERT INTO conversation_summaries VALUES('other','[\"file:///other\"]');{row}"
+            ))
+            .unwrap();
+        let mut record = home.record();
+        record.pass().unwrap();
+        let status = record.status().unwrap();
+        assert_eq!((status.sessions, status.missing_folder), (1, 1), "{row}");
+        assert_eq!(status.progress.folder_lookup_errors, 0, "{row}");
     }
 }
 

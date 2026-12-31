@@ -1,11 +1,13 @@
 //! Resolve harness roots once. A transcript cannot add a path to this list.
-use crate::{Result, db};
+use crate::{Error, Result, db};
 use ono_harnesses::{
     event::Harness,
     history::full::{About, Reader},
 };
+use rusqlite::OptionalExtension;
 use std::{
-    fs::{self, File, Metadata, OpenOptions},
+    ffi::OsStr,
+    fs::{self, DirEntry, File, Metadata, OpenOptions},
     io::{self, ErrorKind},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -41,6 +43,65 @@ pub(crate) struct Input {
     pub stamp: Stamp,
     pub harness: Harness,
     pub result: Option<String>,
+}
+
+/// What this pass did not read, though it is there or may be. It can name a
+/// secret, or be a session whose parent was forgotten.
+#[derive(Default)]
+pub(crate) struct Missed {
+    files: Vec<(Harness, PathBuf)>,
+    folders: Vec<(Harness, PathBuf)>,
+}
+
+impl Missed {
+    pub fn file(&mut self, input: &Input) {
+        self.files.push((input.harness, input.path.clone()));
+    }
+
+    /// Whether the file that was recorded at this path can be one of them. Codex
+    /// compresses its files and moves them, and keeps their names.
+    pub fn covers(&self, harness: Harness, recorded: &Path) -> bool {
+        fn unpacked(path: &Path) -> Option<&OsStr> {
+            if path.extension().is_some_and(|s| s == "zst") {
+                path.file_stem()
+            } else {
+                path.file_name()
+            }
+        }
+        let is_it = |path: &Path| {
+            path == recorded || harness == Harness::Codex && unpacked(path) == unpacked(recorded)
+        };
+        self.files.iter().any(|(h, p)| *h == harness && is_it(p))
+            || self
+                .folders
+                .iter()
+                .any(|(_, dir)| recorded.starts_with(dir))
+    }
+
+    /// Whether one of them can be the transcript of this session. Its first line
+    /// was not read, so there is only the ID that harnesses put into a path.
+    pub fn may_have(&self, harness: Harness, id: &str) -> bool {
+        self.files
+            .iter()
+            .any(|(h, p)| *h == harness && p.to_string_lossy().contains(id))
+            || self.folders.iter().any(|(h, _)| *h == harness)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Listing {
+    pub inputs: Vec<Input>,
+    pub missed: Missed,
+    pub errors: Vec<(PathBuf, Error)>,
+}
+
+/// What a directory has at one path.
+enum Entry {
+    Folder,
+    File(Input),
+    /// A long result that is not known to be finished.
+    Young(Input),
+    Other,
 }
 
 pub(crate) fn prefix(h: Harness) -> &'static str {
@@ -89,55 +150,45 @@ impl Roots {
         })
     }
 
-    pub fn list(&self) -> Result<Vec<Input>> {
-        let mut inputs = Vec::new();
+    /// Goes on after an error. One file or directory says nothing of the others.
+    pub fn list(&self) -> Listing {
+        let mut found = Listing::default();
         for (h, root) in &self.folders {
             let mut dirs = vec![root.clone()];
             while let Some(dir) = dirs.pop() {
                 let entries = match fs::read_dir(&dir) {
                     Ok(entries) => entries,
                     Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e.into()),
+                    Err(e) => {
+                        found.missed.folders.push((*h, dir.clone()));
+                        found.errors.push((dir, e.into()));
+                        continue;
+                    }
                 };
                 for entry in entries {
-                    let entry = entry?;
-                    let path = entry.path();
-                    let ty = entry.file_type()?;
-                    if ty.is_dir() {
-                        if *h != Harness::Agy || entry.file_name() != "chunks" {
-                            dirs.push(path);
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(e) => {
+                            found.missed.folders.push((*h, dir.clone()));
+                            found.errors.push((dir.clone(), e.into()));
+                            break;
                         }
-                        continue;
-                    }
-                    if !ty.is_file() {
-                        continue;
-                    }
-                    let result = if *h == Harness::Claude {
-                        result_name(root, &path)
-                    } else {
-                        None
                     };
-                    if result.is_none() && Reader::new(*h, &path).is_none() {
-                        continue;
+                    let path = entry.path();
+                    match look(*h, root, &entry) {
+                        Ok(Entry::Folder) => dirs.push(path),
+                        Ok(Entry::File(input)) => found.inputs.push(input),
+                        Ok(Entry::Young(input)) => found.missed.file(&input),
+                        Ok(Entry::Other) => {}
+                        Err(e) => {
+                            found.missed.files.push((*h, path.clone()));
+                            found.errors.push((path, e.into()));
+                        }
                     }
-                    let meta = match entry.metadata() {
-                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                        m => m?,
-                    };
-                    if result.is_some()
-                        && meta.modified()?.elapsed().unwrap_or_default() < Duration::from_secs(5)
-                    {
-                        continue;
-                    }
-                    inputs.push(Input {
-                        harness: *h,
-                        stamp: Stamp::of(&meta),
-                        path,
-                        result,
-                    });
                 }
             }
         }
+        let inputs = &mut found.inputs;
         let paths: std::collections::HashSet<_> = inputs.iter().map(|i| i.path.clone()).collect();
         inputs.retain(|i| match i.harness {
             Harness::Codex if i.compressed() => !paths.contains(&i.path.with_extension("")),
@@ -147,19 +198,65 @@ impl Roots {
             _ => true,
         });
         inputs.sort_by(|a, b| b.stamp.mtime.cmp(&a.stamp.mtime).then(a.path.cmp(&b.path)));
-        Ok(inputs)
+        found
     }
 
+    /// None if `agy` has not said it. It writes its database after the first
+    /// turn, and has no row for some conversations.
     pub fn agy_folder(&self, session: &str) -> Result<Option<PathBuf>> {
-        let conn = db::readonly(&self.agy.join("conversation_summaries.db"))?;
-        let json: String = conn.query_row(
-            "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id=?",
-            [session],
-            |r| r.get(0),
-        )?;
+        let path = self.agy.join("conversation_summaries.db");
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            there => there?,
+        };
+        let json: Option<Option<String>> = db::readonly(&path)?
+            .query_row(
+                "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id=?",
+                [session],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(json) = json.flatten() else {
+            return Ok(None);
+        };
         let list: Vec<String> = serde_json::from_str(&json)?;
         Ok(list.first().and_then(|s| file_uri(s)))
     }
+}
+
+fn look(harness: Harness, root: &Path, entry: &DirEntry) -> io::Result<Entry> {
+    let path = entry.path();
+    let ty = entry.file_type()?;
+    if ty.is_dir() {
+        // `agy` keeps copies of the transcript there.
+        let is_copy = harness == Harness::Agy && entry.file_name() == "chunks";
+        return Ok(if is_copy { Entry::Other } else { Entry::Folder });
+    }
+    if !ty.is_file() {
+        return Ok(Entry::Other);
+    }
+    let result = if harness == Harness::Claude {
+        result_name(root, &path)
+    } else {
+        None
+    };
+    if result.is_none() && Reader::new(harness, &path).is_none() {
+        return Ok(Entry::Other);
+    }
+    let meta = entry.metadata()?;
+    let is_young =
+        result.is_some() && meta.modified()?.elapsed().unwrap_or_default() < Duration::from_secs(5);
+    let input = Input {
+        harness,
+        stamp: Stamp::of(&meta),
+        path,
+        result,
+    };
+    Ok(if is_young {
+        Entry::Young(input)
+    } else {
+        Entry::File(input)
+    })
 }
 
 fn file_uri(s: &str) -> Option<PathBuf> {
@@ -208,8 +305,11 @@ fn result_name(root: &Path, path: &Path) -> Option<String> {
 }
 
 impl Input {
-    pub fn result_about(&self) -> Option<About> {
-        self.result.as_ref()?;
+    /// What the path alone says. That is enough for Claude Code.
+    pub fn about(&self) -> Option<About> {
+        if self.result.is_none() {
+            return Reader::new(self.harness, &self.path)?.about().cloned();
+        }
         let id = self.path.parent()?.parent()?.file_name()?.to_str()?;
         Some(About {
             session: id.to_owned(),
@@ -222,12 +322,20 @@ impl Input {
     pub fn compressed(&self) -> bool {
         self.path.extension().is_some_and(|s| s == "zst")
     }
-    pub fn open(&self) -> Result<File> {
+    /// A session that is in use grows between the look at its directory and this
+    /// one, so the open file says from now on what was read. A long result is
+    /// finished. One that is not waits for another pass.
+    pub fn open(&mut self) -> Result<File> {
         let file = regular(&self.path)?;
-        let m = file.metadata()?;
-        if !m.is_file() || Stamp::of(&m) != self.stamp {
-            return Err("input changed during discovery".into());
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err("not a regular file".into());
         }
+        let stamp = Stamp::of(&meta);
+        if self.result.is_some() && stamp != self.stamp {
+            return Err("long result is still being written".into());
+        }
+        self.stamp = stamp;
         Ok(file)
     }
 }
@@ -294,11 +402,15 @@ pub(crate) fn repository(folder: &Path) -> Option<String> {
         .canonicalize()
         .ok()?;
     for dir in folder.ancestors() {
-        let git = dir.join(".git");
+        // Resolved at each step, since `pointer` follows no link.
+        let Ok(git) = dir.join(".git").canonicalize() else {
+            continue;
+        };
         let git = if git.is_dir() {
             git
         } else if let Some(link) = pointer(&git) {
-            dir.join(link.strip_prefix("gitdir: ")?)
+            let git = dir.join(link.strip_prefix("gitdir: ")?);
+            git.canonicalize().ok().filter(|p| p.is_dir())?
         } else {
             continue;
         };

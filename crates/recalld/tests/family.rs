@@ -87,8 +87,9 @@ fn errors_during_cleaning_never_promote_staged_secrets() {
             "CREATE TRIGGER fail BEFORE DELETE ON part BEGIN SELECT raise(ABORT,'injected'); END;",
         )
         .unwrap();
-    assert!(record.pass().is_err());
-    assert!(record.status().unwrap().progress.last_error.is_some());
+    record.pass().unwrap();
+    let error = record.status().unwrap().progress.last_error.unwrap();
+    assert!(error.contains("injected"), "{error}");
     assert!(home.text("claude-retry").contains(VALUE));
     home.db().execute_batch("DROP TRIGGER fail").unwrap();
     record.pass().unwrap();
