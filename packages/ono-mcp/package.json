@@ -4,7 +4,7 @@
   "type": "module",
   "exports": { ".": "./src/index.ts" },
   "imports": { "#src/*": "./src/*.ts" },
-  "scripts": { "test": "node --test test/*.test.mjs" },
+  "scripts": { "test": "node --test --test-timeout=120000 test/*.test.mjs" },
   "dependencies": {
     "ono-otp": "workspace:*"
   }

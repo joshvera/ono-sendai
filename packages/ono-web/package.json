@@ -10,7 +10,7 @@
     "build": "node build.mjs",
     "dev": "node build.mjs --serve",
     "typecheck": "tsc --noEmit -p .",
-    "test": "pnpm run typecheck && node --test test/*.test.mjs"
+    "test": "pnpm run typecheck && node --test --test-timeout=120000 test/*.test.mjs"
   },
   "dependencies": {
     "ono-otp": "workspace:*",

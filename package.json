@@ -4,7 +4,7 @@
   "packageManager": "pnpm@10.28.0",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "pnpm -r run test"
+    "test": "node --test tools/test-group.test.mjs && pnpm -r run test"
   },
   "devDependencies": {
     "typescript": "5.9.3"

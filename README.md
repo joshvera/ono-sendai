@@ -413,3 +413,7 @@ node tools/spock/check.mjs                        # every drive and every model
 
 The last one takes a lot of time and memory. The largest model peaks around 17 GiB, so CI splits the work. On first use the script downloads Spock v0.18.0, pinned by checksum.
 Tests with the real agents, such as `crates/ono/tests/first_idle.rs`, are ignored by default and say what they need.
+
+For a standalone mutant, run e.g. `node tools/test-group.mjs 120000 pnpm --filter ono-worker test`.
+The limit is in milliseconds. The wrapper ends the whole process group on timeout or interruption,
+including a looping test that cannot run its own timeout callback. The Spock drive runner does this for each spec.
