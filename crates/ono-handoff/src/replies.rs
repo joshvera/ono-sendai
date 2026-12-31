@@ -83,6 +83,12 @@ pub(crate) fn prompt(
     }
 }
 
+/// `agents_submission`, asked whether the prompt was for its session alone. Any other can be for whoever has the role when ono delivers
+/// it, and the answer does not say so.
+pub(crate) fn is_for_its_session_alone(content: &Value) -> bool {
+    matches!(answer::<Submission>(content, "submission"), Answer::Says(said) if said.delivery == "turn")
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Project {
@@ -152,6 +158,12 @@ fn seated(seat: &Value) -> Result<SessionAddress, WhyNoHolder> {
 struct Agent {
     id: String,
     status: String,
+}
+
+/// `agents_get`, asked whether this session is known to have ended. ono says `archived` also of one that it is still to close, and
+/// knows nothing of one that was erased.
+pub(crate) fn has_ended(content: &Value, session: &SessionAddress) -> bool {
+    matches!(answer::<Agent>(content, "agent"), Answer::Says(said) if said.id == session.as_str() && said.status == "unavailable")
 }
 
 /// `agents_get`, asked whether this session lives.

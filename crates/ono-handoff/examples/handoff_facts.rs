@@ -1,6 +1,6 @@
 //! Replays `specs/handoff-answers.spock`, and the part of `specs/handoff-recovery.spock` that needs no ono, against the real
-//! `assess`, for `spock test`. With `assess` as its argument, it only answers `drive/recovery.mjs`, which has the replies of the
-//! real ono.
+//! `assess`, for `spock test`. With `assess` as its argument, it only answers `drive/recovery.mjs` and `drive/unconfirmed.mjs`,
+//! which have the replies of the real ono.
 //!
 //! This is the world around a reader: a clock, who has the role, what the product has seen. What is `found` comes from the crate.
 
@@ -731,6 +731,221 @@ impl World for Weighing {
     }
 }
 
+// ─── What clears a start ─────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+enum WhatItSays {
+    ItStarted,
+    ItNeverStarts,
+    InPartOnly,
+    NothingFound,
+    BothOfThem,
+    NoAnswer,
+    AnotherWhy,
+}
+
+impl WhatItSays {
+    /// `other` is any reason that the spec has no name for.
+    fn fact(self, other: Why) -> Result<ActionFact> {
+        Ok(match self {
+            Self::ItStarted => ActionFact::Started,
+            Self::ItNeverStarts => ActionFact::NotStarted,
+            Self::InPartOnly => in_part()?,
+            Self::NothingFound => ActionFact::Unknown(Why::NoEvidence),
+            Self::BothOfThem => ActionFact::Unknown(Why::Contradictory),
+            Self::NoAnswer => ActionFact::Unknown(Why::NotAnswered),
+            Self::AnotherWhy => ActionFact::Unknown(other),
+        })
+    }
+
+    fn of(fact: &ActionFact) -> Self {
+        match fact {
+            ActionFact::Started => Self::ItStarted,
+            ActionFact::NotStarted => Self::ItNeverStarts,
+            ActionFact::Unknown(why) => match why {
+                Why::MatchedInPart(_) => Self::InPartOnly,
+                Why::NoEvidence => Self::NothingFound,
+                Why::Contradictory => Self::BothOfThem,
+                Why::NotAnswered => Self::NoAnswer,
+                _ => Self::AnotherWhy,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+enum Behind {
+    TakenPrompt,
+    RefusedPrompt,
+    CancelledPrompt,
+    EndedTurn,
+    OpenPrompt,
+    ACreate,
+    AJob,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct ALook {
+    fact: WhatItSays,
+    span: Span,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct Judged {
+    result: ALook,
+    is_clear: bool,
+}
+
+#[derive(Serialize)]
+struct Clearing {
+    behind: Behind,
+    list: Vec<ALook>,
+    found: Maybe<Judged>,
+    /// Which of the replies that come to the same for the spec, and which of the reasons.
+    #[serde(skip)]
+    variant: usize,
+}
+
+impl Clearing {
+    /// What ono says of the prompt: its state, the error, the delivery, and whether its session has ended.
+    fn replies(&self) -> &'static [(&'static str, Option<&'static str>, &'static str, bool)] {
+        match self.behind {
+            Behind::TakenPrompt => &[
+                ("running", None, "followUp", false),
+                ("completed", None, "turn", true),
+                ("failed", Some("errored"), "followUp", false),
+                ("failed", Some("interrupted"), "steer", true),
+            ],
+            Behind::RefusedPrompt => &[("failed", Some("busy"), "turn", false)],
+            Behind::CancelledPrompt => &[
+                ("cancelled", None, "followUp", false),
+                ("failed", Some("unknown"), "turn", true),
+            ],
+            Behind::EndedTurn => &[("running", Some("unconfirmed"), "turn", true)],
+            Behind::OpenPrompt => &[
+                ("queued", None, "followUp", false),
+                ("running", Some("unconfirmed"), "turn", false),
+                ("running", Some("unconfirmed"), "followUp", true),
+                ("running", Some("not_linked"), "turn", true),
+                ("done", None, "turn", true),
+            ],
+            Behind::ACreate | Behind::AJob => &[],
+        }
+    }
+
+    fn how(&self) -> Result<How> {
+        Ok(match self.behind {
+            Behind::ACreate => How::Create {
+                key: "create-key".try_into()?,
+            },
+            Behind::AJob => How::Product {
+                kind: "job".try_into()?,
+                receipt: "receipt".try_into()?,
+            },
+            _ => How::Prompt {
+                session: "h:session-a".try_into()?,
+                request: "request-s".try_into()?,
+            },
+        })
+    }
+
+    fn ono(&self) -> Result<OnoFacts> {
+        let mut ono = OnoFacts::default();
+        let replies = self.replies();
+        let Some((state, code, delivery, has_ended)) =
+            replies.get(self.variant % replies.len().max(1))
+        else {
+            return Ok(ono);
+        };
+        let reply = |content| Reply {
+            asked_at: LATER,
+            answered_at: LATER,
+            content,
+        };
+        let mut content = json!({ "submission": {
+            "agentId": "h:session-a", "requestId": "request-s", "delivery": delivery, "state": state,
+        } });
+        if let Some(code) = code {
+            content["submission"]["error"] = json!({ "code": code });
+        }
+        let mut session = recorded("requested_session")?;
+        if *has_ended {
+            session["agent"]["status"] = json!("unavailable");
+        }
+        let about = AboutPrompt {
+            reply: reply(content),
+            session: Some(reply(session)),
+            busy: Busy::NeverTyped,
+        };
+        ono.starts.insert("s".try_into()?, about);
+        Ok(ono)
+    }
+
+    fn assess(&mut self) -> Result<bool> {
+        let others = [Why::Unread, Why::Unreadable, Why::NotFound, Why::Busy];
+        let others = others.iter().cycle().skip(self.variant);
+        let evidence = self.list.iter().zip(others).map(|(look, other)| {
+            let fact = look.fact.fact(other.clone())?;
+            Ok(seen(fact, look.span))
+        });
+        let evidence = evidence.collect::<Result<_>>()?;
+        // The record was read in the first millisecond.
+        let latest = latest("project-example", "lead", vec![start(self.how()?)?], 0)?;
+        let found = assess(&latest, &self.ono()?, &Product::of(evidence));
+        let action = &found.starts.first().ok_or("no start")?.action;
+        self.found = Maybe::Some(Judged {
+            result: ALook {
+                fact: WhatItSays::of(&action.fact),
+                span: span(action),
+            },
+            is_clear: !is_held(&found, "s"),
+        });
+        Ok(true)
+    }
+}
+
+/// Whether this start holds the task, whatever else does.
+fn is_held(found: &Assessment, start: &str) -> bool {
+    let is_it = |hold: &Hold| matches!(hold, Hold::Start(id) if id.as_str() == start);
+    found.holds.iter().any(is_it)
+}
+
+impl World for Clearing {
+    fn reset(seed: u64) -> Self {
+        let kinds = [
+            Behind::TakenPrompt,
+            Behind::RefusedPrompt,
+            Behind::CancelledPrompt,
+            Behind::EndedTurn,
+            Behind::OpenPrompt,
+            Behind::ACreate,
+            Behind::AJob,
+        ];
+        let seed = seed as usize;
+        Self {
+            behind: kinds[seed % kinds.len()],
+            list: vec![],
+            found: Maybe::None,
+            variant: seed / kinds.len(),
+        }
+    }
+
+    fn act(&mut self, action: &str, args: Vec<Value>) -> Result<bool> {
+        match action {
+            "the_product_adds" => {
+                let (fact, asked, answered) = all(args)?;
+                self.list.push(ALook {
+                    fact,
+                    span: Span { asked, answered },
+                });
+            }
+            "assess" => return self.assess(),
+            other => return Err(format!("unknown action {other}").into()),
+        }
+        Ok(true)
+    }
+}
+
 // ─── A start that was no prompt ──────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -747,7 +962,7 @@ struct Has {
 }
 
 impl Has {
-    /// All of it was seen after the record was read.
+    /// All of it was seen after the record was read, also that there is nothing.
     fn evidence(self, is_turned: bool) -> Result<Vec<facts::Observed<ActionFact>>> {
         let mut all = Vec::new();
         for (is_there, fact) in [
@@ -762,6 +977,13 @@ impl Has {
                     answered_at: LATER,
                 });
             }
+        }
+        if all.is_empty() {
+            all.push(facts::Observed {
+                fact: ActionFact::Unknown(Why::NoEvidence),
+                asked_at: LATER,
+                answered_at: LATER,
+            });
         }
         if is_turned {
             all.reverse();
@@ -898,6 +1120,9 @@ struct Asking {
     project: Option<Value>,
     holder: Option<Value>,
     submission: Option<Value>,
+    /// `agents_get` of `session`, if anybody asked.
+    #[serde(default)]
+    about_session: Option<Value>,
     /// Whether somebody vouches for the host of this start, and for that of another one.
     is_vouched: bool,
     is_another_vouched: bool,
@@ -918,6 +1143,8 @@ enum Who {
 struct Answer {
     who: Who,
     found: Found,
+    /// By the start itself, and not by a role that nobody has.
+    is_start_held: bool,
 }
 
 fn answer(asked: Asking) -> Result<Answer> {
@@ -947,7 +1174,11 @@ fn answer(asked: Asking) -> Result<Answer> {
     };
     if let Some(content) = asked.submission {
         let about = AboutPrompt {
-            reply: reply(content, 1),
+            reply: reply(content, 2),
+            // Before the other one or after it.
+            session: asked
+                .about_session
+                .map(|content| reply(content, if asked.is_turned { 1 } else { 3 })),
             busy: busy(asked.is_vouched),
         };
         ono.starts.insert("s".try_into()?, about);
@@ -958,6 +1189,7 @@ fn answer(asked: Asking) -> Result<Answer> {
     });
     let about = AboutPrompt {
         reply: reply(json!({ "submission": submission }), 1),
+        session: None,
         busy: busy(asked.is_another_vouched),
     };
     ono.starts.insert(other.id, about);
@@ -977,6 +1209,7 @@ fn answer(asked: Asking) -> Result<Answer> {
     Ok(Answer {
         who,
         found: found(asked.has, &assessed)?,
+        is_start_held: is_held(&assessed, "s"),
     })
 }
 
@@ -1037,6 +1270,7 @@ fn main() -> Result<()> {
         "holder" => drive::<Holder>(),
         "look" => drive::<Look>(),
         "weighing" => drive::<Weighing>(),
+        "clearing" => drive::<Clearing>(),
         "direct" => drive::<Direct>(),
         "assess" => {
             for line in io::stdin().lines() {

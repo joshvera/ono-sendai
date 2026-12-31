@@ -114,7 +114,7 @@ An answer counts only if it was asked for after the record was read. All times a
 ## Limits
 
 - **Many cancelled prompts hold their task although they were never typed.** Nobody can tell from ono's answers. The product has to make sure that what they ask for never ran and never can, or a person has to look. ono could help by keeping that there was an earlier attempt.
-- **A prompt that was unconfirmed when its session ended, or whose agent was erased, holds its task for good**, also if the product has proof that the work was begun. No reply can say any more that it will not come again. A person has to look.
+- **A prompt that was unconfirmed when its session ended, or whose agent was erased, holds its task for good**, also if the product has proof that the work was begun. No reply can say any more that it will not come again. A person has to look. The one exception since is a prompt with delivery `turn` whose session has ended and is not archived: with such a proof it is cleared ([`specs/handoff-unconfirmed-start.spock`](../../specs/handoff-unconfirmed-start.spock)).
 - **A worker that finished cleanly and is erased later holds its task for good**, if nobody assessed the task before that. "Not found" is the only answer from then on.
 - **So does a prompt that was noted and never sent**, since its writer died in between. ono says `unknownSubmission` for good, and not even "it never can be started" helps: it could still be sent.
 - **So does one that is `failed` with `busy` and has no voucher.** This does not change any more, and says nothing of what the machine typed.
@@ -133,4 +133,4 @@ An answer counts only if it was asked for after the record was read. All times a
 
 ## Needed before live use, and not built
 
-A way to clear a proven start whose session ended while the prompt was unconfirmed, and a way to add a start late. What each has to fulfil is in [the models of a handoff](2026-12-30-handoff-models.md#needed-before-live-use-and-not-built).
+A way to add a start late, and a way to clear a proven start whose session ended while the prompt was unconfirmed. The second is built since, for delivery `turn` alone. What each has to fulfil is in [the models of a handoff](2026-12-30-handoff-models.md#needed-before-live-use-and-not-built).

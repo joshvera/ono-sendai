@@ -98,7 +98,7 @@ Git gives a move of a ref from an expected value and a history that can be check
 - **A start that somebody forgot is not added later as if it had been there.** What is known of it goes into the evidence.
 - **Archive an agent that an open task names, and do not erase it.**
 
-How it was checked: three models with controls and witnesses, drives that replay them against the real store, state machine and `assess`, and 40 mutants that the drives have to notice. Not in any drive: a real `onod`, a real power failure and a deployed ono.
+How it was checked: models with controls and witnesses, drives that replay them against the real store, state machine and `assess`, and 58 mutants that the drives have to notice. Not in any drive: a real `onod`, a real power failure and a deployed ono.
 
 ## 6. Before live use
 
@@ -114,7 +114,7 @@ How it was checked: three models with controls and witnesses, drives that replay
    - `status` shows for each start that offer, from the revision that brought it, or "unknown". The library cannot give that yet: `read` checks the whole history and returns only the latest record. `status` also says whether the entry of each such offer is whole. Only `onod` can answer that, and the project is not asked. For the latest record it counts like every text that the record names. For an earlier one it is only shown, and holds nothing.
    - No tool starts, repeats or admits anything, or says that work is done.
 2. **Reading at the start.** A new holder has to be shown its open tasks when it starts or takes over a role, and not only be told in its instructions to look.
-3. **Clear a proven start whose session ended while its prompt was unconfirmed.** Today it is held for good. The model is [`specs/handoff-unconfirmed-start.spock`](../../specs/handoff-unconfirmed-start.spock), and there is no code.
+3. **Clear a proven start whose session ended while its prompt was unconfirmed.** The crate does that for a prompt with delivery `turn`, and holds every other one for good. The model is [`specs/handoff-unconfirmed-start.spock`](../../specs/handoff-unconfirmed-start.spock), with a drive. Whoever calls `assess` has to ask ono for the session of the start as well (`AboutPrompt::session`), and nothing in ono does so yet.
    - The hold may go only if the project proves the start **and** no further copy of the prompt can reach anybody. What became of the prompt stays unknown.
    - **That the session has ended, and that the prompt still says `unconfirmed` after that, is not enough.** A prompt to the orchestrator is for whoever has the role when it is delivered. It can be unconfirmed in the tab of a later holder, and ono gives it to the next one. The answers are the same, field by field, as for a prompt that can never come again.
    - **With today's answers only a prompt with delivery `turn` can be cleared**, since that one is for its session alone.
@@ -284,7 +284,7 @@ A spec of its own, with `publish` as one step, since `specs/handoff-store.spock`
 
 ## 10. Amendment: how ono asks a project
 
-- Status: Proposed on 2026-12-30. An independent critic of another model found nothing to cut, and accepted it in the second round, after four changes. A review against the code then asked for changes in five points, three of them serious. They were made, and approved on the same day. A model of it then left eight points open. They are decided here, and that is not reviewed yet. There is no code
+- Status: Proposed on 2026-12-30. An independent critic of another model found nothing to cut, and accepted it in the second round, after four changes. A review against the code then asked for changes in five points, three of them serious. They were made, and approved on the same day. A model of it then left eight points open. They are decided here, and that is not reviewed yet. Of the code there are only the first two points of "What the crate gets": the word for "not answered" and the rule for clearing. "Today" there means before that. There is no adapter and nothing that runs one
 
 ### The problem
 

@@ -72,7 +72,7 @@ For each, the models had the strictest one that is safe, and all seven stand.
 | Start | Why |
 |---|---|
 | A prompt whose agent was erased, also if it had finished cleanly | "Not found" is the only answer |
-| A prompt that was unconfirmed when its session ended | It stays unconfirmed, and nobody can decide about it any more |
+| A prompt that was unconfirmed when its session ended, unless it had delivery `turn` and its work is proved | It stays unconfirmed, and nobody can decide about it any more |
 | A prompt that was published here and never sent, since the writer died in between | ono knows of no such prompt, and it could still be sent. Not even "it never can be started" helps |
 | A prompt that ended as `busy`, without a voucher | The answer does not change any more |
 | A prompt that stays `not_linked` in a session that lives on | Until that session ends |
@@ -86,7 +86,7 @@ For live use: archive an agent that an open task names, and do not erase it.
 
 Two additions. Both change what this crate promises about holds and starts, so **each needs a new revision of that contract before live use**, and its own model, controls and drive. These are the requirements.
 
-**1. Clear a proven start whose session ended while the prompt was unconfirmed.** Today it is held for good.
+**1. Clear a proven start whose session ended while the prompt was unconfirmed.** Built since, for delivery `turn` alone: `AboutPrompt::session`, with the drives of [`specs/handoff-unconfirmed-start.spock`](../../specs/handoff-unconfirmed-start.spock). Every other one is still held for good. The requirements were:
 
 - The reply has to prove that ono can no longer deliver **this very request to anybody**. That the named session has ended is not enough: a prompt to a role goes to whoever holds the role when it is delivered. The candidate is a second reply in `AboutPrompt`, `agents_get` of the start's own session, with an `agents_submission` that was asked for after it and still says `unconfirmed`. Whether the two prove that for every prompt has to be probed first. **A model has shown since that they do not.** For a prompt to the orchestrator the same two answers come while ono can still deliver it to the next holder. They are enough only for delivery `turn`. See [`specs/handoff-unconfirmed-start.spock`](../../specs/handoff-unconfirmed-start.spock).
 - The work has to be proved as well: `ActionFact::Started`, bound to this attempt, with no evidence against it. A match in part does not count.
@@ -133,13 +133,14 @@ Each spec has drives at its end. Spock picks the steps, a driver does them, and 
 - For a cancelled prompt, the driver also gives `assess` both recorded histories (`fixtures/cancelled/`), and all three assessments have to be the same.
 - **A walk through everything seldom gets anywhere.** In 3,000 of them, eight assessed a cancelled prompt, and nobody had had one of those. So there are narrower walks (`driven_…`), which go on until there is something to be told. In 1,000 of those for a cancelled prompt, 676 assessed one: 395 that nobody had, and 281 that an agent had.
 - Damage hides everything else, since a broken task is held whatever is said of it. So a loss and damage have walks of their own.
-- **There are 40 mutants**: copies of the crate with one fault each, whose drive has to differ from the spec ([`mutant.mjs`](../../crates/ono-handoff/drive/mutant.mjs)). For each, the place where it differs was read, and it is what the fault is about. Not every control has one. Some are about ono, Git or the caller, and not about this crate.
+- **There are 58 mutants**: copies of the crate with one fault each, or with two where each of two rules is enough alone, whose drive has to differ from the spec ([`mutant.mjs`](../../crates/ono-handoff/drive/mutant.mjs)). For each, the place where it differs was read, and it is what the fault is about. Not every control has one. Some are about ono, Git or the caller, and not about this crate.
 - Some of these rules have another one behind them. Without the one for a wake that names a later revision, the task is still held, as another history. Without the one for a start that is missing, the request is still refused, as one that changes a start.
 - The bounds of a model are no rules of the code, so no drive asks the code to refuse a step.
 - Not in any drive: a real onod, a real failure of power, a deployed ono.
 
 ## Changed since the review
 
+- **No start is cleared before the product has answered**, by a look that counts, and an empty list says that nobody has looked. A proved `turn` whose session has ended is no longer held. Both are in [RFD 0016](../rfds/RFD0016-handoffs.md), sections 10 and 6, and in models of their own: `Clearing` in `handoff-answers.spock`, and `handoff-unconfirmed-start.spock`. The numbers below are from before that.
 - **An erased session has no role any more.** ono drops it from the project. The model went on naming it, and the drive against the real ono showed that. The task is held either way.
 - `recovery_with_a_wrong_word`: "refused" beside a proof that it was started is a contradiction, and holds the task.
 - `several_looks`: how `assess` weighs several looks. A look that does not count proves nothing, but **it still speaks against the opposite**. Otherwise a new "not started" would win over an older look that saw the work run.

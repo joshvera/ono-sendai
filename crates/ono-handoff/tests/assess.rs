@@ -86,6 +86,7 @@ fn about_prompt(content: Value, busy: Busy) -> OnoFacts {
     let mut ono = a_known_holder();
     let about = AboutPrompt {
         reply: reply(content),
+        session: None,
         busy,
     };
     ono.starts.insert("s".try_into().unwrap(), about);
@@ -113,6 +114,15 @@ fn in_part(unproved: &str) -> ActionFact {
     ActionFact::Unknown(Why::MatchedInPart(
         MatchInPart::new(field("key"), field(unproved)).unwrap(),
     ))
+}
+
+/// The product has looked, and has nothing on this start.
+fn nothing_found() -> Vec<Observed<ActionFact>> {
+    vec![seen(because(Why::NoEvidence), ASKED, ANSWERED)]
+}
+
+fn because(why: Why) -> ActionFact {
+    ActionFact::Unknown(why)
 }
 
 fn is_held(assessment: &Assessment) -> bool {
@@ -152,6 +162,7 @@ fn the_new_holder_learns_what_is_known_and_that_the_prompt_is_not() {
         let matches = seen(ContentFact::Matches, ASKED, ANSWERED);
         product.contents.insert(locator.to_string(), matches);
     }
+    product.starts.insert("s".to_owned(), nothing_found());
 
     let found = assess(&latest, &ono, &product);
     assert_eq!(found.record, record);
@@ -168,7 +179,8 @@ fn the_new_holder_learns_what_is_known_and_that_the_prompt_is_not() {
     let prompt = state.prompt.as_ref().unwrap();
     let unconfirmed = PromptFact::Unknown(Why::Unconfirmed);
     assert_eq!(*prompt, seen(unconfirmed, ASKED, ANSWERED));
-    assert_eq!(state.action, unread(ActionFact::Unknown(Why::NoEvidence)));
+    let nothing = seen(because(Why::NoEvidence), ASKED, ANSWERED);
+    assert_eq!(state.action, nothing);
     for moment in [0, READ_AT, ANSWERED, ANSWERED + 1, u64::MAX] {
         assert_eq!(prompt.as_of(Timestamp(moment)), None);
         assert_eq!(state.action.as_of(Timestamp(moment)), None);
@@ -300,7 +312,7 @@ fn a_prompt_holds_its_task_until_it_is_settled_and_cannot_come_again() {
         ("done", None, NeverTyped, unknown(Why::Unreadable), always),
     ];
     let evidence = [
-        vec![],
+        nothing_found(),
         vec![seen(ActionFact::Started, ASKED, ANSWERED)],
         vec![seen(ActionFact::NotStarted, ASKED, ANSWERED)],
         vec![seen(in_part("number"), ASKED, ANSWERED)],
@@ -324,7 +336,7 @@ fn a_refusal_of_a_prompt_that_waits_is_none() {
     let mut content = submission("failed", Some("busy"));
     content["submission"]["delivery"] = json!("followUp");
     let ono = about_prompt(content, Busy::NeverTyped);
-    let found = about(&start("s", 1), &ono, vec![]);
+    let found = about(&start("s", 1), &ono, nothing_found());
     let prompt = found.starts[0].prompt.as_ref().unwrap();
     assert_eq!(prompt.fact, PromptFact::Unknown(Why::Busy));
     assert!(is_held(&found));
@@ -356,7 +368,7 @@ fn both_histories_of_a_cancelled_prompt_are_unknown_and_so_are_both_unknown_ends
             let ono = about_prompt(content, Busy::NeverTyped);
             let proof = |fact| vec![seen(fact, ASKED, ANSWERED)];
             [
-                about(&start, &ono, vec![]),
+                about(&start, &ono, nothing_found()),
                 about(&start, &ono, proof(ActionFact::Started)),
                 about(&start, &ono, proof(ActionFact::NotStarted)),
             ]
@@ -430,7 +442,7 @@ fn a_start_that_was_no_prompt_is_settled_by_the_product_alone() {
         vec![seen(ActionFact::Started, ASKED, ANSWERED)],
         vec![seen(ActionFact::NotStarted, ASKED, ANSWERED)],
         vec![seen(in_part("number"), ASKED, ANSWERED)],
-        vec![],
+        nothing_found(),
     ];
     for (how, held) in cases {
         let start = Start {
@@ -458,6 +470,7 @@ fn all_evidence_is_weighed_together() {
     let old = |fact| seen(fact, READ_AT - 5, ANSWERED);
     let contradictory = unread(ActionFact::Unknown(Why::Contradictory));
     let unread_one = unread(ActionFact::Unknown(Why::Unread));
+    let not_answered = unread(because(Why::NotAnswered));
     let cases = [
         // Of several that say the same, the one that was answered first.
         (
@@ -481,10 +494,13 @@ fn all_evidence_is_weighed_together() {
         // One that is too old proves nothing, and still speaks against the other.
         (vec![old(Started)], unread_one.clone()),
         (vec![old(NotStarted)], unread_one.clone()),
-        (vec![old(in_part("number"))], unread_one),
+        (vec![old(in_part("number"))], unread_one.clone()),
         (vec![old(Started), new(NotStarted)], contradictory.clone()),
         (vec![new(Started), old(NotStarted)], contradictory.clone()),
-        (vec![old(in_part("number")), new(NotStarted)], contradictory),
+        (
+            vec![old(in_part("number")), new(NotStarted)],
+            contradictory.clone(),
+        ),
         (vec![old(Started), new(Started)], new(Started)),
         (vec![old(NotStarted), new(NotStarted)], new(NotStarted)),
         // The first match in part, whatever comes before and after it.
@@ -501,7 +517,58 @@ fn all_evidence_is_weighed_together() {
             vec![new(ActionFact::Unknown(Why::NoEvidence))],
             new(ActionFact::Unknown(Why::NoEvidence)),
         ),
-        (vec![], unread(ActionFact::Unknown(Why::NoEvidence))),
+        // Nobody has looked.
+        (vec![], unread_one),
+        // What could not be asked may say the opposite of whatever else is there, also if that was long ago.
+        (
+            vec![new(Started), new(because(Why::NotAnswered))],
+            not_answered.clone(),
+        ),
+        (
+            vec![new(NotStarted), old(because(Why::NotAnswered))],
+            not_answered.clone(),
+        ),
+        (
+            vec![
+                new(because(Why::NoEvidence)),
+                new(because(Why::NotAnswered)),
+            ],
+            not_answered.clone(),
+        ),
+        (
+            vec![
+                new(because(Why::Unreadable)),
+                old(because(Why::NotAnswered)),
+            ],
+            not_answered,
+        ),
+        // Evidence for both is there all the same.
+        (
+            vec![
+                new(because(Why::NotAnswered)),
+                new(Started),
+                old(NotStarted),
+            ],
+            contradictory,
+        ),
+        // One look found nothing, and another could not tell.
+        (
+            vec![new(because(Why::NoEvidence)), new(because(Why::Unreadable))],
+            new(because(Why::Unreadable)),
+        ),
+        // That one was too early to say anything.
+        (
+            vec![old(because(Why::Unreadable)), new(because(Why::NoEvidence))],
+            new(because(Why::NoEvidence)),
+        ),
+        (
+            vec![new(because(Why::Unreadable)), new(in_part("number"))],
+            new(in_part("number")),
+        ),
+        (
+            vec![new(because(Why::Unreadable)), new(Started)],
+            new(Started),
+        ),
     ];
     let ono = about_prompt(submission("cancelled", None), Busy::Unknown);
     for (evidence, expected) in cases {
@@ -511,10 +578,241 @@ fn all_evidence_is_weighed_together() {
         let is_proved = !matches!(expected.fact, ActionFact::Unknown(_));
         assert_eq!(found.starts[0].action, expected);
         assert_eq!(is_held(&found), !is_proved, "{expected:?}");
-        if is_proved {
-            let found = about(&start("s", 1), &ono, turned);
+        let found = about(&start("s", 1), &ono, turned);
+        assert_eq!(is_held(&found), !is_proved, "in any order: {expected:?}");
+        // Of several matches in part, the first is named.
+        if !matches!(expected.fact, ActionFact::Unknown(Why::MatchedInPart(_))) {
             assert_eq!(found.starts[0].action, expected, "in any order");
         }
+    }
+}
+
+/// The spec has one reason for all of these, so it cannot show which of them is named.
+#[test]
+fn of_several_other_reasons_the_first_that_counts_is_named_and_each_holds() {
+    let early = seen(because(Why::Busy), READ_AT, ANSWERED);
+    let nothing = nothing_found().remove(0);
+    let reasons = [
+        Why::Unread,
+        Why::Unreadable,
+        Why::NotFound,
+        Why::AboutAnother,
+    ];
+    let taken = about_prompt(submission("completed", None), Busy::Unknown);
+    for first in 0..reasons.len() {
+        let mut named = reasons.clone();
+        named.rotate_left(first);
+        // Each has a span of its own, and the one that is named was answered last.
+        let looks: Vec<_> = (0..)
+            .zip(&named)
+            .map(|(n, why)| seen(because(why.clone()), ASKED + n, ANSWERED - n))
+            .collect();
+        let evidence = [vec![early.clone(), nothing.clone()], looks.clone()].concat();
+        let found = about(&start("s", 1), &taken, evidence);
+        assert_eq!(found.starts[0].action, looks[0]);
+        assert!(is_held(&found), "{named:?}");
+    }
+}
+
+// ─── What the product has to have said ───────────────────────────────────────
+
+/// Starts for which one of the answers that count clears the hold, by the rest of the rules.
+fn starts_that_can_be_cleared() -> Vec<(Start, OnoFacts, ActionFact)> {
+    let how = |how| Start {
+        how,
+        ..start("s", 1)
+    };
+    let create = how(How::Create {
+        key: "a-create-key".try_into().unwrap(),
+    });
+    let job = how(How::Product {
+        kind: "job".try_into().unwrap(),
+        receipt: "receipts/1".try_into().unwrap(),
+    });
+    let nothing = || because(Why::NoEvidence);
+    let prompt = |state, code, fact| {
+        let ono = about_prompt(submission(state, code), Busy::NeverTyped);
+        (start("s", 1), ono, fact)
+    };
+    vec![
+        prompt("running", None, nothing()),
+        prompt("completed", None, nothing()),
+        prompt("failed", Some("busy"), nothing()),
+        prompt("cancelled", None, ActionFact::NotStarted),
+        prompt("failed", Some("unknown"), ActionFact::Started),
+        (start("s", 1), an_ended_turn(), ActionFact::Started),
+        (create, a_known_holder(), ActionFact::Started),
+        (job, a_known_holder(), ActionFact::NotStarted),
+    ]
+}
+
+#[test]
+fn no_start_is_cleared_before_the_product_has_answered_by_a_look_that_counts() {
+    for (start, ono, enough) in starts_that_can_be_cleared() {
+        let new = |fact| seen(fact, ASKED, ANSWERED);
+        let is_held = |evidence| is_held(&about(&start, &ono, evidence));
+        let what = format!("{:?}, {enough:?}", start.how);
+        assert!(!is_held(vec![new(enough.clone())]), "{what}");
+
+        assert!(is_held(vec![]), "nobody has looked: {what}");
+        for (asked_at, answered_at) in TOO_EARLY {
+            let early = seen(enough.clone(), asked_at, answered_at);
+            assert!(is_held(vec![early]), "{asked_at}, {answered_at}: {what}");
+        }
+        for why in [
+            Why::Unread,
+            Why::NotFound,
+            Why::Unreadable,
+            Why::NotAnswered,
+            Why::Contradictory,
+        ] {
+            assert!(is_held(vec![new(because(why.clone()))]), "{why:?}: {what}");
+        }
+        for asked_at in [READ_AT - 1, ASKED] {
+            let not_answered = seen(because(Why::NotAnswered), asked_at, ANSWERED);
+            let beside = vec![new(enough.clone()), not_answered];
+            assert!(is_held(beside), "{asked_at}: {what}");
+        }
+    }
+}
+
+// ─── A prompt that was unconfirmed when its session ended ────────────────────
+
+/// What `agents_get` says of the session of the start `s`.
+fn session(status: &str) -> Value {
+    let mut content = recorded("falsifier/replies/requested_session");
+    content["agent"]["status"] = json!(status);
+    content
+}
+
+/// `s` was for its session alone, was unconfirmed, and that session has ended.
+fn an_ended_turn() -> OnoFacts {
+    with_session(
+        about_prompt(submission("running", Some("unconfirmed")), Busy::Unknown),
+        Some(reply(session("unavailable"))),
+    )
+}
+
+fn with_session(mut ono: OnoFacts, session: Option<Reply>) -> OnoFacts {
+    ono.starts.get_mut(&start("s", 1).id).unwrap().session = session;
+    ono
+}
+
+/// The outcome stays unknown, and so does everything that the proof does not say.
+#[test]
+fn a_proved_turn_whose_session_has_ended_no_longer_holds_and_stays_unconfirmed() {
+    let started = || vec![seen(ActionFact::Started, ASKED, ANSWERED)];
+    // The two can be asked for in either order.
+    for (asked_at, answered_at) in [(ASKED, ASKED), (ANSWERED + 1, ANSWERED + 2)] {
+        let mut ended = reply(session("unavailable"));
+        ended.asked_at = Timestamp(asked_at);
+        ended.answered_at = Timestamp(answered_at);
+        let ono = with_session(an_ended_turn(), Some(ended));
+        let found = about(&start("s", 1), &ono, started());
+        assert!(!is_held(&found));
+        let prompt = found.starts[0].prompt.as_ref().unwrap();
+        let unconfirmed = PromptFact::Unknown(Why::Unconfirmed);
+        assert_eq!(*prompt, seen(unconfirmed, ASKED, ANSWERED));
+        assert_eq!(prompt.as_of(Timestamp(u64::MAX)), None);
+    }
+}
+
+#[test]
+fn an_ended_turn_is_held_without_a_proof_that_it_was_started() {
+    let new = |fact| seen(fact, ASKED, ANSWERED);
+    for evidence in [
+        nothing_found(),
+        vec![new(in_part("number"))],
+        // It could be typed no more, and nobody knows that it was not.
+        vec![new(ActionFact::NotStarted)],
+        vec![new(ActionFact::Started), new(ActionFact::NotStarted)],
+        vec![
+            new(ActionFact::Started),
+            seen(ActionFact::NotStarted, READ_AT - 5, READ_AT - 1),
+        ],
+    ] {
+        let found = about(&start("s", 1), &an_ended_turn(), evidence.clone());
+        assert!(is_held(&found), "{evidence:?}");
+    }
+}
+
+#[test]
+fn a_proved_turn_is_held_unless_ono_says_now_that_its_own_session_has_ended() {
+    let of_another = |field: &str| {
+        let mut content = session("unavailable");
+        content["agent"][field] = json!("h:session-b");
+        content
+    };
+    let mut both = session("unavailable");
+    both["error"] = json!({ "code": "unknownAgent" });
+    let mut cases = vec![
+        ("nobody asked", None),
+        ("another session", Some(reply(of_another("id")))),
+        (
+            "erased",
+            Some(reply(json!({ "error": { "code": "unknownAgent" } }))),
+        ),
+        (
+            "failed",
+            Some(reply(json!({ "error": { "code": "unavailable" } }))),
+        ),
+        ("both", Some(reply(both))),
+        ("no agent", Some(reply(json!({ "agent": {} })))),
+        ("nothing", Some(reply(Value::Null))),
+    ];
+    // An archived one can still live. ono says that of a session which it is about to delete.
+    for status in [
+        "archived",
+        "starting",
+        "idle",
+        "working",
+        "input_required",
+        "other",
+    ] {
+        cases.push((status, Some(reply(session(status)))));
+    }
+    for (asked_at, answered_at) in TOO_EARLY {
+        let early = Reply {
+            asked_at: Timestamp(asked_at),
+            answered_at: Timestamp(answered_at),
+            content: session("unavailable"),
+        };
+        cases.push(("too early", Some(early)));
+    }
+    for (what, session) in cases {
+        let ono = with_session(an_ended_turn(), session.clone());
+        let started = vec![seen(ActionFact::Started, ASKED, ANSWERED)];
+        let found = about(&start("s", 1), &ono, started);
+        assert!(is_held(&found), "{what}: {session:?}");
+    }
+}
+
+/// ono can give any other one to the next holder of the role, and says nothing of that.
+#[test]
+fn a_proved_prompt_that_is_no_turn_stays_held_after_its_session() {
+    let started = || vec![seen(ActionFact::Started, ASKED, ANSWERED)];
+    for delivery in ["followUp", "steer", "interrupt", "other"] {
+        let mut ono = an_ended_turn();
+        let about_s = ono.starts.get_mut(&start("s", 1).id).unwrap();
+        about_s.reply.content["submission"]["delivery"] = json!(delivery);
+        let found = about(&start("s", 1), &ono, started());
+        assert!(is_held(&found), "{delivery}");
+    }
+    // The end of the session says nothing of a turn that ono can still deliver, or does not know.
+    let unknown = json!({ "error": { "code": "unknownSubmission" } });
+    let still_open = [
+        submission("queued", None),
+        submission("running", Some("not_linked")),
+        submission("failed", Some("busy")),
+        unknown,
+    ];
+    for content in still_open {
+        let ono = with_session(
+            about_prompt(content.clone(), Busy::Unknown),
+            Some(reply(session("unavailable"))),
+        );
+        let found = about(&start("s", 1), &ono, started());
+        assert!(is_held(&found), "{content}");
     }
 }
 
@@ -533,8 +831,14 @@ fn what_speaks_against_a_known_prompt_holds_the_task() {
             assert!(is_held(&about(&start("s", 1), &refused, vec![evidence])));
         }
     }
-    let never = vec![old(ActionFact::NotStarted)];
-    assert!(!is_held(&about(&start("s", 1), &refused, never)));
+    // Not even by a look that is too early to count, beside one that found nothing.
+    for early in [ActionFact::Started, in_part("number")] {
+        let evidence = [nothing_found(), vec![old(early)]].concat();
+        assert!(is_held(&about(&start("s", 1), &refused, evidence)));
+    }
+    let never = |look: Observed<ActionFact>| about(&start("s", 1), &refused, vec![look]);
+    assert!(!is_held(&never(new(ActionFact::NotStarted))));
+    assert!(is_held(&never(old(ActionFact::NotStarted))));
 }
 
 // ─── Which answers count ─────────────────────────────────────────────────────
@@ -560,6 +864,7 @@ fn an_answer_that_may_be_older_than_the_record_proves_nothing() {
         ono.project = Some(early(recorded("falsifier/replies/project")));
         let about = AboutPrompt {
             reply: early(submission("completed", None)),
+            session: None,
             busy: Busy::Unknown,
         };
         ono.starts.insert(start.id.clone(), about);

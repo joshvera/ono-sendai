@@ -37,6 +37,9 @@
 //
 // "Taken" is by an agent. "Ran" is what the product cares about: the agent took it, and the product had not shut it out.
 //
+// Not here: whether A has ended, which nobody asks for in this file. With that, a proof can clear a prompt with delivery `turn` that is
+// still unconfirmed: specs/handoff-unconfirmed-start.spock.
+//
 // Not here, so it needs tests: that a reply is about this project, this session and this request, and the digests of the contents.
 
 const MOVES: Int;

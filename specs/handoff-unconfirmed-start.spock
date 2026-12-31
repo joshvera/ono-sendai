@@ -1,5 +1,5 @@
 // RFD 0016, section 6, item 3: a start S that the product has proved, by a prompt that was still `unconfirmed` when the session A
-// that the record names ended. `assess` holds it for good today. When may that hold be lifted?
+// that the record names ended. When may its hold be lifted?
 //
 // The rule: only if the answers show that S was begun AND that no further copy of S can be delivered to anybody. What became of the
 // prompt stays unknown. If one of the two is not shown, the hold stays.
@@ -69,13 +69,13 @@
 // transcript, if A took it, is no delivery and is not here either.
 //
 // Checked with leostera/spock at 9784224fdf4fd72933bd4075d03534c3e40c3e04 (0.21.0) and with the released v0.18.0, which
-// tools/spock/ensure-spock.mjs pins, with the same results. The four models without an `expect` were checked in full, each with
+// tools/spock/ensure-spock.mjs pins, with the same results. The first four models without an `expect` were checked in full, each with
 // 8,978,668 states at depth 28: up to 3 moves of the role, 2 decisions and 3 sessions. That proves nothing of longer histories.
 //
-// **There is no drive**, since `assess` has no such rule yet. tools/spock/discover.mjs finds every file in specs/, so
-// `node tools/spock/check.mjs` and CI check these models. Its list of drives is written by hand, and nothing reports a spec that is
-// missing there: `spock test` on this file finds no `test` block and exits with 0. So a passing run says nothing about the code.
-// Whoever builds the rule has to add a drive here and a line there.
+// The drives are at the end. They go through the histories with the shipped ono, and `assess` in crates/ono-handoff is told what its
+// tools answer. 3,000 walks of `driven_unconfirmed_start_to_an_end` lifted no hold, since too much has to come together. Of 1,000
+// walks of `driven_unconfirmed_start_that_began`, 863 assessed S and 175 lifted its hold. What a proof does for a prompt that was cancelled, or
+// whose end is unknown, is not compared here. It is in specs/handoff-recovery.spock.
 
 const MOVES: Int;
 // Times that a person decides about S.
@@ -473,6 +473,19 @@ impl Start {
 
     action next(self) -> Start {
         any {
+            self.something_happens_to_it(),
+            any s: Session {
+                self.role_moves(Some(s))
+            },
+            self.role_moves(None),
+            self.somebody_comes_or_goes(),
+            self.somebody_asks(),
+            self.somebody_assesses(),
+        }
+    }
+
+    action something_happens_to_it(self) -> Start {
+        any {
             self.send(),
             self.deliver(),
             self.ono_hears_of_it(),
@@ -481,23 +494,140 @@ impl Start {
                 self.the_machine_types(s),
                 self.agent_takes(s),
                 self.ono_gives_up(s),
-                self.role_moves(Some(s)),
-                any lives_on: Bool {
-                    self.session_ends(s, lives_on)
-                },
             },
-            self.role_moves(None),
+        }
+    }
+
+    action somebody_comes_or_goes(self) -> Start {
+        any {
+            any s: Session,
+            lives_on: Bool {
+                self.session_ends(s, lives_on)
+            },
             self.another_session_opens(),
             self.a_is_archived(),
             self.the_machine_cannot_close_it(),
             self.a_is_erased(),
-            self.ask_about_a(),
-            self.ask_about_the_prompt(),
-            any proof: Bool,
-            against: Bool,
-            in_part: Bool {
-                self.assess(proof, against, in_part)
+        }
+    }
+
+    action somebody_asks(self) -> Start {
+        any { self.ask_about_a(), self.ask_about_the_prompt(), }
+    }
+
+    action somebody_assesses(self) -> Start {
+        any proof: Bool,
+        against: Bool,
+        in_part: Bool {
+            self.assess(proof, against, in_part)
+        }
+    }
+
+    // What the code is driven through. ono types a turn when it is sent, so nothing comes between that and the first `deliver`. A
+    // resent one waits like any other.
+    fn is_on_its_way_at_once(self) -> Bool {
+        self.is_turn && self.status == Queued && self.decisions == 0 && self.attempts[A] == NoAttempt
+    }
+
+    action driven_at_once(self) -> Start {
+        require self.is_on_its_way_at_once();
+        self.deliver()
+    }
+
+    // ono gives no role to a session that it is about to close. The steps above allow more than that.
+    action the_role_moves_as_in_ono(self) -> Start {
+        any {
+            any s: Session {
+                self.role_moves_to_one_that_stays(s)
             },
+            self.role_moves(None),
+        }
+    }
+
+    action role_moves_to_one_that_stays(self, s: Session) -> Start {
+        require !(s == A && self.is_archived);
+        self.role_moves(Some(s))
+    }
+
+    action driven_anywhere(self) -> Start {
+        any { self.driven_at_once(), self.anything_but_that(), }
+    }
+
+    action anything_but_that(self) -> Start {
+        require !self.is_on_its_way_at_once();
+        any {
+            self.something_happens_to_it(),
+            self.the_role_moves_as_in_ono(),
+            self.somebody_comes_or_goes(),
+            self.somebody_asks(),
+            self.somebody_assesses(),
+        }
+    }
+
+    // Most of those walks ask before anything has happened. These go on until S was unconfirmed, and ask once A has ended or is
+    // archived. Then they assess with both answers.
+    action driven_to_an_end(self) -> Start {
+        any { self.driven_at_once(), self.on_to_an_end(), }
+    }
+
+    action on_to_an_end(self) -> Start {
+        require !self.is_on_its_way_at_once();
+        any {
+            self.something_happens_to_it(),
+            self.something_happens_around_it(),
+            self.somebody_asks_about_an_end(),
+        }
+    }
+
+    action something_happens_around_it(self) -> Start {
+        require !(self.status in {Unsent, Queued}) || !(A in self.live);
+        any { self.the_role_moves_as_in_ono(), self.somebody_comes_or_goes(), }
+    }
+
+    action somebody_asks_about_an_end(self) -> Start {
+        require self.status != Unsent && (!(A in self.live) || self.is_archived);
+        any { self.somebody_asks(), self.somebody_assesses_both(), }
+    }
+
+    action somebody_assesses_both(self) -> Start {
+        require self.agent != NotAsked && self.reply != Unread;
+        self.somebody_assesses()
+    }
+
+    // Those walks hardly ever lift a hold, since too much has to come together. In these an agent has begun S, nobody has heard of it, and
+    // then sessions end and the role moves.
+    action driven_to_one_that_began(self) -> Start {
+        any { self.driven_at_once(), self.on_to_one_that_began(), }
+    }
+
+    action on_to_one_that_began(self) -> Start {
+        require !self.is_on_its_way_at_once();
+        any {
+            self.send(),
+            self.deliver(),
+            any s: Session {
+                self.the_machine_types(s),
+                self.agent_takes(s),
+                self.ono_gives_up_on_what_was_taken(s),
+            },
+            self.somebody_moves_or_ends_after_that(),
+            self.somebody_asks_about_an_end(),
+        }
+    }
+
+    action ono_gives_up_on_what_was_taken(self, s: Session) -> Start {
+        require self.ran && !(s in self.typed);
+        self.ono_gives_up(s)
+    }
+
+    action somebody_moves_or_ends_after_that(self) -> Start {
+        require self.status == Unconfirmed || !(A in self.live);
+        any {
+            any s: Session {
+                self.session_ends(s, false)
+            },
+            self.the_role_moves_as_in_ono(),
+            self.another_session_opens(),
         }
     }
 
@@ -695,6 +825,22 @@ model nothing_comes_once_it_cannot {
     invariants = [Start::what_cannot_come_does_not_come];
 }
 
+// Only for the drives.
+model driven_unconfirmed_start {
+    ..unconfirmed_start;
+    next = Start::driven_anywhere;
+}
+
+model driven_unconfirmed_start_to_an_end {
+    ..unconfirmed_start;
+    next = Start::driven_to_an_end;
+}
+
+model driven_unconfirmed_start_that_began {
+    ..unconfirmed_start;
+    next = Start::driven_to_one_that_began;
+}
+
 // ─── Controls. In each one a part of the rule is off, and what it protects has to fail ───
 
 // The mutant that the research note asks for: A has ended and the role has moved.
@@ -842,4 +988,93 @@ model an_archived_one_stays_held {
     ..unconfirmed_start;
     invariants = [Start::no_archived_one_stays_held];
     expect = invariant(Start::no_archived_one_stays_held);
+}
+
+// ─── The code ────────────────────────────────────────────────────────────────
+
+// The shipped ono goes through each history, and `assess` says what a reader finds: crates/ono-handoff/drive/unconfirmed.mjs.
+test anywhere_drive {
+    model = driven_unconfirmed_start;
+    mode = drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/unconfirmed.mjs";
+    seeds = 300;
+    steps = 40;
+    coverage = partial;
+    disabled_every = 0;
+    expect = ok;
+}
+
+test end_drive {
+    ..anywhere_drive;
+    model = driven_unconfirmed_start_to_an_end;
+    seeds = 3000;
+}
+
+// The one in which holds are lifted.
+test began_drive {
+    ..anywhere_drive;
+    model = driven_unconfirmed_start_that_began;
+    seeds = 1000;
+}
+
+// Each of these has a fault in the code: crates/ono-handoff/drive/mutant.mjs. The first is the crate as it was before the rule.
+test holds_it_for_good_drive {
+    ..began_drive;
+    args = ["holds_it_for_good"];
+    expect = diverges;
+}
+
+test lifts_on_the_end_alone_drive {
+    ..began_drive;
+    args = ["lifts_on_the_end_alone"];
+    expect = diverges;
+}
+
+test lifts_on_the_end_and_unconfirmed_drive {
+    ..began_drive;
+    args = ["lifts_on_the_end_and_unconfirmed"];
+    expect = diverges;
+}
+
+test lifts_it_while_a_lives_drive {
+    ..end_drive;
+    args = ["lifts_it_while_a_lives"];
+    expect = diverges;
+}
+
+test takes_archived_for_ended_drive {
+    ..end_drive;
+    args = ["takes_archived_for_ended"];
+    expect = diverges;
+}
+
+test lets_go_what_is_not_found_drive {
+    ..end_drive;
+    args = ["lets_go_what_is_not_found"];
+    expect = diverges;
+}
+
+test lifts_it_without_a_proof_drive {
+    ..began_drive;
+    args = ["lifts_it_without_a_proof"];
+    expect = diverges;
+}
+
+test takes_a_match_in_part_for_a_proof_drive {
+    ..began_drive;
+    args = ["takes_a_match_in_part_for_a_proof"];
+    expect = diverges;
+}
+
+test ignores_what_speaks_against_it_drive {
+    ..began_drive;
+    args = ["ignores_what_speaks_against_it"];
+    expect = diverges;
+}
+
+test ignores_the_error_code_drive {
+    ..end_drive;
+    args = ["ignores_the_error_code"];
+    expect = diverges;
 }

@@ -5,11 +5,9 @@
 // examples/handoff_facts.rs. A tab is at work except for the moment in which ono is to deliver to it, so that ono does so only then.
 //
 //   node crates/ono-handoff/drive/recovery.mjs [a_word_can_be_wrong] [fault]
-import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { createInterface } from "node:readline";
 import { at, Probe } from "../fixtures/ono.mjs";
-import { commandFor } from "./mutant.mjs";
+import { crateWith, serve } from "./driver.mjs";
 
 const S = "request-s";
 const none = "None";
@@ -20,15 +18,7 @@ const given = process.argv.slice(2);
 /** The constant of the spec: a machine that somebody vouches for can have forgotten what it typed. */
 const aWordCanBeWrong = given[0] === "a_word_can_be_wrong";
 if (aWordCanBeWrong) given.shift();
-const { command, args, options } = commandFor(given[0], "handoff_facts", ["assess"]);
-const crate = spawn(command, args, { ...options, stdio: ["pipe", "pipe", "inherit"] });
-const answers = createInterface({ input: crate.stdout })[Symbol.asyncIterator]();
-async function assess(question) {
-  crate.stdin.write(`${JSON.stringify(question)}\n`);
-  const { value, done } = await answers.next();
-  if (done) throw new Error("the crate does not answer");
-  return JSON.parse(value);
-}
+const { assess, end } = crateWith(given[0]);
 
 const recorded = name => JSON.parse(readFileSync(new URL(`../fixtures/cancelled/${name}.json`, import.meta.url), "utf8")).structuredContent;
 /** The recorded histories of a prompt to one worker: only the second had it. No other field but the times tells them apart. */
@@ -217,19 +207,5 @@ class Run {
   submissionIsForTheRole() { return this.p.state.mailbox.some(({ source, target }) => source.type === "prompt" && "orchestratorOf" in target); }
 }
 
-let run;
-const lines = createInterface({ input: process.stdin });
-for await (const line of lines) {
-  const { op, seed, action, args = [] } = JSON.parse(line);
-  if (op === "quit") break;
-  let answer;
-  try {
-    if (op === "reset") run = new Run(seed);
-    else await run.steps[action.split("::").at(-1)](...args);
-    answer = { outcome: "took", state: await run.view() };
-  } catch (error) {
-    answer = { error: `${action ?? op}: ${error.stack}` };
-  }
-  console.log(JSON.stringify(answer));
-}
-crate.stdin.end();
+await serve(seed => new Run(seed));
+end();

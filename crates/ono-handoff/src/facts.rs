@@ -17,7 +17,7 @@ use crate::store::Latest;
 /// and a content that matched may have changed before the answer was there.
 ///
 /// An unknown fact without an answer that counts has the time at which the record was read, twice. So has an action of which the
-/// product has evidence for both.
+/// product has evidence for both, and one that it was asked for and did not answer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Observed<T> {
     pub fact: T,
@@ -97,6 +97,9 @@ pub struct AboutPrompt {
     /// `agents_submission`, with the session and the request that the start names. Asked of the new holder instead, ono does not
     /// know the request.
     pub reply: Reply,
+    /// `agents_get` of the session that the start names, whoever holds the role by now. Only a prompt that is `unconfirmed` needs it:
+    /// see [`Hold::Start`]. It can be asked for before `reply` or after it.
+    pub session: Option<Reply>,
     /// What is known of the machine that this very prompt was sent to. Another start of the task can have gone to another one.
     pub busy: Busy,
 }
@@ -114,16 +117,23 @@ pub trait ProductFacts {
     /// If the look fails, that is [`ContentFact::Unknown`], and not `Missing`.
     fn content(&self, task: &Task, content: &ContentRef) -> Observed<ContentFact>;
 
-    /// Every piece of evidence that the product has on what this start asked for, also if they contradict each other. Empty if it
-    /// has none. `assess` weighs them, so leave nothing out:
+    /// Every piece of evidence that the product has on what this start asked for, also if they contradict each other.
+    ///
+    /// **A product that has looked and found nothing returns one [`Why::NoEvidence`], with the times of its look.** An empty list says
+    /// that nobody has looked. It becomes [`Why::Unread`] and holds the start, whatever ono says of it. If the product cannot tell, or
+    /// its look failed, that is [`Why::NotAnswered`].
+    ///
+    /// `assess` weighs them in this order, so leave nothing out. The order of the list never decides whether a start is held:
     ///
     /// - If anything says that it was started, wholly or in part, and anything that it never can be, that is
     ///   [`Why::Contradictory`]. What does not count, since it was asked for too early, proves nothing. But it still speaks against
     ///   the opposite, so that work which was seen to run is never called "not started" by a later look.
-    /// - Otherwise it is what a look says that counts. If several say so, the span is that of the one which was answered first,
-    ///   since the fact is known from then on.
-    /// - If none of them proves anything, the reason and the span are those of the first match in part, or else of the first
-    ///   look, in the order given here.
+    /// - Then [`Why::NotAnswered`], if it is anywhere in the list and whatever its times: what could not be asked may say the opposite.
+    /// - Then a proof by a look that counts. If several say so, the span is that of the one which was answered first, since the fact is
+    ///   known from then on.
+    /// - Then, always by a look that counts, the first match in part, the first other reason in the list, and [`Why::NoEvidence`] only
+    ///   if there is none: if one look found nothing and another could not tell, nobody knows.
+    /// - If no look counts, it is [`Why::Unread`].
     ///
     /// What to say:
     ///
@@ -255,8 +265,11 @@ pub enum Why {
     Unreadable,
     /// The product has evidence for both.
     Contradictory,
-    /// The product has no evidence.
+    /// The product has looked and found nothing. Only a product says so, with the times of its look.
     NoEvidence,
+    /// The product was to be asked and gave no proper answer, or it says that it cannot tell. Nobody knows what it would have said, so
+    /// this holds the start whatever else is known, and whatever its times are.
+    NotAnswered,
     /// The product has a receipt that may be that of this start. That is no proof that it started, and enough to doubt that it
     /// did not.
     MatchedInPart(MatchInPart),
@@ -348,26 +361,39 @@ pub enum Hold {
     /// The content is not known to be the one that the record means. With [`ContentFact::Unknown`], nobody knows: the look failed,
     /// or was too early.
     Content(ContentRef, ContentFact),
-    /// Something about this start is not cleared up. It is held if the product's evidence contradicts itself, or if it proves that
-    /// a prompt was started which ono says was refused: one of the two is wrong, and nobody here can tell which. Otherwise it is
-    /// held unless this is so:
+    /// Something about this start is not cleared up.
+    ///
+    /// **No start is cleared before the product has answered about it, by a look that counts.** What is known of the action has to be
+    /// asked for after the record was read, and to be that it was started, that it never can be, a match in part, or
+    /// [`Why::NoEvidence`]. Everything else holds the start, also one that an agent took: otherwise nobody knows whether the product
+    /// has evidence for the opposite.
+    ///
+    /// It is held too if the product's evidence contradicts itself, or if it proves that a prompt was started which ono says was
+    /// refused: one of the two is wrong, and nobody here can tell which. Otherwise it is held unless this is so:
     ///
     /// - A prompt: ono will not deliver it any more, **and** it is known what became of it.
     ///   - The first is so only if ono says now that it was taken, `cancelled`, `failed` with `unknown`, or refused by a machine
     ///     that is vouched for. Every other reply leaves it open, and so does none: `queued`, `unconfirmed`, `not_linked`, `busy`
-    ///     without a voucher, "not found", and what cannot be understood.
+    ///     without a voucher, "not found", and what cannot be understood. For the one exception see below.
     ///   - The second is so if an agent is known to have taken it, if it was refused and no receipt matches it in part, or if the
     ///     product has proof that it was started or never can be.
     ///   - So a proof that it was started is not enough: ono may be about to deliver it once more.
+    /// - A prompt that is still `unconfirmed`: it had delivery `turn`, its session has ended, **and** the product has proof that it was
+    ///   started. What became of the prompt stays unknown.
+    ///   - Only a turn is for its session alone. ono can give any other prompt to the next holder of the role, and its answers do not
+    ///     show whether it will.
+    ///   - The end needs an answer of its own, [`AboutPrompt::session`], and that has to say `unavailable`. One that is `archived` can
+    ///     still live, so whoever archives the agent takes this proof away.
+    ///   - It rests on ono's word that the session has ended. If its process lives on, nothing here shows that.
     /// - An `agents_create`: the product has proof that it was started. That it never can be is not enough: ono sends one without
     ///   an answer again whenever the machine connects, and no tool shows that.
     /// - A start by the product: it has proof that this was started, or never can be.
     ///
-    /// No later answer can clear these, so they are held for good:
+    /// A start is held for as long as the product does not answer. And no later answer can clear these, so they are held for good:
     ///
     /// - A prompt whose agent was erased, also one that took it and finished. So archive an agent that an open task names, and do
     ///   not erase it.
-    /// - A prompt that was unconfirmed when its session ended.
+    /// - A prompt that was unconfirmed when its session ended, unless it is the one above.
     /// - A prompt that was published here and never sent, since the writer died in between.
     /// - A prompt that ended as `busy`, if nobody vouches for the machine.
     /// - A prompt that stays `not_linked`, as long as its session lives.
@@ -416,11 +442,14 @@ pub fn assess(latest: &Latest, ono: &OnoFacts, product: &impl ProductFacts) -> A
     let mut starts = Vec::new();
     for start in &contents.starts {
         let evidence = product.start(record.task(), start);
+        let about = ono.starts.get(&start.id);
         let state = StartState {
-            prompt: prompt(start, ono.starts.get(&start.id), *read_at),
+            prompt: prompt(start, about, *read_at),
             action: action(&evidence, *read_at),
         };
-        if !is_clear(start, &state, &evidence) {
+        let has_answered = has_answered(&state.action, *read_at);
+        let is_over = is_over_with_its_session(start, about, *read_at);
+        if !has_answered || !is_clear(start, &state, &evidence, is_over) {
             holds.push(Hold::Start(start.id.clone()));
         }
         starts.push(state);
@@ -478,7 +507,9 @@ fn prompt(
         return None;
     };
     Some(match about {
-        Some(AboutPrompt { reply, busy }) if counts(reply.asked_at, reply.answered_at, read_at) => {
+        Some(AboutPrompt { reply, busy, .. })
+            if counts(reply.asked_at, reply.answered_at, read_at) =>
+        {
             Observed {
                 fact: replies::prompt(&reply.content, session, request, *busy),
                 asked_at: reply.asked_at,
@@ -510,24 +541,59 @@ fn action(evidence: &[Observed<ActionFact>], read_at: Timestamp) -> Observed<Act
     if evidence.iter().any(speaks_for_it) && evidence.iter().any(speaks_against_it) {
         return unknown(Why::Contradictory);
     }
+    let has_no_answer = |seen: &Observed<_>| seen.fact == ActionFact::Unknown(Why::NotAnswered);
+    if evidence.iter().any(has_no_answer) {
+        return unknown(Why::NotAnswered);
+    }
     let new = || evidence.iter().filter(|seen| seen.is_since(read_at));
     let proof = new()
         .filter(|seen| !matches!(seen.fact, ActionFact::Unknown(_)))
         .min_by_key(|seen| (seen.answered_at, Reverse(seen.asked_at)));
     let in_part = || new().find(|seen| speaks_for_it(seen));
-    match proof.or_else(in_part).or_else(|| new().next()) {
-        Some(seen) => seen.clone(),
-        None if evidence.is_empty() => unknown(Why::NoEvidence),
-        None => unknown(Why::Unread),
-    }
+    let reason = || new().find(|seen| seen.fact != ActionFact::Unknown(Why::NoEvidence));
+    let found = proof
+        .or_else(in_part)
+        .or_else(reason)
+        .or_else(|| new().next());
+    found.cloned().unwrap_or_else(|| unknown(Why::Unread))
 }
 
-/// Whether nothing about this start is left to clear up: see [`Hold::Start`].
-fn is_clear(start: &Start, state: &StartState, evidence: &[Observed<ActionFact>]) -> bool {
-    let action = &state.action.fact;
-    if matches!(action, ActionFact::Unknown(Why::Contradictory)) {
+/// Whether the product has said by a look that counts what it has on a start, also if that is nothing. Without that nobody knows
+/// whether it has evidence for the opposite, so no start is cleared.
+fn has_answered(action: &Observed<ActionFact>, read_at: Timestamp) -> bool {
+    let is_an_answer = matches!(
+        action.fact,
+        ActionFact::Started
+            | ActionFact::NotStarted
+            | ActionFact::Unknown(Why::MatchedInPart(_) | Why::NoEvidence)
+    );
+    is_an_answer && action.is_since(read_at)
+}
+
+/// Whether an unconfirmed prompt can reach nobody any more: it was for its session alone, and that one has ended.
+fn is_over_with_its_session(
+    start: &Start,
+    about: Option<&AboutPrompt>,
+    read_at: Timestamp,
+) -> bool {
+    let (How::Prompt { session, .. }, Some(about)) = (&start.how, about) else {
         return false;
-    }
+    };
+    let has_ended = about.session.as_ref().is_some_and(|reply| {
+        counts(reply.asked_at, reply.answered_at, read_at)
+            && replies::has_ended(&reply.content, session)
+    });
+    has_ended && replies::is_for_its_session_alone(&about.reply.content)
+}
+
+/// Whether nothing about this start is left to clear up, once the product [has answered](has_answered): see [`Hold::Start`].
+fn is_clear(
+    start: &Start,
+    state: &StartState,
+    evidence: &[Observed<ActionFact>],
+    is_over_with_its_session: bool,
+) -> bool {
+    let action = &state.action.fact;
     let is_proved = !matches!(action, ActionFact::Unknown(_));
     match (&start.how, &state.prompt) {
         (How::Create { .. }, _) => *action == ActionFact::Started,
@@ -538,6 +604,10 @@ fn is_clear(start: &Start, state: &StartState, evidence: &[Observed<ActionFact>]
             // Not even by a look that was too early to count.
             PromptFact::Refused => !evidence.iter().any(speaks_for_it),
             PromptFact::Unknown(Why::Cancelled | Why::EndedUnknown) => is_proved,
+            // What became of the prompt stays unknown.
+            PromptFact::Unknown(Why::Unconfirmed) => {
+                is_over_with_its_session && *action == ActionFact::Started
+            }
             // ono can still deliver it, or nobody can tell.
             PromptFact::Queued | PromptFact::Unknown(_) => false,
         },

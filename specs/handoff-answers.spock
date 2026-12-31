@@ -12,8 +12,9 @@
 // - `Look`: one answer about a content, which can change at any time, or about an action that has begun, which stays so.
 // - `Weighing`: all that the product has seen of one action, which can be several looks. "Started" has the span of the look that was
 //   answered first among those that say so. A look that does not count proves nothing, but it can still speak against another.
-// - `Clearing`: what the crate returns for a list of looks at one start, and whether that clears it, as RFD 0016 has it from now on
-//   (section 10, "What the crate gets"). The crate does not do so yet. `returned_before` with `goes_by` is what it does today.
+// - `Clearing`: what the crate returns for a list of looks at one start, and whether that clears it (RFD 0016, section 10, "What the
+//   crate gets"). `returned_before` with `goes_by` is what it did before that, but for an
+//   `EndedTurn`, which it always held.
 // - `Asking`: the project's answers, if `onod` has to ask a program for them (RFD 0016, section 10). There is no code for it yet. One
 //   run, one question after the other. The program says what it saw, and it can say it late, twice, unasked, unreadably or not at
 //   all. What it says of itself is taken for right: that it was wrong is no matter here. A time limit can come at any time. Which
@@ -51,7 +52,7 @@ const SAYS_NOTHING_OF_THE_MOMENT_ITSELF: Bool;
 const REFUSES_A_TURNED_SPAN: Bool;
 const HEEDS_AN_OLD_LOOK_AGAINST_IT: Bool;
 const TAKES_THE_SPAN_OF_WHAT_SAYS_SO: Bool;
-// Only for `Clearing`. Rules of the crate from now on.
+// Only for `Clearing`.
 const LOOKS: Int;
 const A_CONTRADICTION_COMES_FIRST: Bool;
 const NOT_ANSWERED_COMES_BEFORE_ANY_LOOK: Bool;
@@ -1013,6 +1014,8 @@ type Behind =
     | RefusedPrompt
     // Or its end is unknown.
     | CancelledPrompt
+    // It was unconfirmed when its session ended, and was for that one alone: specs/handoff-unconfirmed-start.spock.
+    | EndedTurn
     // ono can still deliver it, or nobody can tell.
     | OpenPrompt
     | ACreate
@@ -1177,7 +1180,7 @@ impl Clearing {
         && self.goes_by(result)
     }
 
-    // The rules of today, by the kind of the start and what ono says of the prompt.
+    // Once the product has answered, by the kind of the start and what ono says of the prompt.
     fn goes_by(self, result: ALook) -> Bool {
         result.fact != BothOfThem
         && match self.behind {
@@ -1185,13 +1188,14 @@ impl Clearing {
             // Not even by a look that was too early to count.
             RefusedPrompt => !Clearing::has(self.list, speaks_for_it),
             CancelledPrompt => is_proof(result),
+            EndedTurn => result.fact == ItStarted,
             OpenPrompt => false,
             ACreate => result.fact == ItStarted,
             AJob => is_proof(result),
         }
     }
 
-    // What the crate does today, whatever rule is off. It has no `NotAnswered`.
+    // What the crate did before, whatever rule is off. It had no `NotAnswered`.
     fn returned_before(list: Seq<ALook>) -> ALook {
         if Clearing::is_contradictory(list) {
             at_the_record(BothOfThem)
@@ -1341,7 +1345,7 @@ impl Clearing {
         )
     }
 
-    // Today it was cleared, whichever of the two came first.
+    // Before, it was cleared, whichever of the two came first.
     fn no_other_reason_holds_what_went_before(self) -> Bool {
         self.found_all(
             fn(f: Judged) {
@@ -2277,7 +2281,7 @@ model takes_unknown_for_no_evidence {
     expect = invariant(Asking::no_start_is_let_go_without_an_answer);
 }
 
-// As the crate would do today with a reason that it does not know.
+// As the crate would have done before with a reason that it does not know.
 model clears_beside_not_answered {
     ..clearing;
     const NOT_ANSWERED_COMES_BEFORE_ANY_LOOK = false;
@@ -2301,7 +2305,7 @@ model takes_an_empty_list_for_no_evidence {
     expect = invariant(Clearing::an_empty_list_is_called_unread);
 }
 
-// As the crate does today. Each of the two rules is enough alone.
+// As the crate did before. Each of the two rules is enough alone.
 model clears_by_an_empty_list {
     ..clearing;
     const AN_EMPTY_LIST_IS_UNREAD = false;
@@ -2353,7 +2357,7 @@ model clears_by_any_reason {
     expect = invariant(Clearing::only_a_look_that_counts_clears);
 }
 
-// As `action` picks today: the first look that counts.
+// As `action` picked before: the first look that counts.
 model no_evidence_that_stands_first_wins {
     ..clearing;
     const NO_EVIDENCE_YIELDS_TO = AReasonBeforeIt;
@@ -2383,7 +2387,7 @@ model lets_a_refusal_go_without_an_answer {
     expect = invariant(Asking::no_start_is_let_go_without_an_answer);
 }
 
-// As the crate does today.
+// As the crate did before.
 model lets_a_taken_one_go_without_an_answer {
     ..asking;
     const LET_GO_WITHOUT_AN_ANSWER = {TakenUp};
@@ -2399,7 +2403,7 @@ model a_failure_frees_a_task {
     expect = invariant(Asking::no_task_is_free_beside_a_failure);
 }
 
-// As the crate does today. `onod` never asks too early, but a project that links the crate can.
+// As the crate did before. `onod` never asks too early, but a project that links the crate can.
 model lets_go_by_an_answer_that_is_too_early {
     ..asking;
     const HOLDS_WHAT_IS_UNREAD = false;
@@ -2793,5 +2797,113 @@ test takes_the_time_of_another_look_drive {
     runtime = node;
     entry = "crates/ono-handoff/drive/mutant.mjs";
     args = ["takes_the_time_of_another_look", "handoff_facts", "weighing"];
+    expect = diverges;
+}
+
+test clearing_drive {
+    ..holder_drive;
+    model = clearing;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "ono-handoff",
+        "--example",
+        "handoff_facts",
+        "--",
+        "clearing"
+    ];
+    // Three looks, and the answer.
+    steps = 4;
+}
+
+// The first is what the crate did before: it names the right reason, and clears the start all the same.
+test lets_a_taken_one_go_without_an_answer_drive {
+    ..clearing_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["lets_a_taken_one_go_without_an_answer", "handoff_facts", "clearing"];
+    expect = diverges;
+}
+
+// Two of these take two faults at once.
+test clears_beside_not_answered_drive {
+    ..clearing_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["clears_beside_not_answered", "handoff_facts", "clearing"];
+    expect = diverges;
+}
+
+test not_answered_hides_a_contradiction_drive {
+    ..clearing_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["not_answered_hides_a_contradiction", "handoff_facts", "clearing"];
+    expect = diverges;
+}
+
+test takes_an_empty_list_for_no_evidence_drive {
+    ..clearing_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["takes_an_empty_list_for_no_evidence", "handoff_facts", "clearing"];
+    expect = diverges;
+}
+
+test clears_by_an_empty_list_drive {
+    ..clearing_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["clears_by_an_empty_list", "handoff_facts", "clearing"];
+    expect = diverges;
+}
+
+test clears_by_a_look_that_is_too_early_drive {
+    ..clearing_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["clears_by_a_look_that_is_too_early", "handoff_facts", "clearing"];
+    expect = diverges;
+}
+
+test returns_a_look_that_is_too_early_drive {
+    ..clearing_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["returns_a_look_that_is_too_early", "handoff_facts", "clearing"];
+    expect = diverges;
+}
+
+test clears_by_any_reason_drive {
+    ..clearing_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["clears_by_any_reason", "handoff_facts", "clearing"];
+    expect = diverges;
+}
+
+test no_evidence_that_stands_first_wins_drive {
+    ..clearing_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["no_evidence_that_stands_first_wins", "handoff_facts", "clearing"];
+    expect = diverges;
+}
+
+test no_evidence_always_wins_drive {
+    ..clearing_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["no_evidence_always_wins", "handoff_facts", "clearing"];
+    expect = diverges;
+}
+
+test a_reason_that_is_too_early_holds_drive {
+    ..clearing_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    args = ["a_reason_that_is_too_early_holds", "handoff_facts", "clearing"];
     expect = diverges;
 }

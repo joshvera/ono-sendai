@@ -5,8 +5,8 @@
 //! is known, what is not, and which task that holds. Nothing here starts, repeats, cancels or permits anything.
 //!
 //! What ono answers was probed in `docs/research/2026-12-30-what-ono-answers-a-new-holder.md`, and what Git does in
-//! `docs/research/2026-12-30-git-as-a-store.md`. The rules are `specs/handoff-recovery.spock`, `specs/handoff-answers.spock` and
-//! `specs/handoff-store.spock`. What those leave out is in `docs/research/2026-12-30-handoff-models.md`.
+//! `docs/research/2026-12-30-git-as-a-store.md`. The rules are `specs/handoff-recovery.spock`, `specs/handoff-answers.spock`,
+//! `specs/handoff-unconfirmed-start.spock` and `specs/handoff-store.spock`. What those leave out is in `docs/research/2026-12-30-handoff-models.md`.
 //!
 //! A caller needs three things: a [`store::Store`], which is [`git::GitStore`], then [`facts::assess`] for one task, and
 //! [`pending::rebuild`] for the list of all.
@@ -19,6 +19,8 @@
 //! - For each start `assess` answers two questions apart: whether an agent got the prompt, by ono, and whether what it asks for
 //!   was begun, by the product. "Cancelled" answers neither, whoever the prompt was for, and neither does "failed" with
 //!   "unknown".
+//! - No start is cleared before the product has answered about it, by a look that counts. **A product that has looked and found nothing
+//!   says so**, with one [`facts::Why::NoEvidence`]. An empty list says that nobody has looked, and holds the start.
 //! - Each fact keeps the span in which it was seen. [`facts::Observed::as_of`] answers for a given moment, or says that this is
 //!   unknown.
 //! - `rebuild` lists every task of the store and of the wakes, and heeds every wake of a task. It keeps nothing, and fails if a

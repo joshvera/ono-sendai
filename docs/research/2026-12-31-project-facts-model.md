@@ -1,6 +1,6 @@
 # The model of how ono asks a project
 
-What section 10 of [RFD 0016](../rfds/RFD0016-handoffs.md) says of a project's adapter, as models. There is no code yet, and this was not reviewed.
+What section 10 of [RFD 0016](../rfds/RFD0016-handoffs.md) says of a project's adapter, as models. This was not reviewed. Since then `Clearing` is in the crate, with drives at the end of `handoff-answers.spock`. For the rest there is no code yet.
 
 - Date: 2026-12-31. The RFD is that of `526a174`, which is still in review. It decides points that the earlier versions of these models (`f90d0f9`, `c441e48`, `bda978c`) left open. The code is that of `main` at `4268ec9`
 - `Asking` in [`specs/handoff-answers.spock`](../../specs/handoff-answers.spock): the questions of one run, which answers count, and which starts and tasks that lets go. It is there because it needs that file's rules for times
@@ -58,7 +58,7 @@ None of these is decided here.
 
 ## What was tried with the crate
 
-By a test that is not kept, against `assess` as it is on `main`:
+By a test that is not kept, against `assess` as it was at `4268ec9`, before `Clearing` was built:
 
 | Prompt | Evidence | Held today |
 |---|---|---|
@@ -68,20 +68,20 @@ By a test that is not kept, against `assess` as it is on `main`:
 | Refused | Only `Unread`, or one that is too early | No |
 | Refused | An empty list | No, and it gets the time of the record |
 
-The second, the fourth and the last row are what the stricter rule changes. No code has it yet.
+The second, the fourth and the last row are what the stricter rule changes.
 
-**`handoff-recovery.spock` has no list.** Its evidence is of a look that counts, and "none of the three" now stands for one `NoEvidence` with times. Only comments have changed there. The empty list is in its drive: `Has::evidence` in `crates/ono-handoff/examples/handoff_facts.rs` gives one if the product has nothing. It has to give one `NoEvidence` at `LATER` when the crate changes, or its taken and refused prompts will be held where the model clears them. The crate of today would treat both alike. That is by reading. It was not changed here, and neither were the empty lists in `crates/ono-handoff/tests/assess.rs`.
+**`handoff-recovery.spock` has no list.** Its evidence is of a look that counts, and "none of the three" now stands for one `NoEvidence` with times. Only comments have changed there. The empty list was in its drive: `Has::evidence` in `crates/ono-handoff/examples/handoff_facts.rs` gave one if the product had nothing. It had to give one `NoEvidence` at `LATER` once the crate changed, or its taken and refused prompts would have been held where the model clears them. That is done, also in `crates/ono-handoff/tests/assess.rs`.
 
 ## What the models leave out
 
 - Everything beyond the bounds: two questions, or three in `asking_three_questions`, and two lines from the program, for one call; two projects with two builds, and one command for each at a time; three calls.
-- Which of several other `Why`s is named. The model has one for all of them, and each holds.
+- Which of several other `Why`s is named. The model has one for all of them, and each holds. A test has it: `of_several_other_reasons_the_first_that_counts_is_named_and_each_holds`.
 - Whether what a program says is true. Only when it looked, and for which question. That it only reads, and that it takes a locator for a name, are promises of whoever writes it.
 - In `Asking`: a match in part, `agents_create` and starts by the product. `Clearing` has them, with up to three looks. Which of several proofs has the span is in `Weighing`.
 - The five seconds for one question, and how long anything takes. In `Asking`, a limit can come at any time.
 - The form of the lines, the environment but for the `PATH`, open files, the error output, the folder, the time and the path of an approval, how the name of its file is escaped, and `ono-offer` references, for which the project is not asked.
 - That nobody exchanges a copy between the look and the start. The RFD says that a hostile process can (`a_copy_can_be_exchanged_after_the_look`).
-- Drives. There is nothing to drive yet.
+- Drives for `Asking` and `handoff-adapter.spock`. There is nothing to drive yet.
 
 ## How they were checked
 
@@ -90,6 +90,8 @@ With Spock v0.18.0, which `tools/spock/ensure-spock.mjs` pins:
 ```sh
 SPOCK_MAX_MEMORY=16G heavy run --memory 16 -- node tools/spock/check.mjs specs/handoff-adapter.spock specs/handoff-answers.spock specs/handoff-recovery.spock
 ```
+
+`Clearing` got one more kind of start since, a `turn` whose session has ended while it was unconfirmed. The numbers of its four models are from after that.
 
 Of the 95 new models, 15 are checked in full, 59 are controls and 21 are witnesses. The 25 that were in `handoff-answers.spock` before have the same results and numbers of states. Its 13 drives against the crate pass as before. The drives of `handoff-recovery.spock` were not run, since only its comments have changed.
 
@@ -100,12 +102,12 @@ Of the 95 new models, 15 are checked in full, 59 are controls and 21 are witness
 | `runs_that_all_answer` | 26,736 | 14 |
 | `runs_of_which_two_hang` | 205,920 | 20 |
 | `runs_and_a_new_onod` | 711,504 | 20 |
-| `clearing` | 273,180 | 5 |
+| `clearing` | 318,710 | 5 |
 | `asking` | 604,328 | 11 |
 | `asking_three_questions` | 1,827,500 | 12 |
-| `an_empty_list_has_no_time_that_counts` | 273,180 | 5 |
-| `returns_an_early_look_and_holds` | 273,180 | 5 |
-| `clears_by_whatever_is_returned` | 273,180 | 5 |
+| `an_empty_list_has_no_time_that_counts` | 318,710 | 5 |
+| `returns_an_early_look_and_holds` | 318,710 | 5 |
+| `clears_by_whatever_is_returned` | 318,710 | 5 |
 | `unread_holds_as_well` | 604,328 | 11 |
 | `an_empty_list_that_is_too_early_lets_nothing_go` | 1,242,388 | 11 |
 | `without_the_ids_nothing_late_counts` | 1,652,786 | 11 |

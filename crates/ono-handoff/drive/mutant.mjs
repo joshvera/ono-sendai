@@ -1,4 +1,4 @@
-// Compile an isolated copy of ono-handoff with one fault in it, and run one of its examples for the drives in specs/handoff-*.spock.
+// Compile an isolated copy of ono-handoff with a fault in it, and run one of its examples for the drives in specs/handoff-*.spock.
 // The checkout stays as it is.
 //
 //   node crates/ono-handoff/drive/mutant.mjs <fault> <example> [argument…]
@@ -13,7 +13,16 @@ const crate = "crates/ono-handoff";
 const cancelled = "PromptFact::Unknown(Why::Cancelled | Why::EndedUnknown) => is_proved,";
 const counts = "asked_at > began && answered_at >= asked_at";
 const contradicts = "if evidence.iter().any(speaks_for_it) && evidence.iter().any(speaks_against_it) {";
-// Each has the name of its control in the spec, if there is one. [module, unique expression, replacement]
+const alone = "has_ended && replies::is_for_its_session_alone(&about.reply.content)";
+const lifts = "is_over_with_its_session && *action == ActionFact::Started";
+const stillOpen = "PromptFact::Queued | PromptFact::Unknown(_) => false,";
+const isNew = "evidence.iter().filter(|seen| seen.is_since(read_at))";
+const counted = "is_an_answer && action.is_since(read_at)";
+const nobodyLooked = "found.cloned().unwrap_or_else(|| unknown(Why::Unread))";
+const anEmptyListIsNoEvidence = ["facts", nobodyLooked, "found.cloned().unwrap_or_else(|| unknown(if evidence.is_empty() { Why::NoEvidence } else { Why::Unread }))"];
+const reason = "new().find(|seen| seen.fact != ActionFact::Unknown(Why::NoEvidence))";
+// Each has the name of its control in the spec, if there is one. [module, unique expression, replacement], or a list of these if it
+// takes several faults at once.
 const rules = {
   // What ono's answer says of a prompt.
   takes_cancelled_for_not_started: ["replies", "PromptFact::Unknown(Why::Cancelled),", "PromptFact::Refused,"],
@@ -23,7 +32,7 @@ const rules = {
   names_a_holder_that_has_ended: ["replies", "\"unavailable\" | \"archived\" => Holder::Unknown(WhyNoHolder::Gone),", "\"unavailable\" | \"archived\" => Holder::Session(session),"],
   // What holds the task.
   lets_a_cancelled_one_go: ["facts", cancelled, cancelled.replace("is_proved", "true")],
-  a_proof_is_enough: ["facts", "PromptFact::Queued | PromptFact::Unknown(_) => false,", "PromptFact::Queued | PromptFact::Unknown(_) => is_proved,"],
+  a_proof_is_enough: ["facts", stillOpen, stillOpen.replace("false", "is_proved")],
   lets_a_refusal_with_a_receipt_go: ["facts", "PromptFact::Refused => !evidence.iter().any(speaks_for_it),", "PromptFact::Refused => true,"],
   lets_a_refusal_with_a_proof_go: ["facts", "PromptFact::Refused => !evidence.iter().any(speaks_for_it),", "PromptFact::Refused => !evidence.iter().any(|seen| matches!(seen.fact, ActionFact::Unknown(Why::MatchedInPart(_)))),"],
   lets_go_what_is_not_found: ["facts", cancelled, cancelled.replace("Why::EndedUnknown", "Why::EndedUnknown | Why::NotFound")],
@@ -31,6 +40,26 @@ const rules = {
   goes_on_without_a_holder: ["facts", "if !matches!(holder.fact, Holder::Session(_)) {", "if false {"],
   lets_a_create_go_that_was_shut_out: ["facts", "(How::Create { .. }, _) => *action == ActionFact::Started,", "(How::Create { .. }, _) => is_proved,"],
   takes_a_match_in_part_for_a_start: ["facts", "let is_proved = !matches!(action, ActionFact::Unknown(_));", "let is_proved = !matches!(action, ActionFact::Unknown(Why::NoEvidence));"],
+  // What clears a start.
+  lets_a_taken_one_go_without_an_answer: ["facts", "if !has_answered || ", "if state.action.fact == ActionFact::Unknown(Why::Contradictory) || "],
+  clears_beside_not_answered: ["facts", "if evidence.iter().any(has_no_answer) {", "if false && evidence.iter().any(has_no_answer) {"],
+  not_answered_hides_a_contradiction: ["facts", contradicts, contradicts.replace("if ", "if !evidence.iter().any(|seen| seen.fact == ActionFact::Unknown(Why::NotAnswered)) && ")],
+  takes_an_empty_list_for_no_evidence: anEmptyListIsNoEvidence,
+  clears_by_an_empty_list: [anEmptyListIsNoEvidence, ["facts", counted, "is_an_answer"]],
+  clears_by_a_look_that_is_too_early: [["facts", isNew, "evidence.iter()"], ["facts", counted, "is_an_answer"]],
+  returns_a_look_that_is_too_early: ["facts", isNew, "evidence.iter()"],
+  clears_by_any_reason: ["facts", counted, "(is_an_answer || !matches!(action.fact, ActionFact::Unknown(Why::Contradictory))) && action.is_since(read_at)"],
+  no_evidence_that_stands_first_wins: ["facts", reason, "new().next()"],
+  no_evidence_always_wins: ["facts", reason, reason.replace("!=", "==")],
+  a_reason_that_is_too_early_holds: ["facts", reason, reason.replace("new()", "evidence.iter()").replace("|seen| ", "|seen| (seen.is_since(read_at) || !speaks_for_it(seen) && !speaks_against_it(seen)) && ")],
+  // What clears a start whose session has ended while its prompt was unconfirmed.
+  holds_it_for_good: ["facts", lifts, "false"],
+  lifts_on_the_end_alone: [["facts", alone, "has_ended"], ["facts", stillOpen, stillOpen.replace("false", lifts)]],
+  lifts_on_the_end_and_unconfirmed: ["facts", alone, "has_ended"],
+  lifts_it_while_a_lives: ["facts", alone, alone.replace("has_ended", "(has_ended || true)")],
+  takes_archived_for_ended: ["replies", "said.status == \"unavailable\"", "(said.status == \"unavailable\" || said.status == \"archived\")"],
+  lifts_it_without_a_proof: ["facts", lifts, "is_over_with_its_session"],
+  takes_a_match_in_part_for_a_proof: ["facts", lifts, "is_over_with_its_session && speaks_for_it(&state.action)"],
   // Which answers count, and for when.
   takes_an_answer_from_before: ["facts", counts, "answered_at >= asked_at"],
   takes_the_same_moment_for_later: ["facts", counts, counts.replace(">", ">=")],
@@ -75,7 +104,7 @@ export function commandFor(fault, example, args) {
     return { command: "cargo", args: ["run", "-q", "--locked", "-p", "ono-handoff", "--example", example, "--", ...args], options: { cwd: top } };
   }
   if (!Object.hasOwn(rules, fault)) throw new Error("unknown fault: " + fault);
-  const [moduleName, before, after] = rules[fault];
+  const edits = Array.isArray(rules[fault][0]) ? rules[fault] : [rules[fault]];
   // Cargo tells workspace members apart by their relative paths, so each copy needs a name of its own.
   const root = resolve(top, "target/ono-handoff-drive/isolated", fault);
   const name = "handoff-" + fault;
@@ -86,7 +115,8 @@ export function commandFor(fault, example, args) {
     if (!entry.isFile()) continue;
     const path = relative(top, resolve(entry.parentPath, entry.name));
     let source = read(path);
-    if (path === `${crate}/src/${moduleName}.rs`) {
+    for (const [moduleName, before, after] of edits) {
+      if (path !== `${crate}/src/${moduleName}.rs`) continue;
       if (source.split(before).length !== 2) throw new Error("stale mutation: " + fault);
       source = source.replace(before, () => after);
     }
