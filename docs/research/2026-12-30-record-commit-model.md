@@ -29,23 +29,25 @@ Every run below visited all states of its model, and all fourteen rules held in 
 
 | Model | What it adds | States | Depth |
 |---|---|---|---|
-| `records` | A healthy day, without late commits | 1,804,367 | 49 |
-| `late_commits` | A commit that arrives when its caller is gone. No readers | 3,140,485 | 50 |
-| `late_commits_and_two_readers` | The same with two readers, and one ID | 162,557 | 43 |
-| `with_a_former_holder_that_ends` | A session ends | 611,367 | 45 |
-| `offline` | The connection goes and comes | 304,210 | 44 |
-| `locks` | A lock stays in the store | 179,664 | 43 |
-| `two_roles` | A second role | 662,785 | 42 |
-| `two_texts` | The same operation with another text | 339,650 | 41 |
-| `two_tabs` | A session goes on in another tab | 233,014 | 39 |
-| `three_revisions` | A third revision | 1,975,363 | 51 |
-| `three_callers` | A third caller | 847,260 | 45 |
-| `the_head_goes_back` | `ono-otp` goes back | 1,150,371 | 54 |
-| `the_store_goes_back` | The store goes back, by one or two | 436,332 | 44 |
-| `a_request_is_lost` | A stored request is lost | 883,485 | 50 |
-| `written_past_the_tools` | Somebody writes past the tools | 517,431 | 43 |
-| `two_tasks` | Two tasks, of one revision | 1,239,752 | 48 |
-| `two_tasks_and_trouble` | The same, and somebody writes past the tools | 614,192 | 42 |
+| `records` | A healthy day, without late commits | 1,866,959 | 49 |
+| `late_commits` | A commit that arrives when its caller is gone. No readers | 3,281,827 | 50 |
+| `late_commits_and_two_readers` | The same with two readers, and one ID | 167,888 | 43 |
+| `with_a_former_holder_that_ends` | A session ends | 632,691 | 45 |
+| `offline` | The connection goes and comes | 314,872 | 44 |
+| `locks` | A lock stays in the store | 184,995 | 43 |
+| `two_roles` | A second role | 681,289 | 42 |
+| `two_texts` | The same operation with another text | 348,778 | 41 |
+| `two_tabs` | A session goes on in another tab | 241,712 | 39 |
+| `three_revisions` | A third revision | 2,041,891 | 51 |
+| `three_callers` | A third caller | 888,588 | 45 |
+| `the_head_goes_back` | `ono-otp` goes back | 1,209,507 | 54 |
+| `the_store_goes_back` | The store goes back, by one or two | 454,653 | 44 |
+| `a_request_is_lost` | A stored request is lost | 919,374 | 50 |
+| `written_past_the_tools` | Somebody writes past the tools | 538,083 | 43 |
+| `two_tasks` | Two tasks, of one revision | 1,284,278 | 48 |
+| `two_tasks_and_trouble` | The same, and somebody writes past the tools | 632,952 | 42 |
+
+The numbers are those of the spec with the proposal below. Without it a model has a few states less. The matrix of controls and the run that was not finished are from before it.
 
 A model has two sessions, two callers and two revisions if it does not say otherwise. `records`, `late_commits` and `three_revisions` have two IDs for the operations of each session, the others one. The bounds that keep them small are in the spec: how many calls only read, how many stored requests lie about, and how many commits are under way for nobody.
 
@@ -135,17 +137,50 @@ A rule that never meets its case proves nothing. Each line is a claim that this 
 | `a_commit_waits_for_the_store` | 8 |
 | `a_task_goes_on_beside_a_held_one` | 9 |
 
+## PROPOSED: step 5 also checks the offer
+
+**In review when this was modelled**, as in `2ed2215` and `f02fb28`. The text has reached `main` since, where section 9 says that this part was added after the review of the rest. In the spec all that belongs to it says PROPOSED, and it is a commit of its own.
+
+What was added: a record brings no new ordinary start, or one that names an offer, or one that names none. The inbox of a task changes at any time by steps of its own: a first offer, a newer version that leaves or clears the accepted one, an acceptance, the end. If `ono-otp` goes back, the inbox goes back with the head. And step 5 sends a call back to step 2 once, for a head that does not fit, and for nothing else.
+
+**Rule (l)**: a committed record that brings a start names the offer that was accepted at that step, or none if the task was not in the inbox, and none is committed for a closed task. It held in all states of these, with the other fourteen rules:
+
+| Model | What it has | States | Depth |
+|---|---|---|---|
+| `offers` | One session, one revision, two versions, late commits | 1,986,635 | 48 |
+| `offers_and_two_sessions` | Two sessions, one revision, one version | 984,666 | 37 |
+| `offers_and_two_revisions` | One session with one call at a time, two revisions, two versions, late commits | 513,615 | 34 |
+| `offers_and_ono_goes_back` | One session, one revision, two versions, and `ono-otp` goes back | 2,935,686 | 42 |
+
+| Control or witness | What it shows | In steps |
+|---|---|---|
+| `looks_at_the_inbox_before_the_commit` | Control: breaks (l) | 8 |
+| `takes_any_offer_that_was_accepted_once` | Control: breaks (l) | 10 |
+| `a_start_is_refused_for_a_first_offer` | Between the steps 4 and 5 the task is offered for the first time | 8 |
+| `a_start_is_refused_for_a_newer_offer` | The same, and a newer version is accepted | 10 |
+| `a_start_is_refused_for_a_closed_task` | The same, and the task is closed | 9 |
+| `a_repeat_comes_after_a_newer_offer` | A repeat gets its first receipt, although a newer version is accepted | 16 |
+| `a_refused_start_gets_its_receipt_later` | Refused while its version waits, the answer lost, the version accepted, committed once | 19 |
+| `a_head_does_not_fit_twice` | Step 5 finds another head a second time | 26 |
+
+The two controls break (l) and no other rule: each of the fourteen others was checked against them, in all states.
+
+- **An answer "refused" for the offer is only for now, like the one for the role** (counterexample 4). In `a_refused_start_gets_its_receipt_later` the request is refused while its version only waits, and nobody hears of it. Then the version is accepted, and the same request is committed once. That is what the proposal says.
+- **"Not verified, since the head did not fit a second time" needs `ono-otp` to go back.** With other writers alone, a lost request, a store that went back or a record past the tools, no call came there. So "once" costs nothing on a healthy day.
+- **(l) is not "no offer is started twice".** Two operations, one after the other, can both name the offer that is accepted. The section does not claim more, and neither does the model.
+- Not in it: late starts, a reference to an offer in a record without a start, and what the refusal tells the caller. Two versions of an offer at most, one session in three of the four models, and no reader beside them. Two sessions with two versions were checked once outside the spec, without late commits: 7,279,005 states, and every rule held. With late commits that did not fit into 16 GB, and neither did two callers with two revisions, or `ono-otp` going back with a late commit.
+
 ## The versions of Spock
 
 - `tools/spock/ensure-spock.mjs` takes the release v0.18.0. The brief asked for `9784224fdf4fd72933bd4075d03534c3e40c3e04`, which calls itself 0.21.0 and is 1041 commits further. The pin of the repository was not changed.
-- Both checked the same file, and gave the same outcome for all 70 models. For the 17 that are checked in full, states and depth were the same too.
+- Both checked the same file, before the proposal (70 models) and with it (82), and gave the same outcome for every model.
 - `node tools/spock/check.mjs specs/handoff-record-commit.spock` checks all models. **It has no drive to run**, and says nothing of that: a drive runs only for a file that `tools/spock/discover.mjs` names.
 
 ## Not in the model
 
 - Whether a call ever ends, and how often it tries again
 - What is inside `publish` and inside the transition of `ono-otp`, and damage that Git can see
-- The starts in a record, the inbox, and what a former holder does with a receipt that it got in time
+- What a former holder does with a receipt that it got in time
 - How `onod` finds the caller's tab
 - An archived project, which is for a commit the same as a session that has ended
 - Two kinds of trouble in one run, but for `both_go_back`
