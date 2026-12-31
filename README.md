@@ -190,6 +190,7 @@ When the worker has news, `onod` types a wake into the orchestrator's tab, the f
 | `ono restart PROJECT`, `ono restart --all-orchestrators` | Restart orchestrators so that they load new mods or MCP servers, with the same conversation and role. Waits until each is idle, and asks for an administrator's password |
 | `ono settle SESSION --read\|--retry\|--release` | Decide about a prompt that may not have arrived. Shows it, and asks for an administrator's password |
 | `ono settle SESSION --no-tab` | For the rare open that Rex never answered: say that it has no tab |
+| `ono handoff adapter set PROJECT PATH` | Choose the program that says what only a project knows of its tasks. onod runs a copy of it, without a sandbox. Shows it, and asks for an administrator's password. `ono handoff adapter remove PROJECT` takes that back |
 
 `ono <command> --help` has the options.
 

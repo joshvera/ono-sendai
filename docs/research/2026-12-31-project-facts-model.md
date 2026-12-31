@@ -1,6 +1,6 @@
 # The model of how ono asks a project
 
-What section 10 of [RFD 0016](../rfds/RFD0016-handoffs.md) says of a project's adapter, as models. This was not reviewed. Since then `Clearing` is in the crate, with drives at the end of `handoff-answers.spock`. For the rest there is no code yet.
+What section 10 of [RFD 0016](../rfds/RFD0016-handoffs.md) says of a project's adapter, as models. This was not reviewed. Since then `Clearing` is in the crate, with drives at the end of `handoff-answers.spock`. The rest is built since too, and its drives are at the end of both files: this note is from before that.
 
 - Date: 2026-12-31. The RFD is that of `526a174`, which is still in review. It decides points that the earlier versions of these models (`f90d0f9`, `c441e48`, `bda978c`) left open. The code is that of `main` at `4268ec9`
 - `Asking` in [`specs/handoff-answers.spock`](../../specs/handoff-answers.spock): the questions of one run, which answers count, and which starts and tasks that lets go. It is there because it needs that file's rules for times

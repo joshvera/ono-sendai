@@ -5,9 +5,10 @@ use crate::{
     client::Client,
     config::{self, State},
     daemon::describe,
-    hooks, local, mcp,
+    handoff, hooks, local, mcp,
 };
 use onod::{
+    handoff::adapter::ProjectAdapters,
     ipc::{Request, Response},
     worker::WorkerStatus,
 };
@@ -56,6 +57,8 @@ pub fn run(mut args: Args) -> Outcome {
     checks.extend(hooks::check(&config));
     checks.extend(mcp::checks(&state, &config)?);
     checks.extend(state.transcript_checks());
+    let adapters = ProjectAdapters::of_this_machine();
+    checks.extend(handoff::checks(&state, &config, &adapters));
     for name in config.harnesses.keys() {
         checks.push(match config::find_program(name) {
             Some(program) => (format!("{name}: runs {}", program.display()), true),

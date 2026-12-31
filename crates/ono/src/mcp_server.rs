@@ -47,7 +47,10 @@ talks to it over standard input and output. It is not for people: onod answers o
 what the agent of a tab has started itself, and only about that agent's project.
 
 A person says where a project has its records, in onod's config.json:
-  \"handoffs\": {\"<project ID>\": \"/absolute/path/to/repository.git\"}";
+  \"handoffs\": {\"<project ID>\": \"/absolute/path/to/repository.git\"}
+
+A program that a person has chosen answers what only the project knows. See
+`ono handoff --help`.";
 
 const USAGE: &str = "\
 usage: ono mcp report [--check-caller]
@@ -148,8 +151,9 @@ impl Tools {
         Duration::from_secs(match self {
             // It reads the tab meanwhile, which takes it less than a second.
             Self::Report => 5,
-            // It runs git, and asks the worker twice with up to ten seconds each.
-            Self::Handoff => 40,
+            // It has 30 seconds for the project's adapter. Then it asks the worker three times or more, with
+            // up to ten seconds each, and it runs git.
+            Self::Handoff => 80,
         })
     }
     /// What the model reads if onod was not asked, or said no.

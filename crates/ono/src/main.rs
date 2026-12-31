@@ -1,4 +1,4 @@
-//! The `ono` command. Everything but `hooks`, `trust`, `link`, `local` and `daemon` asks a running onod.
+//! The `ono` command. Everything but `hooks`, `trust`, `link`, `handoff`, `local` and `daemon` asks a running onod.
 mod admin;
 mod adopt;
 mod args;
@@ -6,6 +6,7 @@ mod client;
 mod config;
 mod daemon;
 mod doctor;
+mod handoff;
 mod hook;
 mod hooks;
 mod launchd;
@@ -33,6 +34,7 @@ usage: ono <command>
   hooks    install, check or remove ono's hooks for a harness
   trust    choose the folders that agents may work in without asking
   link     connect this machine to an ono-worker
+  handoff  choose the program that answers for a project, or take that back
   local    run the worker and ono-web on this machine, and let browsers in
   daemon   install, restart, check or remove onod, or run it here
   doctor   check that everything ono needs is in place
@@ -61,6 +63,7 @@ fn main() -> ExitCode {
         Some("hooks") => hooks::run(args),
         Some("trust") => trust::run(args),
         Some("link") => link::run(args),
+        Some("handoff") => handoff::run(args),
         Some("local") => local::run(args),
         Some("daemon") => daemon::run(args),
         Some("doctor") => doctor::run(args),
