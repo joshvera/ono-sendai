@@ -275,6 +275,61 @@ Object.assign(mutations, {
 });
 
 Object.assign(mutations, {
+  // custom-worker-roles.spock, `role_holder`: who holds a role
+  ended_custom_holder_stays: ["holders", "    held: drop(held, (_role, holder) => holder === session),\n    last: new Map([...last, ...", "    held: drop(held, (role, holder) => holder === session && role === ORCHESTRATOR),\n    last: new Map([...last, ..."],
+  last_holder_is_the_current_one: ["holders", "  const holder = project ? storedFor(project, role) : null;\n", "  const holder = project ? storedFor(project, role) : null;\n  if (project && holder === null) return storedIn(project).last.get(role) ?? null;\n"],
+  restart_goes_by_what_it_was: ["restart", "const back = givesBack(project, id, successor.id);", 'const back = old.assignment.role === "orchestrator" ? [ORCHESTRATOR] : givesBack(project, id, successor.id).filter(role => role !== ORCHESTRATOR);'],
+  a_restart_gives_one_role_back: ["restart", "const back = givesBack(project, id, successor.id);", "const back = givesBack(project, id, successor.id).slice(0, 1);"],
+  a_restart_gives_more_than_fits: ["restart", "  whatFits(project, rolesStoredFor(project, successor), rolesLastOf(project, old));", "  rolesLastOf(project, old);"],
+  // Those that have to go by what is stored, and ask who holds the role
+  end_asks_who_holds_it: ["roles", "const roles = rolesStoredFor(found, id);", "const roles = rolesOf(draft.before, draft.before.sessions.get(id) ?? draft.next.sessions.get(id));"],
+  move_asks_who_holds_it: ["projects", "      strip(draft, old, id);\n", "      if (storedIn(draft.next.projects.get(old)).last.size || [...storedIn(draft.next.projects.get(old)).held.keys()].some(role => holderOf(draft.before, old, role) === id)) strip(draft, old, id);\n"],
+  removal_asks_who_holds_it: ["projects", "    next = cleared(project, role);\n    if (stored", "    if (stored !== null && current === null) return undefined;\n    next = cleared(project, role);\n    if (stored"],
+  role_deletion_asks_who_holds_it: ["projects", "const holder = storedFor(project, role);", "const holder = holderOf(state, project.id, role);"],
+  session_deletion_asks_who_holds_it: ["agents", "if (project && storedFor(project, ORCHESTRATOR) === agentId) {", "if (project && holderOf(draft.next, project.id, ORCHESTRATOR) === agentId) {"],
+  erase_leaves_the_last_holder: ["host", "if (project) setProject(draft, stripped(project, session));", ""],
+  a_failed_open_loses_the_roles: ["host", "setProject(draft, givenBack(project, roles, before.id));", "return;"],
+  a_failed_open_gives_one_back: ["host", "givenBack(project, roles, before.id)", "givenBack(project, roles.slice(0, 1), before.id)"],
+  move_takes_only_one_role: ["holders", "  return withRoles(project, { held: drop(held, isIts), last: drop(last, isIts) });", "  const first = [...held].findLast(([, holder]) => holder === session)?.[0];\n  return withRoles(project, { held: drop(held, role => role === first), last: drop(last, isIts) });"],
+  a_given_role_keeps_its_last_holder: ["holders", "last: drop(last, role => roles.includes(role)),", "last,"],
+  a_deleted_role_keeps_its_last_holder: ["projects", "next = cleared(next, role);", ""],
+  // What suspends a role, and who is told of it
+  an_archived_project_has_holders: ["holders", '  if (project.archived) return "the project is archived";\n', ""],
+  a_closing_session_holds_roles: ["holders", "session && !session.ended && session.archived ?", "false ?"],
+  archiving_tells_nobody: ["projects", "if (assignment.projectId === projectId) tell(draft, id);", "if (assignment.projectId === projectId && patched.archived === old.archived) tell(draft, id);"],
+  deleting_tells_nobody: ["agents", "  tell(draft, agentId);\n", ""],
+  a_failed_deletion_tells_nobody: ["host", "        tell(draft, worker);\n", ""],
+  a_new_holder_alone_is_told: ["projects", "if (stored !== null) tell(draft, stored);", ""],
+  an_orchestrator_is_told_no_other_role: ["assignment", "inOrder(roles).filter(role => role !== ORCHESTRATOR)", "inOrder(roles).filter(role => !roles.includes(ORCHESTRATOR))"],
+  // Who answers by what is stored, and has to ask
+  mail_goes_by_what_is_stored: ["draft", 'if ("orchestratorOf" in target) return holderOf(state, target.orchestratorOf, ORCHESTRATOR);', 'if ("orchestratorOf" in target) return storedFor(state.projects.get(target.orchestratorOf), ORCHESTRATOR);'],
+  a_prompt_goes_by_what_is_stored: ["agents", "holderOf(draft.next, project, ORCHESTRATOR) === agentId", "storedFor(draft.next.projects.get(project), ORCHESTRATOR) === agentId"],
+  projects_get_shows_what_is_stored: ["queries", "project: shown(state, found)", "project: found"],
+  // How long it is
+  a_role_is_given_without_room: ["projects", "const tooLong = checkRoom(project, role, targetId);", "const tooLong = undefined;"],
+  a_lead_is_given_without_room: ["projects", "checkRoom(project, ORCHESTRATOR, id) ?? checkFormer(project)", "checkFormer(project)"],
+  a_text_grows_over_a_holder: ["projects", "if (roles.length < 2 || fitsFor(project, roles)) continue;", "continue;"],
+  // The upgrade
+  an_ended_holder_is_not_moved: ["upgrade", "  for (const [role, id] of held) if (hasEnded(id)) lastNow.set(role, id);\n", ""],
+  a_stale_last_holder_is_kept: ["upgrade", "isDefined(project, role) && hasEnded(id)", "true"],
+  an_upgrade_tells_nobody: ["upgrade", "const sessions = each(state.sessions, session => toldAnew(settled, session));", "const sessions = state.sessions;"],
+  an_upgrade_keeps_more_than_fits: ["upgrade", "whatFits(project, [], roles).map(", "roles.map("],
+});
+
+Object.assign(mutations, {
+  // custom-worker-roles.spock, `role_texts`: whether all that a session is told fits
+  texts_beside_another_role_are_not_checked: ["projects", "const tooLong = checkRoom(project, role, targetId);", "const tooLong = undefined;"],
+  the_leads_text_is_not_checked_beside_another: ["projects", "checkRoom(project, ORCHESTRATOR, id) ?? checkFormer(project)", "checkFormer(project)"],
+  the_former_orchestrator_is_not_checked: ["projects", "checkRoom(project, ORCHESTRATOR, id) ?? checkFormer(project)", "checkRoom(project, ORCHESTRATOR, id)"],
+  a_longer_text_is_not_checked: ["projects", "if (roles.length < 2 || fitsFor(project, roles)) continue;", "continue;"],
+  a_longer_text_overlooks_the_suspended: ["projects", "if (roles.length < 2 || fitsFor(project, roles)) continue;", "if (suspension(project, state.sessions.get(session)) !== null || roles.length < 2 || fitsFor(project, roles)) continue;"],
+  a_restart_gives_all_of_three: ["restart", "  whatFits(project, rolesStoredFor(project, successor), rolesLastOf(project, old));", "  rolesLastOf(project, old);"],
+  an_upgrade_leaves_what_is_too_long: ["upgrade", "whatFits(project, [], roles).map(", "roles.map("],
+  an_upgrade_leaves_a_stranger: ["upgrade", "if (isMember(session) && session?.ended === null && isDefined(project, role)) wanted", "if (session?.ended === null && isDefined(project, role)) wanted"],
+  an_upgrade_leaves_the_ended_alone: ["upgrade", "  for (const [role, id] of held) if (hasEnded(id)) lastNow.set(role, id);\n", ""],
+});
+
+Object.assign(mutations, {
   // drive/reports.spock
   a_report_goes_to_the_open_turn: ["events", "report: { turn: event.turn,", "report: { turn: session.activeTurn ?? event.turn,"],
   the_next_turn_clears_the_report: ["events", "draft.session(worker, { ready: false, activeTurn: id, activeSince: sequence });", "draft.session(worker, { ready: false, activeTurn: id, activeSince: sequence, report: undefined });"],

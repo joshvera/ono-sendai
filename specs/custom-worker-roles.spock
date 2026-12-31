@@ -1002,8 +1002,8 @@ test custom_self_reassign_emits {
 
 // ═══ A1. Who holds a role: one meaning for the orchestrator and custom roles ═
 //
-// RFD 0018. What is above is the shipped code, and its drive replays it. What follows is WANTED and not built, so nothing here is
-// driven yet. With the code, `end`, `erase`, `wake` and `restart` above change to this, and this gets a drive of its own.
+// RFD 0018. What is above says the same of two custom roles and the orchestrator's, with their texts and with `onod`. Here is what suspends a
+// role as well, who is asked, and what an older ono-worker has stored. Both have a drive of their own.
 //
 // - `held` and `last` are stored for each role. `held` is who was given it, `last` is who had it when its session ended.
 // - `holder` is the one function that says who holds a role. Everybody asks it: prompts to the role, what a session is told
@@ -1091,16 +1091,21 @@ struct Roles {
     // Whether the texts of both roles fit into what one session is told.
     fits: Bool,
     resumes: Option<Session>,
+    // What ono-otp answers after the step: whom `projects_get` names, and who gets what is for the orchestrator.
+    named: Map<Role, Option<Session>>,
+    mail: Option<Session>,
+    // Always: an upgrade finds nothing to put right in what this ono-worker has stored.
+    is_settled: Bool,
     // Only to judge by: whose successor is owed the role, whatever the rules above did.
-    owed: Map<Role, Option<Session>>,
+    #owed: Map<Role, Option<Session>>,
     // Of the last step.
-    restart_lost: Bool,
-    restart_took: Bool,
-    restart_made_up: Bool,
-    removal_undone: Bool,
-    gave_more: Bool,
-    gave_back_two: Bool,
-    kept_back: Bool,
+    #restart_lost: Bool,
+    #restart_took: Bool,
+    #restart_made_up: Bool,
+    #removal_undone: Bool,
+    #gave_more: Bool,
+    #gave_back_two: Bool,
+    #kept_back: Bool,
 }
 
 impl Roles {
@@ -1115,18 +1120,41 @@ impl Roles {
             told: {s -> {} for s: Session},
             fits: true,
             resumes: None,
-            owed: {r -> None for r: Role},
-            restart_lost: false,
-            restart_took: false,
-            restart_made_up: false,
-            removal_undone: false,
-            gave_more: false,
-            gave_back_two: false,
-            kept_back: false,
+            named: {r -> None for r: Role},
+            mail: None,
+            is_settled: true,
+            #owed: {r -> None for r: Role},
+            #restart_lost: false,
+            #restart_took: false,
+            #restart_made_up: false,
+            #removal_undone: false,
+            #gave_more: false,
+            #gave_back_two: false,
+            #kept_back: false,
         }
     }
 
-    // Stored by the code of today: the custom role still names One, which has ended.
+    // One and Two have been given what they can be told of. Then One may have ended, and the texts have grown since, or the project been
+    // archived. All of these states are reached from `init` as well.
+    action init_in_use() -> Roles {
+        let fresh = Roles::init();
+        any lead: Option<Session>, custom: Option<Session>, fits: Bool, ended: Bool, archived: Bool {
+            require lead != Some(Third) && custom != Some(Third) && (fits || lead == None || lead != custom || (ended && lead == Some(One)));
+            let given = {r -> if r == Orchestrator { lead } else { custom } for r: Role};
+            let last = {r -> if ended && given[r] == Some(One) { Some(One) } else { None } for r: Role};
+            Roles {
+                ..fresh,
+                status: {s -> if s == One && ended { Ended } else { fresh.status[s] } for s: Session},
+                archived: archived,
+                held: {r -> if last[r] != None { None } else { given[r] } for r: Role},
+                last: last,
+                fits: fits,
+                #owed: last,
+            }.tell_all()
+        }
+    }
+
+    // Stored by an ono-worker from before RFD 0018: the custom role still names One, which has ended.
     action init_old() -> Roles {
         let fresh = Roles::init();
         let one = {r -> if r == Custom { Some(One) } else { None } for r: Role};
@@ -1135,8 +1163,8 @@ impl Roles {
             status: {s -> if s == One { Ended } else { fresh.status[s] } for s: Session},
             held: if OLD_STATE_IS_UPGRADED { fresh.held } else { one },
             last: if OLD_STATE_IS_UPGRADED { one } else { fresh.last },
-            owed: one,
-        }
+            #owed: one,
+        }.answered()
     }
 
     // An older ono-worker ran for a while and left `lastHolders` as it was: One, which it may have erased or moved out since. It may
@@ -1157,7 +1185,7 @@ impl Roles {
                 fits: fits,
                 held: {r -> if (r == Custom && keeps_custom) || (r == Orchestrator && both) { Some(Two) } else { None } for r: Role},
                 last: if is_good || !STALE_LAST_IS_DROPPED { one } else { fresh.last },
-                owed: if is_good { one } else { fresh.owed },
+                #owed: if is_good { one } else { fresh.#owed },
                 told: {
                     s -> if s != Two || !given {
                         {}
@@ -1165,7 +1193,7 @@ impl Roles {
                         if !both { {Custom} } else { if UPGRADE_TELLS_AGAIN && keeps_custom { {Orchestrator, Custom} } else { {Orchestrator} } }
                     } for s: Session
                 },
-            }
+            }.answered()
         }
     }
 
@@ -1224,25 +1252,29 @@ impl Roles {
     fn begin(self) -> Roles {
         Roles {
             ..self,
-            restart_lost: false,
-            restart_took: false,
-            restart_made_up: false,
-            removal_undone: false,
-            gave_more: false,
-            gave_back_two: false,
-            kept_back: false,
+            #restart_lost: false,
+            #restart_took: false,
+            #restart_made_up: false,
+            #removal_undone: false,
+            #gave_more: false,
+            #gave_back_two: false,
+            #kept_back: false,
         }
     }
 
+    fn answered(self) -> Roles {
+        Roles { ..self, named: {r -> self.projects_get_names(r) for r: Role}, mail: self.prompts_go_to(Orchestrator) }
+    }
+
     fn tell_all(self) -> Roles {
-        Roles { ..self, told: {s -> self.to_tell(s) for s: Session} }
+        Roles { ..self.answered(), told: {s -> self.to_tell(s) for s: Session} }
     }
 
     fn tell_if(self, all_of_them: Bool) -> Roles {
         if all_of_them {
             self.tell_all()
         } else {
-            Roles { ..self, told: {s -> if self.is_alive(s) { self.told[s] } else { {} } for s: Session} }
+            Roles { ..self.answered(), told: {s -> if self.is_alive(s) { self.told[s] } else { {} } for s: Session} }
         }
     }
 
@@ -1251,13 +1283,16 @@ impl Roles {
         if sees_suspended { self.held[r] } else { self.holder(r) }
     }
 
-    // It has no role any more, also not as the last holder. `was` is from before the step.
-    fn strip(self, s: Session, was: Roles, sees_suspended: Bool, forgets: Bool) -> Roles {
+    fn its(self, s: Session, sees_suspended: Bool) -> Set<Role> {
+        {r for r: Role if self.kept_by(r, sees_suspended) == Some(s)}
+    }
+
+    // It has no role any more, also not as the last holder. `its` are those that the step sees, from before it.
+    fn strip(self, s: Session, its: Set<Role>, forgets: Bool) -> Roles {
         Roles {
             ..self,
-            held: {r -> if was.kept_by(r, sees_suspended) == Some(s) { None } else { self.held[r] } for r: Role},
+            held: {r -> if r in its { None } else { self.held[r] } for r: Role},
             last: {r -> if self.last[r] == Some(s) && forgets { None } else { self.last[r] } for r: Role},
-            owed: {r -> if self.owed[r] == Some(s) { None } else { self.owed[r] } for r: Role},
         }
     }
 
@@ -1280,13 +1315,13 @@ impl Roles {
                 } for o: Role
             },
             last: {o -> if o == r && GIVING_FORGETS_THE_LAST { None } else { self.last[o] } for o: Role},
-            owed: {o -> if o == r { None } else { self.owed[o] } for o: Role},
+            #owed: {o -> if o == r { None } else { self.#owed[o] } for o: Role},
         };
-        let now = Roles { ..given, gave_more: exists o: Role { o != r && given.held[o] != self.held[o] } };
+        let now = Roles { ..given, #gave_more: exists o: Role { o != r && given.held[o] != self.held[o] } };
         if OLD_HOLDER_IS_TOLD {
             now.tell_all()
         } else {
-            Roles { ..now, told: {o -> if o == s { now.to_tell(s) } else { now.told[o] } for o: Session} }
+            Roles { ..now.answered(), told: {o -> if o == s { now.to_tell(s) } else { now.told[o] } for o: Session} }
         }
     }
 
@@ -1303,9 +1338,9 @@ impl Roles {
             ..self.begin(),
             held: {r -> if r == Custom && self.kept_by(r, REMOVING_SEES_SUSPENDED) != None { None } else { self.held[r] } for r: Role},
             last: {r -> if r == Custom && TAKING_AWAY_FORGETS_THE_LAST { None } else { self.last[r] } for r: Role},
-            owed: {r -> if r == Custom { None } else { self.owed[r] } for r: Role},
+            #owed: {r -> if r == Custom { None } else { self.#owed[r] } for r: Role},
         };
-        Roles { ..now.tell_all(), removal_undone: now.held[Custom] != None || now.last[Custom] != None }
+        Roles { ..now.tell_all(), #removal_undone: now.held[Custom] != None || now.last[Custom] != None }
     }
 
     action end(self, s: Session) -> Roles {
@@ -1315,13 +1350,13 @@ impl Roles {
             status: {o -> if o == s { Ended } else { self.status[o] } for o: Session},
             held: {r -> if self.kept_by(r, ENDING_SEES_SUSPENDED) == Some(s) && ENDED_HOLDS_NOTHING { None } else { self.held[r] } for r: Role},
             last: {r -> if self.kept_by(r, ENDING_SEES_SUSPENDED) == Some(s) && END_KEEPS_THE_LAST { Some(s) } else { self.last[r] } for r: Role},
-            owed: {r -> if self.held[r] == Some(s) { Some(s) } else { self.owed[r] } for r: Role},
+            #owed: {r -> if self.held[r] == Some(s) { Some(s) } else { self.#owed[r] } for r: Role},
         };
         now.tell_all()
     }
 
     // agents_delete of a running session: archived at once, ended once `onod` says so. An orchestrator is refused, also in an
-    // archived project, as today: it is the orchestrator again when the project comes back.
+    // archived project: it is the orchestrator again when the project comes back.
     action delete(self, s: Session) -> Roles {
         require self.status[s] == Running && self.kept_by(Orchestrator, DELETING_A_SESSION_SEES_SUSPENDED) != Some(s);
         let now = Roles { ..self.begin(), status: {o -> if o == s { Closing } else { self.status[o] } for o: Session} };
@@ -1336,14 +1371,22 @@ impl Roles {
 
     action erase(self, s: Session) -> Roles {
         require self.status[s] == Ended;
-        let now = Roles { ..self.begin(), status: {o -> if o == s { Erased } else { self.status[o] } for o: Session} };
-        now.strip(s, self, true, ERASING_FORGETS_THE_LAST).tell_all()
+        let now = Roles {
+            ..self.begin(),
+            status: {o -> if o == s { Erased } else { self.status[o] } for o: Session},
+            #owed: {r -> if self.#owed[r] == Some(s) { None } else { self.#owed[r] } for r: Role},
+        };
+        now.strip(s, self.its(s, true), ERASING_FORGETS_THE_LAST).tell_all()
     }
 
     action move_out(self, s: Session) -> Roles {
         require s in self.members && self.status[s] != Erased;
-        let now = Roles { ..self.begin(), members: self.members - {s} };
-        now.strip(s, self, MOVING_SEES_SUSPENDED, TAKING_AWAY_FORGETS_THE_LAST).tell_all()
+        let now = Roles {
+            ..self.begin(),
+            members: self.members - {s},
+            #owed: {r -> if self.#owed[r] == Some(s) { None } else { self.#owed[r] } for r: Role},
+        };
+        now.strip(s, self.its(s, MOVING_SEES_SUSPENDED), TAKING_AWAY_FORGETS_THE_LAST).tell_all()
     }
 
     action move_in(self, s: Session) -> Roles {
@@ -1368,7 +1411,7 @@ impl Roles {
             ..self.begin(),
             defined: false,
             last: {r -> if r == Custom && DELETING_A_ROLE_FORGETS_THE_LAST { None } else { self.last[r] } for r: Role},
-            owed: {r -> if r == Custom { None } else { self.owed[r] } for r: Role},
+            #owed: {r -> if r == Custom { None } else { self.#owed[r] } for r: Role},
         }
     }
 
@@ -1407,17 +1450,17 @@ impl Roles {
             ..there,
             held: {r -> if back[r] { Some(Third) } else { there.held[r] } for r: Role},
             last: {r -> if back[r] { None } else { there.last[r] } for r: Role},
-            owed: {r -> if back[r] { None } else { there.owed[r] } for r: Role},
+            #owed: {r -> if back[r] { None } else { there.#owed[r] } for r: Role},
         };
         // Only for want of room beside another role, and then it can still be had.
         let waits = {r -> !there.fits && now.last[r] == Some(s) && exists o: Role { o != r && now.holder(o) == Some(Third) } for r: Role};
         Roles {
             ..now.tell_all(),
-            restart_lost: able && exists r: Role { self.owed[r] == Some(s) && now.holder(r) != Some(Third) && !waits[r] },
-            restart_took: exists r: Role { self.holder(r) != None && now.holder(r) != self.holder(r) },
-            restart_made_up: exists r: Role { now.holder(r) == Some(Third) && self.holder(r) != Some(Third) && self.owed[r] != Some(s) },
-            gave_back_two: first && second,
-            kept_back: able && exists r: Role { waits[r] },
+            #restart_lost: able && exists r: Role { self.#owed[r] == Some(s) && now.holder(r) != Some(Third) && !waits[r] },
+            #restart_took: exists r: Role { self.holder(r) != None && now.holder(r) != self.holder(r) },
+            #restart_made_up: exists r: Role { now.holder(r) == Some(Third) && self.holder(r) != Some(Third) && self.#owed[r] != Some(s) },
+            #gave_back_two: first && second,
+            #kept_back: able && exists r: Role { waits[r] },
         }
     }
 
@@ -1439,7 +1482,7 @@ impl Roles {
             resumes: None,
             held: {r -> if self.held[r] == Some(Third) { None } else { self.held[r] } for r: Role},
             last: {r -> if self.held[r] == Some(Third) && NEVER_OPENED_GIVES_IT_BACK { kept } else { self.last[r] } for r: Role},
-            owed: {r -> if self.held[r] == Some(Third) { back } else { self.owed[r] } for r: Role},
+            #owed: {r -> if self.held[r] == Some(Third) { back } else { self.#owed[r] } for r: Role},
         };
         now.tell_all()
     }
@@ -1478,8 +1521,8 @@ impl Roles {
 
     fn everybody_names_the_same_holder(self) -> Bool {
         all r: Role {
-            self.prompts_go_to(r) == self.holder(r) && self.may_write_as(r) == self.holder(r) && self.projects_get_names(r) == self.holder(r)
-        }
+            self.prompts_go_to(r) == self.holder(r) && self.may_write_as(r) == self.holder(r) && self.named[r] == self.holder(r)
+        } && self.mail == self.holder(Orchestrator)
     }
 
     fn everybody_is_told_its_role(self) -> Bool {
@@ -1490,7 +1533,7 @@ impl Roles {
         all r: Role, a: Session, b: Session { (r in self.told[a] && r in self.told[b]) ==> a == b }
     }
 
-    fn a_giving_moves_one_role(self) -> Bool { !self.gave_more }
+    fn a_giving_moves_one_role(self) -> Bool { !self.#gave_more }
 
     fn what_it_is_told_fits(self) -> Bool {
         all s: Session { self.told[s] == {Orchestrator, Custom} ==> self.fits }
@@ -1516,10 +1559,10 @@ impl Roles {
         }
     }
 
-    fn a_removal_lasts(self) -> Bool { !self.removal_undone }
-    fn a_restart_gives_the_role_back(self) -> Bool { !self.restart_lost }
-    fn a_restart_takes_it_from_nobody(self) -> Bool { !self.restart_took }
-    fn a_restart_gives_only_what_was_lost(self) -> Bool { !self.restart_made_up }
+    fn a_removal_lasts(self) -> Bool { !self.#removal_undone }
+    fn a_restart_gives_the_role_back(self) -> Bool { !self.#restart_lost }
+    fn a_restart_takes_it_from_nobody(self) -> Bool { !self.#restart_took }
+    fn a_restart_gives_only_what_was_lost(self) -> Bool { !self.#restart_made_up }
 
     // ─── Reachable ───────────────────────────────────────────────────────────
 
@@ -1548,8 +1591,8 @@ impl Roles {
     }
 
     fn never_both_roles(self) -> Bool { all s: Session { self.told[s] != {Orchestrator, Custom} } }
-    fn never_both_given_back(self) -> Bool { !self.gave_back_two }
-    fn never_kept_back_for_its_length(self) -> Bool { !self.kept_back }
+    fn never_both_given_back(self) -> Bool { !self.#gave_back_two }
+    fn never_kept_back_for_its_length(self) -> Bool { !self.#kept_back }
 
     fn never_one_of_two_moved_on(self) -> Bool {
         !(self.told[One] == {Custom} && self.told[Two] == {Orchestrator} && self.last[Orchestrator] == None && !self.fits)
@@ -1577,7 +1620,13 @@ model role_holder {
     deadlock = false;
 }
 
-// A state that the code of today has stored.
+// A state that the code from before RFD 0018 has stored.
+// Only for its drive, which soon gets from there to what a walk from the beginning seldom finds.
+model role_holder_in_use {
+    ..role_holder;
+    init = Roles::init_in_use;
+}
+
 model role_holder_from_an_old_state {
     ..role_holder;
     init = Roles::init_old;
@@ -1756,7 +1805,7 @@ model failed_restart_loses_the_role {
     expect = invariant(Roles::a_restart_gives_the_role_back);
 }
 
-// Roles compose. The first four are what today's code does, or an older one leaves behind.
+// Roles compose. The first four are what the code from before RFD 0018 does, or leaves behind.
 
 model giving_takes_another_role_away {
     ..role_holder;
@@ -1883,10 +1932,247 @@ model one_of_two_roles_moved_on {
     expect = invariant(Roles::never_one_of_two_moved_on);
 }
 
+// ─── The code ────────────────────────────────────────────────────────────────
+
+// The sessions, the project and every answer are those of ono-otp: packages/ono-otp/drive/role-holder.mjs. What it had stored before, or
+// an older one has left, goes through the real `upgrade`.
+test role_holder_drive {
+    model = role_holder;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["role_holder"];
+    seeds = 512;
+    steps = 40;
+    coverage = strict;
+    disabled_every = 3;
+    expect = ok;
+}
+
+test role_holder_in_use_drive {
+    ..role_holder_drive;
+    model = role_holder_in_use;
+    args = ["role_holder_in_use"];
+}
+
+test role_holder_from_an_old_state_drive {
+    ..role_holder_drive;
+    model = role_holder_from_an_old_state;
+    args = ["role_holder_from_an_old_state"];
+    seeds = 128;
+}
+
+test role_holder_after_a_rollback_drive {
+    ..role_holder_drive;
+    model = role_holder_after_a_rollback;
+    args = ["role_holder_after_a_rollback"];
+    seeds = 256;
+}
+
+// Each has one fault in the code: packages/ono-otp/drive/mutations.mjs.
+
+test ended_custom_holder_stays {
+    ..role_holder_drive;
+    args = ["role_holder", "ended_custom_holder_stays"];
+    expect = diverges;
+}
+
+test last_holder_is_the_current_one {
+    ..role_holder_drive;
+    args = ["role_holder", "last_holder_is_the_current_one"];
+    expect = diverges;
+}
+
+test restart_goes_by_what_it_was {
+    ..role_holder_drive;
+    args = ["role_holder", "restart_goes_by_what_it_was"];
+    expect = diverges;
+}
+
+test end_asks_who_holds_it {
+    ..role_holder_drive;
+    args = ["role_holder", "end_asks_who_holds_it"];
+    expect = diverges;
+}
+
+test move_asks_who_holds_it {
+    ..role_holder_drive;
+    args = ["role_holder", "move_asks_who_holds_it"];
+    expect = diverges;
+}
+
+test move_takes_only_one_role {
+    ..role_holder_in_use_drive;
+    args = ["role_holder_in_use", "move_takes_only_one_role"];
+    expect = diverges;
+}
+
+test removal_asks_who_holds_it {
+    ..role_holder_drive;
+    args = ["role_holder", "removal_asks_who_holds_it"];
+    expect = diverges;
+}
+
+test role_deletion_asks_who_holds_it {
+    ..role_holder_in_use_drive;
+    args = ["role_holder_in_use", "role_deletion_asks_who_holds_it"];
+    expect = diverges;
+}
+
+test session_deletion_asks_who_holds_it {
+    ..role_holder_in_use_drive;
+    args = ["role_holder_in_use", "session_deletion_asks_who_holds_it"];
+    expect = diverges;
+}
+
+test erase_leaves_the_last_holder {
+    ..role_holder_drive;
+    args = ["role_holder", "erase_leaves_the_last_holder"];
+    expect = diverges;
+}
+
+test a_failed_open_loses_the_roles {
+    ..role_holder_drive;
+    args = ["role_holder", "a_failed_open_loses_the_roles"];
+    expect = diverges;
+}
+
+test a_failed_open_gives_one_back {
+    ..role_holder_in_use_drive;
+    args = ["role_holder_in_use", "a_failed_open_gives_one_back"];
+    expect = diverges;
+}
+
+test an_orchestrator_is_told_no_other_role {
+    ..role_holder_drive;
+    args = ["role_holder", "an_orchestrator_is_told_no_other_role"];
+    expect = diverges;
+}
+
+test a_restart_gives_one_role_back {
+    ..role_holder_in_use_drive;
+    args = ["role_holder_in_use", "a_restart_gives_one_role_back"];
+    expect = diverges;
+}
+
+test a_given_role_keeps_its_last_holder {
+    ..role_holder_drive;
+    args = ["role_holder", "a_given_role_keeps_its_last_holder"];
+    expect = diverges;
+}
+
+test a_deleted_role_keeps_its_last_holder {
+    ..role_holder_drive;
+    args = ["role_holder", "a_deleted_role_keeps_its_last_holder"];
+    expect = diverges;
+}
+
+test an_archived_project_has_holders {
+    ..role_holder_drive;
+    args = ["role_holder", "an_archived_project_has_holders"];
+    expect = diverges;
+}
+
+test a_closing_session_holds_roles {
+    ..role_holder_drive;
+    args = ["role_holder", "a_closing_session_holds_roles"];
+    expect = diverges;
+}
+
+test archiving_tells_nobody {
+    ..role_holder_drive;
+    args = ["role_holder", "archiving_tells_nobody"];
+    expect = diverges;
+}
+
+test deleting_tells_nobody {
+    ..role_holder_drive;
+    args = ["role_holder", "deleting_tells_nobody"];
+    expect = diverges;
+}
+
+test a_failed_deletion_tells_nobody {
+    ..role_holder_in_use_drive;
+    args = ["role_holder_in_use", "a_failed_deletion_tells_nobody"];
+    expect = diverges;
+}
+
+test a_new_holder_alone_is_told {
+    ..role_holder_drive;
+    args = ["role_holder", "a_new_holder_alone_is_told"];
+    expect = diverges;
+}
+
+test mail_goes_by_what_is_stored {
+    ..role_holder_drive;
+    args = ["role_holder", "mail_goes_by_what_is_stored"];
+    expect = diverges;
+}
+
+test a_prompt_goes_by_what_is_stored {
+    ..role_holder_drive;
+    args = ["role_holder", "a_prompt_goes_by_what_is_stored"];
+    expect = diverges;
+}
+
+test projects_get_shows_what_is_stored {
+    ..role_holder_drive;
+    args = ["role_holder", "projects_get_shows_what_is_stored"];
+    expect = diverges;
+}
+
+test a_role_is_given_without_room {
+    ..role_holder_in_use_drive;
+    args = ["role_holder_in_use", "a_role_is_given_without_room"];
+    expect = diverges;
+}
+
+test a_lead_is_given_without_room {
+    ..role_holder_drive;
+    args = ["role_holder", "a_lead_is_given_without_room"];
+    expect = diverges;
+}
+
+test a_text_grows_over_a_holder {
+    ..role_holder_in_use_drive;
+    args = ["role_holder_in_use", "a_text_grows_over_a_holder"];
+    expect = diverges;
+}
+
+test a_restart_gives_more_than_fits {
+    ..role_holder_in_use_drive;
+    args = ["role_holder_in_use", "a_restart_gives_more_than_fits"];
+    expect = diverges;
+}
+
+test an_ended_holder_is_not_moved {
+    ..role_holder_from_an_old_state_drive;
+    args = ["role_holder_from_an_old_state", "an_ended_holder_is_not_moved"];
+    expect = diverges;
+}
+
+test a_stale_last_holder_is_kept {
+    ..role_holder_after_a_rollback_drive;
+    args = ["role_holder_after_a_rollback", "a_stale_last_holder_is_kept"];
+    expect = diverges;
+}
+
+test an_upgrade_tells_nobody {
+    ..role_holder_after_a_rollback_drive;
+    args = ["role_holder_after_a_rollback", "an_upgrade_tells_nobody"];
+    expect = diverges;
+}
+
+test an_upgrade_keeps_more_than_fits {
+    ..role_holder_after_a_rollback_drive;
+    args = ["role_holder_after_a_rollback", "an_upgrade_keeps_more_than_fits"];
+    expect = diverges;
+}
+
 // ═══ A1, how long it is: what a session is told always fits ══════════════════
 //
-// WANTED and not built, like A1. `role_holder` has one custom role, and says of two texts only whether they fit. Here are two custom
-// roles and real lengths, since a handover also changes what the FORMER orchestrator is told: the text for workers in place of its own.
+// `role_holder` has one custom role, and says of two texts only whether they fit. Here are two custom roles and real lengths, since a
+// handover also changes what the FORMER orchestrator is told: the text for workers in place of its own.
 //
 // - A session is told the text for the orchestrator or that for workers, and that of each of its custom roles. The name, the shared text
 //   and the headings are left out: they count in each sum alike, so `LIMIT` is what is left for the rest.
@@ -1928,7 +2214,8 @@ struct Lengths {
     // Of the last step.
     upgrade_dropped: Bool,
     kept_back: Bool,
-    took_too_much: Bool,
+    // Only to judge by.
+    #took_too_much: Bool,
 }
 
 impl Lengths {
@@ -1949,7 +2236,25 @@ impl Lengths {
             was_old: false,
             upgrade_dropped: false,
             kept_back: false,
-            took_too_much: false,
+            #took_too_much: false,
+        }
+    }
+
+    // As that of `role_holder`.
+    action init_in_use() -> Lengths {
+        let now = Lengths::init();
+        any lead: Option<Session>, alpha: Option<Session>, beta: Option<Session>, ended: Bool, archived: Bool {
+            require !(Some(Third) in {lead, alpha, beta});
+            let held = {j -> match j { Lead => lead, Alpha => alpha, Beta => beta } for j: Job};
+            require all s in {One, Two} { Lengths::fits(now.text, {j for j: Job if held[j] == Some(s)}) };
+            let is_over = fn(j: Job) { ended && held[j] == Some(One) };
+            Lengths {
+                ..now,
+                status: {s -> if s == One && ended { Ended } else { now.status[s] } for s: Session},
+                archived: archived,
+                held: {j -> if is_over(j) { None } else { held[j] } for j: Job},
+                last: {j -> if is_over(j) { Some(One) } else { None } for j: Job},
+            }
         }
     }
 
@@ -1965,7 +2270,7 @@ impl Lengths {
         Lengths::long(text, jobs) <= LIMIT
     }
 
-    // `checkText` of today.
+    // What `checkText` asks of each role by itself.
     fn each_fits_alone(text: Map<Piece, Int>) -> Bool {
         all j: Job { Lengths::fits(text, {j}) }
     }
@@ -1991,14 +2296,14 @@ impl Lengths {
     }
 
     fn begin(self) -> Lengths {
-        Lengths { ..self, upgrade_dropped: false, kept_back: false, took_too_much: false }
+        Lengths { ..self, upgrade_dropped: false, kept_back: false, #took_too_much: false }
     }
 
     fn with_status(self, s: Session, status: Status) -> Lengths {
         Lengths { ..self.begin(), status: self.status.update(s, status) }
     }
 
-    // The custom role that today's `customRoleOf` finds.
+    // The custom role that `customRoleOf` of the older one finds.
     fn first_custom(self, s: Session) -> Set<Job> {
         if self.held[Alpha] == Some(s) { {Alpha} } else { self.jobs_of(s) & {Beta} }
     }
@@ -2120,7 +2425,7 @@ impl Lengths {
             held: {j -> if j in has { Some(Third) } else { there.held[j] } for j: Job},
             last: {j -> if j in has { None } else { there.last[j] } for j: Job},
             kept_back: !(wants <= has),
-            took_too_much: exists j in wants - has { Lengths::fits(there.text, has | {j}) },
+            #took_too_much: exists j in wants - has { Lengths::fits(there.text, has | {j}) },
         }
     }
 
@@ -2159,7 +2464,8 @@ impl Lengths {
         let there = self.opened(s);
         let able = Third in there.members && !there.archived;
         let first = there.first_custom(s);
-        require was_lead || first != {};
+        // One that has moved is not looked up in its former project, though that can still store a role for it.
+        require was_lead || (first != {} && s in self.members);
         Lengths {
             ..there,
             held: if !able {
@@ -2209,7 +2515,7 @@ impl Lengths {
             held: stands,
             last: ended,
             upgrade_dropped: dropped != {},
-            took_too_much: exists j in dropped {
+            #took_too_much: exists j in dropped {
                 match self.held[j] { Some(s) => Lengths::fits(self.text, kept[s] | {j}), None => false }
             },
         }
@@ -2258,7 +2564,7 @@ impl Lengths {
 
     // By a restart or the upgrade.
     fn nothing_that_fits_is_left_out(self) -> Bool {
-        !self.took_too_much
+        !self.#took_too_much
     }
 
     // ─── Reachable ───────────────────────────────────────────────────────────
@@ -2289,6 +2595,12 @@ model role_texts {
         Lengths::nothing_that_fits_is_left_out,
     ];
     deadlock = false;
+}
+
+// Only for its drive, which soon gets from there to what a walk from the beginning seldom finds.
+model role_texts_in_use {
+    ..role_texts;
+    init = Lengths::init_in_use;
 }
 
 // Drop one check, and somebody is told more than fits.
@@ -2366,6 +2678,84 @@ model a_restart_can_keep_one_of_three_back {
     ..role_texts;
     invariants = [Lengths::never_kept_back_by_a_restart];
     expect = invariant(Lengths::never_kept_back_by_a_restart);
+}
+
+// ─── The code ────────────────────────────────────────────────────────────────
+
+// packages/ono-otp/drive/role-texts.mjs. A length of 1 is 3,900 characters of the 8,000.
+test role_texts_drive {
+    model = role_texts;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["role_texts"];
+    seeds = 768;
+    steps = 40;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test role_texts_in_use_drive {
+    ..role_texts_drive;
+    model = role_texts_in_use;
+    args = ["role_texts_in_use"];
+    seeds = 2048;
+    steps = 12;
+}
+
+test texts_beside_another_role_are_not_checked {
+    ..role_texts_in_use_drive;
+    args = ["role_texts_in_use", "texts_beside_another_role_are_not_checked"];
+    expect = diverges;
+}
+
+test the_leads_text_is_not_checked_beside_another {
+    ..role_texts_in_use_drive;
+    args = ["role_texts_in_use", "the_leads_text_is_not_checked_beside_another"];
+    expect = diverges;
+}
+
+test the_former_orchestrator_is_not_checked {
+    ..role_texts_in_use_drive;
+    args = ["role_texts_in_use", "the_former_orchestrator_is_not_checked"];
+    expect = diverges;
+}
+
+test a_longer_text_is_not_checked {
+    ..role_texts_in_use_drive;
+    args = ["role_texts_in_use", "a_longer_text_is_not_checked"];
+    expect = diverges;
+}
+
+test a_longer_text_overlooks_the_suspended {
+    ..role_texts_in_use_drive;
+    args = ["role_texts_in_use", "a_longer_text_overlooks_the_suspended"];
+    expect = diverges;
+}
+
+test a_restart_gives_all_of_three {
+    ..role_texts_in_use_drive;
+    args = ["role_texts_in_use", "a_restart_gives_all_of_three"];
+    expect = diverges;
+}
+
+test an_upgrade_leaves_what_is_too_long {
+    ..role_texts_in_use_drive;
+    args = ["role_texts_in_use", "an_upgrade_leaves_what_is_too_long"];
+    expect = diverges;
+}
+
+test an_upgrade_leaves_a_stranger {
+    ..role_texts_in_use_drive;
+    args = ["role_texts_in_use", "an_upgrade_leaves_a_stranger"];
+    expect = diverges;
+}
+
+test an_upgrade_leaves_the_ended_alone {
+    ..role_texts_in_use_drive;
+    args = ["role_texts_in_use", "an_upgrade_leaves_the_ended_alone"];
+    expect = diverges;
 }
 
 // ═══ A2. Who may change a role: `FromAbove` is decided ══════════════════════
