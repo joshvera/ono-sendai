@@ -1,0 +1,1308 @@
+// How a start that was forgotten or withheld is added to a task after the fact, and what a new holder is shown of it: RFD 0016,
+// section 6, item 4. What was probed, what each model showed and what follows for the code:
+// docs/research/2026-12-30-late-start-model.md.
+//
+// THIS SPEC HAS NO DRIVE. Nothing of it is built: today `publish` has no mark for a late start and refuses one that names an
+// earlier revision (`LateStart`). So this checks a design, and no code. tools/spock checks it like every file in specs/, and
+// does not list it among the drives (tools/spock/discover.mjs). Whoever builds it adds the drive, and mutants of the code.
+//
+// Begins with: a task without a revision, and attempts that nobody has made.
+//
+// Steps: somebody makes an attempt, whether or not it is on record. Somebody publishes a next revision, with whatever they like
+// done to the starts: one is added at any place, as new or as late, against any revision, with any claim; or one of the earlier
+// ones is left out, moved or changed. The store takes it or says why not. The project learns what became of an attempt, or says
+// whether the work is over. In `past_the_tools` somebody writes a revision that the store would refuse.
+//
+// What a caller sees is `told`, the answer to the last publication, and `shown`, `shown_offer`, `offer_of_one_told_of`, `is_held`
+// and `is_listed`, which a drive would have to compare after each step.
+//
+// A late start is against the revision that adds it, as every start is, and has a mark. In the mark is a claim: which revision
+// the work was really against, or that nobody says. A claim can be wrong, and the store cannot know.
+//
+// A revision can name offers (RFD 0017). One that brings a new ordinary start names exactly one, and that is the one the start is
+// for. A late start needs none. For which offer it was made is unknown for good: the revision that adds it does not say so, nor its
+// claim, nor that it is settled. If one revision brings both, its offer is that of the ordinary one alone. The same goes for an
+// attempt that only evidence tells of. An unknown offer is no hold, and nothing here permits or forbids an attempt.
+//
+// Bounds: two attempts and four revisions, or three of each, and one offer that each revision names. Or two attempts, three
+// revisions and two offers, of which a revision names any. A revision adds one start at most, or there an ordinary one and a late
+// one.
+//
+// Taken for granted:
+// - `publish` is one step, and a request always continues the tip. Stale writers, operation IDs, crashes and lost replies are in
+//   specs/handoff-store.spock.
+// - What settles a start is one fact here, and stays so. Which answers settle one is in specs/handoff-recovery.spock.
+// - Two starts are the same attempt if they have the same request, key or receipt. Whoever adds one late knows that.
+
+const REVISIONS: Int;
+// Revisions that somebody writes without asking the store.
+const WRITES_PAST_THE_TOOLS: Int;
+// Nobody adds an attempt as new that was made already. The store cannot check that.
+const WRITERS_SAY_WHAT_IS_LATE: Bool;
+// And nobody marks an attempt that is still to come. So each late start in a counterexample was really forgotten.
+const WRITERS_MARK_ONLY_WHAT_WAS_MADE: Bool;
+// A revision can name any offers and bring an ordinary start and a late one, and evidence can tell of attempts.
+const OFFERS_DIFFER: Bool;
+// Each is a rule for the code. A control turns one off.
+const REFUSES_A_LOST_START: Bool;
+const COMPARES_THE_MARK: Bool;
+const COMPARES_THE_CLAIM: Bool;
+const REFUSES_A_MOVED_START: Bool;
+const REFUSES_A_BACKDATED_START: Bool;
+const REFUSES_A_BACKDATED_MARK: Bool;
+const REFUSES_THE_SAME_ATTEMPT: Bool;
+const REFUSES_A_CLAIM_THAT_IS_NOT_EARLIER: Bool;
+const TAKES_CLAIMS_IN_ANY_ORDER: Bool;
+const READS_THE_WHOLE_HISTORY: Bool;
+const SHOWS_THAT_IT_IS_UNCERTAIN: Bool;
+const SHOWS_A_CLAIM_AS_A_CLAIM: Bool;
+const LEAVES_UNSAID_WHAT_IS_UNSAID: Bool;
+const TAKES_NO_OFFER_FROM_THE_REVISION_THAT_ADDS_IT: Bool;
+const TAKES_NO_OFFER_FROM_A_CLAIM: Bool;
+const TAKES_NO_OFFER_FROM_A_PROOF: Bool;
+const TAKES_NO_OFFER_FOR_WHAT_EVIDENCE_TELLS_OF: Bool;
+const SHOWS_THE_OFFER_OF_AN_ORDINARY_START_BESIDE_A_LATE_ONE: Bool;
+const REFUSES_A_NEW_START_WITHOUT_ONE_OFFER: Bool;
+const TAKES_A_LATE_START_WITHOUT_AN_OFFER: Bool;
+const HOLDS_A_LATE_START: Bool;
+const LETS_A_SETTLED_LATE_START_GO: Bool;
+
+type Attempt;
+
+type Offer;
+
+type Claim =
+    | Unsaid
+    | Said(Int)
+
+type Mark =
+    | Unmarked
+    | Late(Claim)
+
+struct Start {
+    id: Int,
+    attempt: Attempt,
+    // The revision that has it first.
+    against: Int,
+    mark: Mark,
+}
+
+type Starts = Seq<Start>;
+
+type Refusal =
+    | LostStart
+    | ChangedStart
+    | MovedStart
+    | LateStart
+    | StartTwice
+    | ClaimNotEarlier
+    | ClaimOutOfOrder
+    | NotOneOffer
+    | Broken
+
+type Told =
+    | Silence
+    | Published(Int)
+    | Refused(Refusal)
+
+// What a new holder is told of the revision that the work was against.
+type Shown =
+    | Known(Int)
+    | Uncertain(Claim)
+
+struct Tale {
+    // The starts of each revision.
+    history: Seq<Starts>,
+    // Those that each revision names.
+    offers: Seq<Set<Offer>>,
+    // Attempts that are not on record, and that the evidence of the latest revision tells of.
+    told_of: Set<Attempt>,
+    made: Set<Attempt>,
+    // It is known what became of these.
+    settled: Set<Attempt>,
+    is_over: Bool,
+    writes_past_the_tools: 0..=WRITES_PAST_THE_TOOLS,
+    told: Told,
+    // Which revision each attempt was really against: the one that had it before it was made, or else the latest when it was made.
+    // 0 is none.
+    #truth: Map<Attempt, Option<Int>>,
+}
+
+impl Tale {
+    action init() -> Tale {
+        Tale {
+            history: [],
+            offers: [],
+            told_of: {},
+            made: {},
+            settled: {},
+            is_over: false,
+            writes_past_the_tools: 0,
+            told: Silence,
+            #truth: {a -> None for a: Attempt},
+        }
+    }
+
+    fn latest(history: Seq<Starts>) -> Starts {
+        if history == [] { [] } else { history[history.len() - 1] }
+    }
+
+    fn is_late(start: Start) -> Bool {
+        start.mark != Unmarked
+    }
+
+    fn attempts(starts: Starts) -> Set<Attempt> {
+        {starts[n].attempt for n in 0..starts.len()}
+    }
+
+    fn ids(starts: Starts) -> Set<Int> {
+        {starts[n].id for n in 0..starts.len()}
+    }
+
+    // ─── The store ───────────────────────────────────────────────────────────
+
+    fn is_the_same(a: Start, b: Start) -> Bool {
+        let has_same_mark = if !COMPARES_THE_MARK {
+            true
+        } else if !COMPARES_THE_CLAIM {
+            Tale::is_late(a) == Tale::is_late(b)
+        } else {
+            a.mark == b.mark
+        };
+        a.id == b.id && a.attempt == b.attempt && a.against == b.against && has_same_mark
+    }
+
+    // What is wrong with the starts of a revision whatever came before it.
+    fn flaw(now: Starts) -> Option<Refusal> {
+        let is_twice = exists n in 0..now.len(),
+        m in 0..now.len() {
+            n < m && (now[n].id == now[m].id || now[n].attempt == now[m].attempt)
+        };
+        let is_not_earlier = exists n in 0..now.len() {
+            match now[n].mark {
+                Late(Said(claimed)) => claimed >= now[n].against,
+                _ => false,
+            }
+        };
+        if REFUSES_THE_SAME_ATTEMPT && is_twice {
+            Some(StartTwice)
+        } else if REFUSES_A_CLAIM_THAT_IS_NOT_EARLIER && is_not_earlier {
+            Some(ClaimNotEarlier)
+        } else {
+            None
+        }
+    }
+
+    // In the order in which the code looks today, and the two about claims last.
+    fn complaint(before: Starts, now: Starts, revision: Int) -> Option<Refusal> {
+        let is_kept = fn(start: Start) {
+            exists n in 0..now.len() {
+                Tale::is_the_same(now[n], start)
+            }
+        };
+        let is_new = fn(start: Start) { !(start.id in Tale::ids(before)) };
+        if REFUSES_A_LOST_START && !(Tale::ids(before) <= Tale::ids(now)) {
+            Some(LostStart)
+        } else if exists n in 0..before.len() {
+            before[n].id in Tale::ids(now) && !is_kept(before[n])
+        } {
+            Some(ChangedStart)
+        } else if REFUSES_A_MOVED_START
+        && exists n in 0..before.len() {
+            is_kept(before[n]) && (n >= now.len() || !Tale::is_the_same(now[n], before[n]))
+        } {
+            Some(MovedStart)
+        } else if exists n in 0..now.len() {
+            is_new(now[n])
+            && (
+                now[n].against > revision
+                || now[n].against < revision
+                && (
+                    if Tale::is_late(now[n]) {
+                        REFUSES_A_BACKDATED_MARK
+                    } else {
+                        REFUSES_A_BACKDATED_START
+                    }
+                )
+            )
+        } {
+            Some(LateStart)
+        } else if Tale::flaw(now) != None {
+            Tale::flaw(now)
+        } else if !TAKES_CLAIMS_IN_ANY_ORDER
+        && exists n in 0..now.len(),
+        m in 0..before.len() {
+            is_new(now[n])
+            && match now[n].mark {
+                Late(Said(claimed)) => claimed < before[m].against,
+                _ => false,
+            }
+        } {
+            Some(ClaimOutOfOrder)
+        } else {
+            None
+        }
+    }
+
+    // This one is for the tool that publishes, and not for the store, so a reader does not look for it.
+    fn has_its_offer(before: Starts, now: Starts, names: Set<Offer>) -> Bool {
+        let needs_one = fn(start: Start) {
+            !(start.id in Tale::ids(before))
+            && (!Tale::is_late(start) || !TAKES_A_LATE_START_WITHOUT_AN_OFFER)
+        };
+        !REFUSES_A_NEW_START_WITHOUT_ONE_OFFER
+        || names.len() == 1
+        || all n in 0..now.len() {
+            !needs_one(now[n])
+        }
+    }
+
+    // A reader and a writer judge the whole history, however it came to be there.
+    fn is_broken(self) -> Bool {
+        let h = self.history;
+        if READS_THE_WHOLE_HISTORY {
+            exists n in 0..h.len() {
+                Tale::complaint(if n == 0 { [] } else { h[n - 1] }, h[n], n + 1) != None
+            }
+        } else {
+            Tale::flaw(Tale::latest(h)) != None
+        }
+    }
+
+    // ─── What somebody may ask for ───────────────────────────────────────────
+
+    fn marks() -> Set<Mark> {
+        {Unmarked, Late(Unsaid)} | {Late(Said(n)) for n in 1..=REVISIONS}
+    }
+
+    // Right or wrong. The store has to tell.
+    fn proposals(self) -> Set<Starts> {
+        let before = Tale::latest(self.history);
+        let len = before.len();
+        let added = {
+            before.slice(0, at) ++ [
+                Start { id: len + 1, attempt: a, against: n, mark: m },
+            ] ++ before.slice(at, len) for a: Attempt,
+            n in 1..=REVISIONS,
+            m in Tale::marks(),
+            at in 0..=len
+        };
+        let left_out = {before.slice(0, n) ++ before.slice(n + 1, len) for n in 0..len};
+        let swapped = {
+            before.update(n, before[m]).update(m, before[n]) for n in 0..len,
+            m in 0..len if n < m
+        };
+        let marked_anew = {
+            before.update(
+                n,
+                Start {
+                    ..before[n],
+                    mark: m,
+                }
+            ) for n in 0..len,
+            m in Tale::marks()
+        };
+        let fresh = fn(id: Int, a: Attempt, m: Mark) {
+            Start { id, attempt: a, against: self.history.len() + 1, mark: m }
+        };
+        let both = {
+            if is_late_first {
+                before ++ [fresh(len + 1, a, m), fresh(len + 2, b, Unmarked)]
+            } else {
+                before ++ [fresh(len + 1, b, Unmarked), fresh(len + 2, a, m)]
+            } for a: Attempt,
+            b: Attempt,
+            m in Tale::marks() - {Unmarked},
+            is_late_first: Bool if a != b
+        };
+        (if OFFERS_DIFFER { both } else { {} }) | {
+            before,
+        } | added | left_out | swapped | marked_anew
+    }
+
+    fn choices_of_offers() -> Set<Set<Offer>> {
+        let every = {o for o: Offer};
+        if OFFERS_DIFFER { every.subsets() } else { {every} }
+    }
+
+    // Of what is new in it.
+    fn is_said_as_it_is(self, now: Starts) -> Bool {
+        let before = Tale::ids(Tale::latest(self.history));
+        all n in 0..now.len() {
+            let was_made = now[n].attempt in self.made;
+            now[n].id in before
+            || (WRITERS_SAY_WHAT_IS_LATE && was_made ==> Tale::is_late(now[n]))
+            && (WRITERS_MARK_ONLY_WHAT_WAS_MADE && !was_made ==> !Tale::is_late(now[n]))
+        }
+    }
+
+    // ─── Steps ───────────────────────────────────────────────────────────────
+
+    action somebody_publishes(self, now: Starts, names: Set<Offer>, told_of: Set<Attempt>) -> Tale {
+        require self.history.len() < REVISIONS;
+        require told_of <= self.made - Tale::attempts(now);
+        require self.is_said_as_it_is(now);
+        let revision = self.history.len() + 1;
+        let refusal = if self.is_broken() {
+            Some(Broken)
+        } else {
+            let before = Tale::latest(self.history);
+            let complaint = Tale::complaint(before, now, revision);
+            if complaint == None && !Tale::has_its_offer(before, now, names) {
+                Some(NotOneOffer)
+            } else {
+                complaint
+            }
+        };
+        match refusal {
+            Some(why) => Self {
+                ..self,
+                told: Refused(why),
+            },
+            None => Self {
+                ..self,
+                history: self.history.push(now),
+                offers: self.offers.push(names),
+                told_of,
+                told: Published(revision),
+                #truth:
+                    {
+                        a -> if self.#truth[a] == None
+                        && !(a in self.made)
+                        && exists n in 0..now.len() {
+                            now[n].attempt == a && !Tale::is_late(now[n])
+                        } {
+                            Some(revision)
+                        } else {
+                            self.#truth[a]
+                        } for a: Attempt
+                    },
+            },
+        }
+    }
+
+    // With git, and digests that fit.
+    action somebody_writes_past_the_tools(self, now: Starts, names: Set<Offer>) -> Tale {
+        let before = Tale::latest(self.history);
+        require self.writes_past_the_tools < WRITES_PAST_THE_TOOLS
+        && self.history.len() < REVISIONS;
+        require Tale::complaint(before, now, self.history.len() + 1) != None;
+        Self {
+            ..self,
+            history: self.history.push(now),
+            offers: self.offers.push(names),
+            told_of: {},
+            writes_past_the_tools: self.writes_past_the_tools + 1,
+            told: Silence,
+        }
+    }
+
+    // On record or not. Nobody can stop somebody who does not ask.
+    action an_attempt_is_made(self, a: Attempt) -> Tale {
+        require !(a in self.made);
+        Self {
+            ..self,
+            made: self.made | {a},
+            told: Silence,
+            #truth:
+                if self.#truth[a] == None {
+                    self.#truth.update(a, Some(self.history.len()))
+                } else {
+                    self.#truth
+                },
+        }
+    }
+
+    action it_is_known_what_became_of_it(self, a: Attempt) -> Tale {
+        require a in self.made && !(a in self.settled);
+        Self {
+            ..self,
+            settled: self.settled | {a},
+            told: Silence,
+        }
+    }
+
+    action the_project_says_whether_it_is_over(self) -> Tale {
+        Self {
+            ..self,
+            is_over: !self.is_over,
+            told: Silence,
+        }
+    }
+
+    action next(self) -> Tale {
+        any {
+            any now in self.proposals(),
+            names in Tale::choices_of_offers() {
+                any told_of in (if OFFERS_DIFFER { self.made } else { {} }).subsets() {
+                    self.somebody_publishes(now, names, told_of)
+                },
+                self.somebody_writes_past_the_tools(now, names),
+            },
+            any a: Attempt { self.an_attempt_is_made(a), self.it_is_known_what_became_of_it(a), },
+            self.the_project_says_whether_it_is_over(),
+        }
+    }
+
+    // ─── What a new holder is shown ──────────────────────────────────────────
+
+    // Nothing of a task whose history is broken: it is held as a whole.
+    fn read(self) -> Seq<Starts> {
+        if self.is_broken() { [] } else { self.history }
+    }
+
+    fn shown(start: Start) -> Shown {
+        match start.mark {
+            Unmarked => Known(start.against),
+            Late(claim) => if !SHOWS_THAT_IT_IS_UNCERTAIN {
+                Known(start.against)
+            } else {
+                match claim {
+                    Said(n) => if SHOWS_A_CLAIM_AS_A_CLAIM { Uncertain(claim) } else { Known(n) },
+                    Unsaid => if LEAVES_UNSAID_WHAT_IS_UNSAID {
+                        Uncertain(Unsaid)
+                    } else {
+                        // The one before that which adds it, as the likeliest.
+                        Uncertain(Said(start.against - 1))
+                    },
+                }
+            },
+        }
+    }
+
+    // What a revision says of its ordinary starts. Nothing, if it does not name exactly one.
+    fn the_only_one(names: Set<Offer>) -> Set<Offer> {
+        if names.len() == 1 { names } else { {} }
+    }
+
+    // For which offer it was made. An empty set is unknown.
+    fn shown_offer(self, start: Start) -> Set<Offer> {
+        let of_its_revision = Tale::the_only_one(self.offers[start.against - 1]);
+        let is_proved = start.attempt in self.settled;
+        match start.mark {
+            Unmarked => if SHOWS_THE_OFFER_OF_AN_ORDINARY_START_BESIDE_A_LATE_ONE
+            || !self.is_mixed(start.against) {
+                of_its_revision
+            } else {
+                {}
+            },
+            Late(claim) => if !TAKES_NO_OFFER_FROM_THE_REVISION_THAT_ADDS_IT {
+                of_its_revision
+            } else if !TAKES_NO_OFFER_FROM_A_PROOF && is_proved {
+                of_its_revision
+            } else {
+                match claim {
+                    Said(n) => if TAKES_NO_OFFER_FROM_A_CLAIM {
+                        {}
+                    } else {
+                        Tale::the_only_one(self.offers[n - 1])
+                    },
+                    Unsaid => ({}),
+                }
+            },
+        }
+    }
+
+    // It brings an ordinary start and a late one.
+    fn is_mixed(self, revision: Int) -> Bool {
+        let starts = Tale::latest(self.history);
+        exists n in 0..starts.len(),
+        m in 0..starts.len() {
+            starts[n].against == revision
+            && starts[m].against == revision
+            && Tale::is_late(starts[n])
+            && !Tale::is_late(starts[m])
+        }
+    }
+
+    // It has no start on record.
+    fn offer_of_one_told_of(self) -> Set<Offer> {
+        if TAKES_NO_OFFER_FOR_WHAT_EVIDENCE_TELLS_OF || self.offers == [] {
+            {}
+        } else {
+            Tale::the_only_one(self.offers[self.offers.len() - 1])
+        }
+    }
+
+    fn is_held(self, start: Start) -> Bool {
+        if Tale::is_late(start) && !HOLDS_A_LATE_START {
+            false
+        } else if Tale::is_late(start) && !LETS_A_SETTLED_LATE_START_GO {
+            true
+        } else {
+            !(start.attempt in self.settled)
+        }
+    }
+
+    fn is_listed(self) -> Bool {
+        self.history != [] && (self.is_broken() || !self.is_over)
+    }
+
+    // ─── What has to hold ────────────────────────────────────────────────────
+
+    // `n` and `m` are places in the history, so revision `n + 1` and a later one.
+    fn a_late_start_stays_and_keeps_its_mark(self) -> Bool {
+        let h = self.read();
+        all n in 0..h.len(),
+        m in 0..h.len(),
+        i in 0..h[n].len() {
+            n < m
+            && Tale::is_late(h[n][i])
+            ==> exists j in 0..h[m].len() {
+                h[m][j].id == h[n][i].id && Tale::is_late(h[m][j])
+            }
+        }
+    }
+
+    fn a_claim_stays_as_it_was_made(self) -> Bool {
+        let h = self.read();
+        all n in 0..h.len(),
+        m in 0..h.len(),
+        i in 0..h[n].len(),
+        j in 0..h[m].len() {
+            n < m
+            && h[n][i].id == h[m][j].id
+            && Tale::is_late(h[n][i])
+            && Tale::is_late(h[m][j])
+            ==> h[n][i].mark == h[m][j].mark
+        }
+    }
+
+    // An ordinary start gets no mark later either.
+    fn no_start_gets_a_mark_later(self) -> Bool {
+        let h = self.read();
+        all n in 0..h.len(),
+        m in 0..h.len(),
+        i in 0..h[n].len(),
+        j in 0..h[m].len() {
+            n < m && h[n][i].id == h[m][j].id && Tale::is_late(h[m][j]) ==> Tale::is_late(h[n][i])
+        }
+    }
+
+    fn earlier_starts_keep_their_order(self) -> Bool {
+        let h = self.read();
+        all n in 0..h.len(),
+        m in 0..h.len(),
+        i in 0..h[n].len() {
+            n < m
+            ==> i < h[m].len() && h[m][i].id == h[n][i].id && h[m][i].attempt == h[n][i].attempt
+        }
+    }
+
+    // It stands after all that were on record before it.
+    fn no_late_start_is_put_before_an_earlier_one(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        all n in 0..starts.len(),
+        m in 0..starts.len() {
+            n < m && Tale::is_late(starts[n]) ==> starts[n].against <= starts[m].against
+        }
+    }
+
+    fn is_against_the_revision_that_has_it_first(self, is_late: Bool) -> Bool {
+        let h = self.read();
+        all n in 0..h.len(),
+        i in 0..h[n].len() {
+            let is_first = n == 0 || !(h[n][i].id in Tale::ids(h[n - 1]));
+            is_first && Tale::is_late(h[n][i]) == is_late ==> h[n][i].against == n + 1
+        }
+    }
+
+    fn no_start_is_backdated_in_silence(self) -> Bool {
+        self.is_against_the_revision_that_has_it_first(false)
+    }
+
+    fn a_mark_names_the_revision_that_added_it(self) -> Bool {
+        self.is_against_the_revision_that_has_it_first(true)
+    }
+
+    fn no_attempt_is_there_twice(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        Tale::attempts(starts).len() == starts.len()
+    }
+
+    fn a_claim_is_about_an_earlier_revision(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        all n in 0..starts.len() {
+            match starts[n].mark {
+                Late(Said(claimed)) => 1 <= claimed && claimed < starts[n].against,
+                _ => true,
+            }
+        }
+    }
+
+    fn what_is_uncertain_is_shown_so(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        all n in 0..starts.len() {
+            match starts[n].mark {
+                Late(claim) => Tale::shown(starts[n]) == Uncertain(claim),
+                Unmarked => true,
+            }
+        }
+    }
+
+    // Only for writers that say what is late.
+    fn what_is_shown_as_known_is_so(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        all n in 0..starts.len() {
+            match Tale::shown(starts[n]) {
+                Known(against) => match self.#truth[starts[n].attempt] {
+                    Some(truth) => truth == against,
+                    None => true,
+                },
+                Uncertain(_) => true,
+            }
+        }
+    }
+
+    // Whatever any revision names, and whatever became of it.
+    fn the_offer_of_a_late_start_stays_unknown(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        (self.told_of != {} ==> self.offer_of_one_told_of() == {})
+        && all n in 0..starts.len() {
+            Tale::is_late(starts[n]) ==> self.shown_offer(starts[n]) == {}
+        }
+    }
+
+    // What the latest revision named when it was made, or the one that had it before that.
+    fn is_right(self, shown: Set<Offer>, a: Attempt) -> Bool {
+        match self.#truth[a] {
+            Some(n) => shown == {} || n > 0 && self.offers[n - 1] == shown,
+            None => true,
+        }
+    }
+
+    // Only for writers that say what is late.
+    fn no_wrong_offer_is_shown(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        (
+            all a in self.told_of {
+                self.is_right(self.offer_of_one_told_of(), a)
+            }
+        )
+        && all n in 0..starts.len() {
+            self.is_right(self.shown_offer(starts[n]), starts[n].attempt)
+        }
+    }
+
+    // Exactly one was named when it was made, and this is another one.
+    fn is_another(self, shown: Set<Offer>, a: Attempt) -> Bool {
+        match self.#truth[a] {
+            Some(n) => shown.len() == 1
+            && n > 0
+            && self.offers[n - 1].len() == 1
+            && self.offers[n - 1] != shown,
+            None => false,
+        }
+    }
+
+    // The same, and narrower: only a mix-up of two offers counts, and not one that was made before any was named.
+    fn no_offer_is_taken_for_another(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        (
+            all a in self.told_of {
+                !self.is_another(self.offer_of_one_told_of(), a)
+            }
+        )
+        && all n in 0..starts.len() {
+            !self.is_another(self.shown_offer(starts[n]), starts[n].attempt)
+        }
+    }
+
+    fn no_offer_is_taken_for_another_in_a_mixed_revision(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        all n in 0..starts.len() {
+            self.is_mixed(starts[n].against)
+            ==> !self.is_another(self.shown_offer(starts[n]), starts[n].attempt)
+        }
+    }
+
+    // Also if a late one came with it.
+    fn each_ordinary_start_has_its_offer(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        all n in 0..starts.len() {
+            !Tale::is_late(starts[n])
+            ==> self.shown_offer(starts[n]).len() == 1
+            && self.shown_offer(starts[n]) == self.offers[starts[n].against - 1]
+        }
+    }
+
+    fn what_is_not_settled_is_held(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        all n in 0..starts.len() {
+            !(starts[n].attempt in self.settled) ==> self.is_held(starts[n])
+        }
+    }
+
+    fn what_is_settled_is_not_held(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        all n in 0..starts.len() {
+            starts[n].attempt in self.settled ==> !self.is_held(starts[n])
+        }
+    }
+
+    // Whatever else is on record, with every claim that can be true, and whatever offers the revision names.
+    fn a_forgotten_start_can_be_added(self) -> Bool {
+        let before = Tale::latest(self.history);
+        let revision = self.history.len() + 1;
+        let claims = {Unsaid} | {Said(n) for n in 1..revision};
+        self.is_broken()
+        || all a: Attempt,
+        claim in claims,
+        names in Tale::choices_of_offers() {
+            let late = Start {
+                id: before.len() + 1,
+                attempt: a,
+                against: revision,
+                mark: Late(claim),
+            };
+            a in Tale::attempts(before)
+            || Tale::complaint(before, before.push(late), revision) == None
+            && Tale::has_its_offer(before, before.push(late), names)
+        }
+    }
+
+    // ─── Witnesses: each says that something never happens, and it does ──────
+
+    fn some_late(self, is_so: fn(Start) -> Bool) -> Bool {
+        let starts = Tale::latest(self.read());
+        exists n in 0..starts.len() {
+            Tale::is_late(starts[n]) && is_so(starts[n])
+        }
+    }
+
+    // One earlier start, a late one, and one more revision after that.
+    fn no_mark_goes_through_a_later_revision(self) -> Bool {
+        let h = self.read();
+        !self.some_late(fn(s) { s.id == 2 && s.attempt in self.made && s.against < h.len() })
+    }
+
+    fn no_late_start_is_cleared(self) -> Bool {
+        !self.some_late(fn(s) { !self.is_held(s) })
+    }
+
+    // All that is on record is settled, but for the one that was just added.
+    fn no_late_start_holds_a_task_that_was_clear(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        !(
+            self.told == Published(self.history.len())
+            && starts.len() == 2
+            && Tale::is_late(starts[1])
+            && !self.is_held(starts[0])
+            && self.is_held(starts[1])
+        )
+    }
+
+    fn no_first_revision_has_a_late_start(self) -> Bool {
+        !self.some_late(fn(s) { s.against == 1 && s.attempt in self.made })
+    }
+
+    fn no_two_late_starts(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        !(starts.len() == 2 && Tale::is_late(starts[0]) && Tale::is_late(starts[1]))
+    }
+
+    // The earlier one in the record was made against a later revision. So the order is that of the record, and not of what happened.
+    fn the_order_is_that_of_the_attempts(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        all n in 0..starts.len(),
+        m in 0..starts.len() {
+            match (self.#truth[starts[n].attempt], self.#truth[starts[m].attempt]) {
+                (Some(a), Some(b)) => n < m ==> a <= b,
+                _ => true,
+            }
+        }
+    }
+
+    fn every_claim_is_true(self) -> Bool {
+        !self.some_late(
+            fn(s) {
+                match (s.mark, self.#truth[s.attempt]) {
+                    (Late(Said(claimed)), Some(truth)) => truth > 0 && claimed != truth,
+                    _ => false,
+                }
+            }
+        )
+    }
+
+    // It was added as late, and is made only after that.
+    fn every_late_start_was_made_before(self) -> Bool {
+        !self.some_late(fn(s) { !(s.attempt in self.made) })
+    }
+
+    fn nothing_runs_that_holds_nothing(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        starts == []
+        || self.made <= Tale::attempts(starts)
+        || exists n in 0..starts.len() {
+            self.is_held(starts[n])
+        }
+    }
+
+    fn every_held_late_start_is_listed(self) -> Bool {
+        self.is_listed() || !self.some_late(fn(s) { s.attempt in self.made && self.is_held(s) })
+    }
+
+    fn no_late_start_was_for_another_offer(self) -> Bool {
+        !self.some_late(fn(s) { self.is_another(self.offers[s.against - 1], s.attempt) })
+    }
+
+    // The late one was made while another offer was named, and the ordinary one is for that of this revision.
+    fn no_revision_brings_both(self) -> Bool {
+        !self.some_late(
+            fn(s) {
+                self.is_mixed(s.against) && self.is_another(self.offers[s.against - 1], s.attempt)
+            }
+        )
+    }
+
+    fn every_late_start_comes_with_an_offer(self) -> Bool {
+        !self.some_late(fn(s) { s.attempt in self.made && self.offers[s.against - 1] == {} })
+    }
+
+    fn no_new_start_is_refused_for_its_offer(self) -> Bool {
+        self.told != Refused(NotOneOffer)
+    }
+
+    fn evidence_tells_of_nothing(self) -> Bool {
+        self.told_of == {}
+    }
+
+    fn nobody_is_refused_as_late(self) -> Bool {
+        self.told != Refused(LateStart)
+    }
+
+    fn nothing_past_the_tools_is_noticed(self) -> Bool {
+        self.told != Refused(Broken)
+    }
+}
+
+// Writers do and say what they like.
+model late_starts {
+    const REVISIONS = 4;
+    type Attempt = {a1, a2};
+    type Offer = {o1};
+    const OFFERS_DIFFER = false;
+    const TAKES_NO_OFFER_FROM_THE_REVISION_THAT_ADDS_IT = true;
+    const TAKES_NO_OFFER_FROM_A_CLAIM = true;
+    const TAKES_NO_OFFER_FROM_A_PROOF = true;
+    const TAKES_NO_OFFER_FOR_WHAT_EVIDENCE_TELLS_OF = true;
+    const SHOWS_THE_OFFER_OF_AN_ORDINARY_START_BESIDE_A_LATE_ONE = true;
+    const REFUSES_A_NEW_START_WITHOUT_ONE_OFFER = true;
+    const TAKES_A_LATE_START_WITHOUT_AN_OFFER = true;
+    const WRITES_PAST_THE_TOOLS = 0;
+    const WRITERS_SAY_WHAT_IS_LATE = false;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = false;
+    const REFUSES_A_LOST_START = true;
+    const COMPARES_THE_MARK = true;
+    const COMPARES_THE_CLAIM = true;
+    const REFUSES_A_MOVED_START = true;
+    const REFUSES_A_BACKDATED_START = true;
+    const REFUSES_A_BACKDATED_MARK = true;
+    const REFUSES_THE_SAME_ATTEMPT = true;
+    const REFUSES_A_CLAIM_THAT_IS_NOT_EARLIER = true;
+    const TAKES_CLAIMS_IN_ANY_ORDER = true;
+    const READS_THE_WHOLE_HISTORY = true;
+    const SHOWS_THAT_IT_IS_UNCERTAIN = true;
+    const SHOWS_A_CLAIM_AS_A_CLAIM = true;
+    const LEAVES_UNSAID_WHAT_IS_UNSAID = true;
+    const HOLDS_A_LATE_START = true;
+    const LETS_A_SETTLED_LATE_START_GO = true;
+    init = Tale::init;
+    next = Tale::next;
+    invariants = [
+        Tale::a_late_start_stays_and_keeps_its_mark,
+        Tale::a_claim_stays_as_it_was_made,
+        Tale::no_start_gets_a_mark_later,
+        Tale::earlier_starts_keep_their_order,
+        Tale::no_late_start_is_put_before_an_earlier_one,
+        Tale::no_start_is_backdated_in_silence,
+        Tale::a_mark_names_the_revision_that_added_it,
+        Tale::no_attempt_is_there_twice,
+        Tale::a_claim_is_about_an_earlier_revision,
+        Tale::what_is_uncertain_is_shown_so,
+        Tale::the_offer_of_a_late_start_stays_unknown,
+        Tale::what_is_not_settled_is_held,
+        Tale::what_is_settled_is_not_held,
+        Tale::a_forgotten_start_can_be_added,
+    ];
+    symmetry = [
+        Attempt,
+        Offer,
+    ];
+    deadlock = false;
+}
+
+// Nobody passes off as new what was made already. Claims can still be wrong.
+model writers_who_say_what_is_late {
+    ..late_starts;
+    const REVISIONS = 3;
+    type Attempt = {a1, a2, a3};
+    const WRITERS_SAY_WHAT_IS_LATE = true;
+    invariants = [
+        Tale::a_late_start_stays_and_keeps_its_mark,
+        Tale::a_claim_stays_as_it_was_made,
+        Tale::no_start_gets_a_mark_later,
+        Tale::earlier_starts_keep_their_order,
+        Tale::no_late_start_is_put_before_an_earlier_one,
+        Tale::no_start_is_backdated_in_silence,
+        Tale::a_mark_names_the_revision_that_added_it,
+        Tale::no_attempt_is_there_twice,
+        Tale::a_claim_is_about_an_earlier_revision,
+        Tale::what_is_uncertain_is_shown_so,
+        Tale::the_offer_of_a_late_start_stays_unknown,
+        Tale::what_is_shown_as_known_is_so,
+        Tale::no_wrong_offer_is_shown,
+        Tale::each_ordinary_start_has_its_offer,
+        Tale::what_is_not_settled_is_held,
+        Tale::what_is_settled_is_not_held,
+        Tale::a_forgotten_start_can_be_added,
+    ];
+}
+
+// Somebody writes one wrong revision with git, at any point.
+model past_the_tools {
+    ..late_starts;
+    const REVISIONS = 3;
+    type Attempt = {a1, a2};
+    const WRITES_PAST_THE_TOOLS = 1;
+}
+
+// Revisions name no offer, one or both, and can bring an ordinary start and a late one. Evidence tells of attempts that are not on
+// record.
+model two_offers {
+    ..writers_who_say_what_is_late;
+    const REVISIONS = 3;
+    type Attempt = {a1, a2};
+    type Offer = {o1, o2};
+    const OFFERS_DIFFER = true;
+}
+
+// Controls. In each one a rule is off, and what it protects has to fail. Here, and in the witnesses, only what was made already
+// gets a mark.
+model a_late_start_can_be_left_out {
+    ..late_starts;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const REFUSES_A_LOST_START = false;
+    invariants = [Tale::a_late_start_stays_and_keeps_its_mark];
+    expect = invariant(Tale::a_late_start_stays_and_keeps_its_mark);
+}
+
+model a_later_version_can_drop_the_mark {
+    ..late_starts;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const COMPARES_THE_MARK = false;
+    invariants = [Tale::a_late_start_stays_and_keeps_its_mark];
+    expect = invariant(Tale::a_late_start_stays_and_keeps_its_mark);
+}
+
+model a_later_version_can_add_the_mark {
+    ..late_starts;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const COMPARES_THE_MARK = false;
+    invariants = [Tale::no_start_gets_a_mark_later];
+    expect = invariant(Tale::no_start_gets_a_mark_later);
+}
+
+model a_later_version_can_change_the_claim {
+    ..late_starts;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const COMPARES_THE_CLAIM = false;
+    invariants = [Tale::a_claim_stays_as_it_was_made];
+    expect = invariant(Tale::a_claim_stays_as_it_was_made);
+}
+
+model a_late_start_can_be_put_before_earlier_ones {
+    ..late_starts;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const REFUSES_A_MOVED_START = false;
+    invariants = [Tale::no_late_start_is_put_before_an_earlier_one];
+    expect = invariant(Tale::no_late_start_is_put_before_an_earlier_one);
+}
+
+model a_start_can_be_backdated_in_silence {
+    ..late_starts;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const REFUSES_A_BACKDATED_START = false;
+    invariants = [Tale::no_start_is_backdated_in_silence];
+    expect = invariant(Tale::no_start_is_backdated_in_silence);
+}
+
+// It is marked, and says that an earlier revision added it.
+model a_marked_start_can_be_backdated {
+    ..late_starts;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const REFUSES_A_BACKDATED_MARK = false;
+    invariants = [Tale::a_mark_names_the_revision_that_added_it];
+    expect = invariant(Tale::a_mark_names_the_revision_that_added_it);
+}
+
+model an_attempt_can_be_added_twice {
+    ..late_starts;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const REFUSES_THE_SAME_ATTEMPT = false;
+    invariants = [Tale::no_attempt_is_there_twice];
+    expect = invariant(Tale::no_attempt_is_there_twice);
+}
+
+model a_claim_can_be_about_its_own_revision {
+    ..late_starts;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const REFUSES_A_CLAIM_THAT_IS_NOT_EARLIER = false;
+    invariants = [Tale::a_claim_is_about_an_earlier_revision];
+    expect = invariant(Tale::a_claim_is_about_an_earlier_revision);
+}
+
+// It refuses a claim about a revision before that of a start which is on record. That is what most forgotten ones are.
+model claims_have_to_be_in_order {
+    ..late_starts;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const TAKES_CLAIMS_IN_ANY_ORDER = false;
+    invariants = [Tale::a_forgotten_start_can_be_added];
+    expect = invariant(Tale::a_forgotten_start_can_be_added);
+}
+
+model a_reader_looks_only_at_the_tip {
+    ..past_the_tools;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const READS_THE_WHOLE_HISTORY = false;
+    invariants = [Tale::a_late_start_stays_and_keeps_its_mark];
+    expect = invariant(Tale::a_late_start_stays_and_keeps_its_mark);
+}
+
+model takes_the_revision_that_added_it_for_the_truth {
+    ..writers_who_say_what_is_late;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const SHOWS_THAT_IT_IS_UNCERTAIN = false;
+    invariants = [Tale::what_is_shown_as_known_is_so];
+    expect = invariant(Tale::what_is_shown_as_known_is_so);
+}
+
+model takes_a_claim_for_the_truth {
+    ..writers_who_say_what_is_late;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const SHOWS_A_CLAIM_AS_A_CLAIM = false;
+    invariants = [Tale::what_is_shown_as_known_is_so];
+    expect = invariant(Tale::what_is_shown_as_known_is_so);
+}
+
+model guesses_what_nobody_said {
+    ..late_starts;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const LEAVES_UNSAID_WHAT_IS_UNSAID = false;
+    invariants = [Tale::what_is_uncertain_is_shown_so];
+    expect = invariant(Tale::what_is_uncertain_is_shown_so);
+}
+
+model takes_the_offer_of_the_revision_that_adds_it {
+    ..two_offers;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const TAKES_NO_OFFER_FROM_THE_REVISION_THAT_ADDS_IT = false;
+    invariants = [Tale::no_offer_is_taken_for_another];
+    expect = invariant(Tale::no_offer_is_taken_for_another);
+}
+
+model takes_the_offer_of_the_claim {
+    ..two_offers;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const TAKES_NO_OFFER_FROM_A_CLAIM = false;
+    invariants = [Tale::no_offer_is_taken_for_another];
+    expect = invariant(Tale::no_offer_is_taken_for_another);
+}
+
+model takes_a_proof_that_it_ran_for_its_offer {
+    ..two_offers;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const TAKES_NO_OFFER_FROM_A_PROOF = false;
+    invariants = [Tale::no_offer_is_taken_for_another];
+    expect = invariant(Tale::no_offer_is_taken_for_another);
+}
+
+// The same, seen where an ordinary start for another offer comes with it.
+model a_mixed_revision_gives_its_offer_to_both {
+    ..two_offers;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const TAKES_NO_OFFER_FROM_THE_REVISION_THAT_ADDS_IT = false;
+    invariants = [Tale::no_offer_is_taken_for_another_in_a_mixed_revision];
+    expect = invariant(Tale::no_offer_is_taken_for_another_in_a_mixed_revision);
+}
+
+model a_late_start_hides_the_offer_of_an_ordinary_one {
+    ..two_offers;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const SHOWS_THE_OFFER_OF_AN_ORDINARY_START_BESIDE_A_LATE_ONE = false;
+    invariants = [Tale::each_ordinary_start_has_its_offer];
+    expect = invariant(Tale::each_ordinary_start_has_its_offer);
+}
+
+model a_new_start_can_come_without_one_offer {
+    ..two_offers;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const REFUSES_A_NEW_START_WITHOUT_ONE_OFFER = false;
+    invariants = [Tale::each_ordinary_start_has_its_offer];
+    expect = invariant(Tale::each_ordinary_start_has_its_offer);
+}
+
+// Somebody would have to invent one.
+model a_late_start_needs_an_offer {
+    ..two_offers;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const TAKES_A_LATE_START_WITHOUT_AN_OFFER = false;
+    invariants = [Tale::a_forgotten_start_can_be_added];
+    expect = invariant(Tale::a_forgotten_start_can_be_added);
+}
+
+// It has no start on record, and gets the offer of the revision whose evidence tells of it.
+model takes_the_offer_of_the_revision_that_tells_of_it {
+    ..two_offers;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const TAKES_NO_OFFER_FOR_WHAT_EVIDENCE_TELLS_OF = false;
+    invariants = [Tale::no_offer_is_taken_for_another];
+    expect = invariant(Tale::no_offer_is_taken_for_another);
+}
+
+model the_mark_clears_a_hold {
+    ..late_starts;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const HOLDS_A_LATE_START = false;
+    invariants = [Tale::what_is_not_settled_is_held];
+    expect = invariant(Tale::what_is_not_settled_is_held);
+}
+
+// As it would be if an unknown origin were a hold: that never becomes known.
+model a_late_start_is_held_for_good {
+    ..late_starts;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const LETS_A_SETTLED_LATE_START_GO = false;
+    invariants = [Tale::what_is_settled_is_not_held];
+    expect = invariant(Tale::what_is_settled_is_not_held);
+}
+
+// Witnesses.
+model a_mark_can_go_through_a_later_revision {
+    ..writers_who_say_what_is_late;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::no_mark_goes_through_a_later_revision];
+    expect = invariant(Tale::no_mark_goes_through_a_later_revision);
+}
+
+model a_late_start_can_be_cleared {
+    ..writers_who_say_what_is_late;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::no_late_start_is_cleared];
+    expect = invariant(Tale::no_late_start_is_cleared);
+}
+
+model a_late_start_can_hold_a_task_that_was_clear {
+    ..writers_who_say_what_is_late;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::no_late_start_holds_a_task_that_was_clear];
+    expect = invariant(Tale::no_late_start_holds_a_task_that_was_clear);
+}
+
+// The attempt was made before there was any record.
+model a_first_revision_can_have_a_late_start {
+    ..writers_who_say_what_is_late;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::no_first_revision_has_a_late_start];
+    expect = invariant(Tale::no_first_revision_has_a_late_start);
+}
+
+model two_starts_can_be_late {
+    ..writers_who_say_what_is_late;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::no_two_late_starts];
+    expect = invariant(Tale::no_two_late_starts);
+}
+
+model a_late_start_can_be_for_another_offer {
+    ..two_offers;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::no_late_start_was_for_another_offer];
+    expect = invariant(Tale::no_late_start_was_for_another_offer);
+}
+
+model one_revision_can_bring_both {
+    ..two_offers;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::no_revision_brings_both];
+    expect = invariant(Tale::no_revision_brings_both);
+}
+
+model a_late_start_can_come_without_an_offer {
+    ..two_offers;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::every_late_start_comes_with_an_offer];
+    expect = invariant(Tale::every_late_start_comes_with_an_offer);
+}
+
+model a_new_start_can_be_refused_for_its_offer {
+    ..two_offers;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::no_new_start_is_refused_for_its_offer];
+    expect = invariant(Tale::no_new_start_is_refused_for_its_offer);
+}
+
+model evidence_can_tell_of_an_attempt {
+    ..two_offers;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::evidence_tells_of_nothing];
+    expect = invariant(Tale::evidence_tells_of_nothing);
+}
+
+model a_backdated_start_can_be_refused {
+    ..late_starts;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::nobody_is_refused_as_late];
+    expect = invariant(Tale::nobody_is_refused_as_late);
+}
+
+model a_write_past_the_tools_can_be_noticed {
+    ..past_the_tools;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::nothing_past_the_tools_is_noticed];
+    expect = invariant(Tale::nothing_past_the_tools_is_noticed);
+}
+
+// Limits, and no mistakes. The first is the largest: the store sees a new start, and nobody says that it was made already.
+model a_late_start_can_pass_for_a_new_one {
+    ..late_starts;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::what_is_shown_as_known_is_so];
+    expect = invariant(Tale::what_is_shown_as_known_is_so);
+}
+
+model a_new_start_can_be_marked_as_late {
+    ..writers_who_say_what_is_late;
+    invariants = [Tale::every_late_start_was_made_before];
+    expect = invariant(Tale::every_late_start_was_made_before);
+}
+
+model a_claim_can_be_wrong {
+    ..writers_who_say_what_is_late;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::every_claim_is_true];
+    expect = invariant(Tale::every_claim_is_true);
+}
+
+model the_order_can_differ_from_what_happened {
+    ..writers_who_say_what_is_late;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::the_order_is_that_of_the_attempts];
+    expect = invariant(Tale::the_order_is_that_of_the_attempts);
+}
+
+// Until somebody adds it.
+model a_forgotten_start_can_run_while_nothing_is_held {
+    ..writers_who_say_what_is_late;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::nothing_runs_that_holds_nothing];
+    expect = invariant(Tale::nothing_runs_that_holds_nothing);
+}
+
+// The project called the work over, maybe before anybody knew of this start.
+model a_held_late_start_can_be_missing_from_the_list {
+    ..writers_who_say_what_is_late;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::every_held_late_start_is_listed];
+    expect = invariant(Tale::every_held_late_start_is_listed);
+}
