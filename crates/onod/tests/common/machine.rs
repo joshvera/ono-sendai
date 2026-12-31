@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 use crate::common::*;
 use onod::{
-    daemon::Daemon,
+    daemon::{Daemon, WorkerClock},
     decision::{Decisions, Restarts},
     engine::Settings,
     handoff::adapter::{Limits, ProjectAdapters},
@@ -43,6 +43,7 @@ pub struct Machine {
     pub dir: Directory,
     /// Of the calls that ask a project's adapter.
     pub limits: Limits,
+    pub worker_clock: WorkerClock,
     /// The host's own directory, where its transcripts can be.
     host: Option<Directory>,
 }
@@ -68,6 +69,7 @@ impl Machine {
             worker: TcpListener::bind("127.0.0.1:0").unwrap(),
             rex: dir.0.join("no-rex.sock"),
             limits: Limits::USUAL,
+            worker_clock: WorkerClock::default(),
             dir,
         }
     }
@@ -112,7 +114,7 @@ impl Machine {
             )
             .with_limits(self.limits),
         };
-        self.daemon = Some(Daemon::start(settings).unwrap());
+        self.daemon = Some(Daemon::start_with_clock(settings, self.worker_clock.clone()).unwrap());
     }
     pub fn linked(host: Option<Host>) -> Self {
         let mut machine = Self::new(host);

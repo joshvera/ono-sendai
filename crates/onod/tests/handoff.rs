@@ -21,6 +21,7 @@ use ono_harnesses::event::{Assignment, Harness, Role};
 use onod::{
     caller::{Caller, Refusal, Roots},
     config::{self, Config},
+    daemon::WorkerClock,
     handoff::{
         self, HeldBy, ListedState, Offer, Ono, Pending, PromptState, Refused, Standing, Status,
         TextState, Unanswered, Untold, Wanted, WorkState, adapter::Limits,
@@ -697,7 +698,11 @@ impl Served {
         Self::with(features, Limits::USUAL)
     }
     fn with(features: &[&str], limits: Limits) -> Self {
+        Self::timed(features, limits, WorkerClock::default())
+    }
+    fn timed(features: &[&str], limits: Limits, clock: WorkerClock) -> Self {
         let mut machine = Machine::new(None);
+        machine.worker_clock = clock;
         machine.limits = limits;
         let mut log = Log::open(machine.state().join("sessions")).unwrap();
         let place = rex_server::place(&machine.dir.0);
@@ -873,18 +878,22 @@ fn a_worker_that_does_not_answer_keeps_a_call_no_longer_than_its_limit() {
         with_ono: Duration::from_millis(1_500),
         ..Limits::USUAL
     };
-    let mut served = Served::with(&["lookups"], limits);
-    let began = Instant::now();
+    let clock = WorkerClock::paused();
+    let mut served = Served::timed(&["lookups"], limits, clock.clone());
     let asked = served.status();
     let first = served.hears();
-    // The first answer takes most of the time, and what is left is not enough for the second.
-    thread::sleep(Duration::from_secs(1));
+    clock.advance_ms(1_499);
     served.answers(&first.request, &json!([project()]));
-    let status = found(asked);
-    let took = began.elapsed();
-    assert!(took >= Duration::from_millis(1_400), "{took:?}");
-    // For one question alone the worker has ten.
-    assert!(took < Duration::from_secs(8), "{took:?}");
+    let second = served.hears();
+    assert_ne!(first.request, second.request);
+    // The second question gets only the remainder, not another 1.5 or 10 seconds.
+    assert!(!asked.is_finished());
+    clock.advance_ms(1);
+    let (send, receive) = std::sync::mpsc::channel();
+    thread::spawn(move || send.send(found(asked)).unwrap());
+    let status = receive
+        .recv_timeout(LIMIT)
+        .expect("still waiting after the call deadline");
     let notes = status.notes.join(" ");
     assert!(notes.contains("in time"), "{notes}");
     let prompt = status.record.unwrap().starts[0].prompt.clone().unwrap();

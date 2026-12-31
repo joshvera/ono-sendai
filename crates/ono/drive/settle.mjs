@@ -102,7 +102,7 @@ async function begin() {
 
   // What the driver has seen, and what is on the wire. A question has its message, and the worker's answer once there is one.
   let place, link = "Up", version = "New", losses = 0, turn = false, features = "";
-  let isConnected = false, connectedAt = 0, hello = null, list = null, ofRun = null, ofAgent = null, stray = null, expecting = "run";
+  let isConnected = false, hello = null, list = null, ofRun = null, ofAgent = null, stray = null, expecting = "run";
   let run = null, agent = { waits: false, said: null }, printed = null;
   const answers = new Map();
 
@@ -112,7 +112,8 @@ async function begin() {
     if (message.run !== runs) return;
     switch (message.type) {
       case "started": place = message; return;
-      case "connected": isConnected = true; features = message.features; return;
+      case "connected": features = message.features; order("connected"); return;
+      case "ready": isConnected = true; return;
       case "disconnected": isConnected = false; return;
       case "answered": {
         const { type, message: error } = message.response;
@@ -410,8 +411,7 @@ async function begin() {
     },
     async hello_is_late() {
       if (link !== "Greeting" || !size.late) return false;
-      // onod's two seconds, and a little.
-      await pause(connectedAt + 2_100 - Date.now());
+      order("late");
       link = "Quiet";
       await until(isSettledDown);
     },
@@ -420,7 +420,6 @@ async function begin() {
       expecting = run && run.code === null ? "run" : "agent";
       version = next;
       await connect();
-      connectedAt = Date.now();
       link = "Greeting";
     },
     async connection_breaks() {

@@ -286,9 +286,7 @@ pub fn run(mut args: Args) -> Outcome {
         output: Mutex::new(io::stdout()),
         calls: Mutex::new(Calls::default()),
     });
-    let heard = listen(&server);
-    server.calls().waiting.iter_mut().for_each(Waiting::cancel);
-    heard.map_err(|e| format!("standard input: {e}"))?;
+    serve(&server, io::stdin().lock()).map_err(|e| format!("standard input: {e}"))?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -305,8 +303,13 @@ fn check_caller() -> Outcome {
 
 /// Until the harness closes this end. Calls are answered beside it, since the harness can
 /// cancel one that waits.
-fn listen(server: &Arc<Server>) -> io::Result<()> {
-    let mut input = io::stdin().lock();
+fn serve(server: &Arc<Server>, input: impl BufRead) -> io::Result<()> {
+    let heard = listen(server, input);
+    server.calls().waiting.iter_mut().for_each(Waiting::cancel);
+    heard
+}
+
+fn listen(server: &Arc<Server>, mut input: impl BufRead) -> io::Result<()> {
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -699,6 +702,29 @@ fn answer(tools: Tools, method: &str, params: Value) -> Said {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn eof_withdraws_even_a_call_whose_thread_has_not_woken_up() {
+        let server = Arc::new(Server {
+            tools: Tools::Report,
+            socket: PathBuf::new(),
+            output: Mutex::new(io::stdout()),
+            calls: Mutex::new(Calls::default()),
+        });
+        let id = RequestId::Text("waiting".into());
+        let call = server.calls().begin(&id, Tools::Report).ok().unwrap();
+        let (connection, mut onod) = UnixStream::pair().unwrap();
+        // Keep the thread's copy open. EOF must shut down the whole connection.
+        assert!(
+            server
+                .calls()
+                .connected(call, connection.try_clone().unwrap())
+        );
+        serve(&server, io::empty()).unwrap();
+        onod.set_nonblocking(true).unwrap();
+        assert_eq!(onod.read(&mut [0]).unwrap(), 0);
+        assert_eq!(server.calls().end(call), None, "nobody listens");
+    }
 
     /// The first call's thread comes last here, which it rarely does by itself.
     #[test]

@@ -23,7 +23,7 @@ mod prompt;
 use config::State;
 use ono_harnesses::event::Settle;
 use onod::{
-    daemon::Daemon,
+    daemon::{Daemon, WorkerClock},
     decision::{Decisions, Restarts},
     engine::Settings,
     handoff::adapter::ProjectAdapters,
@@ -131,6 +131,8 @@ enum Order {
     Reset,
     /// The next connection of onod goes through.
     Accept,
+    Connected,
+    Late,
     Break,
     /// From the worker.
     Tell {
@@ -163,6 +165,20 @@ fn daemon() -> Result<ExitCode, Failure> {
         match order {
             Order::Reset => {}
             Order::Accept => rig.gate.open(),
+            Order::Connected => {
+                // The server can finish the handshake before onod has begun
+                // waiting for hello. Only then can the drive advance its clock.
+                while !rig.daemon.with(|engine| {
+                    Ok(matches!(
+                        engine.status().worker,
+                        onod::worker::WorkerStatus::Connected { .. }
+                    ))
+                })? {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                say(&json!({"run": runs, "type": "ready"}));
+            }
+            Order::Late => rig.clock.advance_ms(2_000),
             Order::Break => rig.gate.break_off(),
             Order::Tell { text } => rig.gate.tell(text),
             Order::Ask { settle } => rig.ask(settle),
@@ -173,7 +189,8 @@ fn daemon() -> Result<ExitCode, Failure> {
 
 struct Rig {
     // First, so that onod ends before its files do.
-    _daemon: Daemon,
+    daemon: Daemon,
+    clock: WorkerClock,
     gate: Arc<Gate>,
     state: PathBuf,
     _directory: Directory,
@@ -234,22 +251,27 @@ impl Rig {
             }
         });
         let file = etc.join("settle.json");
-        let daemon = Daemon::start(Settings {
-            state: state.clone(),
-            rex: root.join("no-rex.sock"),
-            placeholder: vec!["unused".into()],
-            reporter: None,
-            approvals: Approvals::at(approval, owner),
-            decisions: Decisions::at(file.clone(), owner),
-            restarts: Restarts::at(etc.join("restart.json"), owner),
-            project_adapters: ProjectAdapters::at(etc.clone(), owner),
-        })?;
+        let clock = WorkerClock::paused();
+        let daemon = Daemon::start_with_clock(
+            Settings {
+                state: state.clone(),
+                rex: root.join("no-rex.sock"),
+                placeholder: vec!["unused".into()],
+                reporter: None,
+                approvals: Approvals::at(approval, owner),
+                decisions: Decisions::at(file.clone(), owner),
+                restarts: Restarts::at(etc.join("restart.json"), owner),
+                project_adapters: ProjectAdapters::at(etc.clone(), owner),
+            },
+            clock.clone(),
+        )?;
         let program = std::env::current_exe()?;
         say(
             &json!({"run": run, "type": "started", "program": program, "state": state, "file": file}),
         );
         Ok(Self {
-            _daemon: daemon,
+            daemon,
+            clock,
             gate,
             state,
             _directory: directory,
