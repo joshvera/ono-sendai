@@ -415,5 +415,6 @@ The last one takes a lot of time and memory. The largest model peaks around 17 G
 Tests with the real agents, such as `crates/ono/tests/first_idle.rs`, are ignored by default and say what they need.
 
 For a standalone mutant, run e.g. `node tools/test-group.mjs 120000 pnpm --filter ono-worker test`.
-The limit is in milliseconds. The wrapper ends the whole process group on timeout or interruption,
-including a looping test that cannot run its own timeout callback. The Spock drive runner does this for each spec.
+The limit is in milliseconds. A supervisor starts a private process group and ends it when the command
+exits, times out or is interrupted. This also stops a looping test that cannot run its own timeout callback.
+Children that leave the group are outside its reach. The Spock drive runner does this for each spec.

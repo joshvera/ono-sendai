@@ -1,0 +1,106 @@
+// One invocation of tools/test-group.mjs. A number may be reused as soon as
+// the last member is gone and the leader has been reaped. Treat every signal
+// without a live owner as unsafe, even if the number is still unused.
+const SUPERVISED: Bool;
+const CLEAN_ON_EXIT: Bool;
+const SIGNAL_AGAIN: Bool;
+
+type Cause = | Running | Alone | First | Timeout | Interrupt
+
+struct Group {
+    cause: Cause,
+    status: 0..=255,
+    orphan: Bool,
+    unowned: Bool,
+}
+
+impl Group {
+    action init() -> Group {
+        Group { cause: Running, status: 0, orphan: false, unowned: false }
+    }
+
+    // Either the command exits (alone or before its child), the timer fires
+    // or the wrapper is interrupted. The first result wins.
+    action stop(self, why: Cause) -> Group {
+        require self.cause == Running && why != Running;
+        Self { ..self, cause: why }
+    }
+
+    action cleanup(self) -> Group {
+        require self.cause != Running && self.status == 0;
+        let exited = self.cause in {Alone, First};
+        let sends = !exited || CLEAN_ON_EXIT;
+        // With no supervisor, even a timer or signal handler can run after
+        // the command has exited and been reaped, before JS hears of it.
+        let raced = one_of({true, false});
+        let still_held = SUPERVISED || (!exited && !raced);
+        let code = if exited { 17 } else { if self.cause == Timeout { 124 } else { 130 } };
+        Self { ..self, status: code, orphan: self.cause != Alone && !sends,
+               unowned: sends && !still_held }
+    }
+
+    // A second callback cannot still rely on the original reservation.
+    action late_callback(self) -> Group {
+        require self.status != 0;
+        Self { ..self, unowned: self.unowned || SIGNAL_AGAIN }
+    }
+
+    action driven(self) -> Group {
+        any {
+            any why: Cause { self.stop(why) },
+            self.cleanup(),
+        }
+    }
+
+    action next(self) -> Group {
+        any { self.driven(), self.late_callback() }
+    }
+
+    fn signals_only_its_own_group(self) -> Bool { !self.unowned }
+    fn no_child_left_running(self) -> Bool { !self.orphan }
+}
+
+model test_group {
+    const SUPERVISED = true;
+    const CLEAN_ON_EXIT = true;
+    const SIGNAL_AGAIN = false;
+    init = Group::init;
+    next = Group::next;
+    invariants = [Group::signals_only_its_own_group, Group::no_child_left_running];
+    deadlock = false;
+}
+
+model reaps_before_sending {
+    ..test_group;
+    const SUPERVISED = false;
+    expect = invariant(Group::signals_only_its_own_group);
+}
+
+model signals_a_second_time {
+    ..test_group;
+    const SIGNAL_AGAIN = true;
+    expect = invariant(Group::signals_only_its_own_group);
+}
+
+model leaves_a_child {
+    ..test_group;
+    const CLEAN_ON_EXIT = false;
+    expect = invariant(Group::no_child_left_running);
+}
+
+model driven_group {
+    ..test_group;
+    next = Group::driven;
+}
+
+test test_group_drive {
+    model = driven_group;
+    mode = drive;
+    runtime = node;
+    entry = "tools/spock/drive/test-group.mjs";
+    seeds = 16;
+    steps = 2;
+    disabled_every = 0;
+    coverage = strict;
+    expect = ok;
+}
