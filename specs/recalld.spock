@@ -1,6 +1,6 @@
 // RFD 0015: what `recalld` must hold to when it keeps the transcripts of agents. Design: docs/rfds/RFD0015-recalld.md.
 //
-// There are seven parts, each with its own models. The first six are steps 1 to 3 of the RFD, `Roles` is step 4:
+// There are nine parts, each with its own models. The first eight are steps 1 to 3 of the RFD, `Roles` is step 4:
 //
 // `Store`:  one transcript in one file. The harness writes it, and may delete it, compress it or write it anew. `recalld`
 //           copies it into the record, indexes the record, crashes, makes its index again, and forgets.
@@ -9,6 +9,10 @@
 // `Cleans`: one session with a secret that is named in one line and repeated in another, copied in any order. New rules,
 //           `recalld redact`, the index made again, forgetting, searches that are still running, what a deletion leaves in
 //           the files, and what is still in memory.
+// `Names`:  one session whose secret is named in two files and repeated in a third. The two come, go and cannot be read, and
+//           one of them is passed over as a copy of the other.
+// `Trouble`: three sessions with one file each. The harness writes, breaks and deletes them between the moment when a pass
+//           lists them and the moment when it opens them. One of them must not hold up the others.
 // `Session`: what the redactor keeps of one session, and which text it takes out because of it. A drive test at the end
 //           replays it against `Secrets` in `ono-harnesses`. `Cleans` takes that for granted.
 // `Family`: a session, its subagent, and the subagent's own. The person forgets the first.
@@ -21,9 +25,14 @@
 // feed is not read. One action of `recalld` is at most one transaction in one of its two databases, and a crash can come
 // between any two.
 //
-// Not modeled, so they need tests: the redactor's rules but for those of `Session`, parsing, ranking, a file that is changed in place (none was seen to
-// do that), a disk that is full or loses what it had synced, copies of a session's text in other sessions, and that SQLite's
-// files have no bytes of what `Cleans` takes for erased. Vectors are step 6, and need a part of their own then.
+// Drives replay `Session` against the redactor, and `Store`, `Files`, `Cleans`, `Names`, `Trouble` and `Family` against the
+// record of step 2. For each rule there is a copy of the code without it, and it has to break the same property as the model
+// without it. In the drive of `Cleans` the disk is full at times, and the bytes of the database and of its log are searched
+// for what should be erased.
+//
+// Not modeled, so they need tests: the redactor's rules but for those of `Session`, parsing, ranking, a file that is changed in
+// place (none was seen to do that), a disk that loses what it had synced, and copies of a session's text in other sessions.
+// Vectors are step 6, and need a part of their own then.
 
 const LINES: Int;
 const REWRITES: Int;
@@ -65,6 +74,8 @@ type Forgetting =
 struct Store {
     // ─── The harness ───
     file: Option<Seq<Line>>,
+    // Codex has compressed it.
+    is_packed: Bool,
     next_line: 1..=LINES + 1,
     rewrites: Generation,
     // 0: just written. 1: quiet for some minutes. 2: old enough for the harness to clean up.
@@ -84,6 +95,8 @@ struct Store {
     up: Bool,
     // The file at the path is the one that it has read so far. It looks again whenever another is there.
     known: Bool,
+    // It does not begin with what was read before, so its lines go into another generation.
+    begins_anew: Bool,
     // Read, redacted, and not stored yet.
     taken: Option<Taken>,
     // Stored, while its position is not. Only if they are not one transaction.
@@ -97,9 +110,12 @@ struct Store {
 }
 
 impl Store {
-    action init() -> Store {
+    action init() -> Store { Store::empty() }
+
+    fn empty() -> Store {
         Store {
             file: Some([]),
+            is_packed: false,
             next_line: 1,
             rewrites: 0,
             age: 0,
@@ -112,6 +128,7 @@ impl Store {
             beside: None,
             up: true,
             known: false,
+            begins_anew: false,
             taken: None,
             unnoted: None,
             had_time: false,
@@ -134,12 +151,16 @@ impl Store {
 
     // ─── The harness ─────────────────────────────────────────────────────────
 
+    // Codex unpacks a file to go on with it, and that is another one again.
     action harness_writes(self) -> Store {
         require let Some(lines) = self.file;
         require self.next_line <= LINES;
         Self {
             ..self,
             file: Some(lines.push(self.next_line)),
+            is_packed: false,
+            known: self.known && !self.is_packed,
+            begins_anew: self.begins_anew && !self.is_packed,
             next_line: self.next_line + 1,
             age: 0,
             had_time: false,
@@ -153,7 +174,7 @@ impl Store {
         let is_settled = self.known
         && self.taken == None
         && self.unnoted == None
-        && self.file == Some(self.record[self.generation]);
+        && self.file == Some(if self.begins_anew { [] } else { self.record[self.generation] });
         require !(self.age == 1 && copies && self.file != None) || is_settled;
         Self {
             ..self,
@@ -164,11 +185,15 @@ impl Store {
 
     // Another file, or none, is at the path. A pass opens the file, compares and reads it in one go, so it never mixes two.
     fn is_replaced_by(self, file: Option<Seq<Line>>, is_admitted: Bool) -> Store {
-        let owes = self.file != Some(self.record[self.generation]) && self.forgetting == Nobody;
+        let owes = self.file != Some([])
+        && self.file != Some(self.record[self.generation])
+        && self.forgetting == Nobody;
         Store {
             ..self,
             file,
+            is_packed: false,
             known: false,
+            begins_anew: false,
             lost: self.lost || owes && !is_admitted,
             excused: self.excused || owes && is_admitted,
         }
@@ -186,13 +211,15 @@ impl Store {
         self.is_replaced_by(None, true)
     }
 
-    // Codex compresses a file after 7 days, and unpacks it to go on with it. The lines are the same.
+    // Codex compresses a file after 7 days. The lines are the same.
     action harness_compresses(self) -> Store {
         require self.file != None && self.age == 2 && self.rewrites < REWRITES;
         Store {
             ..self,
             rewrites: self.rewrites + 1,
+            is_packed: true,
             known: false,
+            begins_anew: false,
         }
     }
 
@@ -219,6 +246,7 @@ impl Store {
             ..self,
             up: false,
             known: false,
+            begins_anew: false,
             taken: None,
             unnoted: None,
             beside: None,
@@ -234,40 +262,50 @@ impl Store {
         }
     }
 
-    // A tombstone is looked at before the file is. The hash of all that was read is stored with the position.
+    // A tombstone is looked at before the file is. The hash of all that was read is stored with the position. Nothing is
+    // written before there are lines to store.
     action looks_at_the_path(self) -> Store {
         require self.up && self.forgetting == Nobody && !self.known && self.taken == None;
         require let Some(lines) = self.file;
         let read = Store::first(self.record[self.generation], self.position);
-        if Store::begins_with(lines, read) || !COMPARES_WHAT_IT_HAS_READ {
-            Store {
-                ..self,
-                known: true,
-            }
-        } else {
-            require self.generation < REWRITES;
-            Store {
-                ..self,
-                known: true,
-                generation: self.generation + 1,
-                position: 0,
-            }
+        let goes_on = Store::begins_with(lines, read) || !COMPARES_WHAT_IT_HAS_READ;
+        require goes_on || self.generation < REWRITES;
+        Store {
+            ..self,
+            known: true,
+            begins_anew: !goes_on,
         }
+    }
+
+    // How many of the file's lines it has already.
+    fn from(self) -> Int {
+        if self.begins_anew { 0 } else { self.position }
     }
 
     action takes_new_lines(self) -> Store {
         require self.up && self.taken == None && self.unnoted == None;
         require let Some(lines) = self.file;
         require self.known;
-        require lines.len() > self.position;
+        require lines.len() > self.from();
         Self {
             ..self,
             taken:
                 Some(Taken {
-                    generation: self.generation,
-                    lines: Store::behind(lines, self.position),
+                    generation: if self.begins_anew { self.generation + 1 } else { self.generation },
+                    lines: Store::behind(lines, self.from()),
                     to: lines.len(),
                 }),
+        }
+    }
+
+    // `recalld forget` does not wait for a pass of an hour. What was read is read again.
+    action a_pass_gives_way(self) -> Store {
+        require self.taken != None;
+        Self {
+            ..self,
+            taken: None,
+            known: false,
+            begins_anew: false,
         }
     }
 
@@ -278,8 +316,17 @@ impl Store {
         Self {
             ..self,
             taken: None,
+            begins_anew: false,
             record: self.record.update(g, self.record[g] ++ taken.lines),
-            position: if POSITION_IS_STORED_WITH_THE_LINES { taken.to } else { self.position },
+            generation: g,
+            position:
+                if POSITION_IS_STORED_WITH_THE_LINES {
+                    taken.to
+                } else if g == self.generation {
+                    self.position
+                } else {
+                    0
+                },
             unnoted: if POSITION_IS_STORED_WITH_THE_LINES { None } else { Some(taken.to) },
         }
     }
@@ -347,6 +394,7 @@ impl Store {
             forgetting: Asked,
             // Or the next pass goes on where it was, and never comes to the tombstone.
             known: self.known && !FORGET_EMPTIES_THE_MEMORY,
+            begins_anew: self.begins_anew && !FORGET_EMPTIES_THE_MEMORY,
         }
     }
 
@@ -366,6 +414,7 @@ impl Store {
         Store {
             ..self,
             record: {g -> [] for g: Generation},
+            generation: 0,
             position: 0,
         }
     }
@@ -404,42 +453,120 @@ impl Store {
         }
     }
 
-    // Collapse the discovery, read and atomic commit to a completed pass.
-    action record_copy(self) -> Store {
-        require self.up;
+    // ─── What the shipped code can be stopped between (`store_drive`) ────────
+    // Each is made of the steps above. There is no index yet. Spock tells the drive the name of the last step that is called on
+    // `self` at the end, so these end with a value.
+
+    // A pass that finds nothing new.
+    action record_looks(self) -> Store {
         require let Some(lines) = self.file;
-        require lines != [];
-        if self.forgetting == Done {
-            self
+        let now = self.looks_at_the_path();
+        require lines.len() == now.from();
+        now
+    }
+
+    // A pass, until it has gathered what the new lines name. Nothing is stored by then.
+    action record_reads(self) -> Store {
+        require self.forgetting != Asked;
+        if self.known {
+            let now = self.takes_new_lines();
+            Self { ..now }
         } else {
-            let continues = Store::begins_with(lines, self.record[self.generation]);
-            let g = if continues { self.generation } else { self.generation + 1 };
-            require g <= REWRITES;
-            Store {
-                ..self,
-                known: true,
-                record: self.record.update(g, lines),
-                generation: g,
-                position: lines.len(),
-            }
+            let now = self.looks_at_the_path();
+            now.takes_new_lines()
         }
     }
 
-    action record_rewrite(self) -> Store {
-        require let Some(lines) = self.file;
-        require lines.len() > 1 && self.record[self.generation] == lines;
-        Store { ..self, age: 2, had_time: true }.harness_writes_it_anew()
+    // The file of a forgotten session is still there, and a pass comes to it.
+    action record_passes_by(self) -> Store {
+        require self.up && self.forgetting == Done && !self.known && self.file != None;
+        self
     }
 
-    action record_forget(self) -> Store {
-        require self.up && self.forgetting == Nobody;
-        Store { ..self.without_its_lines(), known: false, forgetting: Done }
+    // The lines, and the answer to the person.
+    action record_removes(self) -> Store {
+        require self.taken == None || !ONE_WRITER;
+        let one = self.one_is_emptied();
+        let both = one.the_other_is_emptied();
+        both.says_so()
+    }
+
+    // A start ends what `recalld forget` had begun.
+    action record_starts(self) -> Store {
+        let now = self.starts();
+        if now.forgetting == Asked { now.record_removes() } else { now }
+    }
+
+    // If only the first line is left out of two, the file is not shorter than what was read of it. A shorter one that begins
+    // in the same way is a second copy (see `Files`), so there the two parts differ.
+    action record_is_written_anew(self) -> Store {
+        require let Some(lines) = self.file;
+        require lines.len() > 1;
+        let now = self.harness_writes_it_anew();
+        Self { ..now }
+    }
+
+    // Or some days later, with lines that nobody has copied. Else hardly a walk gets to a file that is old and long enough.
+    action record_init() -> Store {
+        let lines = one_of({[], [1, 2]});
+        Store {
+            ..Store::empty(),
+            file: Some(lines),
+            next_line: lines.len() + 1,
+            age: if lines == [] { 0 } else { 2 },
+        }
     }
 
     action record_next(self) -> Store {
         any {
-            self.harness_writes(), self.crashes(), self.starts(), self.record_copy(),
-            self.record_rewrite(), self.record_forget(),
+            self.harness_writes(),
+            self.time_passes(),
+            self.harness_cleans_up(),
+            self.person_deletes(),
+            self.harness_compresses(),
+            self.record_is_written_anew(),
+            self.crashes(),
+            self.record_starts(),
+            self.record_looks(),
+            self.record_reads(),
+            self.a_pass_gives_way(),
+            self.stores_them(),
+            self.person_forgets(),
+            self.record_removes(),
+            self.record_passes_by(),
+        }
+    }
+
+
+    // Only the steps that lead to one fault. A walk through all of them hardly ever comes to it.
+    action leads_to_a_rewrite(self) -> Self {
+        any {
+            self.harness_writes(),
+            self.record_is_written_anew(),
+            self.record_looks(),
+            self.record_reads(),
+            self.stores_them(),
+        }
+    }
+
+    action leads_to_a_crash(self) -> Self {
+        any {
+            self.crashes(),
+            self.record_starts(),
+            self.record_reads(),
+            self.stores_them(),
+            self.stores_the_position(),
+        }
+    }
+
+    action leads_past_a_tombstone(self) -> Self {
+        any {
+            self.harness_writes(),
+            self.record_looks(),
+            self.record_reads(),
+            self.stores_them(),
+            self.person_forgets(),
+            self.record_removes(),
         }
     }
 
@@ -455,6 +582,7 @@ impl Store {
             self.starts(),
             self.looks_at_the_path(),
             self.takes_new_lines(),
+            self.a_pass_gives_way(),
             self.stores_them(),
             any g: Generation { self.indexes_a_line(g), },
             self.rebuilds(),
@@ -506,7 +634,8 @@ impl Store {
     // Or lines that the harness adds would never be read.
     fn the_record_follows_the_file(self) -> Bool {
         match self.file {
-            Some(lines) => self.known ==> Store::begins_with(lines, self.record[self.generation]),
+            Some(lines) => self.known && !self.begins_anew
+            ==> Store::begins_with(lines, self.record[self.generation]),
             None => true,
         }
     }
@@ -562,6 +691,7 @@ model store {
     const FORGET_EMPTIES_THE_MEMORY = true;
     const FILES = 3;
     const COMPARES_WITH_EACH_SOURCE = true;
+    const PASSES_OVER_SECOND_COPIES = true;
     const LOOKS_BACK_AND_AHEAD = true;
     const GATHERS_FROM_THE_BEGINNING = true;
     const CLEANS_WHAT_IS_STORED_FIRST = true;
@@ -570,7 +700,14 @@ model store {
     const ALL_PARTS_GET_THE_NEW_RULES = true;
     const REMOVES_A_SESSION_AT_ONCE = true;
     const WAITS_UNTIL_THE_LOG_IS_EMPTY = true;
+    const A_START_EMPTIES_THE_LOG = true;
     const A_SEARCH_RUNS_UNTIL_ITS_ANSWER = true;
+    const FORGETS_COPIES_WITH_THE_NAMES = true;
+    const WAITS_FOR_WHAT_IT_CANNOT_READ = true;
+    const CLEANS_WHEN_A_NAME_COMES_BACK = true;
+    const GOES_ON_AFTER_AN_ERROR = true;
+    const TAKES_A_FILE_THAT_GREW = true;
+    const SAYS_WHAT_IS_LEFT_BEHIND = true;
     const PIECES = 3;
     const MOST_SECRETS = 1;
     const GATHERS_BEFORE_IT_REDACTS = true;
@@ -693,6 +830,7 @@ model a_loss_can_be_excused {
 
 const FILES: Int;
 const COMPARES_WITH_EACH_SOURCE: Bool;
+const PASSES_OVER_SECOND_COPIES: Bool;
 const LOOKS_BACK_AND_AHEAD: Bool;
 
 // In the order in which they were begun. Each has its time in its first line.
@@ -712,6 +850,8 @@ struct Files {
     // ─── The harness ───
     // Empty if it was not begun.
     files: Map<File, Seq<Numbered>>,
+    // What Codex left in another folder, of one of them as it was then.
+    copy: Seq<Numbered>,
     rewrites: Generation,
     // ─── `record.db` ───
     record: Map<Source, Seq<Numbered>>,
@@ -728,6 +868,7 @@ impl Files {
     action init() -> Files {
         Files {
             files: {f -> if f == 1 { [Numbered { file: 1, number: 1 }] } else { [] } for f: File},
+            copy: [],
             rewrites: 0,
             record: {s -> [] for s: Source},
             indexed: {s -> 0 for s: Source},
@@ -779,9 +920,20 @@ impl Files {
         }
     }
 
+    // It is not shorter than what will be left of the file. If nothing that is there begins with the lines of a copy, nobody
+    // can say that it is one, and it gets a source of its own.
+    action harness_leaves_a_copy(self, f: File) -> Files {
+        require self.copy == [] && self.files[f] != [];
+        Self {
+            ..self,
+            copy: self.files[f],
+        }
+    }
+
     // In a newer format, which leaves a line out.
     action harness_writes_it_anew(self, f: File) -> Files {
         require self.files[f].len() > 2 && self.rewrites < REWRITES;
+        require self.copy == [] || self.copy.head().file != f;
         Self {
             ..self,
             files: self.files.update(f, [self.files[f].head()] ++ self.files[f].tail().tail()),
@@ -792,36 +944,43 @@ impl Files {
     // ─── `recalld` ───────────────────────────────────────────────────────────
 
     // The first lines of the file are all that was read into this source.
-    fn is_of(self, f: File, s: Source) -> Bool {
+    fn is_of(self, lines: Seq<Numbered>, s: Source) -> Bool {
         let is_newest = all t: Source {
             t > s ==> self.record[t] == []
         };
         self.record[s] != []
-        && Files::begins_with(self.files[f], self.record[s])
+        && Files::begins_with(lines, self.record[s])
         && (COMPARES_WITH_EACH_SOURCE || is_newest)
     }
 
-    // A pass looks at one file after the other, in any order. What it has in its memory only saves it the comparing.
-    action pass_goes_on(self, f: File, s: Source) -> Files {
-        require self.is_of(f, s);
+    // What it has in its memory only saves it the comparing.
+    action goes_on_with(self, lines: Seq<Numbered>, s: Source) -> Files {
+        require self.is_of(lines, s);
         require all t: Source {
-            self.is_of(f, t) ==> self.record[t].len() <= self.record[s].len()
+            self.is_of(lines, t) ==> self.record[t].len() <= self.record[s].len()
         };
         Self {
             ..self,
-            record: self.record.update(s, self.files[f]),
+            record: self.record.update(s, lines),
         }
     }
 
-    action pass_begins_a_source(self, f: File, s: Source) -> Files {
-        require self.files[f] != [] && self.record[s] == [];
+    action begins_with_it(self, lines: Seq<Numbered>, s: Source) -> Files {
+        require lines != [] && self.record[s] == [];
         require all t: Source {
-            !self.is_of(f, t) && (t < s ==> self.record[t] != [])
+            !self.is_of(lines, t) && (t < s ==> self.record[t] != [])
         };
         Self {
             ..self,
-            record: self.record.update(s, self.files[f]),
+            record: self.record.update(s, lines),
         }
+    }
+
+    // A pass looks at one file after the other, in any order.
+    action pass_goes_on(self, f: File, s: Source) -> Files { self.goes_on_with(self.files[f], s) }
+
+    action pass_begins_a_source(self, f: File, s: Source) -> Files {
+        self.begins_with_it(self.files[f], s)
     }
 
     // `s` is of a file that was begun later, and that begins with this line's number or a smaller one. The number is Codex's
@@ -857,13 +1016,61 @@ impl Files {
         }
     }
 
-    action record_next(self) -> Files {
-        any f: File {
-            self.harness_writes(f),
-            any to: Line { self.person_goes_back(f, to), },
-            self.harness_writes_it_anew(f),
-            any s: Source { self.pass_goes_on(f, s), self.pass_begins_a_source(f, s), },
+    // ─── What the shipped code can be stopped between (`files_drive`) ────────
+
+    // A file that has no lines beyond those of another one is a second copy, whichever of them is read first.
+    action reads(self, lines: Seq<Numbered>) -> Files {
+        let is_second = exists f: File {
+            self.files[f].len() > lines.len() && Files::begins_with(self.files[f], lines)
+        };
+        if lines == [] || is_second && PASSES_OVER_SECOND_COPIES {
+            self
+        } else {
+            any s: Source { self.goes_on_with(lines, s), self.begins_with_it(lines, s), }
         }
+    }
+
+    // All that is there, of which something is new. The files stay where they are.
+    action record_pass(self) -> Files {
+        require exists f: File {
+            self.files[f] != []
+            && all s: Source {
+                self.record[s] != self.files[f]
+            }
+        };
+        let first = one_of(1..=FILES);
+        let second = one_of((1..=FILES) - {first});
+        let third = one_of((1..=FILES) - {first, second});
+        let when = one_of(0..=3);
+        let a = self.reads(if when == 0 { self.copy } else { [] });
+        let b = a.reads(self.files[first]);
+        let c = b.reads(if when == 1 { self.copy } else { [] });
+        let d = c.reads(self.files[second]);
+        let e = d.reads(if when == 2 { self.copy } else { [] });
+        let f = e.reads(self.files[third]);
+        f.reads(if when == 3 { self.copy } else { [] })
+    }
+
+    // It has nothing in its memory then.
+    action record_pass_after_a_start(self) -> Files {
+        let now = self.record_pass();
+        Self { ..now }
+    }
+
+    action record_next_without_a_copy(self) -> Files {
+        any {
+            any f: File {
+                self.harness_writes(f),
+                any to: Line { self.person_goes_back(f, to), },
+                self.harness_writes_it_anew(f),
+            },
+            self.record_pass(),
+            self.record_pass_after_a_start(),
+        }
+    }
+
+    action record_next(self) -> Files {
+        any { self.record_next_without_a_copy(), any f: File { self.harness_leaves_a_copy(f), }, }
     }
 
     action next(self) -> Files {
@@ -1001,6 +1208,7 @@ const REDACTS_A_SESSION_AT_ONCE: Bool;
 const ALL_PARTS_GET_THE_NEW_RULES: Bool;
 const REMOVES_A_SESSION_AT_ONCE: Bool;
 const WAITS_UNTIL_THE_LOG_IS_EMPTY: Bool;
+const A_START_EMPTIES_THE_LOG: Bool;
 const A_SEARCH_RUNS_UNTIL_ITS_ANSWER: Bool;
 
 // Two lines, also of two files or in two parts, or a line and a long result beside the transcript. Either can be copied first.
@@ -1023,16 +1231,30 @@ struct Snapshot {
     has_session: Bool,
 }
 
+type Presence =
+    | NotYet
+    | There
+    | Gone
+
 struct Rewritten {
     // Those that were stored when it began.
     spots: Set<Spot>,
     knows_the_secret: Bool,
-    // It is the first half of a copy, and nobody is told that it is done.
-    is_for_a_copy: Bool,
+    // The new ones that are stored after it, if it is the first half of a copy. Nobody is told that it is done then.
+    copies: Set<Spot>,
+}
+
+// What a pass has read, and gathered from. It is not stored yet.
+struct Copying {
+    spots: Set<Spot>,
+    knows_the_secret: Bool,
+    // It has to clean what is stored already.
+    cleans: Bool,
 }
 
 type Job =
     | Rests
+    | Read(Copying)
     // The first of the two databases is done.
     | Halfway(Rewritten)
     | Rewrote(Rewritten)
@@ -1044,13 +1266,15 @@ struct Cleans {
     // In memory: the secrets that this session has named so far.
     knows: Bool,
     // The harness's files. One can be gone by the time that `recalld` starts again.
-    files: Set<Spot>,
+    files: Map<Spot, Presence>,
     // Its row in `session`. A start looks there for what has a tombstone and is not gone yet.
     has_row: Bool,
     record: Map<Spot, Option<Text>>,
     by_newer: Map<Spot, Bool>,
     index: Map<Spot, Option<Text>>,
-    traces: Set<Trace>,
+    traces: Map<Trace, Bool>,
+    // SQLite writes to a log first, and copies that into the file later.
+    log_is_empty: Bool,
     job: Job,
     has_tombstone: Bool,
     // It began before now, and sees both databases as they were then.
@@ -1072,12 +1296,13 @@ impl Cleans {
             up: true,
             is_newer: false,
             knows: false,
-            files: {NamesIt, RepeatsIt},
+            files: {s -> NotYet for s: Spot},
             has_row: false,
             record: {s -> None for s: Spot},
             by_newer: {s -> false for s: Spot},
             index: {s -> None for s: Spot},
-            traces: {},
+            traces: {t -> false for t: Trace},
+            log_is_empty: true,
             job: Rests,
             has_tombstone: false,
             search: None,
@@ -1105,92 +1330,144 @@ impl Cleans {
         }
     }
 
-    fn traces_of(self, texts: Map<Spot, Option<Text>>) -> Set<Trace> {
-        let secret = if Cleans::has(texts, WithSecret) { {OfTheSecret} } else { {} };
-        let session = if Cleans::is_empty(texts) { {} } else { {OfTheSession} };
-        self.traces | secret | session
-    }
-
-    action file_goes_away(self) -> Cleans {
-        require NamesIt in self.files;
-        Self {
-            ..self,
-            files: self.files - {NamesIt},
+    fn traces_of(self, texts: Map<Spot, Option<Text>>) -> Map<Trace, Bool> {
+        {
+            t -> self.traces[t] || match t {
+                OfTheSecret => Cleans::has(texts, WithSecret),
+                OfTheSession => !Cleans::is_empty(texts),
+            } for t: Trace
         }
     }
 
-    // What a pass knows once it has read this one. To read new lines it reads the files from their beginning, and compares
-    // them. The secrets come with that, as far as the files are still there.
-    fn knows_with(self, s: Spot) -> Bool {
-        let was_read = self.record[NamesIt] != None && NamesIt in self.files;
-        self.is_newer && (self.knows || s == NamesIt || was_read && GATHERS_FROM_THE_BEGINNING)
+    fn has_traces(self) -> Bool {
+        exists t: Trace {
+            self.traces[t]
+        }
+    }
+
+    action harness_writes(self, s: Spot) -> Cleans {
+        require self.files[s] == NotYet;
+        Self {
+            ..self,
+            files: self.files.update(s, There),
+        }
+    }
+
+    action file_goes_away(self) -> Cleans {
+        require self.files[NamesIt] == There;
+        Self {
+            ..self,
+            files: self.files.update(NamesIt, Gone),
+        }
     }
 
     fn stored(self) -> Set<Spot> {
         {s for s: Spot if self.record[s] != None}
     }
 
-    // Something is stored by older rules, or this one names a secret that nothing had named when the others were stored.
-    fn has_to_clean_before(self, s: Spot) -> Bool {
-        let has_older = exists t in self.stored() {
-            !self.by_newer[t]
-        };
-        self.is_newer
-        && self.stored() != {}
-        && (has_older || self.knows_with(s) && !self.knows && s == NamesIt)
-    }
-
-    action copies(self, s: Spot) -> Cleans {
-        require self.is_free() && !self.has_tombstone && self.record[s] == None && s in self.files;
-        require !CLEANS_WHAT_IS_STORED_FIRST || !self.has_to_clean_before(s);
-        let knows = self.knows_with(s);
-        Self {
-            ..self,
-            knows,
-            has_row: true,
-            record: self.record.update(s, Some(if knows { Redacted } else { WithSecret })),
-            by_newer: self.by_newer.update(s, self.is_newer),
-            is_cut_off:
-                self.is_cut_off
-                || !knows && self.record[NamesIt] == Some(Redacted) && !(NamesIt in self.files),
+    fn has_older(self) -> Bool {
+        exists s in self.stored() {
+            !self.by_newer[s]
         }
     }
 
-    // The same job as `recalld redact`, for this session alone. The new line is stored after it, so if `recalld` ends in
-    // between, the next pass finds the line again, and the name in it.
-    action copy_cleans_first(self, s: Spot) -> Cleans {
-        require CLEANS_WHAT_IS_STORED_FIRST;
+    // A pass reads all that is new, and gathers from all of it before it stores any. To read new lines it reads the files from
+    // their beginning, and compares them. The secrets come with that, as far as the files are still there. It has to clean what
+    // is stored if some of that is by older rules, or if a new line names a secret that nothing had named when it was stored.
+    action pass_reads(self) -> Cleans {
         require self.up && self.job == Rests && !self.has_tombstone;
-        require self.record[s] == None && s in self.files && self.has_to_clean_before(s);
-        let knows = self.knows_with(s) || self.record[NamesIt] == Some(WithSecret);
+        let spots = {s for s: Spot if self.files[s] == There && self.record[s] == None};
+        require spots != {};
+        let was_read = self.record[NamesIt] != None && self.files[NamesIt] == There;
+        let cleans = self.is_newer
+        && self.stored() != {}
+        && (self.has_older() || NamesIt in spots && !self.knows);
+        let knows = self.is_newer
+        && (
+            self.knows || NamesIt in spots || was_read && GATHERS_FROM_THE_BEGINNING
+        );
+        let now = self.empties_what_it_owes();
         Cleans {
+            ..now,
+            job:
+                Read(Copying {
+                    spots,
+                    knows_the_secret: knows,
+                    cleans: cleans && CLEANS_WHAT_IS_STORED_FIRST,
+                }),
+        }
+    }
+
+    // One transaction for each file. The memory has the names for good when all of them are stored.
+    action pass_stores(self, s: Spot) -> Cleans {
+        require let Read(new) = self.job;
+        require !new.cleans && s in new.spots;
+        let left = new.spots - {s};
+        let knows = new.knows_the_secret;
+        Self {
             ..self,
-            knows,
-        }.rewrites(Rewritten {
+            knows: if left == {} { knows } else { self.knows },
+            has_row: true,
+            record: self.record.update(s, Some(if knows { Redacted } else { WithSecret })),
+            by_newer: self.by_newer.update(s, self.is_newer),
+            log_is_empty: false,
+            job: if left == {} { Rests } else { Read(Copying { ..new, spots: left }) },
+            is_cut_off:
+                self.is_cut_off
+                || !knows && self.record[NamesIt] == Some(Redacted) && self.files[NamesIt] != There,
+        }
+    }
+
+    // The same job as `recalld redact`, for this session alone. The new lines are stored after it, so if `recalld` ends in
+    // between, the next pass finds the lines again, and the name in them.
+    action copy_cleans_first(self) -> Cleans {
+        require let Read(new) = self.job;
+        require new.cleans;
+        self.rewrites(Rewritten {
             spots: self.stored(),
-            knows_the_secret: knows,
-            is_for_a_copy: true,
+            // An older version can have stored the name as it was.
+            knows_the_secret: new.knows_the_secret || self.record[NamesIt] == Some(WithSecret),
+            copies: new.spots,
         })
     }
 
-    // A full disk, say. The new line is not stored. If the memory still had its name, the next pass would take the others for
-    // clean, and store it.
+    fn learned(self) -> Bool {
+        match self.job {
+            Read(new) => new.knows_the_secret,
+            Halfway(new) => new.knows_the_secret,
+            Rewrote(new) => new.knows_the_secret,
+            Rests => false,
+        }
+    }
+
+    // A full disk, say, or a person who does not want to wait for a pass. The new lines are not stored. If the memory still had
+    // their name, the next pass would take the others for clean, and store them.
     action a_job_fails(self) -> Cleans {
-        require let Halfway(new) = self.job;
+        require match self.job {
+            Rests => false,
+            Rewrote(new) => new.copies != {},
+            _ => true,
+        };
         Cleans {
             ..self,
             job: Rests,
-            knows: self.knows && !A_FAILED_JOB_EMPTIES_THE_MEMORY,
+            knows: !A_FAILED_JOB_EMPTIES_THE_MEMORY && (self.knows || self.learned()),
         }
     }
 
     // The log is emptied when nobody reads. The copy does not wait for that.
     action copy_goes_on(self) -> Cleans {
         require let Rewrote(new) = self.job;
-        require new.is_for_a_copy;
+        require new.copies != {};
+        let now = self.tries_to_empty_the_log();
         Cleans {
-            ..self.with_an_empty_log(),
-            job: Rests,
+            ..now,
+            job:
+                Read(Copying {
+                    spots: new.copies,
+                    knows_the_secret: new.knows_the_secret,
+                    cleans: false,
+                }),
         }
     }
 
@@ -1200,6 +1477,7 @@ impl Cleans {
         Self {
             ..self,
             index: self.index.update(s, self.record[s]),
+            log_is_empty: false,
         }
     }
 
@@ -1224,11 +1502,12 @@ impl Cleans {
         }
     }
 
-    // Perhaps as a new version.
+    // Perhaps as a new version. A search ended with it, so nobody reads.
     action starts(self, is_newer: Bool) -> Cleans {
         require !self.up && (is_newer || !self.is_newer);
-        Self {
-            ..self,
+        let now = if A_START_EMPTIES_THE_LOG { self.with_an_empty_log() } else { self };
+        Cleans {
+            ..now,
             up: true,
             is_newer,
         }
@@ -1241,11 +1520,12 @@ impl Cleans {
             ..self,
             index: {s -> None for s: Spot},
             traces: self.traces_of(self.index),
+            log_is_empty: self.log_is_empty && Cleans::is_empty(self.index),
         }
     }
 
     fn into_the_record(self, new: Rewritten, spots: Set<Spot>) -> Cleans {
-        Cleans {
+        let now = Cleans {
             ..self,
             record:
                 {
@@ -1269,7 +1549,10 @@ impl Cleans {
                     ) for s: Spot
                 },
             traces: self.traces_of(self.record),
-        }
+            log_is_empty: false,
+        };
+        // SQLite writes no page that stays the same.
+        if now.record == self.record && now.by_newer == self.by_newer { self } else { now }
     }
 
     // Its first transaction.
@@ -1290,10 +1573,11 @@ impl Cleans {
     // Also if every line is by these rules already: an earlier run may have ended before the log was empty.
     action redact_begins(self) -> Cleans {
         require self.up && self.job == Rests && self.is_newer && !self.has_tombstone;
-        let spots = {s for s in self.stored() if !self.by_newer[s]};
+        // All of the session, if any of it is older.
+        let spots = if self.has_older() { self.stored() } else { {} };
         // In a line that is redacted already nobody can read it any more.
-        let knows = self.record[NamesIt] == Some(WithSecret);
-        self.rewrites(Rewritten { spots, knows_the_secret: knows, is_for_a_copy: false, })
+        let knows = self.knows || spots != {} && self.record[NamesIt] == Some(WithSecret);
+        self.rewrites(Rewritten { spots, knows_the_secret: knows, copies: {}, })
     }
 
     action redact_goes_on(self) -> Cleans {
@@ -1302,6 +1586,7 @@ impl Cleans {
             Cleans {
                 ..self,
                 job: Rewrote(new),
+                knows: self.knows || new.knows_the_secret && new.copies == {},
             }
         } else if !LEAVES_THE_INDEX_FIRST {
             Cleans {
@@ -1312,6 +1597,8 @@ impl Cleans {
             Cleans {
                 ..self.into_the_record(new, new.spots),
                 job: Rewrote(new),
+                // A copy that fails later must not leave the name there.
+                knows: self.knows || new.knows_the_secret && new.copies == {},
             }
         } else {
             // One part, and then the next.
@@ -1330,20 +1617,46 @@ impl Cleans {
         self.search == None || self.is_between
     }
 
-    // SQLite empties the log only while nobody reads. Else it says "busy", and the text stays there.
     fn with_an_empty_log(self) -> Cleans {
         Cleans {
             ..self,
-            traces: if self.nobody_reads() { {} } else { self.traces },
+            traces: {t -> false for t: Trace},
+            log_is_empty: true,
         }
+    }
+
+    fn snapshot(self) -> Snapshot {
+        Snapshot {
+            has_secret:
+                Cleans::has(self.index, WithSecret) || Cleans::has(self.record, WithSecret),
+            has_session: !Cleans::is_empty(self.index) || !Cleans::is_empty(self.record),
+        }
+    }
+
+    // SQLite empties the log only while nobody reads. Else it says "busy", and the text stays there. A search is in nobody's
+    // way if it began when the file had all of the log. It sees nothing that is older then.
+    action tries_to_empty_the_log(self) -> Cleans {
+        if self.nobody_reads() || self.log_is_empty {
+            self.with_an_empty_log()
+        } else {
+            let is_busy = one_of({true, false});
+            require is_busy || self.search == Some(self.snapshot());
+            if is_busy { self } else { self.with_an_empty_log() }
+        }
+    }
+
+    // An earlier job may have found somebody who reads.
+    action empties_what_it_owes(self) -> Cleans {
+        if self.has_traces() { self.tries_to_empty_the_log() } else { self }
     }
 
     action redact_says_so(self) -> Cleans {
         require let Rewrote(new) = self.job;
-        require !new.is_for_a_copy;
-        require self.nobody_reads() || !WAITS_UNTIL_THE_LOG_IS_EMPTY;
+        require new.copies == {};
+        let now = self.tries_to_empty_the_log();
+        require now.log_is_empty || !WAITS_UNTIL_THE_LOG_IS_EMPTY;
         Cleans {
-            ..self.with_an_empty_log(),
+            ..now,
             job: Rests,
             said_clean: self.record[NamesIt] != None,
         }
@@ -1357,6 +1670,7 @@ impl Cleans {
             ..self,
             has_tombstone: true,
             knows: self.knows && !FORGET_EMPTIES_THE_MEMORY,
+            log_is_empty: false,
         }
     }
 
@@ -1373,12 +1687,15 @@ impl Cleans {
                 has_row: false,
                 record: {s -> None for s: Spot},
                 traces: self.traces_of(self.record),
+                log_is_empty: false,
             }
         } else {
             // The row, and in another transaction what belongs to it.
             Cleans {
                 ..self,
                 has_row: false,
+                traces: self.traces.update(OfTheSession, true),
+                log_is_empty: false,
             }
         }
     }
@@ -1386,9 +1703,10 @@ impl Cleans {
     action forget_says_so(self) -> Cleans {
         require self.up && self.has_tombstone && !self.said_forgotten;
         require Cleans::is_empty(self.index) && Cleans::is_empty(self.record);
-        require self.nobody_reads() || !WAITS_UNTIL_THE_LOG_IS_EMPTY;
+        let now = self.tries_to_empty_the_log();
+        require now.log_is_empty || !WAITS_UNTIL_THE_LOG_IS_EMPTY;
         Cleans {
-            ..self.with_an_empty_log(),
+            ..now,
             said_forgotten: true,
         }
     }
@@ -1399,12 +1717,7 @@ impl Cleans {
         require self.up && self.search == None;
         Self {
             ..self,
-            search:
-                Some(Snapshot {
-                    has_secret:
-                        Cleans::has(self.index, WithSecret) || Cleans::has(self.record, WithSecret),
-                    has_session: !Cleans::is_empty(self.index) || !Cleans::is_empty(self.record),
-                }),
+            search: Some(self.snapshot()),
         }
     }
 
@@ -1426,54 +1739,215 @@ impl Cleans {
         }
     }
 
-    // Start with a bare line from older rules. A command releases its
-    // outstanding reader only after SQLite has reported a busy checkpoint.
+    // ─── What the shipped code can be stopped between (`cleans_drive`) ───────
+    // Each is made of the steps above. There is no index yet, and no search: another reader of the database is one here.
+
+    // The older version is not there to be run. The drive writes what it would have left.
+    action record_older_copies(self) -> Cleans {
+        require !self.is_newer;
+        let read = self.pass_reads();
+        require let Read(new) = read.job;
+        if new.spots == {NamesIt, RepeatsIt} {
+            let half = read.pass_stores(NamesIt);
+            half.pass_stores(RepeatsIt)
+        } else {
+            any s: Spot { read.pass_stores(s), }
+        }
+    }
+
+    // It chooses which file comes first.
+    action record_stores_one(self) -> Cleans {
+        let s = one_of({NamesIt, RepeatsIt});
+        let now = self.pass_stores(s);
+        Self { ..now }
+    }
+
+    // One transaction, as there is no index.
+    action record_cleans_first(self) -> Cleans {
+        let now = self.copy_cleans_first();
+        now.redact_goes_on()
+    }
+
+    // Until a session is rewritten. If there is none, it goes on to its answer.
+    action record_redacts(self) -> Cleans {
+        let begun = self.redact_begins();
+        let now = begun.redact_goes_on();
+        if self.has_older() { now } else { now.record_answers() }
+    }
+
+    // A pass is asked to end.
+    action record_is_broken_off(self) -> Cleans {
+        require let Read(new) = self.job;
+        let now = self.a_job_fails();
+        Self { ..now }
+    }
+
+    // The disk is full. So its next transaction fails, whichever that is.
+    action record_finds_no_space(self) -> Cleans {
+        require let Read(new) = self.job;
+        if new.cleans {
+            let now = self.copy_cleans_first();
+            now.a_job_fails()
+        } else {
+            let now = self.a_job_fails();
+            Self { ..now }
+        }
+    }
+
+    action record_ends_before_the_log_is_empty(self) -> Cleans {
+        require let Rewrote(new) = self.job;
+        let now = self.a_job_fails();
+        Self { ..now }
+    }
+
+    action record_redact_fails(self) -> Cleans {
+        let now = self.redact_begins();
+        require let Halfway(new) = now.job;
+        require new.spots != {};
+        now.a_job_fails()
+    }
+
+    // `recalld redact` or `recalld forget`, until it has an answer or says that somebody reads.
+    action record_answers(self) -> Cleans {
+        if self.has_tombstone {
+            require self.up && !self.said_forgotten;
+            let removed = self.record_removes();
+            let now = removed.says_forgotten_or_waits();
+            now
+        } else {
+            let now = self.says_clean_or_waits();
+            Self { ..now }
+        }
+    }
+
+    action says_forgotten_or_waits(self) -> Cleans {
+        any { self.forget_says_so(), self.is_told_to_wait(), }
+    }
+
+    action says_clean_or_waits(self) -> Cleans {
+        any { self.redact_says_so(), self.is_told_to_wait(), }
+    }
+
+    action record_removes(self) -> Cleans {
+        if self.has_row { self.forget_goes_on() } else { self }
+    }
+
+    action is_told_to_wait(self) -> Cleans {
+        require !self.nobody_reads() && !self.log_is_empty;
+        require match self.job {
+            Rewrote(new) => new.copies == {},
+            Rests => self.has_tombstone,
+            _ => false,
+        };
+        self
+    }
+
+    // It ends what `recalld forget` had begun, and then empties the log.
+    action record_starts(self) -> Cleans {
+        require !self.up;
+        let now = Cleans { ..self, up: true }.record_ends_a_forget();
+        Cleans { ..now, up: false }.starts(true)
+    }
+
+    action record_ends_a_forget(self) -> Cleans {
+        if self.has_tombstone { self.record_removes() } else { self }
+    }
+
+    // Nothing is there yet, for either version. Or the newer one starts, and has the line that repeats it from before.
     action record_init() -> Cleans {
-        let empty = Cleans::empty_record();
-        Cleans {
-            ..empty, is_newer: true, has_row: true,
-            record: empty.record.update(RepeatsIt, Some(WithSecret)),
-        }
-    }
-
-    action late_name(self) -> Cleans {
-        require self.search == None && self.record[NamesIt] == None;
-        let now = self.into_the_record(Rewritten {
-            spots: self.stored(), knows_the_secret: true, is_for_a_copy: true,
-        }, self.stored());
-        Cleans {
-            ..now.with_an_empty_log(), knows: true,
-            record: now.record.update(NamesIt, Some(Redacted)),
-            by_newer: now.by_newer.update(NamesIt, true),
-        }
-    }
-
-    action record_redact(self) -> Cleans {
-        require !self.by_newer[RepeatsIt];
-        let now = self.into_the_record(Rewritten {
-            spots: self.stored(), knows_the_secret: false, is_for_a_copy: false,
-        }, self.stored());
-        Cleans { ..now, search: None }.with_an_empty_log()
-    }
-
-    action record_forget(self) -> Cleans {
-        Cleans {
-            ..self, has_row: false, record: {s -> None for s: Spot},
-            knows: false, has_tombstone: true, traces: {}, search: None, said_forgotten: true,
+        let is_newer = one_of({true, false});
+        let has_a_line = one_of({true, false});
+        let now = Cleans::empty_record();
+        if has_a_line {
+            Cleans {
+                ..now,
+                is_newer: true,
+                files: now.files.update(RepeatsIt, There),
+                has_row: true,
+                record: now.record.update(RepeatsIt, Some(WithSecret)),
+                by_newer: now.by_newer.update(RepeatsIt, is_newer),
+            }
+        } else {
+            Cleans {
+                ..now,
+                is_newer,
+            }
         }
     }
 
     action record_next(self) -> Cleans {
-        require !self.has_tombstone;
+        if !self.is_newer {
+            any {
+                any s: Spot { self.harness_writes(s), },
+                self.file_goes_away(),
+                self.record_older_copies(),
+                self.ends(),
+                self.record_starts(),
+            }
+        } else {
+            any {
+                any s: Spot { self.harness_writes(s), },
+                self.file_goes_away(),
+                self.pass_reads(),
+                self.record_cleans_first(),
+                self.copy_goes_on(),
+                self.record_stores_one(),
+                self.record_is_broken_off(),
+                self.record_finds_no_space(),
+                self.record_ends_before_the_log_is_empty(),
+                self.record_redact_fails(),
+                self.ends(),
+                self.record_starts(),
+                self.record_redacts(),
+                self.person_forgets(),
+                self.record_answers(),
+                self.search_begins(),
+                self.search_ends(),
+            }
+        }
+    }
+
+    // Only the steps that lead to one fault. A walk through all of them hardly ever comes to it.
+    action leads_to_a_failed_pass(self) -> Self {
+        require self.is_newer;
         any {
-            self.late_name(), self.search_begins(), self.search_ends(),
-            self.record_redact(), self.record_forget(),
+            any s: Spot { self.harness_writes(s), },
+            self.pass_reads(),
+            self.record_is_broken_off(),
+            self.record_stores_one(),
+        }
+    }
+
+    // It ends while it forgets, and the next start removes the row.
+    action leads_to_half_a_deletion(self) -> Self {
+        require self.is_newer;
+        any {
+            any s: Spot { self.harness_writes(s), },
+            self.pass_reads(),
+            self.record_stores_one(),
+            self.person_forgets(),
+            self.ends(),
+            self.record_starts(),
+        }
+    }
+
+    action leads_to_half_a_redaction(self) -> Self {
+        any {
+            any s: Spot { self.harness_writes(s), },
+            self.record_older_copies(),
+            self.ends(),
+            self.record_starts(),
+            self.record_redacts(),
+            self.redact_goes_on(),
+            self.record_answers(),
         }
     }
 
     action next(self) -> Cleans {
         any {
-            any s: Spot { self.copies(s), self.copy_cleans_first(s), self.indexes(s), },
+            any s: Spot { self.harness_writes(s), self.pass_stores(s), self.indexes(s), },
+            self.pass_reads(),
+            self.copy_cleans_first(),
             self.copy_goes_on(),
             self.a_job_fails(),
             self.file_goes_away(),
@@ -1533,7 +2007,7 @@ impl Cleans {
         && !self.is_cut_off
         ==> !Cleans::has(self.record, WithSecret)
         && !Cleans::has(self.index, WithSecret)
-        && !(OfTheSecret in self.traces)
+        && !self.traces[OfTheSecret]
         && self.no_search_has(true)
     }
 
@@ -1541,9 +2015,14 @@ impl Cleans {
         self.said_forgotten
         ==> Cleans::is_empty(self.record)
         && Cleans::is_empty(self.index)
-        && self.traces == {}
+        && !self.has_traces()
         && !self.knows
         && self.no_search_has(false)
+    }
+
+    // What was removed before a crash. Nothing leads to it any more, so no later command would.
+    fn a_start_leaves_no_trace(self, next: Cleans) -> Bool {
+        !self.up && next.up ==> !next.has_traces()
     }
 
     fn no_search_has(self, only_the_secret: Bool) -> Bool {
@@ -1570,7 +2049,7 @@ impl Cleans {
     fn no_line_is_cleaned_for_a_copy(self) -> Bool {
         match self.job {
             Rewrote(new) => !(
-                new.is_for_a_copy && self.record[NamesIt] == None && OfTheSecret in self.traces
+                new.copies != {} && self.record[NamesIt] == None && self.traces[OfTheSecret]
                 && self.record[RepeatsIt] == Some(Redacted)
             ),
             _ => true,
@@ -1595,7 +2074,7 @@ model cleans {
         Cleans::what_is_said_to_be_clean_is_clean,
         Cleans::what_is_said_to_be_forgotten_is_gone,
     ];
-    step_properties = [];
+    step_properties = [Cleans::a_start_leaves_no_trace];
 }
 
 // The gate review's fourth finding, at the only place that is left for it: new lines after a restart.
@@ -1603,6 +2082,7 @@ model a_restart_forgets_the_secrets {
     ..cleans;
     const GATHERS_FROM_THE_BEGINNING = false;
     invariants = [Cleans::what_is_named_is_in_no_other_line];
+    step_properties = [];
     expect = invariant(Cleans::what_is_named_is_in_no_other_line);
 }
 
@@ -1612,6 +2092,7 @@ model a_line_names_what_is_stored_already {
     ..cleans;
     const CLEANS_WHAT_IS_STORED_FIRST = false;
     invariants = [Cleans::what_is_named_is_in_no_other_line];
+    step_properties = [];
     expect = invariant(Cleans::what_is_named_is_in_no_other_line);
 }
 
@@ -1620,6 +2101,7 @@ model new_lines_come_before_redact {
     ..cleans;
     const CLEANS_WHAT_IS_STORED_FIRST = false;
     invariants = [Cleans::what_is_named_is_in_no_older_line];
+    step_properties = [];
     expect = invariant(Cleans::what_is_named_is_in_no_older_line);
 }
 
@@ -1627,6 +2109,7 @@ model a_name_is_remembered_after_a_failed_job {
     ..cleans;
     const A_FAILED_JOB_EMPTIES_THE_MEMORY = false;
     invariants = [Cleans::what_is_named_is_in_no_other_line];
+    step_properties = [];
     expect = invariant(Cleans::what_is_named_is_in_no_other_line);
 }
 
@@ -1634,6 +2117,7 @@ model only_changed_parts_get_the_new_rules {
     ..cleans;
     const ALL_PARTS_GET_THE_NEW_RULES = false;
     invariants = [Cleans::after_redact_no_part_has_older_rules];
+    step_properties = [];
     expect = invariant(Cleans::after_redact_no_part_has_older_rules);
 }
 
@@ -1641,6 +2125,7 @@ model a_session_is_removed_in_two_transactions {
     ..cleans;
     const REMOVES_A_SESSION_AT_ONCE = false;
     invariants = [Cleans::no_line_is_without_its_session];
+    step_properties = [];
     expect = invariant(Cleans::no_line_is_without_its_session);
 }
 
@@ -1648,6 +2133,7 @@ model a_forgotten_secret_stays_in_memory {
     ..cleans;
     const FORGET_EMPTIES_THE_MEMORY = false;
     invariants = [Cleans::what_is_said_to_be_forgotten_is_gone];
+    step_properties = [];
     expect = invariant(Cleans::what_is_said_to_be_forgotten_is_gone);
 }
 
@@ -1655,6 +2141,7 @@ model redact_goes_part_by_part {
     ..cleans;
     const REDACTS_A_SESSION_AT_ONCE = false;
     invariants = [Cleans::what_is_said_to_be_clean_is_clean];
+    step_properties = [];
     expect = invariant(Cleans::what_is_said_to_be_clean_is_clean);
 }
 
@@ -1662,6 +2149,7 @@ model redact_leaves_the_old_words_in_the_index {
     ..cleans;
     const LEAVES_THE_INDEX_FIRST = false;
     invariants = [Cleans::what_is_said_to_be_clean_is_clean];
+    step_properties = [];
     expect = invariant(Cleans::what_is_said_to_be_clean_is_clean);
 }
 
@@ -1669,6 +2157,7 @@ model lines_are_indexed_during_redact {
     ..cleans;
     const ONE_WRITER = false;
     invariants = [Cleans::what_is_said_to_be_clean_is_clean];
+    step_properties = [];
     expect = invariant(Cleans::what_is_said_to_be_clean_is_clean);
 }
 
@@ -1676,6 +2165,7 @@ model redact_brings_back_what_was_forgotten {
     ..cleans;
     const ONE_WRITER = false;
     invariants = [Cleans::what_is_said_to_be_forgotten_is_gone];
+    step_properties = [];
     expect = invariant(Cleans::what_is_said_to_be_forgotten_is_gone);
 }
 
@@ -1683,6 +2173,7 @@ model forget_does_not_wait_for_the_log {
     ..cleans;
     const WAITS_UNTIL_THE_LOG_IS_EMPTY = false;
     invariants = [Cleans::what_is_said_to_be_forgotten_is_gone];
+    step_properties = [];
     expect = invariant(Cleans::what_is_said_to_be_forgotten_is_gone);
 }
 
@@ -1690,7 +2181,15 @@ model redact_does_not_wait_for_the_log {
     ..cleans;
     const WAITS_UNTIL_THE_LOG_IS_EMPTY = false;
     invariants = [Cleans::what_is_said_to_be_clean_is_clean];
+    step_properties = [];
     expect = invariant(Cleans::what_is_said_to_be_clean_is_clean);
+}
+
+model a_start_leaves_the_log_as_it_is {
+    ..cleans;
+    const A_START_EMPTIES_THE_LOG = false;
+    invariants = [];
+    expect = step_property(Cleans::a_start_leaves_no_trace);
 }
 
 model a_search_lets_go_between_two_wordings {
@@ -1698,31 +2197,478 @@ model a_search_lets_go_between_two_wordings {
     const A_SEARCH_RUNS_UNTIL_ITS_ANSWER = false;
     next = Cleans::next_wording_by_wording;
     invariants = [Cleans::what_is_said_to_be_forgotten_is_gone];
+    step_properties = [];
     expect = invariant(Cleans::what_is_said_to_be_forgotten_is_gone);
 }
 
 model a_secret_can_be_removed {
     ..cleans;
     invariants = [Cleans::no_secret_is_ever_removed];
+    step_properties = [];
     expect = invariant(Cleans::no_secret_is_ever_removed);
 }
 
 model a_session_can_be_forgotten_after_half_a_redaction {
     ..cleans;
     invariants = [Cleans::nothing_is_forgotten_after_half_a_redaction];
+    step_properties = [];
     expect = invariant(Cleans::nothing_is_forgotten_after_half_a_redaction);
 }
 
 model a_line_can_be_cleaned_for_a_copy {
     ..cleans;
     invariants = [Cleans::no_line_is_cleaned_for_a_copy];
+    step_properties = [];
     expect = invariant(Cleans::no_line_is_cleaned_for_a_copy);
 }
 
 model a_name_can_be_cut_off {
     ..cleans;
     invariants = [Cleans::no_name_is_ever_cut_off];
+    step_properties = [];
     expect = invariant(Cleans::no_name_is_ever_cut_off);
+}
+
+// ─── Where the names of a session come from ──────────────────────────────────
+
+// Two files of one session name its secret in the same line, as when Codex leaves a copy in another folder. A third one repeats
+// it, and nothing marks it there. One pass is one step here: `Cleans` has its parts.
+
+const FORGETS_COPIES_WITH_THE_NAMES: Bool;
+const WAITS_FOR_WHAT_IT_CANNOT_READ: Bool;
+const CLEANS_WHEN_A_NAME_COMES_BACK: Bool;
+
+type Naming =
+    | Former
+    | Latter
+
+type State =
+    | Absent
+    | Open
+    // It is there, and cannot be read.
+    | Shut
+
+struct Names {
+    // ─── The harness ───
+    files: Map<Naming, State>,
+    // How many lines repeat the secret.
+    repeats: 0..=2,
+    // ─── `record.db` ───
+    // The path at which the line that names it was read, once it is stored.
+    path: Option<Naming>,
+    stored: Seq<Text>,
+    // ─── In its memory ───
+    knows: Bool,
+    // Second copies, which it does not open again.
+    passes_over: Set<Naming>,
+    // ─── History ───
+    // A line was stored with the secret while a file that names it was there.
+    is_missed: Bool,
+}
+
+impl Names {
+    action init() -> Names {
+        Names {
+            files: {Former -> Open, Latter -> Absent},
+            repeats: 0,
+            path: None,
+            stored: [],
+            knows: false,
+            passes_over: {},
+            is_missed: false,
+        }
+    }
+
+    // ─── The harness, and the person ─────────────────────────────────────────
+
+    action harness_repeats_it(self) -> Names {
+        require self.repeats < 2;
+        Self {
+            ..self,
+            repeats: self.repeats + 1,
+        }
+    }
+
+    action file_changes(self, n: Naming, to: State) -> Names {
+        require self.files[n] != to;
+        Self {
+            ..self,
+            files: self.files.update(n, to),
+        }
+    }
+
+    // ─── `recalld` ───────────────────────────────────────────────────────────
+
+    fn there(self) -> Set<Naming> {
+        {n for n: Naming if self.files[n] != Absent}
+    }
+
+    // What it still passes over when a pass begins. If the file that it has read is gone, a copy can be the only one now.
+    fn still_passed_over(self) -> Set<Naming> {
+        let is_gone = exists n: Naming {
+            self.path == Some(n) && !(n in self.there())
+        };
+        if is_gone && FORGETS_COPIES_WITH_THE_NAMES { {} } else { self.passes_over & self.there() }
+    }
+
+    fn without_its_names(self) -> Names {
+        Names {
+            ..self,
+            knows: false,
+            passes_over: if FORGETS_COPIES_WITH_THE_NAMES { {} } else { self.passes_over },
+        }
+    }
+
+    fn readable(self) -> Set<Naming> {
+        {n for n in self.there() - self.passes_over if self.files[n] == Open}
+    }
+
+    fn has_news(self) -> Bool {
+        self.repeats > self.stored.len() || self.path == None && self.readable() != {}
+    }
+
+    // It has forgotten the names, and the file that they were in cannot be read. The new lines wait for it.
+    fn has_to_wait(self) -> Bool {
+        !self.knows
+        && exists n: Naming {
+            self.path == Some(n) && self.files[n] == Shut
+        }
+    }
+
+    action pass(self) -> Names {
+        let now = Names {
+            ..self,
+            passes_over: self.still_passed_over(),
+        };
+        require now.has_news();
+        if now.has_to_wait() && WAITS_FOR_WHAT_IT_CANNOT_READ {
+            now.without_its_names()
+        } else {
+            now.copies()
+        }
+    }
+
+    action copies(self) -> Names {
+        let reads = self.readable();
+        let knows = self.knows || reads != {};
+        let keeps_its_path = exists n: Naming {
+            self.path == Some(n) && n in self.there()
+        };
+        let path = one_of(
+            if keeps_its_path || reads == {} { {self.path} } else { {Some(n) for n in reads} }
+        );
+        // A line that was read before names it as well, if its file was away in between.
+        let cleans = knows && !self.knows && (self.path == None || CLEANS_WHEN_A_NAME_COMES_BACK);
+        let others = Names::texts(self.repeats - self.stored.len(), knows);
+        Names {
+            ..self,
+            path,
+            stored: if cleans { Names::texts(self.stored.len(), true) } else { self.stored } ++ others,
+            knows,
+            passes_over: self.passes_over | {n for n in reads if path != Some(n)},
+            is_missed: self.is_missed || !knows && others != [] && self.could_be_told(),
+        }
+    }
+
+    // Of a file that was never read, and cannot be, nobody knows that it belongs to the session.
+    fn could_be_told(self) -> Bool {
+        exists n: Naming {
+            self.files[n] == Open || self.files[n] == Shut && self.path == Some(n)
+        }
+    }
+
+    fn texts(n: Int, is_known: Bool) -> Seq<Text> {
+        if n <= 0 { [] } else { [if is_known { Redacted } else { WithSecret }] ++ Names::texts(n - 1, is_known) }
+    }
+
+    // After it has read them all. Nothing is stored.
+    action pass_is_broken_off(self) -> Names {
+        let now = Names {
+            ..self,
+            passes_over: self.still_passed_over(),
+        };
+        require now.has_news() && !now.has_to_wait();
+        now.without_its_names()
+    }
+
+    // In a new process there is nothing left of the memory.
+    action starts_again(self) -> Names {
+        Self {
+            ..self,
+            knows: false,
+            passes_over: {},
+        }
+    }
+
+    // Only the steps that lead to one fault. A walk through all of them hardly ever comes to it.
+    action leads_to_a_file_that_comes_back(self) -> Self {
+        any {
+            self.harness_repeats_it(),
+            any to: State { self.file_changes(Former, to), },
+            self.pass(),
+            self.pass_is_broken_off(),
+        }
+    }
+
+    action next(self) -> Names {
+        any {
+            self.harness_repeats_it(),
+            any n: Naming, to: State { self.file_changes(n, to), },
+            self.pass(),
+            self.pass_is_broken_off(),
+            self.starts_again(),
+        }
+    }
+
+    // ─── Properties ──────────────────────────────────────────────────────────
+
+    fn no_name_is_missed_that_is_there(self) -> Bool {
+        !self.is_missed
+    }
+
+    fn what_it_knows_is_stored_nowhere(self) -> Bool {
+        self.knows
+        ==> all p in 0..self.stored.len() {
+            self.stored[p] == Redacted
+        }
+    }
+
+    // Witness: what the design admits. Both files were gone when the line came.
+    fn nothing_is_stored_without_its_name(self) -> Bool {
+        !exists p in 0..self.stored.len() {
+            self.stored[p] == WithSecret
+        }
+    }
+}
+
+model names {
+    ..store;
+    init = Names::init;
+    next = Names::next;
+    invariants = [
+        Names::no_name_is_missed_that_is_there,
+        Names::what_it_knows_is_stored_nowhere,
+    ];
+    step_properties = [];
+}
+
+// The review of step 2: the names were dropped after a pass that was broken off, and what was passed over was not.
+model a_copy_is_passed_over_without_the_names {
+    ..names;
+    const FORGETS_COPIES_WITH_THE_NAMES = false;
+    expect = invariant(Names::no_name_is_missed_that_is_there);
+}
+
+model a_file_that_cannot_be_read_is_taken_for_gone {
+    ..names;
+    const WAITS_FOR_WHAT_IT_CANNOT_READ = false;
+    expect = invariant(Names::no_name_is_missed_that_is_there);
+}
+
+model a_name_comes_back_and_nothing_is_cleaned {
+    ..names;
+    const CLEANS_WHEN_A_NAME_COMES_BACK = false;
+    expect = invariant(Names::what_it_knows_is_stored_nowhere);
+}
+
+model a_line_can_be_stored_without_its_name {
+    ..names;
+    invariants = [Names::nothing_is_stored_without_its_name];
+    expect = invariant(Names::nothing_is_stored_without_its_name);
+}
+
+// ─── One bad file, and all the others ────────────────────────────────────────
+
+// Sessions of one file each. A pass first lists what is there, and then opens what has changed, one file after the other. In
+// between a harness goes on writing.
+
+const GOES_ON_AFTER_AN_ERROR: Bool;
+const TAKES_A_FILE_THAT_GREW: Bool;
+const SAYS_WHAT_IS_LEFT_BEHIND: Bool;
+
+type Which =
+    | One
+    | Two
+    | Three
+
+struct Written {
+    lines: 1..=2,
+    // Half of a compressed file, say.
+    is_broken: Bool,
+}
+
+struct Trouble {
+    files: Map<Which, Option<Written>>,
+    // It is not the file, or the length, that was copied last.
+    is_new: Map<Which, Bool>,
+    record: Map<Which, 0..=2>,
+    // The pass that is on: what has changed, and how long it was.
+    listed: Option<Map<Which, Option<Written>>>,
+    // What the status says of the last pass.
+    has_said: Bool,
+    // ─── History ───
+    // Files that were fine from the beginning of the last pass to its end, and are not copied.
+    held_up: Set<Which>,
+    left_behind: Set<Which>,
+}
+
+impl Trouble {
+    action init() -> Trouble {
+        Trouble {
+            files: {w -> None for w: Which},
+            is_new: {w -> false for w: Which},
+            record: {w -> 0 for w: Which},
+            listed: None,
+            has_said: false,
+            held_up: {},
+            left_behind: {},
+        }
+    }
+
+    fn with(self, w: Which, file: Option<Written>) -> Trouble {
+        Trouble {
+            ..self,
+            files: self.files.update(w, file),
+            is_new: self.is_new.update(w, file != None),
+        }
+    }
+
+    // ─── The harness ─────────────────────────────────────────────────────────
+
+    action harness_begins(self, w: Which) -> Trouble {
+        require self.files[w] == None && self.record[w] == 0;
+        self.with(w, Some(Written { lines: 1, is_broken: false }))
+    }
+
+    action harness_writes(self, w: Which) -> Trouble {
+        require self.files[w] == Some(Written { lines: 1, is_broken: false });
+        self.with(w, Some(Written { lines: 2, is_broken: false }))
+    }
+
+    action file_breaks(self, w: Which) -> Trouble {
+        require let Some(file) = self.files[w];
+        require !file.is_broken;
+        self.with(w, Some(Written { ..file, is_broken: true }))
+    }
+
+    action file_is_mended(self, w: Which) -> Trouble {
+        require let Some(file) = self.files[w];
+        require file.is_broken;
+        self.with(w, Some(Written { ..file, is_broken: false }))
+    }
+
+    action file_goes_away(self, w: Which) -> Trouble {
+        require self.files[w] != None;
+        self.with(w, None)
+    }
+
+    // ─── `recalld` ───────────────────────────────────────────────────────────
+
+    action pass_lists(self) -> Trouble {
+        require self.listed == None;
+        require exists w: Which {
+            self.is_new[w]
+        };
+        Self {
+            ..self,
+            listed: Some({w -> if self.is_new[w] { self.files[w] } else { None } for w: Which}),
+        }
+    }
+
+    // It takes a file as it is when it is opened, not as it was in the list.
+    fn can_read(self, was: Written, w: Which) -> Bool {
+        match self.files[w] {
+            Some(file) => !file.is_broken && (TAKES_A_FILE_THAT_GREW || file == was),
+            None => false,
+        }
+    }
+
+    action pass_ends(self) -> Trouble {
+        require let Some(listed) = self.listed;
+        let wanted = {w for w: Which if listed[w] != None};
+        let read = {
+            w for w in wanted if match listed[w] {
+                Some(was) => self.can_read(was, w),
+                None => false,
+            }
+        };
+        let copied = if read == wanted || GOES_ON_AFTER_AN_ERROR { read } else { {} };
+        let record = {
+            w -> match self.files[w] {
+                Some(file) => if w in copied { file.lines } else { self.record[w] },
+                None => self.record[w],
+            } for w: Which
+        };
+        Self {
+            ..self,
+            record,
+            is_new: {w -> self.is_new[w] && !(w in copied) for w: Which},
+            listed: None,
+            has_said: SAYS_WHAT_IS_LEFT_BEHIND && copied != wanted,
+            held_up:
+                {
+                    w for w in wanted - copied if match (listed[w], self.files[w]) {
+                        (Some(was), Some(file)) => !was.is_broken && !file.is_broken,
+                        _ => false,
+                    }
+                },
+            left_behind: wanted - copied,
+        }
+    }
+
+    action next(self) -> Trouble {
+        any {
+            any w: Which {
+                self.harness_begins(w),
+                self.harness_writes(w),
+                self.file_breaks(w),
+                self.file_is_mended(w),
+                self.file_goes_away(w),
+            },
+            self.pass_lists(),
+            self.pass_ends(),
+        }
+    }
+
+    // ─── Properties ──────────────────────────────────────────────────────────
+
+    // Neither a broken file beside it nor that the harness is writing all the time.
+    fn nothing_holds_up_a_file_that_is_fine(self) -> Bool {
+        self.held_up == {}
+    }
+
+    fn what_is_left_behind_is_said(self) -> Bool {
+        self.left_behind != {} ==> self.has_said
+    }
+}
+
+model trouble {
+    ..store;
+    init = Trouble::init;
+    next = Trouble::next;
+    invariants =
+        [Trouble::nothing_holds_up_a_file_that_is_fine, Trouble::what_is_left_behind_is_said];
+    step_properties = [];
+}
+
+// The review of step 2: one file that cannot be unpacked, and no session of any harness was copied.
+model one_bad_file_ends_the_pass {
+    ..trouble;
+    const GOES_ON_AFTER_AN_ERROR = false;
+    expect = invariant(Trouble::nothing_holds_up_a_file_that_is_fine);
+}
+
+// The same review: every session that is being worked in.
+model a_file_that_grew_is_refused {
+    ..trouble;
+    const TAKES_A_FILE_THAT_GREW = false;
+    expect = invariant(Trouble::nothing_holds_up_a_file_that_is_fine);
+}
+
+model nobody_hears_what_is_left_behind {
+    ..trouble;
+    const SAYS_WHAT_IS_LEFT_BEHIND = false;
+    expect = invariant(Trouble::what_is_left_behind_is_said);
 }
 
 // ─── What a session has named as secret ──────────────────────────────────────
@@ -2504,14 +3450,15 @@ impl Family {
         }
     }
 
-    // One transaction. What is in the record names its parent there, so all the known ones are found, step by step. The first
+    // One transaction. What is in the record names its parent there, so all the known ones are found, step by step, unless the
+    // file of one in between went away before `recalld` had seen it. The first
     // need not be in the record: a person can forget a session before `recalld` has seen it.
     action person_forgets(self) -> Family {
         require !self.is_asked;
         let known = if !TOMBSTONE_FOR_EACH_SUBAGENT {
             {}
         } else if LOOKS_FOR_THEIR_SUBAGENTS_TOO {
-            self.record
+            {m for m in self.record if m != Its || Subagent in self.record}
         } else {
             {m for m in self.record if Family::parent(m) == Some(First)}
         };
@@ -2532,16 +3479,47 @@ impl Family {
         }
     }
 
-    // While the tombstones are committed, the next transaction can only
-    // remove the family. A restart finishes that transaction too.
+    // ─── What the shipped code can be stopped between (`family_drive`) ───────
+
+    // A pass over all files that are there, until it has stored something. It chooses what comes first.
+    action record_sees_one(self) -> Family {
+        require !self.is_asked || self.is_done;
+        let m = one_of(self.files);
+        let now = self.pass_sees(m);
+        Self { ..now }
+    }
+
+    // A pass over files that are all in the record, or have a tombstone.
+    action record_sees_nothing_new(self) -> Family {
+        require !self.is_asked || self.is_done;
+        require self.files <= self.record | self.tombstones;
+        self
+    }
+
+    // It ends between the two transactions, and starts again.
+    action record_starts_and_removes(self) -> Family {
+        let now = self.removes();
+        Self { ..now }
+    }
+
     action record_next(self) -> Family {
-        if self.is_asked && !self.is_done {
-            self.removes()
-        } else {
-            any {
-                any m: Member { self.begins(m), self.pass_sees(m), },
-                self.person_forgets(),
-            }
+        any {
+            any m: Member { self.begins(m), self.file_goes_away(m), },
+            self.record_sees_one(),
+            self.record_sees_nothing_new(),
+            self.person_forgets(),
+            self.removes(),
+            self.record_starts_and_removes(),
+        }
+    }
+
+    // Only the steps that lead to one fault. A walk through all of them hardly ever comes to it.
+    action leads_to_an_orphan(self) -> Self {
+        any {
+            any m: Member { self.begins(m), },
+            self.record_sees_one(),
+            self.person_forgets(),
+            self.removes(),
         }
     }
 
@@ -2570,83 +3548,6 @@ model family {
     invariants = [Family::no_subagent_brings_it_back];
     step_properties = [];
 }
-
-// Real SQLite drives for step 2. Use the original state types and their
-// invariants, with no index. Commands finish when they would reply to a caller.
-
-model store_record {
-    ..store;
-    next = Store::record_next;
-}
-
-test store_drive {
-    model = store_record;
-    mode = drive;
-    runtime = exec;
-    entry = "cargo";
-    args = ["run", "-q", "--locked", "-p", "recalld", "--example", "record", "--", "store"];
-    seeds = 48;
-    steps = 18;
-    disabled_every = 0;
-    coverage = strict;
-    expect = ok;
-}
-
-model files_record {
-    ..files;
-    next = Files::record_next;
-}
-
-test files_drive {
-    model = files_record;
-    mode = drive;
-    runtime = exec;
-    entry = "cargo";
-    args = ["run", "-q", "--locked", "-p", "recalld", "--example", "record", "--", "files"];
-    seeds = 48;
-    steps = 18;
-    disabled_every = 0;
-    coverage = strict;
-    expect = ok;
-}
-
-model cleans_record {
-    ..cleans;
-    init = Cleans::record_init;
-    next = Cleans::record_next;
-}
-
-test cleans_drive {
-    model = cleans_record;
-    mode = drive;
-    runtime = exec;
-    entry = "cargo";
-    args = ["run", "-q", "--locked", "-p", "recalld", "--example", "record", "--", "cleans"];
-    seeds = 48;
-    steps = 18;
-    disabled_every = 0;
-    coverage = strict;
-    expect = ok;
-}
-
-model family_record {
-    ..family;
-    next = Family::record_next;
-}
-
-test family_drive {
-    model = family_record;
-    mode = drive;
-    runtime = exec;
-    entry = "cargo";
-    args = ["run", "-q", "--locked", "-p", "recalld", "--example", "record", "--", "family"];
-    seeds = 48;
-    steps = 18;
-    disabled_every = 0;
-    coverage = strict;
-    expect = ok;
-}
-
 
 model only_the_first_gets_a_tombstone {
     ..family;
@@ -2677,6 +3578,639 @@ model a_subagent_can_begin_after_forgetting {
     ..family;
     invariants = [Family::no_subagent_begins_later];
     expect = invariant(Family::no_subagent_begins_later);
+}
+
+// ─── The shipped record ──────────────────────────────────────────────────────
+
+// crates/recalld/drive/record.rs runs the real writer in a process of its own over a synthetic home, stops it where its passes
+// and commands can be interrupted, kills it, fills its disk, and asks it what it has in memory. All else is read from copies of
+// the files, also as raw bytes, and from the transaction of a second connection. A field that it cannot see at some point is
+// left out there. History (`lost`, `is_missed` and the like) follows from the steps, and is given at the start only.
+//
+// It does not drive the index, searches by their wordings, and the period of five minutes: that is step 3, or tests.
+//
+// Each `record_…` model is the good one with one rule broken. Its `shipped_…` test breaks the same rule in a copy of the
+// shipped code (crates/recalld/drive/mutant.mjs), and passes only if that code does all that the broken model says until the
+// same property fails. The good drive refuses that code, and this one the good code.
+
+model store_record {
+    ..store;
+    init = Store::record_init;
+    next = Store::record_next;
+}
+
+test store_drive {
+    model = store_record;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "recalld", "--example", "record", "--", "store"];
+    seeds = 64;
+    steps = 24;
+    disabled_every = 0;
+    coverage = strict;
+    expect = ok;
+}
+
+model record_compares_nothing {
+    ..store_record;
+    const COMPARES_WHAT_IT_HAS_READ = false;
+    next = Store::leads_to_a_rewrite;
+    invariants = [Store::the_record_follows_the_file];
+    step_properties = [];
+    expect = invariant(Store::the_record_follows_the_file);
+}
+
+test shipped_compares_nothing {
+    ..store_drive;
+    model = record_compares_nothing;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["compares_nothing", "store"];
+    strategy = random;
+    seeds = 256;
+    steps = 24;
+    coverage = partial;
+    expect = invariant(Store::the_record_follows_the_file);
+}
+
+model record_stores_the_position_later {
+    ..store_record;
+    const POSITION_IS_STORED_WITH_THE_LINES = false;
+    next = Store::leads_to_a_crash;
+    invariants = [Store::the_record_is_what_was_written];
+    step_properties = [];
+    expect = invariant(Store::the_record_is_what_was_written);
+}
+
+test shipped_stores_the_position_later {
+    ..store_drive;
+    model = record_stores_the_position_later;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["stores_the_position_later", "store"];
+    strategy = random;
+    seeds = 256;
+    steps = 24;
+    coverage = partial;
+    expect = invariant(Store::the_record_is_what_was_written);
+}
+
+model record_goes_on_after_forgetting {
+    ..store_record;
+    const FORGET_EMPTIES_THE_MEMORY = false;
+    next = Store::leads_past_a_tombstone;
+    invariants = [Store::what_is_forgotten_stays_forgotten];
+    step_properties = [];
+    expect = invariant(Store::what_is_forgotten_stays_forgotten);
+}
+
+test shipped_goes_on_after_forgetting {
+    ..store_drive;
+    model = record_goes_on_after_forgetting;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["goes_on_after_forgetting", "store"];
+    strategy = random;
+    seeds = 256;
+    steps = 24;
+    coverage = partial;
+    expect = invariant(Store::what_is_forgotten_stays_forgotten);
+}
+
+model record_has_two_writers {
+    ..store_record;
+    const ONE_WRITER = false;
+    next = Store::leads_past_a_tombstone;
+    invariants = [Store::what_is_forgotten_stays_forgotten];
+    step_properties = [];
+    expect = invariant(Store::what_is_forgotten_stays_forgotten);
+}
+
+test shipped_has_two_writers {
+    ..store_drive;
+    model = record_has_two_writers;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["has_two_writers", "store"];
+    strategy = random;
+    seeds = 256;
+    steps = 24;
+    coverage = partial;
+    expect = invariant(Store::what_is_forgotten_stays_forgotten);
+}
+
+model files_record {
+    ..files;
+    next = Files::record_next;
+}
+
+test files_drive {
+    model = files_record;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "recalld", "--example", "record", "--", "files"];
+    seeds = 64;
+    steps = 24;
+    disabled_every = 0;
+    coverage = strict;
+    expect = ok;
+}
+
+model record_compares_with_the_newest_source {
+    ..files_record;
+    const COMPARES_WITH_EACH_SOURCE = false;
+    next = Files::record_next_without_a_copy;
+    invariants = [Files::no_source_is_made_without_need];
+    step_properties = [];
+    expect = invariant(Files::no_source_is_made_without_need);
+}
+
+test shipped_compares_with_the_newest_source {
+    ..files_drive;
+    model = record_compares_with_the_newest_source;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["compares_with_the_newest_source", "files"];
+    seeds = 64;
+    steps = 4;
+    coverage = partial;
+    expect = invariant(Files::no_source_is_made_without_need);
+}
+
+model record_makes_a_source_of_a_copy {
+    ..files_record;
+    const PASSES_OVER_SECOND_COPIES = false;
+    invariants = [Files::no_source_is_made_without_need];
+    step_properties = [];
+    expect = invariant(Files::no_source_is_made_without_need);
+}
+
+test shipped_makes_a_source_of_a_copy {
+    ..files_drive;
+    model = record_makes_a_source_of_a_copy;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["makes_a_source_of_a_copy", "files"];
+    expect = invariant(Files::no_source_is_made_without_need);
+}
+
+model cleans_record {
+    ..cleans;
+    init = Cleans::record_init;
+    next = Cleans::record_next;
+}
+
+test cleans_drive {
+    model = cleans_record;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "recalld", "--example", "record", "--", "cleans"];
+    seeds = 64;
+    steps = 24;
+    disabled_every = 0;
+    coverage = strict;
+    expect = ok;
+}
+
+model record_gathers_only_from_new_lines {
+    ..cleans_record;
+    const GATHERS_FROM_THE_BEGINNING = false;
+    invariants = [Cleans::what_is_named_is_in_no_other_line];
+    step_properties = [];
+    expect = invariant(Cleans::what_is_named_is_in_no_other_line);
+}
+
+test shipped_gathers_only_from_new_lines {
+    ..cleans_drive;
+    model = record_gathers_only_from_new_lines;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["gathers_only_from_new_lines", "cleans"];
+    expect = invariant(Cleans::what_is_named_is_in_no_other_line);
+}
+
+model record_leaves_what_a_new_line_names {
+    ..cleans_record;
+    const CLEANS_WHAT_IS_STORED_FIRST = false;
+    invariants = [Cleans::what_is_named_is_in_no_other_line];
+    step_properties = [];
+    expect = invariant(Cleans::what_is_named_is_in_no_other_line);
+}
+
+test shipped_leaves_what_a_new_line_names {
+    ..cleans_drive;
+    model = record_leaves_what_a_new_line_names;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["cleans_nothing_first", "cleans"];
+    expect = invariant(Cleans::what_is_named_is_in_no_other_line);
+}
+
+model record_leaves_what_is_older {
+    ..cleans_record;
+    const CLEANS_WHAT_IS_STORED_FIRST = false;
+    invariants = [Cleans::what_is_named_is_in_no_older_line];
+    step_properties = [];
+    expect = invariant(Cleans::what_is_named_is_in_no_older_line);
+}
+
+test shipped_leaves_what_is_older {
+    ..cleans_drive;
+    model = record_leaves_what_is_older;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["cleans_nothing_first", "cleans"];
+    expect = invariant(Cleans::what_is_named_is_in_no_older_line);
+}
+
+model record_remembers_what_was_not_stored {
+    ..cleans_record;
+    const A_FAILED_JOB_EMPTIES_THE_MEMORY = false;
+    next = Cleans::leads_to_a_failed_pass;
+    invariants = [Cleans::what_is_named_is_in_no_other_line];
+    step_properties = [];
+    expect = invariant(Cleans::what_is_named_is_in_no_other_line);
+}
+
+test shipped_remembers_what_was_not_stored {
+    ..cleans_drive;
+    model = record_remembers_what_was_not_stored;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["remembers_what_was_not_stored", "cleans"];
+    strategy = random;
+    seeds = 256;
+    steps = 24;
+    coverage = partial;
+    expect = invariant(Cleans::what_is_named_is_in_no_other_line);
+}
+
+model record_marks_only_what_has_changed {
+    ..cleans_record;
+    const ALL_PARTS_GET_THE_NEW_RULES = false;
+    invariants = [Cleans::after_redact_no_part_has_older_rules];
+    step_properties = [];
+    expect = invariant(Cleans::after_redact_no_part_has_older_rules);
+}
+
+test shipped_marks_only_what_has_changed {
+    ..cleans_drive;
+    model = record_marks_only_what_has_changed;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["marks_only_what_has_changed", "cleans"];
+    expect = invariant(Cleans::after_redact_no_part_has_older_rules);
+}
+
+model record_redacts_part_by_part {
+    ..cleans_record;
+    const REDACTS_A_SESSION_AT_ONCE = false;
+    next = Cleans::leads_to_half_a_redaction;
+    invariants = [Cleans::what_is_said_to_be_clean_is_clean];
+    step_properties = [];
+    expect = invariant(Cleans::what_is_said_to_be_clean_is_clean);
+}
+
+test shipped_redacts_part_by_part {
+    ..cleans_drive;
+    model = record_redacts_part_by_part;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["redacts_part_by_part", "cleans"];
+    strategy = random;
+    seeds = 256;
+    steps = 40;
+    coverage = partial;
+    expect = invariant(Cleans::what_is_said_to_be_clean_is_clean);
+}
+
+model record_removes_the_row_first {
+    ..cleans_record;
+    const REMOVES_A_SESSION_AT_ONCE = false;
+    next = Cleans::leads_to_half_a_deletion;
+    invariants = [Cleans::no_line_is_without_its_session];
+    step_properties = [];
+    expect = invariant(Cleans::no_line_is_without_its_session);
+}
+
+test shipped_removes_the_row_first {
+    ..cleans_drive;
+    model = record_removes_the_row_first;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["removes_the_row_first", "cleans"];
+    strategy = random;
+    seeds = 256;
+    steps = 24;
+    coverage = partial;
+    expect = invariant(Cleans::no_line_is_without_its_session);
+}
+
+model record_remembers_a_forgotten_name {
+    ..cleans_record;
+    const FORGET_EMPTIES_THE_MEMORY = false;
+    invariants = [Cleans::what_is_said_to_be_forgotten_is_gone];
+    step_properties = [];
+    expect = invariant(Cleans::what_is_said_to_be_forgotten_is_gone);
+}
+
+test shipped_remembers_a_forgotten_name {
+    ..cleans_drive;
+    model = record_remembers_a_forgotten_name;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["goes_on_after_forgetting", "cleans"];
+    expect = invariant(Cleans::what_is_said_to_be_forgotten_is_gone);
+}
+
+model record_says_forgotten_too_early {
+    ..cleans_record;
+    const WAITS_UNTIL_THE_LOG_IS_EMPTY = false;
+    invariants = [Cleans::what_is_said_to_be_forgotten_is_gone];
+    step_properties = [];
+    expect = invariant(Cleans::what_is_said_to_be_forgotten_is_gone);
+}
+
+test shipped_says_forgotten_too_early {
+    ..cleans_drive;
+    model = record_says_forgotten_too_early;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["answers_while_somebody_reads", "cleans"];
+    expect = invariant(Cleans::what_is_said_to_be_forgotten_is_gone);
+}
+
+model record_says_clean_too_early {
+    ..cleans_record;
+    const WAITS_UNTIL_THE_LOG_IS_EMPTY = false;
+    invariants = [Cleans::what_is_said_to_be_clean_is_clean];
+    step_properties = [];
+    expect = invariant(Cleans::what_is_said_to_be_clean_is_clean);
+}
+
+test shipped_says_clean_too_early {
+    ..cleans_drive;
+    model = record_says_clean_too_early;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["answers_while_somebody_reads", "cleans"];
+    expect = invariant(Cleans::what_is_said_to_be_clean_is_clean);
+}
+
+model record_starts_with_the_old_log {
+    ..cleans_record;
+    const A_START_EMPTIES_THE_LOG = false;
+    next = Cleans::leads_to_half_a_redaction;
+    invariants = [];
+    expect = step_property(Cleans::a_start_leaves_no_trace);
+}
+
+test shipped_starts_with_the_old_log {
+    ..cleans_drive;
+    model = record_starts_with_the_old_log;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["starts_with_the_old_log", "cleans"];
+    strategy = random;
+    seeds = 256;
+    steps = 24;
+    coverage = partial;
+    expect = property(Cleans::a_start_leaves_no_trace);
+}
+
+model names_record {
+    ..names;
+}
+
+test names_drive {
+    model = names_record;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "recalld", "--example", "record", "--", "names"];
+    seeds = 64;
+    steps = 24;
+    disabled_every = 0;
+    coverage = strict;
+    expect = ok;
+}
+
+model record_passes_over_the_only_copy {
+    ..names_record;
+    const FORGETS_COPIES_WITH_THE_NAMES = false;
+    invariants = [Names::no_name_is_missed_that_is_there];
+    step_properties = [];
+    expect = invariant(Names::no_name_is_missed_that_is_there);
+}
+
+test shipped_passes_over_the_only_copy {
+    ..names_drive;
+    model = record_passes_over_the_only_copy;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["passes_over_the_only_copy", "names"];
+    expect = invariant(Names::no_name_is_missed_that_is_there);
+}
+
+model record_takes_a_shut_file_for_gone {
+    ..names_record;
+    const WAITS_FOR_WHAT_IT_CANNOT_READ = false;
+    invariants = [Names::no_name_is_missed_that_is_there];
+    step_properties = [];
+    expect = invariant(Names::no_name_is_missed_that_is_there);
+}
+
+test shipped_takes_a_shut_file_for_gone {
+    ..names_drive;
+    model = record_takes_a_shut_file_for_gone;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["takes_a_shut_file_for_gone", "names"];
+    expect = invariant(Names::no_name_is_missed_that_is_there);
+}
+
+model record_cleans_nothing_when_a_name_comes_back {
+    ..names_record;
+    const CLEANS_WHEN_A_NAME_COMES_BACK = false;
+    next = Names::leads_to_a_file_that_comes_back;
+    invariants = [Names::what_it_knows_is_stored_nowhere];
+    step_properties = [];
+    expect = invariant(Names::what_it_knows_is_stored_nowhere);
+}
+
+test shipped_cleans_nothing_when_a_name_comes_back {
+    ..names_drive;
+    model = record_cleans_nothing_when_a_name_comes_back;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["cleans_nothing_when_a_name_comes_back", "names"];
+    strategy = random;
+    seeds = 256;
+    steps = 40;
+    coverage = partial;
+    expect = invariant(Names::what_it_knows_is_stored_nowhere);
+}
+
+model trouble_record {
+    ..trouble;
+}
+
+test trouble_drive {
+    model = trouble_record;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "recalld", "--example", "record", "--", "trouble"];
+    seeds = 64;
+    steps = 24;
+    disabled_every = 0;
+    coverage = strict;
+    expect = ok;
+}
+
+model record_ends_at_the_first_error {
+    ..trouble_record;
+    const GOES_ON_AFTER_AN_ERROR = false;
+    invariants = [Trouble::nothing_holds_up_a_file_that_is_fine];
+    step_properties = [];
+    expect = invariant(Trouble::nothing_holds_up_a_file_that_is_fine);
+}
+
+test shipped_ends_at_the_first_error {
+    ..trouble_drive;
+    model = record_ends_at_the_first_error;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["ends_at_the_first_error", "trouble"];
+    expect = invariant(Trouble::nothing_holds_up_a_file_that_is_fine);
+}
+
+model record_refuses_a_file_that_grew {
+    ..trouble_record;
+    const TAKES_A_FILE_THAT_GREW = false;
+    invariants = [Trouble::nothing_holds_up_a_file_that_is_fine];
+    step_properties = [];
+    expect = invariant(Trouble::nothing_holds_up_a_file_that_is_fine);
+}
+
+test shipped_refuses_a_file_that_grew {
+    ..trouble_drive;
+    model = record_refuses_a_file_that_grew;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["refuses_a_file_that_grew", "trouble"];
+    expect = invariant(Trouble::nothing_holds_up_a_file_that_is_fine);
+}
+
+model record_is_silent_about_an_error {
+    ..trouble_record;
+    const SAYS_WHAT_IS_LEFT_BEHIND = false;
+    invariants = [Trouble::what_is_left_behind_is_said];
+    step_properties = [];
+    expect = invariant(Trouble::what_is_left_behind_is_said);
+}
+
+test shipped_is_silent_about_an_error {
+    ..trouble_drive;
+    model = record_is_silent_about_an_error;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["is_silent_about_an_error", "trouble"];
+    expect = invariant(Trouble::what_is_left_behind_is_said);
+}
+
+model family_record {
+    ..family;
+    next = Family::record_next;
+}
+
+test family_drive {
+    model = family_record;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "recalld", "--example", "record", "--", "family"];
+    seeds = 64;
+    steps = 24;
+    disabled_every = 0;
+    coverage = strict;
+    expect = ok;
+}
+
+model record_buries_only_the_first {
+    ..family_record;
+    const TOMBSTONE_FOR_EACH_SUBAGENT = false;
+    invariants = [Family::no_subagent_brings_it_back];
+    step_properties = [];
+    expect = invariant(Family::no_subagent_brings_it_back);
+}
+
+test shipped_buries_only_the_first {
+    ..family_drive;
+    model = record_buries_only_the_first;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["buries_only_the_first", "family"];
+    expect = invariant(Family::no_subagent_brings_it_back);
+}
+
+model record_buries_only_direct_subagents {
+    ..family_record;
+    const LOOKS_FOR_THEIR_SUBAGENTS_TOO = false;
+    next = Family::leads_to_an_orphan;
+    invariants = [Family::no_subagent_brings_it_back];
+    step_properties = [];
+    expect = invariant(Family::no_subagent_brings_it_back);
+}
+
+test shipped_buries_only_direct_subagents {
+    ..family_drive;
+    model = record_buries_only_direct_subagents;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["buries_only_direct_subagents", "family"];
+    strategy = random;
+    seeds = 256;
+    steps = 24;
+    coverage = partial;
+    expect = invariant(Family::no_subagent_brings_it_back);
+}
+
+model record_looks_at_no_parent {
+    ..family_record;
+    const LOOKS_AT_THE_PARENTS_TOMBSTONE = false;
+    invariants = [Family::no_subagent_brings_it_back];
+    step_properties = [];
+    expect = invariant(Family::no_subagent_brings_it_back);
+}
+
+test shipped_looks_at_no_parent {
+    ..family_drive;
+    model = record_looks_at_no_parent;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["looks_at_no_parent", "family"];
+    expect = invariant(Family::no_subagent_brings_it_back);
+}
+
+model record_reads_a_subagent_first {
+    ..family_record;
+    const READS_THE_PARENT_FIRST = false;
+    invariants = [Family::no_subagent_brings_it_back];
+    step_properties = [];
+    expect = invariant(Family::no_subagent_brings_it_back);
+}
+
+test shipped_reads_a_subagent_first {
+    ..family_drive;
+    model = record_reads_a_subagent_first;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["reads_a_subagent_first", "family"];
+    expect = invariant(Family::no_subagent_brings_it_back);
 }
 
 // ─── Several searches at once ────────────────────────────────────────────────
