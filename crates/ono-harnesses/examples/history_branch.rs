@@ -50,6 +50,7 @@ struct Session {
     harness: Harness,
     original: Linked,
     cursor: Option<(HistoryEnd, Snapshot, Position)>,
+    snapshot_rewound: bool,
     state: State,
 }
 
@@ -78,6 +79,7 @@ impl Session {
                 until: None,
             },
             cursor: None,
+            snapshot_rewound: false,
             state: State::default(),
         };
         if harness == Harness::Pi {
@@ -209,8 +211,9 @@ impl Session {
             } else {
                 (1..=state.size).collect()
             };
-            state.lost_marker = page.rewound != (state.left.len() < state.size as usize);
+            self.snapshot_rewound = state.left.len() < state.size as usize;
         }
+        state.lost_marker = page.rewound != self.snapshot_rewound;
         let snapshot = transcript.snapshot()?;
         self.cursor = page.next.map(|pos| (from, snapshot, pos));
         state.at = state.shown;

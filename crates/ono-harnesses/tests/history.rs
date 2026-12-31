@@ -1476,6 +1476,65 @@ fn an_over_budget_snapshot_is_still_pageable_with_a_warning_at_either_end() {
 }
 
 #[test]
+fn claude_branch_can_return_to_the_parent_of_a_reply_at_adoption() {
+    let mut file = Written::new(Harness::Claude);
+    file.line(
+        json!({"type":"user","uuid":"outside","parentUuid":null,"origin":{"kind":"human"},
+        "message":{"content":"before adoption"}}),
+    );
+    let begin = file.length();
+    file.line(
+        json!({"type":"assistant","uuid":"tail","parentUuid":"outside",
+        "message":{"content":"obsolete"}}),
+    );
+    file.line(
+        json!({"type":"user","uuid":"again","parentUuid":"outside","origin":{"kind":"human"},
+        "message":{"content":"replacement"}}),
+    );
+    let read = |file: &Written| {
+        file.with((begin, None), |t| {
+            t.read(&Query {
+                turn: None,
+                from: End,
+                position: None,
+                limit: 200,
+            })
+            .unwrap()
+        })
+    };
+    let page = read(&file);
+    assert_eq!(texts(&page), ["replacement"]);
+    assert!(page.rewound && !page.partial);
+    file.line(
+        json!({"type":"user","uuid":"another","parentUuid":"unresolved","origin":{"kind":"human"},
+        "message":{"content":"later"}}),
+    );
+    let page = read(&file);
+    assert!(page.partial && !page.rewound);
+    assert_eq!(texts(&page), ["obsolete", "replacement", "later"]);
+}
+
+#[test]
+fn claude_branch_ignores_virtual_and_metadata_replies_as_rewind_evidence() {
+    for flag in ["isMeta", "isCompactSummary", "isVirtual"] {
+        let mut file = Written::new(Harness::Claude);
+        file.line(json!({"type":"assistant","uuid":"x","parentUuid":null,
+            "message":{"content":"answer"}}));
+        file.line(
+            json!({"type":"assistant","uuid":"s","parentUuid":"x",(flag):true,
+            "message":{"content":[]}}),
+        );
+        file.line(
+            json!({"type":"user","uuid":"u","parentUuid":"x","origin":{"kind":"human"},
+            "message":{"content":"continue"}}),
+        );
+        let page = file.whole(Start, None, 200);
+        assert_eq!(texts(&page), ["answer", "continue"]);
+        assert!(!page.partial && !page.rewound, "{flag}");
+    }
+}
+
+#[test]
 fn an_adopted_pi_part_can_return_to_its_first_external_parent_only() {
     let mut file = Written::new(Harness::Pi);
     file.line(json!({"type":"message","id":"before","parentId":null,

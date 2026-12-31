@@ -57,7 +57,10 @@ impl Branch {
             return Ok(unknown);
         }
         let mut lines = Forward::new(source.file, source.begin, source.end);
-        let mut tree = Tree::default();
+        let mut tree = Tree {
+            at_adoption: source.begin != 0,
+            ..Tree::default()
+        };
         let mut count = 0;
         while let Some(line) = lines.next()? {
             count += 1;
@@ -70,7 +73,7 @@ impl Branch {
             else {
                 return Ok(unknown);
             };
-            if tree.enter(source, line.at, &entry).is_none() {
+            if tree.enter(source.harness, line.at, &entry).is_none() {
                 return Ok(unknown);
             }
         }
@@ -85,19 +88,20 @@ struct Tree {
     entries: Vec<(u64, Option<usize>)>,
     ids: HashMap<String, usize>,
     steps: Vec<(u64, usize)>,
+    at_adoption: bool,
     external: Option<String>,
     last_said: Option<usize>,
 }
 
 impl Tree {
-    fn enter(&mut self, source: &Transcript<'_>, at: u64, line: &Value) -> Option<()> {
+    fn enter(&mut self, harness: Harness, at: u64, line: &Value) -> Option<()> {
         let kind = text(line, "type")?;
         let index = self.entries.len();
         let previous = index.checked_sub(1);
-        let parent = match source.harness {
+        let parent = match harness {
             Harness::Pi if kind == "session" && at == 0 => return Some(()),
             Harness::Pi => {
-                let parent = self.parent(source.begin, line.get("parentId")?)?;
+                let parent = self.parent(line.get("parentId")?)?;
                 self.remember(text(line, "id")?, index)?;
                 parent
             }
@@ -117,11 +121,14 @@ impl Tree {
                 // selects a different prefix of this conversation.
                 let prompt = kind == "user"
                     && matches!(record::claude(line), Record::Prompt(p) if p.is_persons);
-                let parent = if prompt {
-                    let linked = self.parent(source.begin, line.get("parentUuid")?)?;
+                // Adoption can catch a turn in progress. Its first link
+                // names the boundary even when it belongs to a reply.
+                let link = line.get("parentUuid");
+                let parent = if prompt || self.at_adoption && link.is_some() {
+                    let linked = self.parent(link?)?;
                     // A link past only housekeeping or parallel results
                     // doesn't give up anything that was said.
-                    if self.last_said > linked {
+                    if prompt && self.last_said > linked {
                         linked
                     } else {
                         previous
@@ -129,10 +136,13 @@ impl Tree {
                 } else {
                     previous
                 };
-                if prompt
-                    || kind == "assistant"
-                    || kind == "attachment" && matches!(record::claude(line), Record::Aside(_))
-                {
+                let reply = kind == "assistant"
+                    && !is(line, "isVirtual")
+                    && !is(line, "isMeta")
+                    && !is(line, "isCompactSummary");
+                let aside =
+                    kind == "attachment" && matches!(record::claude(line), Record::Aside(_));
+                if prompt || reply || aside {
                     self.last_said = Some(index);
                 }
                 self.remember(text(line, "uuid")?, index)?;
@@ -163,12 +173,13 @@ impl Tree {
 
     // Only an explicit null is a root. At adoption the first link may
     // name the entry immediately outside our part. Never read across it.
-    fn parent(&mut self, begin: u64, parent: &Value) -> Option<Option<usize>> {
+    fn parent(&mut self, parent: &Value) -> Option<Option<usize>> {
+        let first = std::mem::take(&mut self.at_adoption);
         if parent.is_null() {
             return Some(None);
         }
         let id = parent.as_str().filter(|id| !id.is_empty())?;
-        if begin != 0 && self.entries.is_empty() {
+        if first && !self.ids.contains_key(id) {
             self.external = Some(id.to_owned());
         }
         if self.external.as_deref() == Some(id) {
