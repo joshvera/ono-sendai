@@ -52,11 +52,13 @@ fn unload() -> Result<()> {
     Ok(())
 }
 
-fn plist(binary: &str) -> String {
-    let binary = binary
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
+fn plist(binary: &str, log: &str) -> String {
+    let escaped = |text: &str| {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let (binary, log) = (escaped(binary), escaped(log));
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -68,6 +70,7 @@ fn plist(binary: &str) -> String {
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ProcessType</key><string>Background</string>
+  <key>StandardErrorPath</key><string>{log}</string>
 </dict>
 </plist>
 "#
@@ -83,7 +86,13 @@ pub fn install(home: &Path) -> Result<()> {
     let path = dir.join(format!("{LABEL}.plist"));
     let temp = dir.join(format!(".{LABEL}.{}.tmp", std::process::id()));
     let exe = std::env::current_exe()?;
-    let data = plist(exe.to_str().ok_or("binary path is not UTF-8")?);
+    // launchd makes the file and not its directory. What recalld says when it
+    // refuses to start would be lost.
+    let log = recalld::prepare(home)?.join("recalld.log");
+    let data = plist(
+        exe.to_str().ok_or("binary path is not UTF-8")?,
+        log.to_str().ok_or("log path is not UTF-8")?,
+    );
     let mut output = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -126,7 +135,10 @@ pub fn uninstall(home: &Path) -> Result<()> {
 mod tests {
     #[test]
     fn login_job_runs_only_the_record_writer() {
-        let xml = super::plist("/tools/A & B/<sample>");
+        let xml = super::plist("/tools/A & B/<sample>", "/home/<x> & y/recalld.log");
+        assert!(xml.contains(
+            "<key>StandardErrorPath</key><string>/home/&lt;x&gt; &amp; y/recalld.log</string>"
+        ));
         assert!(xml.contains("<array><string>/tools/A &amp; B/&lt;sample&gt;</string></array>"));
         assert!(xml.contains("<key>KeepAlive</key><true/>"));
         assert!(xml.contains("<key>RunAtLoad</key><true/>"));

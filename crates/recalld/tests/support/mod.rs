@@ -14,7 +14,14 @@ pub struct Home(pub PathBuf);
 
 impl Home {
     pub fn new() -> Self {
-        let root = std::env::temp_dir().canonicalize().unwrap();
+        Self::below(&std::env::temp_dir())
+    }
+    /// The path of a socket can only have about 100 bytes.
+    pub fn short() -> Self {
+        Self::below(Path::new("/tmp"))
+    }
+    fn below(root: &Path) -> Self {
+        let root = root.canonicalize().unwrap();
         for i in 0.. {
             let home = root.join(format!("record-test-{}-{i}", std::process::id()));
             match fs::create_dir(&home) {

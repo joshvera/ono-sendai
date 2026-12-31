@@ -109,12 +109,16 @@ fn inspect(path: &Path) -> Result<i64> {
     Ok(version)
 }
 
-pub(crate) fn open(directory: &Path) -> Result<(Connection, File)> {
+pub(crate) fn prepare(directory: &Path) -> Result<()> {
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(directory)?;
-    private_directory(directory)?;
+    private_directory(directory)
+}
+
+pub(crate) fn open(directory: &Path) -> Result<(Connection, File)> {
+    prepare(directory)?;
     let directory = directory.canonicalize()?;
     let lock = OpenOptions::new()
         .write(true)

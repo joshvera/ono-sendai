@@ -1,6 +1,6 @@
 //! One writer. The listener queues complete requests. Only read-only requests
 //! may run while the writer holds a staged batch of harness input.
-use crate::{Record, Result, Status, db, directory, maintenance::Family};
+use crate::{Error, Record, Result, Status, db, directory, maintenance::Family};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, Permissions},
@@ -206,6 +206,17 @@ pub fn run(home: &Path) -> Result<()> {
     writer(record, jobs)
 }
 
+/// Whether there is only nobody at the socket. A start does not help against
+/// anything else, and to say that nobody answered would hide it.
+fn is_down(error: &Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|e| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        )
+    })
+}
+
 /// A command never opens the databases. The caller can ask launchd for a
 /// start, but cannot take the lock or become a second writer.
 pub fn ask(home: &Path, command: Request, start: impl FnOnce() -> Result<()>) -> Result<Reply> {
@@ -218,12 +229,15 @@ pub fn ask(home: &Path, command: Request, start: impl FnOnce() -> Result<()>) ->
     };
     let mut socket = match connect() {
         Ok(s) => s,
+        Err(e) if !is_down(&e) => return Err(e),
         Err(_) => {
             let deadline = Instant::now() + Duration::from_secs(5);
             let started = start();
             loop {
-                if let Ok(s) = connect() {
-                    break s;
+                match connect() {
+                    Ok(s) => break s,
+                    Err(e) if !is_down(&e) => return Err(e),
+                    Err(_) => {}
                 }
                 if Instant::now() >= deadline {
                     let reason = started.err().map(|e| format!(" ({e})")).unwrap_or_default();
@@ -292,6 +306,62 @@ mod tests {
         ));
         assert_eq!(record.status().unwrap().sessions, 0);
         home.absent("claude-pair");
+    }
+
+    #[test]
+    fn a_command_says_at_once_that_the_directory_is_not_safe() {
+        use crate::support::Home;
+        use std::os::unix::fs::symlink;
+        let home = Home::new();
+        let dir = home.dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, Permissions::from_mode(0o750)).unwrap();
+        let ask = || {
+            let begun = Instant::now();
+            let error = super::ask(&home.0, Request::Status, || {
+                panic!("a start cannot help");
+            });
+            assert!(begun.elapsed() < Duration::from_secs(4));
+            error.err().unwrap().to_string()
+        };
+        assert!(ask().contains("0700"));
+        let real = dir.with_file_name("real");
+        fs::rename(&dir, &real).unwrap();
+        fs::set_permissions(&real, Permissions::from_mode(0o700)).unwrap();
+        symlink(&real, &dir).unwrap();
+        assert!(ask().contains("not a link"));
+    }
+
+    #[test]
+    fn a_command_starts_a_daemon_that_is_not_there() {
+        use crate::support::Home;
+        for case in ["no directory", "no socket", "nobody listens"] {
+            let home = Home::short();
+            let dir = home.dir();
+            let bind = || {
+                let _ = fs::remove_file(dir.join(SOCKET));
+                UnixListener::bind(dir.join(SOCKET))
+            };
+            if case != "no directory" {
+                drop(home.record());
+            }
+            if case == "nobody listens" {
+                drop(bind().unwrap());
+            }
+            let mut answering = None;
+            let reply = ask(&home.0, Request::Redact, || {
+                let record = home.record();
+                let listener = bind()?;
+                answering = Some(thread::spawn(move || {
+                    let mut record = record;
+                    let (socket, _) = listener.accept().unwrap();
+                    Job::read(socket).unwrap().run(&mut record);
+                }));
+                Ok(())
+            });
+            assert!(matches!(reply.unwrap(), Reply::Redacted(0)), "{case}");
+            answering.unwrap().join().unwrap();
+        }
     }
 
     #[test]

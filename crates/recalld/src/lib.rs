@@ -26,6 +26,13 @@ pub fn directory(home: &Path) -> PathBuf {
     home.join("Library/Application Support/recalld")
 }
 
+/// Makes the private directory if it is not there, and checks it.
+pub fn prepare(home: &Path) -> Result<PathBuf> {
+    let directory = directory(home);
+    db::prepare(&directory)?;
+    Ok(directory)
+}
+
 /// Owned by the one writer, including the state of the current pass.
 pub struct Record {
     db: Connection,
