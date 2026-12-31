@@ -1,7 +1,7 @@
 //! What is taken out on top: values to their real end, passwords without a digit, more
 //! ways to write a name before its value, and cookies.
 //!
-//! Where a secret and ordinary code look the same, the text stays. So these are missed:
+//! Ambiguous credentials take precedence over code. Free text can still miss:
 //! - Without a digit: one word after `password = ` or `--password `, `CorrectHorse` or
 //!   `correct_horse` or `word!` after `password: `, a value with a `/`, and a word in
 //!   quotes that has letters outside ASCII. They can be a variable, a type, a path or the
@@ -9,17 +9,22 @@
 //! - The same after `_PASS` and vague names (`token`, `key`), if it is not `is_jumbled`.
 //! - After a vague flag such as `--key `: words and numbers, as in `linux-node-20`.
 //! - In quotes: what comes after the first space, or after a backslash if the quotes
-//!   have one themselves, and a value with a pair of brackets.
-//! - Without quotes: what comes after a quote, a backslash, `<` or `>`, a value with a
-//!   bracket, and one that begins like a variable (`$name`) or with a separator.
+//!   have one themselves.
+//! - Without quotes: what comes after a quote, a backslash, < or >.
 //! - In a URL: a password with a quote, a space, `<` or `>`.
 //! - A cookie after a space and not after a `;` or `,`, and what `curl` gets on another line,
 //!   if no backslash joins them.
 
 use super::{
-    Counts, LastRun, SURE_NAMES, Span, VAGUE_NAMES, begins_word, echoes, is_name, is_placeholder,
-    is_quote, is_word, run,
+    Counts, LastRun, Marks, SURE_NAMES, Span, VAGUE_NAMES, begins_word, is_label, is_name,
+    is_quote, is_word, run, url_login,
 };
+
+const SESSIONS: &[&str] = &["session", "sessid", "sid"];
+/// What `authorizations` looks for, and with a space behind it the older rule.
+pub(super) const SCHEMES: &[&str] = &["bearer", "basic", "token", "apikey"];
+/// What `named_values` looks for beside the names of the older rules.
+pub(super) const OTHER_NAMES: &[&str] = &["passphrase", "_pass", "session", "sessid", "sid"];
 
 /// `PASSWORD_FILE` and `secretName` say something about a secret and have none.
 const DESCRIPTIONS: &[&str] = &[
@@ -104,43 +109,190 @@ const NEAR: usize = 64;
 /// How much of a value is looked at to say what it is.
 const BEGINNING: usize = 128;
 
-pub(super) fn spans(text: &str, lower: &str, found: &[Span]) -> Vec<Span> {
+pub(super) fn spans(text: &str, lower: &str, found: &[Span], marks: Marks) -> Vec<Span> {
     let mut spans = vec![];
-    rests(text, found, &mut spans);
-    url_passwords(text, &mut spans);
-    authorizations(text, lower, &mut spans);
-    named_values(text, lower, &mut spans);
-    cookies(text, lower, &mut spans);
-    curl_cookies(text, &mut spans);
-    let echoes = echoes(text, &spans, |secret, at| {
-        // Letters alone can also be a part of other words.
-        !is_usual(secret) && (has_digit(secret) || is_whole(text, secret, at))
-    });
-    spans.extend(echoes);
+    let urls = Urls::of(text);
+    rests(text, &urls, found, &mut spans);
+    if marks.has(Marks::URL) {
+        url_passwords(text, &mut spans);
+    }
+    authorizations(text, lower, marks, &urls, &mut spans);
+    named_values(text, lower, marks, &urls, &mut spans);
+    if marks.has(Marks::COOKIE) {
+        cookies(text, lower, &mut spans);
+    }
+    if marks.has(Marks::CURL) {
+        curl_cookies(text, &mut spans);
+    }
+    // A closing bracket or an ampersand can be part of a longer
+    // credential. Keep the unbalanced reading too, so its shorter echoes
+    // stay hidden even when we extend the original match.
+    for i in 0..spans.len() {
+        let span = spans[i];
+        if !span.named || quote_before(text, span.from).is_some() {
+            continue;
+        }
+        let value = &text[span.from..span.to];
+        if let Some((n, _)) = value
+            .match_indices(SEPARATORS)
+            .find(|(n, _)| ends_field(&text[span.from + n + 1..]))
+        {
+            let to = span.from + n;
+            if n >= 8 {
+                spans.push(Span { to, ..span });
+                let shorter = without_period(text, span.from, to);
+                if shorter < to && shorter - span.from >= 8 {
+                    spans.push(Span {
+                        to: shorter,
+                        ..span
+                    });
+                }
+            }
+        }
+    }
     spans
 }
 
-fn is_whole(text: &str, secret: &str, at: usize) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Field {
+    Other,
+    Authorization,
+    Sure,
+    Vague,
+}
+
+pub(super) fn field_kind(name: &str, marks: Marks, in_list: bool) -> Field {
+    let lower = name.to_ascii_lowercase();
+    let singular = if in_list {
+        lower.strip_suffix('s').unwrap_or(&lower)
+    } else {
+        &lower
+    };
+    let header = singular
+        .strip_suffix("header")
+        .map(|s| s.trim_end_matches(['-', '_']));
+    if singular.ends_with("authorization")
+        || header.is_some_and(|s| s.ends_with("auth") || s.ends_with("authorization"))
+    {
+        return Field::Authorization;
+    }
+    if is_described(name) {
+        return Field::Other;
+    }
+    let matches = |known: &&str| {
+        marks.has(known)
+            && lower.match_indices(known).any(|(at, _)| {
+                let end = at + known.len();
+                !goes_on(name, end) || (in_list && &lower[end..] == "s")
+            })
+    };
+    if SURE_NAMES
+        .iter()
+        .chain(&["_pass", "passphrase"])
+        .any(matches)
+    {
+        Field::Sure
+    } else if VAGUE_NAMES.iter().any(matches) {
+        Field::Vague
+    } else {
+        Field::Other
+    }
+}
+
+// Keep the general budget for credentials that would stand out even
+// without a JSON field. A sequence of build numbers is ordinary here.
+pub(super) fn strong_value(value: &str) -> bool {
+    let sample = beginning(value, 0, value.len());
+    sample.len() >= 16
+        && (is_jumbled(sample) || (!is_words(sample) && Counts::of(sample).is_random(3.5)))
+}
+
+/// JSON already gives us both boundaries, even for a quoted, escaped
+/// or multiline value. Punctuation and apparent source code cannot disprove
+/// what a credential field says about its contents.
+pub(super) fn field(kind: Field, value: &str, spans: &mut Vec<Span>) {
+    if kind == Field::Other || value.len() < 8 || is_label(value) {
+        return;
+    }
+    let mut add = |from, rule| {
+        // Keep shorter interpretations too. They can occur on their own
+        // even when the decoded field has a later closing quote.
+        spans.push(Span {
+            from,
+            to: value.len(),
+            rule,
+            named: true,
+        });
+    };
+    if kind == Field::Authorization
+        && let Some((scheme, rest)) = value.trim_start().split_once([' ', '\t'])
+    {
+        let credential = rest.trim_start_matches([' ', '\t']);
+        let known = SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s));
+        if credential.len() >= 8 && scheme.bytes().all(is_name) {
+            if !is_label(credential) {
+                add(value.len() - credential.len(), "authorization");
+            }
+            // A tab can be the middle of a raw credential. Keep both
+            // readings for an unfamiliar scheme, including both echoes.
+            if known || value.trim_start()[scheme.len()..].starts_with(' ') {
+                return;
+            }
+        }
+    }
+    add(0, "named-secret");
+}
+
+/// Where the addresses in a text have their fields. Only there does a `&` end a value.
+struct Urls(Vec<(usize, usize)>);
+
+impl Urls {
+    fn of(text: &str) -> Self {
+        let mut urls: Vec<(usize, usize)> = vec![];
+        if !text.contains('&') {
+            return Self(urls);
+        }
+        // `https://x.test/a` and `/a?b=c`
+        for (at, _) in text.match_indices(['?', ':']) {
+            let rest = &text[at..];
+            let has_field = || rest[run(rest, 1, is_name)..].starts_with(['=', '&']);
+            let is_one = rest.starts_with("://") || (rest.starts_with('?') && has_field());
+            if is_one && urls.last().is_none_or(|(_, end)| at >= *end) {
+                let end = run(text, at, |b| b.is_ascii_graphic() && !is_quote(b));
+                urls.push((at, end));
+            }
+        }
+        Self(urls)
+    }
+
+    // A query in an assignment such as password=$base?password=x&tail=y
+    // can also be part of the outer credential. Only its first field can
+    // follow the opening question mark, so each run is scanned once.
+    fn nested(&self, text: &str, begin: usize) -> bool {
+        text[..begin].ends_with('?')
+            && self
+                .0
+                .binary_search_by_key(&(begin - 1), |&(start, _)| start)
+                .is_ok()
+            && text[..begin]
+                .rsplit(|c: char| !c.is_ascii_graphic() || is_quote(c as u8))
+                .next()
+                .is_some_and(|before| before.contains('='))
+    }
+
+    fn has(&self, at: usize) -> bool {
+        let behind = self.0.partition_point(|(from, _)| *from < at);
+        behind > 0 && at <= self.0[behind - 1].1
+    }
+}
+
+pub(super) fn is_whole(text: &str, secret: &str, at: usize) -> bool {
     let bytes = text.as_bytes();
     let end = at + secret.len();
     // The `n` of a line break in quoted JSON is no part of the word after it.
     let is_escape = at > 1 && bytes[at - 2] == b'\\' && matches!(bytes[at - 1], b'n' | b'r' | b't');
     let begins = is_escape || begins_word(text, at) || !is_word(bytes[at]);
     begins && (!is_word(bytes[end - 1]) || bytes.get(end).is_none_or(|b| !is_word(*b)))
-}
-
-/// Finds where values end. Those without quotes that end at one place are read once.
-#[derive(Default)]
-struct Ends(LastRun);
-
-impl Ends {
-    /// The value begins at `from`, and is known to go on until `at`.
-    fn of(&mut self, text: &str, from: usize, at: usize) -> usize {
-        match quote_before(text, from) {
-            Some(quote) => quoted_end(text, from, at, quote),
-            None => self.0.end(at, |at| bare_end(text, at)),
-        }
-    }
 }
 
 fn quote_before(text: &str, from: usize) -> Option<char> {
@@ -158,6 +310,7 @@ fn quoted_end(text: &str, from: usize, at: usize, quote: char) -> usize {
     let mut chars = text[at..].char_indices();
     while let Some((length, c)) = chars.next() {
         let is_end = match c {
+            '\\' if quote == '\'' && !is_escaped => false,
             '\\' => {
                 let next = chars.next().map(|(_, c)| c);
                 is_escaped || next.is_none_or(|c| matches!(c, 'n' | 'r' | 't') || !is_part(c))
@@ -171,33 +324,65 @@ fn quoted_end(text: &str, from: usize, at: usize, quote: char) -> usize {
     text.len()
 }
 
+fn ends_field(rest: &str) -> bool {
+    !rest.starts_with(char::is_alphanumeric)
+        || rest[run(rest, 0, is_name)..].starts_with(['=', ':'])
+}
+
 /// A separator is a part of the value if more of it comes right after. In `a=b&c=d` that
-/// is the next field, and in `Key<Name>` a type.
-fn bare_end(text: &str, at: usize) -> usize {
+/// is the next field if it is in a URL, and in `Key<Name>` a type.
+fn bare_end(text: &str, at: usize, is_in_url: bool) -> usize {
+    bare_until(text, at, is_in_url, text.len())
+}
+
+fn bare_until(text: &str, at: usize, is_in_url: bool, limit: usize) -> usize {
+    let mut open = [0usize; 3];
     let is_end = |(length, c): &(usize, char)| {
         let rest = &text[at + length + c.len_utf8()..];
         match c {
             '"' | '\'' | '`' | '\\' | '<' | '>' => true,
+            '(' | '{' | '[' => {
+                if let Some(n) = "({[".find(*c) {
+                    open[n] += 1;
+                }
+                false
+            }
+            '&' if !is_in_url => rest.is_empty() || rest.starts_with(['&', ' ', '\t', '\n', '\r']),
+            // The next cookie can follow an indexed name, as in a=user[id]=...
+            ']' if is_in_url && rest.starts_with('=') => true,
             c if SEPARATORS.contains(c) => {
-                !rest.starts_with(char::is_alphanumeric)
-                    || rest[run(rest, 0, is_name)..].starts_with(['=', ':'])
+                if let Some(n) = ")}]".find(*c)
+                    && open[n] > 0
+                {
+                    open[n] -= 1;
+                    return false;
+                }
+                ends_field(rest)
             }
             _ => !is_part(*c),
         }
     };
-    let end = text[at..].char_indices().find(is_end);
-    end.map_or(text.len(), |(length, _)| at + length)
+    let end = text[at..limit].char_indices().find(is_end);
+    end.map_or(limit, |(length, _)| at + length)
 }
 
 /// What was cut off at a separator from a value that was found.
-fn rests(text: &str, found: &[Span], spans: &mut Vec<Span>) {
+fn rests(text: &str, urls: &Urls, found: &[Span], spans: &mut Vec<Span>) {
     let is_cut = |span: &&Span| matches!(span.rule, "named-secret" | "authorization");
     let mut found: Vec<_> = found.iter().filter(is_cut).collect();
     found.sort_by_key(|span| span.from);
-    let mut ends = Ends::default();
+    // Extensions already covered by a longer span need no second scan.
+    let mut done = 0;
     for span in found {
-        let to = ends.of(text, span.from, span.to);
+        if span.from < done {
+            continue;
+        }
+        let to = match quote_before(text, span.from) {
+            Some(quote) => quoted_end(text, span.from, span.to, quote),
+            None => bare_end(text, span.to, urls.has(span.from)),
+        };
         if to > span.to {
+            done = to;
             spans.push(Span { to, ..*span });
         }
     }
@@ -205,39 +390,66 @@ fn rests(text: &str, found: &[Span], spans: &mut Vec<Span>) {
 
 /// `scheme://user:pass/word@host`. The `/` should be encoded there, and often is not.
 fn url_passwords(text: &str, spans: &mut Vec<Span>) {
-    for (at, sign) in text.match_indices("://") {
-        let is_part = |b: u8| b.is_ascii_graphic() && !is_quote(b) && !matches!(b, b'<' | b'>');
-        let user = near(text, at + sign.len(), |b| {
-            is_part(b) && !matches!(b, b'/' | b':' | b'@')
-        });
-        if !text[user..].starts_with(':') {
-            continue;
-        }
-        let from = user + 1;
-        let to = near(text, from, |b| is_part(b) && b != b'@');
-        let password = &text[from..to];
-        let is_port = || {
-            let first = password.split('/').next().unwrap_or_default();
-            first.bytes().all(|b| b.is_ascii_digit())
-        };
-        if text[to..].starts_with('@')
-            && password.contains('/')
-            && !is_port()
-            && !is_template(password, false)
-        {
-            spans.push(Span {
-                from,
-                to,
-                rule: "url-password",
-                named: password.len() >= 8,
+    let is_part = |b: u8| b.is_ascii_graphic() && !is_quote(b) && !matches!(b, b'<' | b'>');
+    let mut examined = 0;
+    // A bare :// inside the password does not begin another login.
+    let mut logins = text
+        .match_indices("://")
+        .filter_map(|(at, sign)| {
+            let begin = at + sign.len();
+            let colon = run(text, begin, |b| {
+                is_part(b) && !matches!(b, b'/' | b'@' | b':')
             });
+            text[colon..]
+                .starts_with(':')
+                .then_some((at, begin, colon + 1))
+        })
+        .peekable();
+    while let Some((at, begin, from)) = logins.next() {
+        // A scheme can itself be inside a password. Keep the reading
+        // across the whole run once, including its first and last @.
+        // Repeating it at each scheme would give gathering and the echo
+        // table quadratically many bytes, even with a cached last @.
+        let first = at >= examined;
+        if first {
+            examined = run(text, from, is_part);
+        }
+        let end = logins
+            .peek()
+            .map_or(examined, |&(next, _, _)| next.min(examined));
+        if first && end < examined {
+            url_readings(text, begin, from, examined, spans);
+        }
+        // Each individual login must also teach its own password. These
+        // slices are disjoint, even if a port has no @ before the next URL.
+        if from < end {
+            url_readings(text, begin, from, end, spans);
         }
     }
 }
 
+fn url_readings(text: &str, begin: usize, from: usize, end: usize, spans: &mut Vec<Span>) {
+    let run = &text[from..end];
+    let Some((password, rest)) = run.split_once('@') else {
+        return;
+    };
+    if password.contains('/') && !is_label(password) {
+        url_login(&text[begin..from + password.len()], begin, spans);
+    }
+    if let Some((tail, _)) = rest.rsplit_once('@')
+        && (password.contains('/') || tail.contains('/'))
+    {
+        url_login(
+            &text[begin..from + password.len() + 1 + tail.len()],
+            begin,
+            spans,
+        );
+    }
+}
+
 /// Behind the header's name any value is a secret, and elsewhere random letters are.
-fn authorizations(text: &str, lower: &str, spans: &mut Vec<Span>) {
-    for scheme in ["bearer", "basic", "token", "apikey"] {
+fn authorizations(text: &str, lower: &str, marks: Marks, urls: &Urls, spans: &mut Vec<Span>) {
+    for scheme in SCHEMES.iter().filter(|scheme| marks.has(scheme)) {
         for (at, _) in lower.match_indices(scheme) {
             let end = at + scheme.len();
             let from = run(text, end, |b| matches!(b, b' ' | b'\t'));
@@ -250,15 +462,12 @@ fn authorizations(text: &str, lower: &str, spans: &mut Vec<Span>) {
                 .strip_suffix(':')
                 .map(|name| name.trim_end_matches(is_between));
             let has_header = name.is_some_and(|name| name.ends_with("authorization"));
-            let to = bare_end(text, from);
+            let to = bare_end(text, from, urls.has(from));
             let value = beginning(text, from, to);
             let is_secret = if has_header {
-                value.len() >= 8
-                    && !is_usual(value)
-                    && !is_variable(value)
-                    && !is_template(value, false)
+                is_authorization(value)
             } else {
-                scheme != "token" && is_jumbled(value)
+                *scheme != "token" && is_jumbled(value)
             };
             if is_secret {
                 spans.push(Span {
@@ -272,6 +481,10 @@ fn authorizations(text: &str, lower: &str, spans: &mut Vec<Span>) {
     }
 }
 
+fn is_authorization(value: &str) -> bool {
+    value.len() >= 8 && !is_label(value)
+}
+
 /// A value, and the name that it is assigned to.
 struct Assigned<'a> {
     text: &'a str,
@@ -281,11 +494,29 @@ struct Assigned<'a> {
     /// Empty in `--name value`.
     sign: &'a str,
     from: usize,
-    to: usize,
+    /// None if the bare value goes beyond the sample.
+    to: Option<usize>,
+    in_url: bool,
 }
 
-fn named_values(text: &str, lower: &str, spans: &mut Vec<Span>) {
-    const SESSIONS: &[&str] = &["session", "sessid", "sid"];
+/// Only a run of plain characters is independent of the starting bracket depth
+/// and URL context. A rejected assignment may be followed by many nested ones,
+/// so stop at the sample limit until we know we need the whole value.
+fn bare_sample(text: &str, from: usize, in_url: bool, plain: &mut LastRun) -> Option<usize> {
+    let start = plain.end(from, |at| {
+        run(text, at, |b| is_name(b) || matches!(b, b'=' | b':'))
+    });
+    // One byte of lookahead for a trailing period.
+    let limit = text.ceil_char_boundary((from + BEGINNING + 1).min(text.len()));
+    let to = bare_until(text, start.min(limit), in_url, limit);
+    (to < limit || limit == text.len()).then(|| without_period(text, from, to))
+}
+
+fn without_period(text: &str, from: usize, to: usize) -> usize {
+    to - usize::from(text[from..to].ends_with('.'))
+}
+
+fn named_values(text: &str, lower: &str, marks: Marks, urls: &Urls, spans: &mut Vec<Span>) {
     for (names, is_sure, least, entropy) in [
         (SURE_NAMES, true, 8, 2.5),
         (&["passphrase"], true, 8, 2.5),
@@ -293,8 +524,19 @@ fn named_values(text: &str, lower: &str, spans: &mut Vec<Span>) {
         (VAGUE_NAMES, false, 16, 3.5),
         (SESSIONS, false, 16, 3.0),
     ] {
-        for known in names {
-            let mut ends = Ends::default();
+        // A sign or a space is between the name and its value.
+        let has_room = |known: &str| text.len() > known.len() + least;
+        for known in names
+            .iter()
+            .filter(|known| marks.has(known) && has_room(known))
+        {
+            let rule = if names == SESSIONS {
+                "cookie"
+            } else {
+                "named-secret"
+            };
+            let mut plain = LastRun::default();
+            let mut nested: Option<Assigned<'_>> = None;
             let mut done = 0;
             for (at, _) in lower.match_indices(known) {
                 let end = at + known.len();
@@ -322,16 +564,24 @@ fn named_values(text: &str, lower: &str, spans: &mut Vec<Span>) {
                         .take_while(|b| is_name(**b))
                         .count();
                 for (sign, from) in places(text, begin, name) {
-                    if from < done {
-                        continue;
+                    if from >= done
+                        && let Some(inner) = nested.take()
+                    {
+                        spans.push(inner.span(rule));
                     }
-                    let mut to = ends.of(text, from, from);
-                    let is_bare = quote_before(text, from).is_none();
-                    if is_bare && text[from..to].ends_with('.') {
-                        to -= 1;
-                    }
-                    let value = beginning(text, from, to);
-                    if value.len() < least || is_template(value, !is_bare) || is_path(value) {
+                    let quote = quote_before(text, from);
+                    let is_bare = quote.is_none();
+                    let in_url = urls.has(from);
+                    let to = match quote {
+                        Some(q) => Some(quoted_end(text, from, from, q)),
+                        None => bare_sample(text, from, in_url, &mut plain),
+                    };
+                    let value = beginning(text, from, to.unwrap_or(text.len()));
+                    if value.len() < least
+                        || is_label(value)
+                        || is_path(value)
+                        || assignment_project(text, from, value)
+                    {
                         continue;
                     }
                     let assigned = Assigned {
@@ -341,6 +591,7 @@ fn named_values(text: &str, lower: &str, spans: &mut Vec<Span>) {
                         sign,
                         from,
                         to,
+                        in_url,
                     };
                     let is_random = has_digit(value) && Counts::of(value).is_random(entropy);
                     let is_secret = if is_session {
@@ -355,18 +606,64 @@ fn named_values(text: &str, lower: &str, spans: &mut Vec<Span>) {
                                 && assigned.is_literal(value, is_bare))
                     };
                     if is_secret && (is_session || !is_described(rest)) {
-                        done = to;
-                        spans.push(Span {
-                            from,
-                            to,
-                            rule: if is_session { "cookie" } else { "named-secret" },
-                            named: true,
-                        });
+                        if in_url && is_bare && urls.nested(text, begin) {
+                            let full = bare_end(text, from, false);
+                            spans.push(Span {
+                                from,
+                                to: without_period(text, from, full),
+                                rule,
+                                named: true,
+                            });
+                        }
+                        // Hiding the outer expression is not enough. Its arguments
+                        // can appear separately, including in an earlier line.
+                        // For overlapping long runs only scan the outermost and
+                        // innermost values to the end, never every suffix.
+                        if from < done && to.is_none() {
+                            nested = Some(assigned);
+                        } else {
+                            let span = assigned.span(rule);
+                            done = done.max(span.to);
+                            spans.push(span);
+                        }
                     }
                 }
             }
+            if let Some(inner) = nested {
+                spans.push(inner.span(rule));
+            }
         }
     }
+}
+
+/// A project name can itself end in "token:". Only the ID in the project
+/// header of an assignment has this grammar. Hooks quote the line feeds.
+fn assignment_project(text: &str, from: usize, value: &str) -> bool {
+    let Some(id) = value.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    let Some((uuid, number)) = id.split_once(".project.") else {
+        return false;
+    };
+    if uuid.len() != 36
+        || !has_uuid(uuid)
+        || number.is_empty()
+        || !number.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let rest = &text[from + value.len()..];
+    let before = &text[..from];
+    ["\n", r"\n"].iter().any(|sep| {
+        if !rest.starts_with(sep) {
+            return false;
+        }
+        let mut lines = before.rsplit(sep);
+        lines
+            .next()
+            .is_some_and(|line| line.starts_with("Project: "))
+            && matches!(lines.next(), Some("Role: worker" | "Role: orchestrator"))
+    })
 }
 
 /// `secretary` is no name of a secret, and `clientSecretKey` is.
@@ -415,25 +712,45 @@ fn places(text: &str, begin: usize, name: usize) -> impl Iterator<Item = (&str, 
 }
 
 impl Assigned<'_> {
+    fn span(&self, rule: &'static str) -> Span {
+        Span {
+            from: self.from,
+            to: self.end(),
+            rule,
+            named: true,
+        }
+    }
+
+    fn end(&self) -> usize {
+        self.to.unwrap_or_else(|| {
+            let to = bare_end(self.text, self.from, self.in_url);
+            without_period(self.text, self.from, to)
+        })
+    }
+
     /// Whether the value itself stands here, and not a variable, a type or a sentence.
     /// This does not ask if it looks random, so it is only for names that are sure.
     fn is_literal(&self, value: &str, is_bare: bool) -> bool {
         let Self { text, sign, .. } = *self;
-        let is_one_word = value.bytes().all(|b| b.is_ascii_lowercase());
-        // `current-password`, `auth.password.label` and `dbPassword` name one.
-        let lower = value.to_ascii_lowercase();
-        let is_name_of_one = SURE_NAMES.iter().any(|name| lower.contains(name)) && !is_one_word;
-        if !value.is_ascii() || is_usual(value) || is_variable(value) || is_name_of_one {
-            return false;
-        }
-        let next = text.as_bytes().get(self.to).copied();
         if !is_bare {
             // Prose that quotes code: "It checks the password: `validateLogin`". Without
             // the other quote it is the first word of a sentence.
             let is_code = text[..self.from].ends_with('`')
                 && value.bytes().all(is_word)
                 && value.contains(|c: char| c == '_' || c.is_ascii_uppercase());
-            return !is_code && next.is_some_and(is_quote);
+            return !is_code
+                && text
+                    .as_bytes()
+                    .get(self.end())
+                    .copied()
+                    .is_some_and(is_quote);
+        }
+        let is_one_word = value.bytes().all(|b| b.is_ascii_lowercase());
+        // `current-password`, `auth.password.label` and `dbPassword` name one.
+        let lower = value.to_ascii_lowercase();
+        let is_name_of_one = SURE_NAMES.iter().any(|name| lower.contains(name)) && !is_one_word;
+        if !value.is_ascii() || is_usual(value) || is_variable(value) || is_name_of_one {
+            return false;
         }
         if has_mark(value) {
             return true;
@@ -465,10 +782,9 @@ impl Assigned<'_> {
         // The rest is only for a line of a config.
         let mut line = before.bytes().rev();
         let first = line.find(|b| !matches!(b, b' ' | b'\t' | b'-' | b'*'));
-        // Other names on the line can have values with the same end, and must not read the
-        // spaces behind it again.
+        // Only the first name of a line may read to the end of a rejected bare value.
         let is_line = first.is_none_or(|b| b == b'\n') && {
-            let after = text[self.to..].trim_start_matches([' ', '\t']);
+            let after = text[self.end()..].trim_start_matches([' ', '\t']);
             after.is_empty() || after.starts_with(['\n', '\r', '#'])
         };
         let is_plain = is_one_word && !value.ends_with("ed");
@@ -512,15 +828,32 @@ fn curl_cookies(text: &str, spans: &mut Vec<Span>) {
             b';' | b'|' => is_curl = false,
             b'&' if text[at..].starts_with("&&") => is_curl = false,
             b'"' | b'\'' => is_curl = is_line,
-            b' ' if is_curl && ["-b", "--cookie"].iter().any(|f| text[..at].ends_with(f)) => {
-                let first = near(text, at, |b| is_quote(b) || b == b' ');
+            b'-' if is_curl => {
+                let rest = &text[at..];
+                // A separate argument also works after a joined line or other flags.
+                // For attached arguments require a word start, or "-b-b-b..." would
+                // scan the same word at every dash.
+                let word = text[..at].ends_with([' ', '\t', '\n']);
+                let start = if rest.starts_with("-b ")
+                    || rest.starts_with("-b\t")
+                    || (word && rest.starts_with("-b"))
+                {
+                    at + 2
+                } else if word && rest.starts_with("--cookie=") {
+                    at + "--cookie=".len()
+                } else if rest.starts_with("--cookie ") || rest.starts_with("--cookie\t") {
+                    at + "--cookie".len()
+                } else {
+                    continue;
+                };
+                let first = near(text, start, |b| is_quote(b) || matches!(b, b' ' | b'\t'));
                 // The cookie ends with its word, which can go on after quotes or with them, as
                 // in `'a='b` and `a='b'`. If it ended with the text, each flag would read that.
                 let part = match quote_before(text, first) {
                     Some(_) => after_quotes(text, first),
-                    None => bare_end(text, first),
+                    None => bare_end(text, first, true),
                 };
-                let end = bare_end(text, run(text, part, is_quote));
+                let end = bare_end(text, run(text, part, is_quote), true);
                 cookie_header(&text[..end], first, spans);
             }
             _ => {}
@@ -569,7 +902,7 @@ fn cookie_header(text: &str, first: usize, spans: &mut Vec<Span>) -> usize {
                 let quote = quote_before(text, from).filter(|_| is_quoted);
                 let to = match quote {
                     Some(quote) => quoted_end(text, from, from, quote),
-                    None => bare_end(text, from),
+                    None => bare_end(text, from, true),
                 };
                 let value = beginning(text, from, to);
                 if is_cookie
@@ -577,15 +910,13 @@ fn cookie_header(text: &str, first: usize, spans: &mut Vec<Span>) -> usize {
                     && !COOKIE_ATTRIBUTES.contains(&name.to_ascii_lowercase().as_str())
                     && !is_usual(value)
                     && !is_variable(value)
-                    && !is_template(value, true)
-                    // The bracket at its end is not in the value, so it is no template.
-                    && !value.starts_with("[REDACTED:")
+                    && !is_label(value)
                 {
                     spans.push(Span {
                         from,
                         to,
                         rule: "cookie",
-                        named: Counts::of(value).is_random(3.0) || is_jumbled(value),
+                        named: true,
                     });
                 }
                 at = match quote {
@@ -616,35 +947,7 @@ fn beginning(text: &str, from: usize, to: usize) -> &str {
     &text[from..text.floor_char_boundary(to.min(from + BEGINNING))]
 }
 
-/// `${NAME}`, `<password>` and `f(x)` say where the secret is. In quotes, a bracket
-/// without its other half is only a character.
-fn is_template(value: &str, is_quoted: bool) -> bool {
-    match value.as_bytes() {
-        // A hash has `$2a$` and a cookie `%7B`.
-        [b'$', next, ..] if !next.is_ascii_digit() => return true,
-        [b'%', one, two, ..] if !(one.is_ascii_hexdigit() && two.is_ascii_hexdigit()) => {
-            return true;
-        }
-        _ => {}
-    }
-    let value = value.trim_start_matches(['$', '%']);
-    if !is_quoted {
-        // `key: &Name`
-        return value.starts_with(SEPARATORS) || is_placeholder(value, &Counts::of(value));
-    }
-    let pairs = [('(', ')'), ('{', '}'), ('[', ']'), ('<', '>')];
-    let has_pair = |(open, close)| {
-        value
-            .find(open)
-            .is_some_and(|at| value[at..].contains(close))
-    };
-    pairs.into_iter().any(has_pair)
-        || value
-            .bytes()
-            .all(|b| matches!(b, b'*' | b'x' | b'X' | b'.'))
-}
-
-fn is_usual(value: &str) -> bool {
+pub(super) fn is_usual(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     USUAL.contains(&lower.as_str()) || (lower.starts_with("your") && !has_digit(value))
 }
@@ -709,7 +1012,7 @@ fn has_uuid(value: &str) -> bool {
     })
 }
 
-fn has_digit(value: &str) -> bool {
+pub(super) fn has_digit(value: &str) -> bool {
     value.bytes().any(|b| b.is_ascii_digit())
 }
 
@@ -733,9 +1036,10 @@ fn is_jumbled(value: &str) -> bool {
         length / 4
     };
     let is_part = |b: &u8| b.is_ascii_alphanumeric() || b"+/=-".contains(b);
+    // Most values have few capitals, so that comes first.
     length >= 16
-        && bytes.iter().all(is_part)
         && count(u8::is_ascii_uppercase) >= least
+        && bytes.iter().all(is_part)
         && count(u8::is_ascii_lowercase) >= length / 5
         && pairs(|one, other| one != other) >= least
         && pairs(|one, other| one && other) >= length / 12
@@ -857,7 +1161,12 @@ mod tests {
     #[test]
     fn a_value_is_taken_out_to_its_end() {
         for (before, secret, after) in [
+            ("password: ", "Tr0ub4dor&3xyz", ""),
             ("password: ", "Ab12Cd34&3xyz", ""),
+            ("password: ", "Ab12Cd34&xyz=1", ""),
+            ("PASSWORD=", "Ab12Cd34&x:yz&z=1", " next"),
+            ("Authorization: Bearer ", "0a1b2c3d4e5f6789&xyz=1", "'"),
+            ("Is it so? password: ", "Ab12Cd34&xyz=1", ""),
             ("password: ", "Ab12c&3xyz99", "\nnext"),
             ("password: ", "AbCdEfGh&3xyz", ""),
             ("PASSWORD=", "Ab12,Cd34;3x)y}z]4", " next"),
@@ -877,6 +1186,8 @@ mod tests {
                 "a1B2c3d4e5F6g7H8",
                 "&page=2&user=me",
             ),
+            ("GET /login?password=", "Ab12Cd34", "&page=2 HTTP/1.1"),
+            ("/login?a&password=", "Ab12Cd34", "&page=2"),
             ("{password: ", "Ab12Cd34", ", user: me}"),
             ("connect(password=", "Ab12Cd34", ");"),
             ("<password>", "Ab12Cd34", "</password>"),
@@ -886,6 +1197,45 @@ mod tests {
         }
         let twice = redact("password: Ab12Cd34&3xyz\nIt was Ab12Cd34&3xyz.");
         assert!(!twice.contains("3xyz"), "{twice}");
+    }
+
+    #[test]
+    fn a_public_sounding_name_does_not_exempt_a_key() {
+        let build = "build-a81b4c5d6e7f80912233445566778899aabbccdd";
+        let uuid = "9f8e7d6c-5b4a-3210-fedc-ba9876543210";
+        for value in [build, &build[6..], uuid, &randomish(4, 40)] {
+            for name in [
+                "cache key",
+                "Cache-Key",
+                "cache_keys",
+                "cacheKey",
+                "prompt_cache_key",
+                "S3_OBJECT_KEY",
+                "s3ObjectKey",
+                "partitionKey",
+                "foreign_key",
+                "Idempotency-Key",
+                "public key",
+                "PUBLIC_KEY",
+                "key",
+                "deploy key",
+                "encryption_key",
+                "republic key",
+                "unpublicKey",
+                "public_key_token",
+                "publicSecretKey",
+                "private_key",
+                "cache_api_key",
+                // Azure has its access keys under these names.
+                "Primary Key",
+                "primaryKey",
+                "PRIMARY_KEY",
+                "secondaryKey",
+            ] {
+                hides(&format!("{name}: "), value, "");
+                hides(&format!("{{\"{name}\": \""), value, "\"}");
+            }
+        }
     }
 
     #[test]
@@ -907,7 +1257,7 @@ mod tests {
     #[test]
     fn a_secret_that_is_repeated_leaves_room_for_the_others() {
         let (one, other) = (randomish(8, 32), randomish(9, 32));
-        let many = format!("SECRET={one}\n").repeat(super::super::MOST_ECHOES);
+        let many = format!("SECRET={one}\n").repeat(super::super::MOST);
         let out = redact(&format!("{many}SECRET={other}\nIt was {other}."));
         assert!(!out.contains(&other));
     }
@@ -1007,6 +1357,32 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_examples_can_be_credentials() {
+        for (before, value, after) in [
+            (
+                "fn encrypt(keys: ",
+                "&FixsliceKeys128",
+                ", blocks: &BatchBlocks)",
+            ),
+            ("Cookie: session=", "${SESSION}", ""),
+            ("API_KEY=", "${API_KEY_2}", ""),
+            ("http://localhost:", "4873/", "@types/node"),
+            ("secret: \"", "DATABASE_PASSWORD", "\""),
+            ("password: \"", "current-password", "\""),
+            ("password = \"", "db_password", "\""),
+            ("password: \"", "auth.password.label", "\""),
+            ("\"password\": \"", "Contraseña", "\""),
+            ("\"password\": \"", "Required", "\""),
+            ("PASSWORD=\"", "$DB_PASSWORD", "\""),
+            ("password: \"", "<your-password>", "\""),
+            ("Authorization: Bearer ", "YOUR_ACCESS_TOKEN", ""),
+            ("Authorization: Basic ", "authentication", ""),
+        ] {
+            hides(before, value, after);
+        }
+    }
+
+    #[test]
     fn code_about_secrets_stays_as_it_is() {
         keeps(&[
             "password = getPassword()",
@@ -1033,7 +1409,6 @@ mod tests {
             "let key = Key::<XChaCha20Poly1305>::generate();",
             "let pkey = LcPtr::<EVP_PKEY>::parse(bytes, EVP_PKEY_X25519)?;",
             "pub const TOKEN_KEY: DISPID_InkCollectorEvent = 5;",
-            "fn encrypt(keys: &FixsliceKeys128, blocks: &BatchBlocks)",
             "key_call_backs: *const CFDictionaryKeyCallBacks,",
             "keyCallBacks: CFDictionaryKeyCallBacks,",
             "fn login(user: &str, password: &str) -> Result<Session>",
@@ -1042,9 +1417,6 @@ mod tests {
             "const { password, accessToken } = credentials;",
             "apiKey: process.env.ANTHROPIC_API_KEY,",
             "api_key_env: \"ANTHROPIC_API_KEY\"",
-            "secret: \"DATABASE_PASSWORD\"",
-            "password: \"current-password\"",
-            "password = \"db_password\"",
             "const SECRET_PREFIX = \"sk_live_\";",
             "secretKeyID = \"my-secret-key-name\"",
             "secretStoreARN = \"arn:aws:secretsmanager\"",
@@ -1054,8 +1426,6 @@ mod tests {
             "BUILD_PASS=production TEST_PASS=succeeded",
             "password: ${{ secrets.DEPLOY_PASSWORD }}",
             "PASSWORD=$(pass show db)",
-            "PASSWORD=\"$DB_PASSWORD\"",
-            "password: \"<your-password>\"",
             "API_KEY=your-api-key-here",
             "PASSWORD=<your password>",
             "PASSWORD=changeme",
@@ -1065,8 +1435,6 @@ mod tests {
             "private_key: ./certs/server.pem",
             "secretName: my-app-tls-cert",
             "passwordField = \"password-input\"",
-            "password: \"auth.password.label\"",
-            "\"password\": \"Contraseña\"",
             "<input type=\"password\" name=\"password\" autocomplete=\"current-password\">",
             "tool --cache-key build-linux-stable-release-2",
             "aws s3api get-object --key backup-2026-12-30.tar.gz",
@@ -1074,12 +1442,9 @@ mod tests {
             "cli --token \"next_token_of_the_stream\"",
             "The --password argument is read once.",
             "Authorization: Bearer <token>",
-            "Authorization: Bearer YOUR_ACCESS_TOKEN",
-            "Authorization: Basic authentication",
             "The bearer authentication-scheme needs a header.",
             "It hashes the password: `validateLogin` does the rest.",
             "It reads the secret: `load_from_disk`, then `client_secret`.",
-            "http://localhost:4873/@types/node",
         ]);
     }
 
@@ -1088,7 +1453,6 @@ mod tests {
         keeps(&[
             "Set-Cookie: name=value; Path=/",
             "Cookie: theme=dark; lang=en-US",
-            "Cookie: session=${SESSION}",
             "let cookie = format!(\"ono_session={token}; HttpOnly; Path=/\");",
             "Cookie: the browser sends it with each request.",
             "const cookie = parseCookie(request.headers.cookie);",
@@ -1133,7 +1497,6 @@ mod tests {
             "Tests: first_pass: optimizer, tests_passed: everything",
             "\"password\": \"Enter your password\"",
             "\"password\": \"At least 8 characters\"",
-            "\"password\": \"Required\"",
             "name: correct-horse-battery-staple",
             "image: registry.test/team/app-server-main",
             "monkey: some-long-ordinary-value",
