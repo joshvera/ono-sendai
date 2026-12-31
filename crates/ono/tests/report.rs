@@ -711,6 +711,18 @@ fn the_server_for_handoffs_separates_reads_from_writes() {
         assert_eq!(tool["annotations"]["readOnlyHint"], false);
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         if tool["name"] == "record" {
+            let start = &tool["inputSchema"]["properties"]["next"]["properties"]["starts"]["items"];
+            let late = &start["properties"]["late"];
+            let unclaimed = ono_handoff::record::Late { claimed: None };
+            assert_eq!(
+                serde_json::to_value(unclaimed).unwrap()["claimed"],
+                Value::Null
+            );
+            assert_eq!(
+                late["properties"]["claimed"]["oneOf"],
+                json!([{"type":"integer","minimum":1},{"type":"null"}]),
+                "keep the null claim shown by status without admitting revision zero"
+            );
             assert_eq!(
                 tool["inputSchema"]["required"],
                 json!(["task", "operation", "expected", "next"])

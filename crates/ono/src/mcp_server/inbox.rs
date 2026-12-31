@@ -93,7 +93,7 @@ fn record_tool() -> Value {
     let start = object(
         json!({
             "id":text, "against":revision, "how":how,
-            "late":object(json!({"claimed":revision}), &[]),
+            "late":object(json!({"claimed":{"oneOf":[revision,{"type":"null"}]}}), &[]),
         }),
         &["id", "against", "how"],
     );
