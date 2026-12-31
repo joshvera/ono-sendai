@@ -352,6 +352,199 @@ fn a_transcript_whose_names_are_known_holds_up_no_long_result() {
     home.absent(VALUE);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Return {
+    Moved,
+    Compressed,
+    Retimed,
+    Result,
+    Unchanged,
+}
+
+#[test]
+fn a_return_after_archiving_cleans_the_record() {
+    returning_file(Return::Moved, false);
+    returning_file(Return::Moved, true);
+}
+
+#[test]
+fn a_return_after_compression_cleans_the_record() {
+    returning_file(Return::Compressed, false);
+    returning_file(Return::Compressed, true);
+}
+
+#[test]
+fn a_return_after_a_touch_cleans_the_record() {
+    returning_file(Return::Retimed, false);
+    returning_file(Return::Retimed, true);
+}
+
+#[test]
+fn a_return_of_a_long_result_cleans_the_transcript() {
+    returning_file(Return::Result, false);
+    returning_file(Return::Result, true);
+}
+
+#[test]
+fn a_return_with_the_original_stamp_cleans_the_record() {
+    returning_file(Return::Unchanged, false);
+    returning_file(Return::Unchanged, true);
+}
+
+fn returning_file(case: Return, restart: bool) {
+    let home = Home::new();
+    let (session, names) = if case == Return::Result {
+        ("claude-pair", home.result("pair", "names.txt", named()))
+    } else {
+        (
+            "codex-pair",
+            home.codex("pair", "names", &format!("{}\n", named())),
+        )
+    };
+    home.record().pass().unwrap();
+    let away = home.0.join("away");
+    fs::rename(&names, &away).unwrap();
+    let repeats = if case == Return::Result {
+        home.claude("pair", &line(VALUE))
+    } else {
+        home.codex("pair", "repeats", &format!("{VALUE}\n"))
+    };
+    let mut record = home.record();
+    assert_all_is_well(&mut record);
+    assert!(!record.knows(session, VALUE));
+    assert!(home.text(session).contains(VALUE));
+    if restart {
+        drop(record);
+        record = home.record();
+    }
+    match case {
+        Return::Moved => {
+            let dir = home.0.join(".codex/archived_sessions");
+            fs::create_dir_all(&dir).unwrap();
+            fs::rename(away, dir.join("names.jsonl")).unwrap();
+        }
+        Return::Compressed => {
+            let bytes = zstd::encode_all(&fs::read(away).unwrap()[..], 3).unwrap();
+            fs::write(names.with_extension("jsonl.zst"), bytes).unwrap();
+        }
+        Return::Unchanged | Return::Retimed | Return::Result => {
+            fs::rename(away, &names).unwrap();
+            if case != Return::Unchanged {
+                fs::File::open(&names)
+                    .unwrap()
+                    .set_modified(
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1234567890),
+                    )
+                    .unwrap();
+            }
+        }
+    }
+    if restart {
+        record
+            .pass_with(&mut |_, point| {
+                if point == Point::Gathered {
+                    return Err("stop before cleaning".into());
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(!record.knows(session, VALUE));
+        assert!(home.text(session).contains(VALUE));
+    }
+    assert_all_is_well(&mut record);
+    assert!(
+        record.knows(session, VALUE),
+        "{case:?}: did not read the returning file"
+    );
+    assert!(
+        !home.text(session).contains(VALUE),
+        "{case:?}: the writer knows a value still stored in clear text"
+    );
+    home.absent(VALUE);
+    record
+        .pass_with(&mut |_, point| {
+            assert_eq!(point, Point::Reading, "did not settle after {case:?}");
+            Ok(())
+        })
+        .unwrap();
+    append(&repeats, "next\n");
+    assert_all_is_well(&mut record);
+    assert!(home.text(session).ends_with("next\n"));
+    assert!(!home.text(session).contains(VALUE));
+    assert_eq!(home.scalar("SELECT count(*) FROM source"), 2);
+    home.absent(VALUE);
+}
+
+#[test]
+fn a_return_of_the_original_result_after_a_replacement_cleans_the_transcript() {
+    for same_length in [false, true] {
+        let home = Home::new();
+        let names = home.result("pair", "names.txt", named());
+        home.record().pass().unwrap();
+        let away = home.0.join("away");
+        fs::rename(&names, &away).unwrap();
+
+        let replacement = if same_length {
+            "x".repeat(named().len())
+        } else {
+            "other".into()
+        };
+        home.result("pair", "names.txt", &replacement);
+        home.claude("pair", &line(VALUE));
+        let mut record = home.record();
+        assert_all_is_well(&mut record);
+        assert!(!record.knows("claude-pair", VALUE));
+        assert!(home.text("claude-pair").contains(VALUE));
+        assert!(!home.text("claude-pair").contains(&replacement));
+        drop(record);
+
+        fs::rename(away, &names).unwrap();
+        let mut record = home.record();
+        assert_all_is_well(&mut record);
+        assert!(
+            record.knows("claude-pair", VALUE),
+            "restoring the original must trigger a read"
+        );
+        assert!(!home.text("claude-pair").contains(VALUE));
+        home.absent(VALUE);
+    }
+}
+
+#[test]
+fn a_move_without_a_name_or_new_lines_preserves_the_old_rules() {
+    let home = Home::new();
+    let first = home.codex("pair", "first", "one\n");
+    let second = home.codex("pair", "second", "two\n");
+    home.record().pass().unwrap();
+    old(&home);
+    fs::rename(&first, first.with_file_name("moved.jsonl")).unwrap();
+    let mut record = home.record();
+    assert_all_is_well(&mut record);
+    assert_eq!(record.status().unwrap().older_rules, 1);
+    append(&second, "next\n");
+    assert_all_is_well(&mut record);
+    assert_eq!(record.status().unwrap().older_rules, 0);
+}
+
+#[test]
+fn a_new_name_in_either_budget_cleans_older_copies() {
+    for (field, value) in [
+        ("cache_key", "build-cache-item-0077"),
+        ("password", "green-orchard-77"),
+    ] {
+        let home = Home::new();
+        let path = home.codex("pair", "pair", &format!("{value}\n"));
+        let mut record = home.record();
+        assert_all_is_well(&mut record);
+        assert!(home.text("codex-pair").contains(value));
+        append(&path, format!("{}\n", json!({field: value})));
+        assert_all_is_well(&mut record);
+        assert!(record.knows("codex-pair", value));
+        assert!(!home.text("codex-pair").contains(value), "{field}");
+        home.absent(value);
+    }
+}
+
 #[test]
 fn names_that_come_back_with_their_file_clean_what_was_stored_meanwhile() {
     for restarts in [false, true] {

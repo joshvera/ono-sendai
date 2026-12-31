@@ -115,6 +115,7 @@ impl Drive for Names {
         let disk = Disk::look(&self.home)?;
         let (mut files, mut passes_over) = (vec![], vec![]);
         let mut at = json!("None");
+        let mut needs_read = false;
         for (naming, _) in NAMING {
             let path = self.path(naming)?;
             files.push((
@@ -125,8 +126,18 @@ impl Drive for Names {
                     Ok(_) => "Open",
                 },
             ));
-            if disk.sources.iter().any(|source| source.path == path) {
+            if let Some(source) = disk.sources.iter().find(|source| source.path == path) {
                 at = json!({"Some":naming});
+                // This drive only renames a file or changes its permissions.
+                // A different timestamp on disk must come from the writer.
+                let live = if path.try_exists()? {
+                    path.clone()
+                } else {
+                    self.elsewhere(naming)
+                };
+                use std::os::unix::fs::MetadataExt;
+                let info = live.symlink_metadata()?;
+                needs_read = source.mtime != info.mtime() * 1_000_000_000 + info.mtime_nsec();
             }
             if self.writer()?.is(&Ask::PassesOver(path))? {
                 passes_over.push(naming);
@@ -150,7 +161,7 @@ impl Drive for Names {
         })?;
         Ok(json!({
             "files": pairs(files), "repeats": self.repeats, "path": at, "stored": stored,
-            "knows": knows, "passes_over": passes_over,
+            "knows": knows, "passes_over": passes_over, "needs_read":needs_read,
         }))
     }
 

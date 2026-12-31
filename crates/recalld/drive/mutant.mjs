@@ -35,7 +35,7 @@ const rules = {
   makes_a_source_of_a_copy: [["copy", "if p.input.result.is_none()\n                && batch", "if false\n                && batch"]],
   // Cleans
   gathers_only_from_new_lines: [["copy", "&scan.text[..split],", "\"\","]],
-  cleans_nothing_first: [["copy", "if fresh && !sources.is_empty() && (found || self.older(name)?) {", "if false {"]],
+  cleans_nothing_first: [["copy", "if came_back || fresh && !sources.is_empty() && (found || self.older(name)?) {", "if false {"]],
   remembers_what_was_not_stored: [
     ["copy", copies, "if let Err(e) = " + copies.replace("?;", "") + " {\n            self.sessions.insert(name.to_owned(), memory);\n            return Err(e);\n        }"],
     ["maintenance", "Err(e) if concerns_all(&e) => return Err(e),", "Err(e) if concerns_all(&e) => {\n                    self.sessions.insert(name, memory);\n                    return Err(e);\n                }"],
@@ -61,7 +61,9 @@ const rules = {
     ["copy", "!memory.heard.contains(&s.id)\n", "false\n"],
     ["copy", ".any(|s| s.path == input.path && memory.heard.contains(&s.id)) =>", ".any(|_| true) =>"],
   ],
-  cleans_nothing_when_a_name_comes_back: [["copy", "found |= returned && sources.len() > 1;", ""]],
+  cleans_nothing_when_a_name_comes_back: [["copy", "let came_back = returned && sources.len() > 1;", "let came_back = false;"]],
+  waits_for_an_append_after_a_move: [["copy", "let came_back = returned && sources.len() > 1;", "let came_back = fresh && returned && sources.len() > 1;"]],
+  trusts_an_absent_files_stamp: [["copy", "if !memory.heard.contains(&source.id)", "if false"]],
   // Trouble
   ends_at_the_first_error: [["copy", "error.is::<Stopped>()", "true"]],
   refuses_a_file_that_grew: [["files", "if self.result.is_some() && stamp != self.stamp {", "if stamp != self.stamp {"]],

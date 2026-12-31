@@ -15,6 +15,7 @@
 //           lists them and the moment when it opens them. One of them must not hold up the others.
 // `Session`: what the redactor keeps of one session, and which text it takes out because of it. A drive test at the end
 //           replays it against `Secrets` in `ono-harnesses`. `Cleans` takes that for granted.
+// `Echoes` checks individual logins, authorization fields, assignment tags and room for credentials after vague keys.
 // `Family`: a session, its subagent, and the subagent's own. The person forgets the first.
 // `Reads`:  several searches at once while the file grows. Which lines each has to see, also of the sessions that it only
 //           counts, and what two readers would do. All wordings of one search are one search here: they wait for one pass.
@@ -25,12 +26,12 @@
 // feed is not read. One action of `recalld` is at most one transaction in one of its two databases, and a crash can come
 // between any two.
 //
-// Drives replay `Session` against the redactor, and `Store`, `Files`, `Cleans`, `Names`, `Trouble` and `Family` against the
+// Drives replay `Session` and `Echoes` against the redactor, and `Store`, `Files`, `Cleans`, `Names`, `Trouble` and `Family` against the
 // record of step 2. For each rule there is a copy of the code without it, and it has to break the same property as the model
 // without it. In the drive of `Cleans` the disk is full at times, and the bytes of the database and of its log are searched
 // for what should be erased.
 //
-// Not modeled, so they need tests: the redactor's rules but for those of `Session`, parsing, ranking, a file that is changed in
+// Not modeled, so they need tests: the redactor's rules but for those of `Session` and `Echoes`, parsing, ranking, a file that is changed in
 // place (none was seen to do that), a disk that loses what it had synced, and copies of a session's text in other sessions.
 // Vectors are step 6, and need a part of their own then.
 
@@ -705,6 +706,8 @@ model store {
     const FORGETS_COPIES_WITH_THE_NAMES = true;
     const WAITS_FOR_WHAT_IT_CANNOT_READ = true;
     const CLEANS_WHEN_A_NAME_COMES_BACK = true;
+    const CLEANS_WITHOUT_NEW_LINES = true;
+    const INVALIDATES_ABSENT_FILES = true;
     const GOES_ON_AFTER_AN_ERROR = true;
     const TAKES_A_FILE_THAT_GREW = true;
     const SAYS_WHAT_IS_LEFT_BEHIND = true;
@@ -2237,6 +2240,8 @@ model a_name_can_be_cut_off {
 const FORGETS_COPIES_WITH_THE_NAMES: Bool;
 const WAITS_FOR_WHAT_IT_CANNOT_READ: Bool;
 const CLEANS_WHEN_A_NAME_COMES_BACK: Bool;
+const CLEANS_WITHOUT_NEW_LINES: Bool;
+const INVALIDATES_ABSENT_FILES: Bool;
 
 type Naming =
     | Former
@@ -2256,6 +2261,8 @@ struct Names {
     // ─── `record.db` ───
     // The path at which the line that names it was read, once it is stored.
     path: Option<Naming>,
+    // A pass stored lines without this file. Its old stamp no longer excuses a read.
+    needs_read: Bool,
     stored: Seq<Text>,
     // ─── In its memory ───
     knows: Bool,
@@ -2272,6 +2279,7 @@ impl Names {
             files: {Former -> Open, Latter -> Absent},
             repeats: 0,
             path: None,
+            needs_read: false,
             stored: [],
             knows: false,
             passes_over: {},
@@ -2324,7 +2332,10 @@ impl Names {
     }
 
     fn has_news(self) -> Bool {
-        self.repeats > self.stored.len() || self.path == None && self.readable() != {}
+        self.repeats > self.stored.len()
+        || exists n in self.readable() {
+            self.path != Some(n) || self.needs_read
+        }
     }
 
     // It has forgotten the names, and the file that they were in cannot be read. The new lines wait for it.
@@ -2358,11 +2369,14 @@ impl Names {
             if keeps_its_path || reads == {} { {self.path} } else { {Some(n) for n in reads} }
         );
         // A line that was read before names it as well, if its file was away in between.
-        let cleans = knows && !self.knows && (self.path == None || CLEANS_WHEN_A_NAME_COMES_BACK);
+        let fresh = self.repeats > self.stored.len();
+        let cleans = knows && !self.knows
+            && (self.path == None || CLEANS_WHEN_A_NAME_COMES_BACK && (fresh || CLEANS_WITHOUT_NEW_LINES));
         let others = Names::texts(self.repeats - self.stored.len(), knows);
         Names {
             ..self,
             path,
+            needs_read: reads == {} && (self.needs_read || INVALIDATES_ABSENT_FILES && fresh && !knows && path != None),
             stored: if cleans { Names::texts(self.stored.len(), true) } else { self.stored } ++ others,
             knows,
             passes_over: self.passes_over | {n for n in reads if path != Some(n)},
@@ -2410,6 +2424,17 @@ impl Names {
         }
     }
 
+    // The archived copy alone must trigger a pass, even with no outstanding append.
+    action leads_to_an_archived_copy(self) -> Self {
+        any {
+            self.pass(),
+            self.starts_again(),
+            self.file_changes(Former, Absent),
+            self.harness_repeats_it(),
+            self.file_changes(Latter, Open),
+        }
+    }
+
     action next(self) -> Names {
         any {
             self.harness_repeats_it(),
@@ -2433,6 +2458,11 @@ impl Names {
         }
     }
 
+    fn a_missing_name_must_be_read_on_return(self) -> Bool {
+        self.path != None && WithSecret in {self.stored[n] for n in 0..self.stored.len()}
+        ==> self.needs_read
+    }
+
     // Witness: what the design admits. Both files were gone when the line came.
     fn nothing_is_stored_without_its_name(self) -> Bool {
         !exists p in 0..self.stored.len() {
@@ -2448,6 +2478,7 @@ model names {
     invariants = [
         Names::no_name_is_missed_that_is_there,
         Names::what_it_knows_is_stored_nowhere,
+        Names::a_missing_name_must_be_read_on_return,
     ];
     step_properties = [];
 }
@@ -2468,6 +2499,7 @@ model a_file_that_cannot_be_read_is_taken_for_gone {
 model a_name_comes_back_and_nothing_is_cleaned {
     ..names;
     const CLEANS_WHEN_A_NAME_COMES_BACK = false;
+    invariants = [Names::what_it_knows_is_stored_nowhere];
     expect = invariant(Names::what_it_knows_is_stored_nowhere);
 }
 
@@ -4017,6 +4049,7 @@ test shipped_passes_over_the_only_copy {
 
 model record_takes_a_shut_file_for_gone {
     ..names_record;
+    next = Names::leads_to_a_file_that_comes_back;
     const WAITS_FOR_WHAT_IT_CANNOT_READ = false;
     invariants = [Names::no_name_is_missed_that_is_there];
     step_properties = [];
@@ -4052,6 +4085,41 @@ test shipped_cleans_nothing_when_a_name_comes_back {
     steps = 40;
     coverage = partial;
     expect = invariant(Names::what_it_knows_is_stored_nowhere);
+}
+
+model record_waits_for_an_append_after_a_move {
+    ..names_record;
+    const CLEANS_WITHOUT_NEW_LINES = false;
+    next = Names::leads_to_an_archived_copy;
+    invariants = [Names::what_it_knows_is_stored_nowhere];
+    expect = invariant(Names::what_it_knows_is_stored_nowhere);
+}
+
+test shipped_waits_for_an_append_after_a_move {
+    ..names_drive;
+    model = record_waits_for_an_append_after_a_move;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["waits_for_an_append_after_a_move", "names"];
+    coverage = partial;
+    expect = invariant(Names::what_it_knows_is_stored_nowhere);
+}
+
+model record_trusts_an_absent_files_stamp {
+    ..names_record;
+    const INVALIDATES_ABSENT_FILES = false;
+    invariants = [Names::a_missing_name_must_be_read_on_return];
+    expect = invariant(Names::a_missing_name_must_be_read_on_return);
+}
+
+test shipped_trusts_an_absent_files_stamp {
+    ..names_drive;
+    model = record_trusts_an_absent_files_stamp;
+    runtime = node;
+    entry = "crates/recalld/drive/mutant.mjs";
+    args = ["trusts_an_absent_files_stamp", "names"];
+    coverage = partial;
+    expect = invariant(Names::a_missing_name_must_be_read_on_return);
 }
 
 model trouble_record {

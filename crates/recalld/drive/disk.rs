@@ -11,6 +11,7 @@ pub struct Source {
     /// A number for a transcript, or the name of a long result's file.
     pub name: String,
     pub path: PathBuf,
+    pub mtime: i64,
     /// How far it has read, as it is stored.
     pub lines: usize,
     pub text: String,
@@ -99,7 +100,7 @@ impl Disk {
 fn sources(db: &Connection) -> Result<Vec<Source>> {
     use std::{ffi::OsString, os::unix::ffi::OsStringExt};
     let mut found = Vec::new();
-    let mut query = db.prepare("SELECT id,name,path,lines FROM source")?;
+    let mut query = db.prepare("SELECT id,name,path,lines,mtime FROM source")?;
     let mut rows = query.query([])?;
     let mut parts = db.prepare("SELECT data,rules FROM part WHERE source=? ORDER BY first")?;
     while let Some(row) = rows.next()? {
@@ -114,6 +115,7 @@ fn sources(db: &Connection) -> Result<Vec<Source>> {
             name: row.get(1)?,
             path: PathBuf::from(OsString::from_vec(row.get(2)?)),
             lines: row.get(3)?,
+            mtime: row.get(4)?,
             text,
             rules,
         });

@@ -430,6 +430,7 @@ impl Record {
         let mut batch = Vec::new();
         let mut found = false;
         let mut returned = false;
+        let mut heard = Vec::new();
         let mut fresh = false;
         let mut additions = Vec::new();
         // If two copies diverge, the first can claim their shared cursor.
@@ -439,11 +440,10 @@ impl Record {
             // Results are immutable once complete. A different length is
             // conclusive. A change of path or time alone is not.
             if let Some(file) = &input.result
-                && let Some(stored) = sources.iter().find(|s| {
+                && sources.iter().any(|s| {
                     s.name == *file && s.stamp != INCOMPLETE && s.position.bytes != input.stamp.size
                 })
             {
-                memory.heard.insert(stored.id);
                 memory.settle(&input);
                 continue;
             }
@@ -498,7 +498,6 @@ impl Record {
                             ],
                         )?;
                     }
-                    memory.heard.insert(stored.id);
                     memory.settle(&input);
                     continue;
                 }
@@ -518,10 +517,14 @@ impl Record {
                 &scan.text[..split],
                 &mut || poll(self, Point::Reading),
             )?;
+            // A duplicate read earlier in this pass cannot vouch for an
+            // unreadable original. Only a prior successful pass can.
+            heard.extend(old.map(|s| s.id));
             fresh |= split < scan.text.len();
             additions.push(split);
             batch.push(Pending { input, scan, about });
         }
+        memory.heard.extend(heard);
         for (pending, split) in batch.iter().zip(additions) {
             found |= gather(
                 &mut memory.secrets,
@@ -531,15 +534,31 @@ impl Record {
             )?;
         }
         poll(self, Point::Gathered)?;
-        // A file can have been away while lines of another one were stored.
-        // Nobody knows that after a restart, so then they are looked through.
-        found |= returned && sources.len() > 1;
-        if fresh && !sources.is_empty() && (found || self.older(name)?) {
+        // A move, compression or touch can be the only news. Clean before
+        // accepting its stamp or remembering a name that covers old copies.
+        let came_back = returned && sources.len() > 1;
+        if came_back || fresh && !sources.is_empty() && (found || self.older(name)?) {
             self.log_has_old_text = true;
             parts::clean(&mut self.db, name, &mut memory.secrets)?;
             poll(self, Point::Rewritten)?;
             self.checkpoint()?;
             poll(self, Point::Cleaned)?;
+        }
+        // Invalidate the stamp before storing anything without this source.
+        // A rename back preserves even the mtime, possibly across a restart.
+        // An interruption here costs a re-read, never a missed cleanup.
+        if fresh {
+            for source in &sources {
+                if !memory.heard.contains(&source.id)
+                    && source.stamp != INCOMPLETE
+                    && source.stamp.mtime != Stamp::UNHEARD
+                {
+                    self.db.execute(
+                        "UPDATE source SET mtime=? WHERE id=?",
+                        params![Stamp::UNHEARD, source.id],
+                    )?;
+                }
+            }
         }
         // Prefer the longest copy. At equal length keep the recorded path.
         batch.sort_by_key(|p| {
@@ -561,7 +580,6 @@ impl Record {
         }
         for p in batch {
             let original = matching(&sources, &p.input, &p.scan);
-            memory.heard.extend(original.map(|s| s.id));
             if duplicates.contains(&p.input.path) || original.is_some_and(|s| !chosen.insert(s.id))
             {
                 memory.settle(&p.input);

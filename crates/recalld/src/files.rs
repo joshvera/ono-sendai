@@ -7,9 +7,9 @@ use ono_harnesses::{
 use rusqlite::OptionalExtension;
 use std::{
     ffi::OsStr,
-    fs::{self, DirEntry, File, Metadata, OpenOptions},
+    fs::{self, DirEntry, File, Metadata},
     io::{self, ErrorKind},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -26,13 +26,18 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
+    /// The two lowest times are reserved for an incomplete copy and a
+    /// finished source whose names were unavailable during a later copy.
+    pub const UNHEARD: i64 = i64::MIN + 1;
+
     pub fn of(meta: &Metadata) -> Self {
         Self {
             size: meta.len(),
             mtime: meta
                 .mtime()
                 .saturating_mul(1_000_000_000)
-                .saturating_add(meta.mtime_nsec()),
+                .saturating_add(meta.mtime_nsec())
+                .max(Self::UNHEARD + 1),
         }
     }
 }
@@ -342,6 +347,8 @@ impl Input {
 
 #[cfg(target_os = "macos")]
 fn regular(path: &Path) -> io::Result<File> {
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
+
     OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_CLOEXEC)

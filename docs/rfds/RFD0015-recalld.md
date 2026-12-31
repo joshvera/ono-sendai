@@ -208,13 +208,13 @@ A secret can be named after it was there: in a later line, in a later part, in a
 When a pass finds something new in a session, it does this:
 
 1. **Gather.** First from what is in the record already: the lines of each of its transcripts up to where they were read, and its long results. All from the harness's files, as far as they are there. While `recalld` runs it has these secrets in memory, so only a restart costs this. Then from all that is new: the new lines of all its files, and its new long results.
-2. **Clean what is stored, if it has to be:** if the second half named a secret that the first did not, or if the session has a part with older `rules`. This is the job of `recalld redact` (section 7) for this one session, with the secrets of step 1 and those that its stored lines name.
+2. **Clean stored copies** when rereading a prefix restores a name that other sources could repeat. When there are new lines, also clean if they name a new secret or any part has older `rules`. This is the job of `recalld redact` (section 7) for this one session, with the secrets of step 1 and those that its stored lines name.
 3. **Store the new lines**, one part for each job, redacted with all of that, and only up to where step 1 has read. Lines that came meanwhile wait for the next pass.
 
 - **So the order does not matter**, neither of files nor of parts nor of long results. If it is broken off, also between two parts, the next pass reads the files from the beginning, and finds the names again together with the lines that are not stored yet.
 - **If reading is interrupted or a job of a session fails**, as on a full disk, its secrets are dropped from memory, and the next pass begins with step 1 as after a restart. Else it would know the name already, take the stored lines for clean, and store the line that names it.
 - **What is remembered of its files goes too,** such as that one is a second copy. The model found a way around that rule: a pass runs while the file that names the secret is away, and then the file is back and cannot be read. So `recalld` knows of each source whether its names are in memory, and as long as one is missing whose file may be there, it stores nothing.
-- **A file that was away can name something that others repeat.** After a restart nobody knows what was stored meanwhile, so if a file is read from the beginning and the session has more than one source, all that is stored is looked through once.
+- **A file that was away can name something that others repeat.** Before storing new lines without a source’s names, the writer invalidates its saved modification time. Even a rename back to the same path and time then calls for a read after a restart. A replacement for a finished long result cannot speak for the original. When a stored prefix teaches the writer a name and the session has other sources, it cleans their copies before accepting the file’s stamp, even with no new lines.
 - **All parts of a session have the same `rules`** when a line is added, so a part never has lines of two versions.
 - **The log is emptied after it** (section 7). If a search is running, a later pass tries again. Nobody was told that anything is done.
 - `gather_line` and `gather_text` return true when they add a secret to look for in other lines.
@@ -529,7 +529,7 @@ Each of these was in an earlier draft. Without it there is less to build, and le
 
 ## 10. What the model checks
 
-[`specs/recalld.spock`](../../specs/recalld.spock) has 119 expectations. Spock checks 18 models in full and finds 101 expected counterexamples. Six of the 18 are the models that the step 2 drives follow: `store`, `files`, `cleans`, `names`, `trouble` and `family` with only the record, and with steps at which the real writer can be stopped. 27 of the counterexamples are these with one rule left out.
+[`specs/recalld.spock`](../../specs/recalld.spock) has 121 expectations. Spock checks 18 models in full and finds 103 expected counterexamples. Six of the 18 are the models that the step 2 drives follow: `store`, `files`, `cleans`, `names`, `trouble` and `family` with only the record, and with steps at which the real writer can be stopped. 29 of the counterexamples are these with one rule left out.
 
 | Model | States | Checks |
 |---|--:|---|
@@ -568,6 +568,8 @@ Each rule was left out once, and the model then fails:
 | What is known of second copies goes with the secrets | the only file that is left with the name is passed over, and the secret is stored |
 | Nothing is stored while a file that can name something cannot be read | the same |
 | What is stored is looked through when a file comes back | a secret that was stored while its name was away stays |
+| A return alone can require cleaning | a move without an append teaches the writer the name while leaving old copies exposed |
+| Storing lines without a source’s names invalidates its stamp | after a restart a file can return to the same path and go unread |
 | A pass goes on after an error in one session | the other sessions are never copied |
 | A file may grow between the list and the reading | the same, whenever an agent is at work |
 | A pass says what it has left behind | nobody hears of it |
@@ -593,7 +595,7 @@ Each step lands with a drive that replays the model against the implementation. 
 
 - **It runs the daemon's writer in a process of its own,** over invented files in a temporary home. It stops the writer where a pass or a command can be interrupted, kills it, and takes its disk space away.
 - **It reports what it sees and no more:** the database and its log from a copy of both files, also as raw bytes, what a second connection still reads in its transaction, and what the writer says of its memory when it is asked. What cannot be seen at some point is left out there.
-- **Each rule is broken once in a copy of the code** ([the faults](../../crates/recalld/drive/mutant.mjs)). That copy has to do what the model without the rule does, up to the property that this model breaks. There are 27 such tests.
+- **Each rule is broken once in a copy of the code** ([the faults](../../crates/recalld/drive/mutant.mjs)). That copy has to do what the model without the rule does, up to the property that this model breaks. There are 29 such tests.
 - **Not driven in step 2:** the index with its rules, searches by their wordings, and the 5 minutes between two passes.
 
 ### Step 1: redactor and readers, in `ono-harnesses`
