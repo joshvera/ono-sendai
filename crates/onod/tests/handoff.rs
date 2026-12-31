@@ -870,12 +870,20 @@ fn hooks_and_others_are_answered_while_an_adapter_hangs() {
         event: "Stop".into(),
         payload: "{}".into(),
     });
-    let hook = hook.join().unwrap();
+    let sessions = served.ask(Request::List);
+    // Whoever is not answered now never is, since the adapter waits for this test.
+    while !(hook.is_finished() && sessions.is_finished()) {
+        if Instant::now() >= deadline {
+            fs::write(&goes_on, "").unwrap();
+            panic!("somebody waits for the adapter");
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let (hook, sessions) = (hook.join().unwrap(), sessions.join().unwrap());
     assert!(matches!(
         hook,
         Response::Hook { .. } | Response::Error { .. }
     ));
-    let sessions = served.ask(Request::List).join().unwrap();
     assert!(matches!(sessions, Response::Sessions { .. }));
     assert!(!asked.is_finished());
 

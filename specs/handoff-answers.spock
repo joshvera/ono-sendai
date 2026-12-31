@@ -15,8 +15,8 @@
 // - `Clearing`: what the crate returns for a list of looks at one start, and whether that clears it (RFD 0016, section 10, "What the
 //   crate gets"). `returned_before` with `goes_by` is what it did before that, but for an
 //   `EndedTurn`, which it always held.
-// - `Asking`: the project's answers, if `onod` has to ask a program for them (RFD 0016, section 10). There is no code for it yet. One
-//   run, one question after the other. The program says what it saw, and it can say it late, twice, unasked, unreadably or not at
+// - `Asking`: the project's answers, if `onod` has to ask a program for them (RFD 0016, section 10): `project.rs` and `adapter.rs` in
+//   crates/onod/src/handoff. One run, one question after the other. The program says what it saw, and it can say it late, twice, unasked, unreadably or not at
 //   all. What it says of itself is taken for right: that it was wrong is no matter here. A time limit can come at any time. Which
 //   program runs is specs/handoff-adapter.spock.
 //
@@ -1601,6 +1601,8 @@ impl Asking {
     // A program that is not there, not approved or damaged.
     action onod_finds_no_program(self) -> Asking {
         require !self.has_program && !self.is_done();
+        // It finds that only as it asks.
+        require self.clock > 0 || !ASKS_ONLY_LATER;
         self.fails(NoProgram)
     }
 
@@ -1757,6 +1759,35 @@ impl Asking {
             self.onod_reads_a_line(),
             self.onod_gives_up(),
             self.onod_sees_the_end(),
+        }
+    }
+
+    // For the drive: a program that writes one answer to each question and nothing else.
+    action the_program_only_answers(self, n: Nth, said: Said) -> Asking {
+        require n == self.at && self.pipe == [];
+        self.the_program_answers(n, said)
+    }
+
+    action driven(self) -> Asking {
+        any {
+            self.time_goes_on(),
+            any n: Nth {
+                self.the_program_only_answers(n, CannotSay),
+                any reading in READINGS {
+                    self.the_program_only_answers(n, Says(reading)),
+                },
+            },
+            self.onod_asks(),
+            self.onod_reads_a_line(),
+        }
+    }
+
+    // The same for one that never answers and never ends.
+    action driven_to_the_limit(self) -> Asking {
+        any {
+            self.time_goes_on(),
+            self.onod_asks(),
+            self.onod_gives_up(),
         }
     }
 
@@ -2121,6 +2152,19 @@ model asking_three_questions {
     ..asking;
     const END = 2;
     const QUESTIONS = 3;
+}
+
+// Only for the drive, in which a program that can write anything seldom gives an answer that is read.
+model asking_one_that_only_answers {
+    ..asking;
+    next = Asking::driven;
+}
+
+// Only for the drive, which seldom gives up on a program that can write.
+model asking_one_that_never_answers {
+    ..asking;
+    const LINES = 0;
+    next = Asking::driven_to_the_limit;
 }
 
 // Only for the drive.
@@ -2905,5 +2949,144 @@ test a_reason_that_is_too_early_holds_drive {
     runtime = node;
     entry = "crates/ono-handoff/drive/mutant.mjs";
     args = ["a_reason_that_is_too_early_holds", "handoff_facts", "clearing"];
+    expect = diverges;
+}
+
+// A real program that writes what the driver says, `onod`'s way to run it, and what the crate makes of the answers:
+// crates/onod/examples/handoff_adapter.rs. The seed says what is asked, and whether there is a program.
+test asking_drive {
+    ..holder_drive;
+    model = asking;
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "handoff_adapter", "--", "asking"];
+    seeds = 80;
+    steps = 16;
+    disabled_every = 4;
+}
+
+test asking_three_questions_drive {
+    ..asking_drive;
+    model = asking_three_questions;
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "handoff_adapter", "--", "asking_three_questions"];
+}
+
+test asking_one_that_only_answers_drive {
+    ..asking_drive;
+    model = asking_one_that_only_answers;
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "handoff_adapter", "--", "asking_one_that_only_answers"];
+    // The program could write more: that it does not is no rule.
+    disabled_every = 0;
+}
+
+// It waits for the real limit of a question.
+test asking_one_that_never_answers_drive {
+    ..asking_drive;
+    model = asking_one_that_never_answers;
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "handoff_adapter", "--", "asking_one_that_never_answers"];
+    seeds = 18;
+    disabled_every = 0;
+}
+
+// Each of these has one fault in `onod`, or in what the crate reads: crates/onod/drive/mutant.mjs.
+test an_early_end_is_no_evidence_drive {
+    ..asking_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["asking", "an_early_end_is_no_evidence"];
+    expect = diverges;
+}
+
+test a_time_limit_is_missing_drive {
+    ..asking_one_that_never_answers_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["asking_one_that_never_answers", "a_time_limit_is_missing"];
+    expect = diverges;
+}
+
+test a_task_is_over_if_nobody_answers_drive {
+    ..asking_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["asking", "a_task_is_over_if_nobody_answers"];
+    expect = diverges;
+}
+
+test not_answered_becomes_unread_drive {
+    ..asking_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["asking", "not_answered_becomes_unread"];
+    expect = diverges;
+}
+
+test an_answer_with_another_id_counts_drive {
+    ..asking_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["asking", "an_answer_with_another_id_counts"];
+    expect = diverges;
+}
+
+test ids_can_be_guessed_drive {
+    ..asking_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["asking", "ids_can_be_guessed"];
+    expect = diverges;
+}
+
+test a_failure_does_not_end_the_run_drive {
+    ..asking_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["asking", "a_failure_does_not_end_the_run"];
+    expect = diverges;
+}
+
+test unknown_is_an_empty_list_drive {
+    ..asking_one_that_only_answers_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["asking_one_that_only_answers", "unknown_is_an_empty_list"];
+    expect = diverges;
+}
+
+test an_empty_list_has_no_time_drive {
+    ..asking_one_that_only_answers_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["asking_one_that_only_answers", "an_empty_list_has_no_time"];
+    expect = diverges;
+}
+
+test an_unknown_ends_the_run_drive {
+    ..asking_one_that_only_answers_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["asking_one_that_only_answers", "an_unknown_ends_the_run"];
+    expect = diverges;
+}
+
+test asks_in_the_millisecond_of_the_record_drive {
+    ..asking_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["asking", "asks_in_the_millisecond_of_the_record"];
+    expect = diverges;
+}
+
+test notes_the_time_after_it_has_asked_drive {
+    ..asking_one_that_only_answers_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["asking_one_that_only_answers", "notes_the_time_after_it_has_asked"];
+    expect = diverges;
+}
+
+test notes_the_time_before_the_answer_drive {
+    ..asking_one_that_only_answers_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["asking_one_that_only_answers", "notes_the_time_before_the_answer"];
     expect = diverges;
 }

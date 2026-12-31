@@ -1,0 +1,434 @@
+//! `Runs`: calls for three projects, each in a thread of its own, with real time limits.
+//!
+//! A step of the model's time is `STEP` for onod. What onod does by itself it does at once, and the model a step later: then the
+//! driver looks whether it has really happened, by the process ID that a program wrote and by what the call returned. If it has not,
+//! it refuses the step. If something has happened that the model forbids, it takes it.
+use crate::{Done, Driven, Maybe, adapters, arg, digest, is_alive, kept, number, project, until};
+use adapters::Setup;
+use ono_handoff::{
+    adapter::OfContent,
+    names::Scope,
+    record::{ContentRef, Task},
+};
+use onod::handoff::adapter::Failure;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::PathBuf,
+    sync::mpsc::{Receiver, TryRecvError, channel},
+    thread,
+    time::{Duration, Instant},
+};
+
+const STEP: Duration = Duration::from_secs(1);
+const LIMIT: u32 = 2;
+/// For what should happen at once.
+const SOON: Duration = Duration::from_secs(5);
+/// For what should not happen at all.
+const A_MOMENT: Duration = Duration::from_millis(20);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Project {
+    P,
+    Q,
+    R,
+}
+const PROJECTS: [Project; 3] = [Project::P, Project::Q, Project::R];
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Name {
+    C1,
+    C2,
+    C3,
+}
+const CALLS: [Name; 3] = [Name::C1, Name::C2, Name::C3];
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize)]
+enum Phase {
+    NotYet,
+    Waits,
+    Asks,
+    Ends,
+    Over,
+}
+
+struct Call {
+    project: Project,
+    /// As far as the model is.
+    phase: Phase,
+    came: Option<Instant>,
+    result: Option<Receiver<Result<(), Failure>>>,
+    /// What the call returned.
+    was_answered: Option<bool>,
+    /// In steps of the model.
+    age: u32,
+    ran_for: u32,
+}
+
+pub struct Machine {
+    setup: &'static Setup,
+    hanging: BTreeSet<Project>,
+    leaves_a_child: Option<Project>,
+    calls: BTreeMap<Name, Call>,
+    /// All that have come, in that order.
+    order: Vec<Name>,
+}
+
+impl Machine {
+    /// The seed says for whom each call is, who hangs, and who leaves a child behind.
+    pub fn new(root: PathBuf, how_many_hang: usize, seed: u64) -> Done<Self> {
+        let mut rest = usize::try_from(seed)?;
+        let mut next = |count: usize| {
+            let one = rest % count;
+            rest /= count;
+            one
+        };
+        // By chance alone, two calls for a project that hangs are rare, and so are calls for three projects.
+        let kind = next(3);
+        let first = next(3);
+        let calls = CALLS.map(|name| {
+            let of = match (kind, name) {
+                (0, Name::C1 | Name::C2) => first,
+                (1, _) => first + name as usize,
+                _ => next(3),
+            };
+            let call = Call {
+                project: PROJECTS[of % 3],
+                phase: Phase::NotYet,
+                came: None,
+                result: None,
+                was_answered: None,
+                age: 0,
+                ran_for: 0,
+            };
+            (name, call)
+        });
+        let hanging = (0..how_many_hang).map(|n| PROJECTS[(first + n) % 3]);
+        let leaves_a_child = PROJECTS.get(next(4)).copied();
+        let limit = u64::try_from((STEP * LIMIT).as_millis())?;
+        let setup = kept(Setup::new(&root).with_limits(600_000, limit));
+        let machine = Self {
+            setup,
+            hanging: hanging.collect(),
+            leaves_a_child,
+            calls: calls.into(),
+            order: vec![],
+        };
+        for of in PROJECTS {
+            setup.set(&of.id()?, &machine.script(of));
+        }
+        Ok(machine)
+    }
+
+    fn file(&self, what: &str, name: Name) -> PathBuf {
+        self.setup.root.join(format!("{what}-{}", name.scope()))
+    }
+
+    /// It learns from the question which call it is. One that does not hang waits for a word of the driver.
+    fn script(&self, project: Project) -> String {
+        let root = self.setup.root.display();
+        let child = match self.leaves_a_child == Some(project) {
+            // It has both outputs, and is in no group that onod ends.
+            true => {
+                "perl -MPOSIX -e 'setsid; open F, \">\", $ARGV[0]; print F \"$$\\n\"; close F; sleep 60' \"$root/child-$call\" &\nwhile [ ! -s \"$root/child-$call\" ]; do sleep 0.01; done"
+            }
+            false => "",
+        };
+        let answers = match self.hanging.contains(&project) {
+            true => "exec sleep 60",
+            false => {
+                "while [ ! -e \"$root/go-$call\" ]; do sleep 0.01; done\nprintf '{\"id\":\"%s\",\"answer\":\"matches\"}\\n' \"$id\""
+            }
+        };
+        format!(
+            r#"root='{root}'
+read -r line
+rest=${{line#*\"id\":\"}}; id=${{rest%%\"*}}
+rest=${{line#*\"scope\":\"}}; call=${{rest%%\"*}}
+{child}
+echo $$ > "$root/pid-$call"
+{answers}
+cat > /dev/null"#
+        )
+    }
+
+    fn call(&mut self, name: Name) -> Done<&mut Call> {
+        Ok(self.calls.get_mut(&name).ok_or("no such call")?)
+    }
+
+    fn comes(&mut self, name: Name) -> Done<bool> {
+        let setup = self.setup;
+        let call = self.call(name)?;
+        if call.came.is_some() {
+            return Ok(false);
+        }
+        let id = call.project.id()?;
+        let task = Task {
+            project: id.clone(),
+            scope: Scope::try_from(name.scope())?,
+        };
+        let content = ContentRef {
+            locator: "notes/a.md".try_into()?,
+            sha256: digest(),
+        };
+        let (tells, told) = channel();
+        call.phase = Phase::Waits;
+        call.came = Some(Instant::now());
+        call.result = Some(told);
+        thread::spawn(move || {
+            let mut asking = setup.asking(&id);
+            let answer = asking.ask(&OfContent {
+                task: &task,
+                content: &content,
+            });
+            // Nobody hears of an answer before the run is over.
+            asking.end();
+            let _ = tells.send(answer.map(drop));
+        });
+        self.order.push(name);
+        Ok(true)
+    }
+
+    /// Takes the results that are there.
+    fn hears(&mut self) -> Done<()> {
+        for call in self.calls.values_mut() {
+            let Some(result) = &call.result else {
+                continue;
+            };
+            let answer = match result.try_recv() {
+                Ok(answer) => answer,
+                Err(TryRecvError::Empty) => continue,
+                Err(TryRecvError::Disconnected) => return Err("a call panicked".into()),
+            };
+            call.result = None;
+            call.was_answered = Some(match answer.as_ref().map_err(Failure::cause) {
+                Ok(()) => true,
+                Err(Failure::OutOfTime | Failure::NoTurn) => false,
+                Err(why) => return Err(why.to_string().into()),
+            });
+        }
+        Ok(())
+    }
+
+    fn is_running(&self, name: Name) -> bool {
+        is_alive(&self.file("pid", name))
+    }
+    fn has_started(&self, name: Name) -> bool {
+        number(&self.file("pid", name)).is_some()
+    }
+    /// The others for the same project that the model has in one of these phases.
+    fn has_another(&self, name: Name, phases: &[Phase]) -> bool {
+        let project = self.calls[&name].project;
+        let others = self.calls.iter().filter(|(other, _)| **other != name);
+        others
+            .filter(|(_, call)| call.project == project)
+            .any(|(_, call)| phases.contains(&call.phase))
+    }
+    fn can_start(&self, name: Name) -> bool {
+        self.calls[&name].age < LIMIT && !self.has_another(name, &[Phase::Asks, Phase::Ends])
+    }
+    /// Of those that wait, in the order in which they came.
+    fn before(&self, name: Name) -> impl Iterator<Item = Name> {
+        let line = self.order.iter().copied();
+        line.take_while(move |other| *other != name)
+            .filter(|other| self.calls[other].phase == Phase::Waits)
+    }
+
+    /// Whether this happens. What the model expects can take a while, and what it forbids gets a moment.
+    fn sees(&mut self, wait: Duration, mut happens: impl FnMut(&Self) -> bool) -> Done<bool> {
+        let mut trouble = None;
+        let is_so = until(wait, || {
+            if let Err(error) = self.hears() {
+                trouble = Some(error);
+                return true;
+            }
+            happens(self)
+        });
+        trouble.map_or(Ok(is_so), Err)
+    }
+
+    /// Time only goes on while nobody has anything to do but to wait for a program that hangs.
+    fn time_goes_on(&mut self) -> Done<bool> {
+        let is_due = |name: &Name| {
+            let call = &self.calls[name];
+            match call.phase {
+                Phase::NotYet | Phase::Over => false,
+                Phase::Ends => true,
+                Phase::Asks => !self.hanging.contains(&call.project) || call.age >= LIMIT,
+                Phase::Waits => {
+                    call.age >= LIMIT || !self.has_another(*name, &[Phase::Asks, Phase::Ends])
+                }
+            }
+        };
+        let live = |name: &Name| !matches!(self.calls[name].phase, Phase::NotYet | Phase::Over);
+        let live: Vec<_> = CALLS.into_iter().filter(live).collect();
+        if live.is_empty() || live.iter().any(is_due) {
+            return Ok(false);
+        }
+        for name in live {
+            let call = self.call(name)?;
+            call.age += 1;
+            call.ran_for = match call.phase {
+                Phase::Asks => call.ran_for + 1,
+                _ => 0,
+            };
+            let came = call.came.ok_or("it never came")?;
+            thread::sleep((STEP * call.age).saturating_sub(came.elapsed()));
+        }
+        Ok(true)
+    }
+
+    /// Otherwise a call would really be out of time before the model says so.
+    fn is_in_time(&self) -> Done<()> {
+        for call in self.calls.values() {
+            if let (Some(came), Phase::Waits | Phase::Asks) = (call.came, call.phase)
+                && call.age < LIMIT
+                && came.elapsed() + STEP / 6 > STEP * LIMIT
+            {
+                return Err("this machine is too slow for the limit of a call".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Name {
+    fn scope(self) -> &'static str {
+        match self {
+            Self::C1 => "c1",
+            Self::C2 => "c2",
+            Self::C3 => "c3",
+        }
+    }
+}
+impl Project {
+    fn id(self) -> Done<ono_handoff::names::ProjectId> {
+        project(&format!("{self:?}"))
+    }
+}
+
+impl Driven for Machine {
+    fn step(&mut self, action: &str, args: &[Value]) -> Done<bool> {
+        self.is_in_time()?;
+        if action == "time_goes_on" {
+            return self.time_goes_on();
+        }
+        let name = arg(args, 0)?;
+        let (project, phase, age) = {
+            let call = self.call(name)?;
+            (call.project, call.phase, call.age)
+        };
+        let to = match action {
+            "a_call_comes" => return self.comes(name),
+            "its_program_starts" if phase == Phase::Waits => {
+                // Those for several projects start at the same moment. The model has them one after the other.
+                if self.before(name).any(|other| self.can_start(other)) {
+                    return Ok(false);
+                }
+                let wait = if self.can_start(name) { SOON } else { A_MOMENT };
+                if !self.sees(wait, |all| all.has_started(name))? {
+                    return Ok(false);
+                }
+                Phase::Asks
+            }
+            "it_is_answered" if phase == Phase::Asks && !self.hanging.contains(&project) => {
+                fs::write(self.file("go", name), "")?;
+                if !self.sees(SOON, |all| all.calls[&name].was_answered == Some(true))? {
+                    return Ok(false);
+                }
+                Phase::Ends
+            }
+            "it_runs_out_of_time" if matches!(phase, Phase::Waits | Phase::Asks) => {
+                let is_out = |all: &Self| all.calls[&name].was_answered == Some(false);
+                // Its time is over already. Another step later it would be too late.
+                let wait = if age >= LIMIT { STEP / 2 } else { A_MOMENT };
+                if !self.sees(wait, is_out)? {
+                    return Ok(false);
+                }
+                match phase {
+                    Phase::Asks => Phase::Ends,
+                    _ => Phase::Over,
+                }
+            }
+            "its_program_has_ended" if phase == Phase::Ends => {
+                if !self.sees(SOON, |all| !all.is_running(name))? {
+                    return Ok(false);
+                }
+                Phase::Over
+            }
+            _ => return Ok(false),
+        };
+        self.call(name)?.phase = to;
+        Ok(true)
+    }
+
+    fn told(&mut self) -> Done<Value> {
+        let phase = |name: &Name| self.calls[name].phase;
+        let line: Vec<_> = self
+            .order
+            .iter()
+            .filter(|name| phase(name) == Phase::Waits)
+            .collect();
+        // Two for one project at the same moment are told in any case.
+        let is_beside = |name: Name| {
+            let others = CALLS.into_iter().filter(|other| *other != name);
+            self.is_running(name)
+                && others
+                    .filter(|other| self.calls[other].project == self.calls[&name].project)
+                    .any(|other| self.is_running(other))
+        };
+        let alive: Vec<_> = CALLS
+            .into_iter()
+            .filter(|name| matches!(phase(name), Phase::Asks | Phase::Ends) || is_beside(*name))
+            .collect();
+        let calls: BTreeMap<_, _> = self
+            .calls
+            .iter()
+            .map(|(name, call)| {
+                let told = json!({
+                    "project": call.project,
+                    "phase": call.phase,
+                    "age": call.age,
+                    "ran_for": call.ran_for,
+                    "was_answered": matches!(call.phase, Phase::Ends | Phase::Over)
+                        && call.was_answered == Some(true),
+                });
+                (name, told)
+            })
+            .collect();
+        Ok(json!({
+            "hanging": self.hanging,
+            "leaves_a_child": Maybe::from(self.leaves_a_child),
+            "calls": calls,
+            "line": line,
+            "alive": alive,
+        }))
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        for name in CALLS {
+            let _ = fs::write(self.file("go", name), "");
+        }
+        for call in self.calls.values() {
+            if let Some(result) = &call.result {
+                let _ = result.recv_timeout(SOON);
+            }
+        }
+        // The children are in no group of onod's, so they are the driver's to end. A program is still there only by a fault of onod.
+        for name in CALLS {
+            let programs = ["child", "pid"].map(|what| self.file(what, name));
+            for program in programs.iter().filter(|program| is_alive(program)) {
+                if let Some(program) = number(program) {
+                    // SAFETY: the driver's own program wrote this number a moment ago, and it is still there.
+                    unsafe { libc::kill(program, libc::SIGKILL) };
+                }
+            }
+        }
+    }
+}

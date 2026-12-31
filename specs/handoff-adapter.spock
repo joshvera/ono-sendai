@@ -1,4 +1,5 @@
-// Which program `onod` runs for a project, and how many at a time (RFD 0016, section 10). There is no code yet.
+// Which program `onod` runs for a project, and how many at a time (RFD 0016, section 10). The code is
+// crates/onod/src/handoff/adapter.rs and crates/ono/src/handoff.rs, and the drives at the end replay this against it.
 //
 // What the program is asked, and which of its answers count, is `Asking` in specs/handoff-answers.spock: that needs the rules for
 // times which are there. Here nothing is asked and no fact is found. This is about files, a password and processes, so it is a spec
@@ -742,6 +743,20 @@ impl Runs {
         }
     }
 
+    // For the drive. Hooks and a new `onod` need a whole one, and that has only what runs the programs.
+    action driven(self) -> Runs {
+        any {
+            any c: Call {
+                self.a_call_comes(c),
+                self.its_program_starts(c),
+                self.it_is_answered(c),
+                self.it_runs_out_of_time(c),
+                self.its_program_has_ended(c),
+            },
+            self.time_goes_on(),
+        }
+    }
+
     // By what really runs, and not by what `onod` knows. One of an earlier `onod` can still be about to end.
     fn one_runs_for_a_project(self) -> Bool {
         self.are_apart(self.alive - self.orphans)
@@ -880,6 +895,17 @@ model runs_and_a_new_onod {
         Runs::no_hook_waits_for_a_run,
         Runs::no_call_takes_longer_than_its_limit,
     ];
+}
+
+// Only for the drive.
+model driven_runs {
+    ..runs;
+    next = Runs::driven;
+}
+
+model driven_runs_of_which_two_hang {
+    ..driven_runs;
+    const HOW_MANY_HANG = 2;
 }
 
 // Controls. In each one a rule is off, and what it protects has to fail.
@@ -1121,4 +1147,167 @@ model an_orphan_can_be_beside_the_next_run {
     ..runs_and_a_new_onod;
     invariants = [Runs::an_orphan_is_beside_no_other];
     expect = invariant(Runs::an_orphan_is_beside_no_other);
+}
+
+// ─── The code ────────────────────────────────────────────────────────────────
+
+// The real commands, files, copies and programs: crates/ono/examples/handoff_approval.rs. An administrator is played. The seed says what
+// is at each path and whether `sudo` asks. Every fourth step is one that the model forbids. Two of the forbidden ones have no code that
+// could do them: there is no request to `onod`, and what `sudo` lets through has to be refused by the command itself, in `nobody_agrees`.
+test approval_drive {
+    model = approval;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "ono", "--example", "handoff_approval"];
+    coverage = partial;
+    disabled_every = 4;
+    seeds = 60;
+    steps = 40;
+    expect = ok;
+}
+
+// Each of these has one fault in the code: crates/onod/drive/mutant.mjs.
+test runs_the_file_at_the_path_drive {
+    ..approval_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["approval", "runs_the_file_at_the_path"];
+    expect = diverges;
+}
+
+test looks_only_when_it_is_set_drive {
+    ..runs_the_file_at_the_path_drive;
+    args = ["approval", "looks_only_when_it_is_set"];
+}
+
+test sets_it_where_no_password_is_asked_drive {
+    ..runs_the_file_at_the_path_drive;
+    args = ["approval", "sets_it_where_no_password_is_asked"];
+}
+
+test runs_what_another_project_has_approved_drive {
+    ..runs_the_file_at_the_path_drive;
+    args = ["approval", "runs_what_another_project_has_approved"];
+}
+
+test approves_the_file_as_it_is_by_then_drive {
+    ..runs_the_file_at_the_path_drive;
+    args = ["approval", "approves_the_file_as_it_is_by_then"];
+}
+
+test removes_it_before_a_person_agrees_drive {
+    ..runs_the_file_at_the_path_drive;
+    args = ["approval", "removes_it_before_a_person_agrees"];
+}
+
+test removes_only_the_copy_drive {
+    ..runs_the_file_at_the_path_drive;
+    args = ["approval", "removes_only_the_copy"];
+}
+
+test one_file_for_all_projects_drive {
+    ..runs_the_file_at_the_path_drive;
+    args = ["approval", "one_file_for_all_projects"];
+}
+
+test one_folder_for_projects_that_differ_in_capitals_drive {
+    ..runs_the_file_at_the_path_drive;
+    args = ["approval", "one_folder_for_projects_that_differ_in_capitals"];
+}
+
+test takes_the_path_of_the_person_drive {
+    ..runs_the_file_at_the_path_drive;
+    args = ["approval", "takes_the_path_of_the_person"];
+}
+
+test names_the_copy_that_is_approved_by_then_drive {
+    ..runs_the_file_at_the_path_drive;
+    args = ["approval", "names_the_copy_that_is_approved_by_then"];
+}
+
+test copies_under_one_name_drive {
+    ..runs_the_file_at_the_path_drive;
+    args = ["approval", "copies_under_one_name"];
+}
+
+test leaves_a_copy_that_is_there_drive {
+    ..runs_the_file_at_the_path_drive;
+    args = ["approval", "leaves_a_copy_that_is_there"];
+}
+
+// The real way of `onod` to run programs, with real time limits: crates/onod/examples/handoff_adapter.rs. That hooks are answered while
+// one hangs is `hooks_and_others_are_answered_while_an_adapter_hangs` in crates/onod/tests/handoff.rs, which has a whole `onod`.
+test runs_drive {
+    ..approval_drive;
+    model = driven_runs;
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "handoff_adapter", "--", "driven_runs"];
+    seeds = 24;
+    steps = 24;
+}
+
+// These have one fault each. Most of them show as a step that `onod` should have taken and has not.
+test runs_a_project_twice_at_once_drive {
+    ..runs_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["driven_runs", "runs_a_project_twice_at_once"];
+    expect = diverges;
+}
+
+test leaves_the_program_when_it_is_answered_drive {
+    ..runs_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["driven_runs", "leaves_the_program_when_it_is_answered"];
+    expect = refused_enabled;
+}
+
+test whoever_has_ended_keeps_its_place_drive {
+    ..runs_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["driven_runs", "whoever_has_ended_keeps_its_place"];
+    expect = refused_enabled;
+}
+
+test the_limit_counts_from_the_start_of_the_program_drive {
+    ..runs_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["driven_runs", "the_limit_counts_from_the_start_of_the_program"];
+    expect = refused_enabled;
+}
+
+test waits_for_the_output_to_close_drive {
+    ..runs_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["driven_runs", "waits_for_the_output_to_close"];
+    expect = refused_enabled;
+}
+
+test waits_for_the_error_output_to_close_drive {
+    ..runs_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["driven_runs", "waits_for_the_error_output_to_close"];
+    expect = refused_enabled;
+}
+
+test a_busy_project_holds_up_the_line_drive {
+    ..runs_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["driven_runs", "a_busy_project_holds_up_the_line"];
+    expect = refused_enabled;
+}
+
+test two_places_for_the_machine_drive {
+    ..runs_drive;
+    model = driven_runs_of_which_two_hang;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["driven_runs_of_which_two_hang", "two_places_for_the_machine"];
+    expect = refused_enabled;
 }

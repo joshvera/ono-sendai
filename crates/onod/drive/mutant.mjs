@@ -49,7 +49,10 @@ const files = {
   handoffProject: "crates/onod/src/handoff/project.rs",
   adapter: "crates/onod/src/handoff/adapter.rs",
   program: "crates/onod/src/handoff/adapter/program.rs",
+  // "ono handoff adapter".
+  handoffCommand: "crates/ono/src/handoff.rs",
   offer: "crates/ono-handoff/src/offer.rs",
+  handoffAnswers: "crates/ono-handoff/src/adapter.rs",
   handoffFacts: "crates/ono-handoff/src/facts.rs",
   handoffStore: "crates/ono-handoff/src/store.rs",
   handoffPending: "crates/ono-handoff/src/pending.rs",
@@ -83,6 +86,73 @@ const rules = {
   a_taken_prompt_reads_as_cleared: ["handoffFacts", "if !has_answered || !is_clear(", "if !is_clear("],
   a_waiting_prompt_reads_as_taken: ["handoffView", "PromptFact::Queued => (PromptState::Queued,", "PromptFact::Queued => (PromptState::Taken,"],
   an_unasked_prompt_waits: ["handoffView", "PromptFact::Unknown(why) => (PromptState::Unknown,", "PromptFact::Unknown(why) => (PromptState::Queued,"],
+  // Which program onod runs for a project, from specs/handoff-adapter.spock.
+  runs_the_file_at_the_path: ["adapter", "Program::start(&copy)", "Program::start(Path::new(&approved.path))"],
+  looks_only_when_it_is_set: ["adapter", "        check(self.state, self.project, &approved.sha256)?;\n", ""],
+  sets_it_where_no_password_is_asked: ["handoffCommand", "if !machine.asks_for_a_password()? {", "if !machine.asks_for_a_password()? && false {"],
+  runs_what_another_project_has_approved: ["adapter", "Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),", `Err(error) if error.kind() == ErrorKind::NotFound => {
+                let file = self.file(project);
+                let all = file.parent().and_then(|directory| fs::read_dir(directory).ok()).into_iter().flatten().flatten();
+                Ok(all.filter_map(|entry| fs::read(entry.path()).ok())
+                    .filter_map(|text| serde_json::from_slice::<Approval>(&text).ok())
+                    .find_map(|approval| approval.adapter))
+            }`],
+  approves_the_file_as_it_is_by_then: ["handoffCommand", "    let adapters = machine.adapters();\n    let file =", `    let mut approval = approval.clone();
+    if let Some(adapter) = &mut approval.adapter {
+        adapter.sha256 = adapter::digest(Path::new(&adapter.path)).map_err(|e| e.to_string())?;
+    }
+    let approval = &approval;
+    let adapters = machine.adapters();
+    let file =`],
+  removes_it_before_a_person_agrees: ["handoffCommand", '    let done = "Removed.', '    let _ = std::fs::remove_file(machine.adapters().file(project));\n    let done = "Removed.'],
+  removes_only_the_copy: ["handoffCommand", "        adapter: None,\n    };\n    let done", `        adapter: machine.adapters().approved(project).ok().flatten(),
+    };
+    let done`],
+  one_file_for_all_projects: ["adapter", "let name = project.as_file_name();\n        match &self.place", 'let name = "all";\n        match &self.place'],
+  one_folder_for_projects_that_differ_in_capitals: ["adapter", 'state.join("adapters").join(project.as_file_name())', 'state.join("adapters").join(project.as_str())'],
+  takes_the_path_of_the_person: ["program", '.env("PATH", PATH)', '.env("PATH", env::var_os("PATH").unwrap_or_default())'],
+  names_the_copy_that_is_approved_by_then: ["adapter", "            self.aside = program.end();\n", "            self.aside = program.end();\n            self.by = self.adapters.approved(self.project).ok().flatten();\n"],
+  copies_under_one_name: ["adapter", "folder(state, project).join(sha256.as_str())", 'folder(state, project).join("adapter")'],
+  leaves_a_copy_that_is_there: ["adapter", "    let folder = folder(state, project);\n    DirBuilder", "    if copy(state, project, &digest).exists() {\n        return Ok(digest);\n    }\n    let folder = folder(state, project);\n    DirBuilder"],
+  // How many of them run at a time.
+  runs_a_project_twice_at_once: ["adapter", "while !is_next(&lines) {", "while false && !is_next(&lines) {"],
+  leaves_the_program_when_it_is_answered: ["program", `        if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
+            // SAFETY: kill has no preconditions, and the group is that of a child that nobody has waited for.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+        // It can have gone to another group.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+`, "        std::mem::forget(std::os::fd::AsFd::as_fd(&pipes.questions).try_clone_to_owned());\n"],
+  whoever_has_ended_keeps_its_place: ["adapter", "line.retain(|number| *number != self.number);", ""],
+  the_limit_counts_from_the_start_of_the_program: ["adapter", "        self.by = Some(approved);\n", "        self.by = Some(approved);\n        self.until = Instant::now() + self.adapters.limits.call;\n"],
+  waits_for_the_output_to_close: ["program", "        let mut most = REST;\n", `        while !matches!(pipes.answers.read(&mut [0; 1024]), Ok(0)) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut most = REST;
+`],
+  waits_for_the_error_output_to_close: ["program", "        let mut most = REST;\n", `        while pipes.errors.is_some() {
+            pipes.read_errors(&mut self.aside);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut most = REST;
+`],
+  a_busy_project_holds_up_the_line: ["adapter", "line.and_then(VecDeque::front) == Some(&number)", "line.is_some() && lines.of.values().flatten().min() == Some(&number)"],
+  two_places_for_the_machine: ["adapter", "line.and_then(VecDeque::front) == Some(&number)", "line.and_then(VecDeque::front) == Some(&number) && lines.of.values().filter_map(VecDeque::front).filter(|other| **other < number).count() < 2"],
+  // What the program is asked, and which of its answers count, from specs/handoff-answers.spock.
+  an_early_end_is_no_evidence: ["handoffProject", "Err(why) => (not_answered(), Some(why)),", "Err(Failure::Ended) => { let now = ono.now(); (vec![Observed { fact: ActionFact::Unknown(Why::NoEvidence), asked_at: now, answered_at: now }], None) }\n            Err(why) => (not_answered(), Some(why)),"],
+  a_time_limit_is_missing: ["handoffProject", "Err(why) => (unseen(ContentFact::Unknown, read_at), Some(why)),", "Err(Failure::TooSlow) => { let now = ono.now(); (Observed { fact: ContentFact::Missing, asked_at: now, answered_at: now }, None) }\n            Err(why) => (unseen(ContentFact::Unknown, read_at), Some(why)),"],
+  a_task_is_over_if_nobody_answers: ["handoffProject", "self.unanswered.borrow_mut().insert(scope, why);\n            unseen(WorkFact::Unknown, self.began)", "let now = ono.now(); let _ = (scope, why);\n            Observed { fact: WorkFact::Over, asked_at: now, answered_at: now }"],
+  not_answered_becomes_unread: ["handoffProject", "vec![unseen(ActionFact::Unknown(Why::NotAnswered), read_at)]", "vec![unseen(ActionFact::Unknown(Why::Unread), read_at)]"],
+  an_answer_with_another_id_counts: ["handoffAnswers", "return Err(NoAnswer::AnotherId);", ""],
+  ids_can_be_guessed: ["adapter", "let id = new_id().map_err(|error| Failure::NotRun(error.to_string()))?;", 'let id = String::from("guess");'],
+  a_failure_does_not_end_the_run: ["adapter", "        if let Err(why) = &answer {", "        if let Err(why) = &answer && false {"],
+  unknown_is_an_empty_list: ["handoffProject", "Found::Unknown => None,", "Found::Unknown => Some(vec![at(ActionFact::Unknown(Why::NoEvidence))]),"],
+  an_empty_list_has_no_time: ["handoffProject", "Some(vec![at(ActionFact::Unknown(Why::NoEvidence))])", "Some(vec![])"],
+  an_unknown_ends_the_run: ["handoffProject", "Ok(seen) => (evidence(seen).unwrap_or_else(not_answered), None),", "Ok(seen) => {\n                if seen.fact == Found::Unknown {\n                    adapter.end();\n                }\n                (evidence(seen).unwrap_or_else(not_answered), None)\n            }"],
+  asks_in_the_millisecond_of_the_record: ["handoffProject", "    wait_until_after(after, ono);\n", ""],
+  notes_the_time_after_it_has_asked: ["handoffProject", "    let asked_at = ono.now();\n    let fact = adapter.ask(question)?;\n", "    let fact = adapter.ask(question)?;\n    let asked_at = ono.now();\n"],
+  notes_the_time_before_the_answer: ["handoffProject", "    let fact = adapter.ask(question)?;\n    let answered_at = ono.now();\n", "    let answered_at = ono.now();\n    let fact = adapter.ask(question)?;\n"],
   // What an agent reports of its turn, from RFD 0013. The last eight, and `a_blocked_turn_takes_no_report`, are not in its list of mutants: rules that it only states.
   any_process_in_the_tab_reports: ["saying", "caller::started_by(caller, roots)", "caller::session_of(caller, roots)"],
   a_report_goes_by_the_pid_alone: ["caller", "|(_, root)| **root == a.process", "|(_, root)| root.pid == a.process.pid"],
@@ -463,8 +533,8 @@ function put(path, data) {
   mkdirSync(dirname(to), { recursive: true });
   if (!existsSync(to) || read(to) !== data) writeFileSync(to, data);
 }
-// This one is of "ono settle" with onod, so it needs a copy of both.
-const isOfOno = model === "settle";
+// These are of commands of "ono" with onod, so they need a copy of both.
+const isOfOno = ["settle", "approval"].includes(model);
 put("Cargo.toml", read("Cargo.toml").replace(/^members = .*$/m, 'members = ["crates/onod"' + (isOfOno ? ', "crates/ono"' : "") + ']\nexclude = ["crates/ono-harnesses"]'));
 put("Cargo.lock", read("Cargo.lock"));
 const target = files[moduleName];
@@ -517,7 +587,7 @@ if (isOfOno) {
     .replace('name = "ono"', 'name = "ono-' + fault + '"')
     .replace(/^onod = .*$/m, 'onod = { package = "' + pkg + '", path = "../onod" }'));
   tree("crates/ono/src").forEach(path => copy(path));
-  copy("crates/ono/examples/settle.rs", "crates/ono/examples/" + example + ".rs");
+  copy("crates/ono/examples/" + (model === "settle" ? "settle" : "handoff_approval") + ".rs", "crates/ono/examples/" + example + ".rs");
 } else if (["rex_answers", "close_answers", "key_breaks"].includes(model)) {
   copy("crates/onod/examples/rex_answers.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/rex_peer.rs");
@@ -528,6 +598,11 @@ if (isOfOno) {
 } else if (["stops", "turns_alone", "switches", "files", "files_alone", "steps", "closes", "resumes"].includes(model)) {
   copy("crates/onod/examples/park.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/rex_server.rs");
+} else if (["asking", "asking_three_questions", "asking_one_that_only_answers", "asking_one_that_never_answers", "driven_runs", "driven_runs_of_which_two_hang"].includes(model)) {
+  copy("crates/onod/examples/handoff_adapter.rs", "crates/onod/examples/" + example + ".rs");
+  copy("crates/onod/examples/handoff_adapter/asking.rs");
+  copy("crates/onod/examples/handoff_adapter/runs.rs");
+  copy("crates/onod/tests/common/adapters.rs");
 } else if (["handoff_reads", "a_prompt_is_out", "a_revision_is_lost"].includes(model)) {
   copy("crates/onod/examples/handoff_reads.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/records.rs");
@@ -536,6 +611,6 @@ if (isOfOno) {
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
-  "--target-dir", resolve("target/onod-drive/build"), "-p", isOfOno ? "ono-" + fault : pkg, "--example", example, "--", isOfOno ? "daemon" : model],
+  "--target-dir", resolve("target/onod-drive/build"), "-p", isOfOno ? "ono-" + fault : pkg, "--example", example, "--", model === "settle" ? "daemon" : model],
   { stdio: "inherit", env: { ...process.env, RUSTFLAGS: "-Awarnings" } });
 process.exitCode = build.status ?? 1;

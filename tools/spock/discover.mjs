@@ -13,6 +13,7 @@ const rustDrives = find("crates/*/drive/*.spock");
 const slowSpecDrives = [
   "specs/adoption-and-rename.spock",
   "specs/assignment-block.spock",
+  "specs/handoff-adapter.spock",
   "specs/handoff-answers.spock",
   "specs/handoff-lookups.spock",
   "specs/handoff-reads.spock",
@@ -36,6 +37,7 @@ export const drives = [
   "specs/assignment-block.spock",
   "specs/custom-worker-roles.spock",
   "specs/failure-causes.spock",
+  "specs/handoff-adapter.spock",
   "specs/handoff-answers.spock",
   "specs/handoff-lookups.spock",
   "specs/handoff-reads.spock",
