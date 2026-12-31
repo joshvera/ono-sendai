@@ -56,6 +56,8 @@ const LOOKS: Int;
 const A_CONTRADICTION_COMES_FIRST: Bool;
 const NOT_ANSWERED_COMES_BEFORE_ANY_LOOK: Bool;
 const RETURNS_ONLY_WHAT_COUNTS: Bool;
+const NO_EVIDENCE_YIELDS_TO: Yielding;
+const HEEDS_ONLY_A_REASON_THAT_COUNTS: Bool;
 const AN_EMPTY_LIST_IS_UNREAD: Bool;
 const ONLY_WHAT_COUNTS_CLEARS: Bool;
 const ONLY_WHAT_A_LOOK_SAID_CLEARS: Bool;
@@ -1016,6 +1018,12 @@ type Behind =
     | ACreate
     | AJob
 
+// To which other `Why` "no evidence" gives way. The last two are faults.
+type Yielding =
+    | AnyReason
+    | AReasonBeforeIt
+    | NoReason
+
 struct ALook {
     fact: WhatItSays,
     span: Span,
@@ -1036,6 +1044,11 @@ fn speaks_against_it(seen: ALook) -> Bool {
 
 fn is_proof(seen: ALook) -> Bool {
     seen.fact in {ItStarted, ItNeverStarts}
+}
+
+// Somebody could not tell.
+fn is_another_reason(seen: ALook) -> Bool {
+    seen.fact in {AnotherWhy, NoAnswer}
 }
 
 fn is_since(seen: ALook) -> Bool {
@@ -1105,13 +1118,29 @@ impl Clearing {
         if those == {} { None } else { Some(list[those.min()]) }
     }
 
-    // A proof, else a match in part, else the first look. Which of several proofs has the span is in `Weighing`.
-    fn picked(list: Seq<ALook>, is_new: fn(ALook) -> Bool) -> Option<ALook> {
+    // A proof, else a match in part. Which of several proofs has the span is in `Weighing`.
+    fn evidence_in(list: Seq<ALook>, is_new: fn(ALook) -> Bool) -> Option<ALook> {
         match Clearing::first(list, fn(e: ALook) { is_new(e) && is_proof(e) }) {
             Some(seen) => Some(seen),
-            None => match Clearing::first(list, fn(e: ALook) { is_new(e) && speaks_for_it(e) }) {
-                Some(seen) => Some(seen),
-                None => Clearing::first(list, is_new),
+            None => Clearing::first(list, fn(e: ALook) { is_new(e) && speaks_for_it(e) }),
+        }
+    }
+
+    // Else another reason, and "no evidence" only if there is none.
+    fn picked(list: Seq<ALook>, is_new: fn(ALook) -> Bool) -> Option<ALook> {
+        let is_heeded = fn(e: ALook) {
+            is_another_reason(e) && (is_new(e) || !HEEDS_ONLY_A_REASON_THAT_COUNTS)
+        };
+        let nothing = Clearing::first(list, fn(e: ALook) { is_new(e) && e.fact == NothingFound });
+        let reason = Clearing::first(list, is_heeded);
+        match Clearing::evidence_in(list, is_new) {
+            Some(seen) => Some(seen),
+            None => if NO_EVIDENCE_YIELDS_TO == AReasonBeforeIt {
+                Clearing::first(list, is_new)
+            } else if reason == None || NO_EVIDENCE_YIELDS_TO == NoReason && nothing != None {
+                nothing
+            } else {
+                reason
             },
         }
     }
@@ -1167,7 +1196,11 @@ impl Clearing {
         if Clearing::is_contradictory(list) {
             at_the_record(BothOfThem)
         } else {
-            match Clearing::picked(list, is_since) {
+            let picked = match Clearing::evidence_in(list, is_since) {
+                Some(seen) => Some(seen),
+                None => Clearing::first(list, is_since),
+            };
+            match picked {
                 Some(seen) => seen,
                 None => at_the_record(if list == [] { NothingFound } else { AnotherWhy }),
             }
@@ -1206,12 +1239,51 @@ impl Clearing {
         )
     }
 
-    // It only holds more than before, and after an answer that counts it is the same.
+    // Two neighbours change places. All lists are here, so that is enough for every order.
+    fn the_order_of_the_list_decides_nothing(self) -> Bool {
+        self.found_all(
+            fn(f: Judged) {
+                all i in 0..self.list.len() {
+                    i + 1 < self.list.len()
+                    ==> f.is_clear == self.with_the_next_one_first(i).would_be_clear()
+                }
+            }
+        )
+    }
+
+    fn with_the_next_one_first(self, i: Int) -> Clearing {
+        Clearing {
+            ..self,
+            list: self.list.update(i, self.list[i + 1]).update(i + 1, self.list[i]),
+        }
+    }
+
+    fn would_be_clear(self) -> Bool {
+        self.is_clear(Clearing::returned(self.list))
+    }
+
+    // One look found nothing and another could not tell, so nobody knows.
+    fn no_evidence_is_not_enough_beside_another_reason(self) -> Bool {
+        self.found_all(
+            fn(f: Judged) {
+                f.is_clear
+                && Clearing::has(self.list, fn(e: ALook) { is_since(e) && is_another_reason(e) })
+                ==> Clearing::evidence_in(self.list, is_since) != None
+            }
+        )
+    }
+
+    // It only holds more than before. After an answer that counts it is the same, but for "no evidence" beside another reason that
+    // counts. A look that does not count holds nothing by itself.
     fn after_an_answer_all_is_as_before(self) -> Bool {
         let before = Clearing::returned_before(self.list);
         let is_answered = is_since(before)
         && before.fact in {ItStarted, ItNeverStarts, InPartOnly, NothingFound}
-        && !Clearing::has(self.list, fn(e: ALook) { e.fact == NoAnswer });
+        && !Clearing::has(self.list, fn(e: ALook) { e.fact == NoAnswer })
+        && !(
+            before.fact == NothingFound
+            && Clearing::has(self.list, fn(e: ALook) { is_since(e) && is_another_reason(e) })
+        );
         self.found_all(
             fn(f: Judged) {
                 (f.is_clear ==> self.goes_by(before))
@@ -1269,12 +1341,16 @@ impl Clearing {
         )
     }
 
-    // The same two looks, the other way round.
-    fn the_order_is_no_matter(self) -> Bool {
+    // Today it was cleared, whichever of the two came first.
+    fn no_other_reason_holds_what_went_before(self) -> Bool {
         self.found_all(
             fn(f: Judged) {
-                self.list.len() == 2
-                ==> f.is_clear == self.is_clear(Clearing::returned([self.list[1], self.list[0]]))
+                !(
+                    f.result.fact == AnotherWhy
+                    && is_since(f.result)
+                    && Clearing::returned_before(self.list).fact == NothingFound
+                    && self.goes_by(Clearing::returned_before(self.list))
+                )
             }
         )
     }
@@ -1944,6 +2020,8 @@ model who_has_the_role {
     const A_CONTRADICTION_COMES_FIRST = true;
     const NOT_ANSWERED_COMES_BEFORE_ANY_LOOK = true;
     const RETURNS_ONLY_WHAT_COUNTS = true;
+    const NO_EVIDENCE_YIELDS_TO = AnyReason;
+    const HEEDS_ONLY_A_REASON_THAT_COUNTS = true;
     const AN_EMPTY_LIST_IS_UNREAD = true;
     const ONLY_WHAT_COUNTS_CLEARS = true;
     const ONLY_WHAT_A_LOOK_SAID_CLEARS = true;
@@ -2004,6 +2082,8 @@ model clearing {
     invariants = [
         Clearing::only_a_look_that_counts_clears,
         Clearing::nothing_is_clear_beside_not_answered,
+        Clearing::the_order_of_the_list_decides_nothing,
+        Clearing::no_evidence_is_not_enough_beside_another_reason,
         Clearing::after_an_answer_all_is_as_before,
         Clearing::a_contradiction_is_called_so,
         Clearing::not_answered_is_called_so,
@@ -2273,6 +2353,29 @@ model clears_by_any_reason {
     expect = invariant(Clearing::only_a_look_that_counts_clears);
 }
 
+// As `action` picks today: the first look that counts.
+model no_evidence_that_stands_first_wins {
+    ..clearing;
+    const NO_EVIDENCE_YIELDS_TO = AReasonBeforeIt;
+    invariants = [Clearing::the_order_of_the_list_decides_nothing];
+    expect = invariant(Clearing::the_order_of_the_list_decides_nothing);
+}
+
+// The order decides nothing here either.
+model no_evidence_always_wins {
+    ..clearing;
+    const NO_EVIDENCE_YIELDS_TO = NoReason;
+    invariants = [Clearing::no_evidence_is_not_enough_beside_another_reason];
+    expect = invariant(Clearing::no_evidence_is_not_enough_beside_another_reason);
+}
+
+model a_reason_that_is_too_early_holds {
+    ..clearing;
+    const HEEDS_ONLY_A_REASON_THAT_COUNTS = false;
+    invariants = [Clearing::after_an_answer_all_is_as_before];
+    expect = invariant(Clearing::after_an_answer_all_is_as_before);
+}
+
 model lets_a_refusal_go_without_an_answer {
     ..asking;
     const LET_GO_WITHOUT_AN_ANSWER = {TurnedAway};
@@ -2502,11 +2605,10 @@ model a_proof_can_be_held_beside_not_answered {
     expect = invariant(Clearing::no_proof_is_held_beside_not_answered);
 }
 
-// "No evidence" and another reason, both by looks that count: `action` takes the first.
-model the_order_of_the_list_can_decide {
+model another_reason_can_hold_what_went_before {
     ..clearing;
-    invariants = [Clearing::the_order_is_no_matter];
-    expect = invariant(Clearing::the_order_is_no_matter);
+    invariants = [Clearing::no_other_reason_holds_what_went_before];
+    expect = invariant(Clearing::no_other_reason_holds_what_went_before);
 }
 
 model a_refusal_can_be_let_go {
