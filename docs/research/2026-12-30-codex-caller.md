@@ -283,3 +283,64 @@ calls' `threadId` and `x-codex-turn-metadata.thread_id` were equal every time.
 among agent threads with the agent command center, a side chat, a turn that no prompt opens, and a real `onod`. A
 thread that goes on working after the TUI has left it would call with an id that is no longer the latest, and be
 refused (inferred).
+
+## Codex: hooks, a resume and the shell tool against the caller check
+
+A sixth round, the same day: Codex 0.180.0 in a tab with `--no-daemon`, `SHELL=/bin/zsh`, macOS, a private Rex server,
+and the real `started_by` and `session_of` behind a throwaway listener. The hooks ran the real `ono hook`. They were
+given on the command line and trusted for these runs only (`-c hooks.state.…trusted_hash`); the user's hooks were off.
+
+### a. A hook's parent chain
+
+A Codex hook's `command` is a string, run as `$SHELL -lc`. **There is no exec form** (no `args`; read in the source).
+The same for `SessionStart` and `UserPromptSubmit`, with the native binary and with npm's launcher.
+
+| Hook command | Chain above `ono` | `started_by` accepts? |
+|---|---|---|
+| `ono hook …`, the form `ono hooks install` writes | `codex` | **yes** |
+| `ono hook … 2>/dev/null` | `codex` | **yes** |
+| `exec ono hook … 2>/dev/null` | `codex` | **yes** |
+| `ono hook … \|\| true` | `zsh`, `codex` | **no** |
+| `ono hook …; true` | `zsh`, `codex` | **no** |
+
+`session_of` accepted all five. npm's launcher left no `node` in the chain.
+
+- The shell is the user's, so what is replaced by its last command depends on it. Claude Code's `sh` kept a shell for a
+  redirect, which `zsh` does not. Other shells were not run. `exec ono hook …` says it outright.
+- Codex trusts a hook by a hash of its definition. A changed command has to be trusted again by the person.
+
+### b. `codex resume <id>` from the command line
+
+| | |
+|---|---|
+| hooks before a prompt | none |
+| `source` of `SessionStart` | `resume` |
+| the id unchanged? | **yes**, in `SessionStart` and `UserPromptSubmit` |
+| chains | as in a |
+
+### c. The model's shell tool
+
+`-s workspace-write -a never`, so no command could leave the sandbox. `ONO_SOCKET` was set in the shell.
+
+| Sandbox | reaches `ONO_SOCKET`? | reaches `onod`'s real socket? (connect and close) |
+|---|---|---|
+| `workspace-write`, network off (the default) | **no** (`Operation not permitted`) | **no** |
+| `workspace-write`, `network_access=true` | **yes** | **yes** |
+
+So in the default sandbox neither `exec ono hook` nor `exec ono mcp` gets as far as the check. With network access:
+
+| Run by the shell tool | Chain above `ono` | `started_by` accepts? |
+|---|---|---|
+| `exec ono hook … </dev/null` | `codex` | **yes** |
+| `ono hook … </dev/null` | `codex` | **yes** |
+| `true; ono hook … </dev/null` | `codex` | **yes** |
+| `exec ono mcp < <(cat request.jsonl; sleep 2)`, a hand-written `report_status` | `codex` | **yes** |
+
+**No `exec` is needed with Codex:** `zsh` replaces itself with the last command of what it is given. With network access,
+any command of the model that ends in the call passes. The default sandbox is what keeps the model's shell out, not the
+caller check. Hooks and MCP servers are not under that sandbox, since theirs connected.
+
+The first time, the model declined to run the commands as unfamiliar programs, and ran them once told what they were.
+
+**Not run:** `read-only` and `danger-full-access`, a command that is let out of the sandbox by an approval (it should
+behave as with network access, inferred), a subagent's shell, other shells, Linux, and a real `onod`.
