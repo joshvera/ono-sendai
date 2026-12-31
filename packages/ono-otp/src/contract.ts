@@ -35,8 +35,12 @@ export type Project = {
   workerInstructions?: string;
   // Project-defined worker roles (slug -> instructions) and bindings (slug -> stable session ID).
   // Older states do not have them.
+  // In the state, a binding and `orchestrator` say who was given the role, also while it is suspended: ask `holderOf`.
   workerRoles?: Readonly<Record<string, string>>;
   roleBindings?: Readonly<Record<string, string>>;
+  // By role, "orchestrator" among them: who had it when its session ended (RFD 0018). Only `ono restart` goes by it. Forgotten once
+  // anybody is given the role or it is taken away. Older states do not have it, and an older ono-worker keeps it as it was.
+  lastHolders?: Readonly<Record<string, string>>;
   placement: Placement | null;
   harness: Harness | null;
   archived: boolean;
@@ -49,7 +53,9 @@ export type Project = {
   silentAfterMinutes?: number | null;
 };
 
-export type ProjectMembers = { project: Project; members: readonly Session[] };
+/** As clients see it: `orchestrator` and `roleBindings` are who holds each role now. A vacant custom role has no key. */
+export type ShownProject = Omit<Project, "lastHolders">;
+export type ProjectMembers = { project: ShownProject; members: readonly Session[] };
 /** Waiting: its message is in the mailbox. Unconfirmed: somebody may have it, so it can no longer be taken back. */
 export type TimerState = "running" | "waiting" | "unconfirmed";
 export type TimerEntry = { name: string; note: string; dueAt: number };
@@ -303,7 +309,9 @@ export type State = {
 export type ContractError =
   | { code: "already_exists" | "archived" | "not_a_member" | "session_in_other_project" | "forbidden" | "idempotencyConflict" }
   | { code: "not_found"; resource: "host" | "project" | "session" | "submission" | "supervision"; id: string }
-  | { code: "orchestrator_protected" | "session_ended" | "host_offline"; session: string }
+  // suspended: its project is archived, so nobody holds the role, and this session has it again with the project.
+  | { code: "orchestrator_protected"; session: string; suspended?: true }
+  | { code: "session_ended" | "host_offline"; session: string }
   // The agent as it is, since one of the arguments says otherwise.
   | { code: "already_managed"; session: Session }
   | { code: "mailbox_full"; target: Target }
@@ -367,12 +375,12 @@ export type Queries = {
 };
 
 export type Commands = {
-  projects_create: Operation<Revision & ProjectFields & { name: string; sessions?: readonly string[] }, Project>;
-  projects_update: Operation<Revision & ProjectId & ProjectFields & { archived?: boolean }, Project>;
+  projects_create: Operation<Revision & ProjectFields & { name: string; sessions?: readonly string[] }, ShownProject>;
+  projects_update: Operation<Revision & ProjectId & ProjectFields & { archived?: boolean }, ShownProject>;
   projects_move: Operation<Revision & { sessions: readonly string[]; projectId: string | null }, readonly Session[]>;
-  projects_orchestrate: Operation<Revision & ProjectId & { session: string; mode?: "assign" | "promote" }, Project>;
+  projects_orchestrate: Operation<Revision & ProjectId & { session: string; mode?: "assign" | "promote" }, ShownProject>;
   // Assign, atomically transfer, or unassign (session: null) a project-defined worker role by stable session ID.
-  projects_role: Operation<Revision & ProjectId & { role: string; session: string | null; expectedSession?: string | null }, Project>;
+  projects_role: Operation<Revision & ProjectId & { role: string; session: string | null; expectedSession?: string | null }, ShownProject>;
   // For whoever holds the role when it is due. The name is the key: setting it again replaces the timer.
   projects_timer_set: Operation<ProjectId & { name: string; minutes: number; note: string }, { timer: TimerEntry; replaced: boolean }>;
   // Unconfirmed: somebody may get it, or has it.
@@ -455,11 +463,18 @@ export type HostCommand = {
   | { command: { name: "agents_adopt"; args: Agent }; label: string | null }
 );
 
-/** For `ono restart`. successor is the session that resumes the conversation. */
+/**
+ * For `ono restart`. successor is the session that resumes the conversation. role is the orchestrator's, or for a worker its custom
+ * roles taken together. roles says of each role of the project who has it by now. An older onod ignores that, and prints error.
+ */
 export type RestartAnswer = {
   successor: string | null;
   role: "same" | "new" | "other" | "vacant" | "unknown";
-  error: string | null;};
+  error: string | null;
+  roles?: readonly RestartedRole[];
+};
+/** waits: the old session is still its last holder, so another restart can give it back. */
+export type RestartedRole = { role: string; holder: "new" | "other" | "vacant"; waits: boolean };
 
 // A failed open completes the matching request with an error. Never wait for ready.
 export type Input =

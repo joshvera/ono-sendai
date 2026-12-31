@@ -2,6 +2,7 @@ import type {
   Adoptable, CancelResult, ProjectSnapshot, Queries, Result, Session, State, Stop, Submission, Supervision,
 } from "./contract";
 import { submissionKey, invalid, nameKey, notFound, recipient } from "#otp/draft";
+import { shown } from "#otp/holders";
 import { timersOf } from "#otp/timers";
 import { waiting } from "#otp/units";
 
@@ -20,7 +21,7 @@ export function projects(state: Directory, { includeArchived = true }: Queries["
     byProject.set(id, members);
   }
   const projects = [...state.projects.values()].filter(p => includeArchived || !p.archived)
-    .map(project => ({ project, members: byProject.get(project.id) ?? [] }));
+    .map(project => ({ project: shown(state, project), members: byProject.get(project.id) ?? [] }));
   return { revision: state.revision, projects };
 }
 
@@ -29,7 +30,7 @@ export function project(state: Directory & Schedule, by: { projectId: string } |
     : [...state.projects.values()].find(({ name }) => nameKey(name) === nameKey(by.name));
   if (!found) return { ok: false, error: notFound("project", "projectId" in by ? by.projectId : by.name) };
   const members = [...state.sessions.values()].filter(s => !s.archived && s.assignment.projectId === found.id);
-  return { ok: true, value: { revision: state.revision, project: found, members, timers: timersOf(state, found.id) } };
+  return { ok: true, value: { revision: state.revision, project: shown(state, found), members, timers: timersOf(state, found.id) } };
 }
 
 /**

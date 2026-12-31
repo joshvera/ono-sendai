@@ -1,4 +1,4 @@
-import type { Effort, Harness, Project, Report, Session, Submission, WaitsOn } from "ono-otp/contract";
+import type { Effort, Harness, Report, Session, ShownProject, Submission, WaitsOn } from "ono-otp/contract";
 import { sessionStatus, SILENT_AFTER_MINUTES } from "ono-otp/queries";
 
 export const HARNESSES = ["claude-code", "codex", "agy", "pi"] as const;
@@ -54,17 +54,16 @@ export function wireRef(session: Session) {
 }
 
 /** null is never. A project that nobody has set it for has ono-otp's own limit. */
-const silentAfter = ({ silentAfterMinutes: own }: Project) => own === undefined ? SILENT_AFTER_MINUTES : own;
+const silentAfter = ({ silentAfterMinutes: own }: ShownProject) => own === undefined ? SILENT_AFTER_MINUTES : own;
 
-// members must include the orchestrator and bound workers, which always belong to their project.
-export function wireProject(project: Project, members: readonly Session[]) {
+// Whoever holds a role is one of the members. A vacant custom role has no key: clients cannot read a null there.
+export function wireProject(project: ShownProject, members: readonly Session[]) {
   const { orchestrator } = project;
   const holder = orchestrator === "vacant" ? undefined : members.find(({ id }) => id === orchestrator.session);
-  const roleBindings: Record<string, ReturnType<typeof wireRef> | { id: string; sessionId: string }> = {};
-  for (const [role, sessionId] of Object.entries(project.roleBindings ?? {})) {
+  const roleBindings = Object.fromEntries(Object.entries(project.roleBindings ?? {}).flatMap(([role, sessionId]) => {
     const bound = members.find(({ id }) => id === sessionId);
-    roleBindings[role] = bound ? wireRef(bound) : { id: sessionId, sessionId };
-  }
+    return bound ? [[role, wireRef(bound)]] : [];
+  }));
   return {
     id: project.id,
     name: project.name,

@@ -268,7 +268,9 @@ test("ono restart names a tab, and so does its answer", async t => {
   assert.match((await restart(onod, boss.session, true)).error, /no such session/);
   const { successor, role, error } = await restart(onod, "second", true);
   assert.deepEqual([role, error], ["new", null]);
-  assert.deepEqual(await restart(onod, "second", false), { successor, role: "new", error: null });
+  assert.deepEqual(await restart(onod, "second", false), {
+    successor, role: "new", error: null, roles: [{ role: "orchestrator", holder: "new", waits: false }],
+  });
   const next = await eventually(() => onod.tabs.get(successor), "its tab");
   next.ready();
   await goesOn(all, next, "third");

@@ -136,6 +136,12 @@ function contractError(tool: string, family: Family, error: ContractError): Tool
           message: "This project has an orchestrator. Adopt the agent without the role, then hand it over with projects_orchestrate.",
         };
       }
+      if (error.suspended) {
+        return {
+          code: codes.forbidden, retry: "never",
+          message: "This session orchestrates an archived project, and has the role again with it. Restore the project and choose another orchestrator with projects_orchestrate first.",
+        };
+      }
       return {
         code: codes.forbidden, retry: "never",
         message: "This session orchestrates a project. Choose another orchestrator with projects_orchestrate first.",

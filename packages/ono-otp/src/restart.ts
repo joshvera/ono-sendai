@@ -1,28 +1,26 @@
-// `ono restart` (RFD 0010). onod closes the tab, and this puts the conversation and the role back in one step.
-import type { RestartAnswer, State } from "./contract";
-import { assignmentFor, customRoleOf } from "#otp/assignment";
+// `ono restart` (RFD 0010, and RFD 0018 for the roles). onod closes the tab, and this puts the conversation and the roles back in one step.
+import type { Project, RestartAnswer, RestartedRole, Session, State } from "./contract";
+import { ASSIGNMENT_LIMIT, whatFits } from "#otp/assignment";
 import { wake } from "#otp/agents";
 import { invalid, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
-import { promote, unsupervise } from "#otp/roles";
+import { given, holderOf, inOrder, ORCHESTRATOR, rolesLastOf, rolesOf, rolesStoredFor } from "#otp/holders";
+import { promote, setProject, tell, unsupervise } from "#otp/roles";
 
-const holderOf = (state: State, project: string | null) => {
-  const orchestrator = project === null ? "vacant" : state.projects.get(project)?.orchestrator ?? "vacant";
-  return orchestrator === "vacant" ? null : orchestrator.session;
-};
+const projectOf = ({ projects }: Pick<State, "projects">, { assignment: { projectId } }: Session): Project | undefined =>
+  projectId === null ? undefined : projects.get(projectId);
 
-/** Where the role is, and why this session cannot be restarted. It changes nothing. */
+/** Where its roles are, and why this session cannot be restarted. It changes nothing. */
 export function restartable(state: State, id: string): RestartAnswer {
   const session = state.sessions.get(id);
   if (!session) return { successor: null, role: "unknown", error: "There is no such session." };
-  const { projectId } = session.assignment;
-  const project = projectId === null ? undefined : state.projects.get(projectId);
-  const holder = holderOf(state, projectId);
-  const customRole = customRoleOf(project, id);
-  const role = holder === id || customRole !== null ? "same" as const : holder === null ? "vacant" as const : "other" as const;
+  const project = projectOf(state, session);
+  const holder = holderOf(state, session.assignment.projectId, ORCHESTRATOR);
+  const role = rolesOf(state, session).length > 0 ? "same" as const : holder === null ? "vacant" as const : "other" as const;
   const beside = session.placement?.splitWith;
-  const error = role !== "same" ? "It does not hold the orchestrator or a custom worker role of its project."
+  const error = session.ended ? "It has ended."
+    // Nobody holds a role there, so this has to come before the next one.
     : !project || project.archived ? "Its project is archived or gone."
-    : session.ended ? "It has ended."
+    : role !== "same" ? "It does not hold the orchestrator or a custom worker role of its project."
     : session.adoption !== null ? "A person started this agent, so ono does not know how to resume it."
     // Ending a session gives such an attempt up and sends the prompt again, which only a person may decide.
     // Mail from before it had the role names the session, and would be cancelled with it.
@@ -38,59 +36,84 @@ export function restartable(state: State, id: string): RestartAnswer {
 const successorOf = (state: State, id: string) =>
   [...state.sessions.values()].find(({ resumedFrom, ended }) => resumedFrom === id && !ended);
 
+/** The project in which this session can be given a role, or null. */
+const givesRoles = (project: Project | undefined, { archived, assignment }: Session): Project | null =>
+  project && !project.archived && !archived && assignment.projectId === project.id ? project : null;
+
+/** Of the roles that the old session had last, those that its successor can be told of beside what it has. */
+const givesBack = (project: Project, old: string, successor: string) =>
+  whatFits(project, rolesStoredFor(project, successor), rolesLastOf(project, old));
+
+const named = (roles: readonly string[]) => roles.map(role => `"${role}"`).join(", ");
+
 /** After an answer: how the step that restored it came out. */
 export function restored(state: State, id: string): RestartAnswer {
-  const successor = successorOf(state, id)?.id ?? null;
-  const project = state.sessions.get(id)?.assignment.projectId ?? null;
-  const holder = holderOf(state, project);
-  const answer = (role: RestartAnswer["role"], error: string | null) => ({ successor, role, error });
-  if (successor === null) return answer(holder === null ? "vacant" : "other", "The conversation was not opened again.");
-  if (holder === successor) return answer("new", null);
-  const found = project === null ? undefined : state.projects.get(project);
-  if (customRoleOf(found, successor) !== null) return answer("new", null);
-  return holder === null
-    ? answer("vacant", "Its project is archived or gone, so it was reopened as a worker.")
-    : answer("other", "Another session has the role now, so it was reopened as a worker.");
+  const old = state.sessions.get(id);
+  if (!old) return { successor: null, role: "unknown", error: "There is no such session." };
+  const project = projectOf(state, old);
+  const successor = successorOf(state, id);
+  const waiting = rolesLastOf(project, id);
+  const holds = successor ? rolesOf(state, successor) : [];
+  const roles = inOrder([ORCHESTRATOR, ...Object.keys(project?.workerRoles ?? {})]).map((role): RestartedRole => ({
+    role, waits: waiting.includes(role),
+    holder: holds.includes(role) ? "new" : holderOf(state, project?.id ?? null, role) === null ? "vacant" : "other",
+  }));
+  // What it was told last says so, unless it ended while its role was suspended.
+  const isOrchestrators = old.assignment.role === "orchestrator" || [...waiting, ...holds].includes(ORCHESTRATOR);
+  const role = isOrchestrators ? roles[0]?.holder ?? "vacant" : holds.length > 0 ? "new" : waiting.length > 0 ? "vacant" : "other";
+  return { successor: successor?.id ?? null, role, error: whyNot(project, old, successor, role, waiting), ...(project && { roles }) };
+}
+
+function whyNot(
+  project: Project | undefined, old: Session, successor: Session | undefined, role: RestartAnswer["role"], waiting: readonly string[],
+): string | null {
+  if (!successor) return "The conversation was not opened again.";
+  const open = givesRoles(project, successor);
+  if (!open) {
+    return project?.archived ? "Its project is archived, so it was reopened as a worker. Restart it once more when the project is back."
+      : "The new session is in no project, in another one, or being deleted, so it was reopened as a worker.";
+  }
+  const back = givesBack(open, old.id, successor.id);
+  const tooLong = waiting.filter(other => !back.includes(other));
+  if (tooLong.length > 0) {
+    return `What the new session is told would not fit in ${ASSIGNMENT_LIMIT} characters with ${named(tooLong)} as well. Shorten a text or take another role away from it, then restart it once more.`;
+  }
+  if (back.length > 0) return `It is still the last holder of ${named(back)}. Restart it once more.`;
+  switch (role) {
+    case "new": return null;
+    case "vacant":
+      return "Nobody has the role now, but somebody had it since, or ono was updated in between. So it was reopened as a worker.";
+    default:
+      return old.assignment.role === "orchestrator" ? "Another session has the role now, so it was reopened as a worker."
+        : "It is not the last holder of any role, so it was reopened as a worker.";
+  }
 }
 
 /**
- * Wakes the conversation of an ended orchestrator or custom-role worker, unless somebody has already,
- * and transfers the role to the successor if it is still available. It is all one step. Asking again changes nothing.
+ * Wakes the conversation of a session that has ended, unless somebody has already, and gives the new session each role of which the old one
+ * is still the last holder, as far as they fit. Its own assignment does not say which: that says `worker` if it ended while they were
+ * suspended. It is all one step. Asking again changes nothing, or gives what could not be given before.
  */
 export function restart(draft: Draft, id: string): Refusal {
   const old = draft.next.sessions.get(id);
   if (!old) return notFound("session", id);
-  const { projectId } = old.assignment;
-  const project = projectId === null ? undefined : draft.next.projects.get(projectId);
-  const customRole = customRoleOf(project, id);
-  if (!old.ended || (old.assignment.role !== "orchestrator" && customRole === null)) {
-    return invalid("session", "Only an orchestrator or custom-role worker that has ended can be restored.");
-  }
+  if (!old.ended) return invalid("session", "Only a session that has ended can be restored.");
   if (!successorOf(draft.next, id)) {
     const refusal = wake(draft, { name: "agents_wake", args: { agentId: id } });
     if (refusal) return refusal;
   }
   const successor = successorOf(draft.next, id);
-  if (!successor || successor.assignment.projectId !== projectId || successor.archived) return undefined;
-  if (!project || project.archived) return undefined;
-  if (old.assignment.role === "orchestrator") {
-    if (holderOf(draft.next, project.id) !== null) return undefined;
+  const project = successor && givesRoles(projectOf(draft.next, old), successor);
+  if (!successor || !project) return undefined;
+  const back = givesBack(project, id, successor.id);
+  if (back.length === 0) return undefined;
+  setProject(draft, given(project, back.filter(role => role !== ORCHESTRATOR), successor.id));
+  if (back.includes(ORCHESTRATOR)) {
     // A wake supervises for the role, which this session is about to hold itself.
     const role = { orchestratorOf: project.id };
     unsupervise(draft, ({ worker, target }) => worker === successor.id && sameTarget(target, role));
     promote(draft, project.id, successor.id);
-    draft.next.revision += 1;
-    return undefined;
-  }
-  if (customRole !== null) {
-    if (!(customRole in (project.workerRoles ?? {}))) return undefined;
-    if (holderOf(draft.next, project.id) === successor.id) return undefined;
-    if (customRoleOf(project, successor.id) !== null) return undefined;
-    const nextBindings = { ...(project.roleBindings ?? {}), [customRole]: successor.id };
-    const updated = { ...project, roleBindings: nextBindings };
-    draft.next.projects = new Map(draft.next.projects).set(project.id, updated);
-    draft.assign(successor.id, assignmentFor(updated, "worker", customRole));
-    draft.next.revision += 1;
-  }
+  } else tell(draft, successor.id);
+  draft.next.revision += 1;
   return undefined;
 }

@@ -31,7 +31,7 @@ const workerInstructions = forRole("the project's workers are");
 const roleName = describe(string({ min: 1, max: 32, pattern: "^[a-z][a-z0-9_-]{0,31}$" }),
   "Custom worker role slug (lowercase letters, digits, '-' or '_', cannot be 'orchestrator' or 'worker').");
 const workerRoles = describe(dict(nullable(text)),
-  "Patch of project-defined worker role instructions keyed by slug. A string sets/updates the role; null or empty string deletes it (refused while bound). Each role must fit in 8000 characters together with name, shared, and worker instructions.");
+  "Patch of project-defined worker role instructions keyed by slug. A string sets/updates the role; null or empty string deletes it (refused while a session has it, also if the role is only suspended). Each role must fit in 8000 characters together with name, shared, and worker instructions, and so must all roles that one session has.");
 const silentAfterMinutes = describe(nullable(integer(5, 1440)),
   "After how many minutes without an event or a write to its transcript a worker in a turn is reported to its supervisors as silent, or null for never (default: 30). Unless it is null, one that goes on writing is reported after 3 hours, or after this limit if it is longer.");
 
@@ -87,7 +87,7 @@ export const projectTools = [
   }),
   define({
     name: "projects_get",
-    description: "Fetch one project by projectId or case-insensitive name, including its current member sessions, orchestrator and timers. A timer is running, waiting (due, and not delivered yet) or unconfirmed (somebody may have it).",
+    description: "Fetch one project by projectId or case-insensitive name, including its current member sessions, orchestrator and timers. A timer is running, waiting (due, and not delivered yet) or unconfirmed (somebody may have it). A role is vacant once its session has ended, and while that is being deleted or the project is archived.",
     family: "projects",
     effect: "read",
     input: object({}, { projectId, name: describe(name, "Case-insensitive project name.") }),
@@ -123,7 +123,7 @@ export const projectTools = [
   }),
   define({
     name: "projects_update",
-    description: "Update a project's name, icon, instructions (shared, orchestrator-only and worker-only), pinned state, archived state, or how long a worker can be silent. Archiving removes its timers.",
+    description: "Update a project's name, icon, instructions (shared, orchestrator-only and worker-only), pinned state, archived state, or how long a worker can be silent. Archiving removes its timers and suspends its roles: whoever had them has them again when the project is back, and the orchestrator's mail waits until then.",
     family: "projects",
     effect: "write",
     input: object({ projectId }, {
@@ -157,7 +157,7 @@ export const projectTools = [
   define({
     name: "projects_orchestrate",
     description:
-      "Assign a project's initial orchestrator (mode='assign') or hand off the role to an existing member session without moving either session (mode='promote'). When mode is omitted, assigns if vacant or promotes if an orchestrator already exists.",
+      "Assign a project's initial orchestrator (mode='assign') or hand off the role to an existing member session without moving either session (mode='promote'). When mode is omitted, assigns if vacant or promotes if an orchestrator already exists. Both sessions keep their custom worker roles. Refused if either could not be told of all its roles in 8000 characters: hand over custom roles first.",
     family: "projects",
     effect: "write",
     input: object({ projectId, session: selector }, {
@@ -173,11 +173,11 @@ export const projectTools = [
   define({
     name: "projects_role",
     description:
-      "Assign, atomically transfer, or unassign (session: null) a project-defined worker role by stable session identity. Pass optional expectedSession for compare-and-swap transfers or unassigns.",
+      "Assign, atomically transfer, or unassign (session: null) a project-defined worker role by stable session identity. Pass optional expectedSession for compare-and-swap transfers or unassigns. A session can have several roles, and the orchestrator can have them too, if what it is told fits in 8000 characters. Unassigning a vacant role keeps a restart from giving it back.",
     family: "projects",
     effect: "write",
     input: object({ projectId, role: roleName, session: nullable(selector) }, {
-      expectedSession: describe(nullable(selector), "Optional expected current holder (<host>:<sessionId> or null) for compare-and-swap safety."),
+      expectedSession: describe(nullable(selector), "Optional expected current holder (<host>:<sessionId>, or null for a vacant role, also if its last holder has ended) for compare-and-swap safety."),
       revision,
     }),
     async run(account, args) {

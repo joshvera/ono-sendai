@@ -2,6 +2,7 @@
 import type {
   Clear, EndReason, Harness, Host, Mail, Placement, Role, Sent, Session, SignalKind, State, StopResult, Unresolved,
 } from "ono-otp/contract";
+import { shown } from "ono-otp/holders";
 import { readLabel } from "ono-otp/label";
 import { adoptable, sessionStatus, waitsFor } from "ono-otp/queries";
 import type { SessionStatus } from "ono-otp/queries";
@@ -155,7 +156,7 @@ export function view(state: State, questions: readonly Question[]): View {
   return {
     revision: state.revision,
     hosts: [...state.hosts.values()].map(({ id, online }) => ({ id, online })),
-    projects: [...state.projects.values()].map(({
+    projects: [...state.projects.values()].map(project => shown(state, project)).map(({
       orchestrator, silentAfterMinutes: _limit, orchestratorInstructions: _orchestrators, workerInstructions: _workers,
       workerRoles: _workerRoles, roleBindings: _roleBindings, ...project
     }) => ({

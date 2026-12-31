@@ -11,6 +11,7 @@
     "./queued": "./src/queued.ts",
     "./restart": "./src/restart.ts",
     "./tabs": "./src/tabs.ts",
+    "./holders": "./src/holders.ts",
     "./label": "./src/label.ts"
   },
   "imports": { "#otp/*": "./src/*.ts", "#drive/*": "./drive/*.ts" },

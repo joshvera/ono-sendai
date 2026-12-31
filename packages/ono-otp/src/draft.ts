@@ -1,4 +1,5 @@
 import type { ContractError, Effect, HostFeature, Project, Session, SettleAction, State, SubmissionStatus, CommandResponse, Unresolved } from "./contract";
+import { holderOf, ORCHESTRATOR, storedFor } from "#otp/holders";
 import { labelOf } from "#otp/label";
 
 export type Pending = State["inFlight"][number];
@@ -41,15 +42,20 @@ export const without = <K, V>(map: ReadonlyMap<K, V>, key: K): ReadonlyMap<K, V>
 
 /** The live session a target means now, or null while nobody can take its mail. */
 export function recipient(state: Pick<State, "projects" | "sessions">, target: Target): string | null {
-  let id: string;
-  if ("session" in target) id = target.session;
-  else {
-    const orchestrator = state.projects.get(target.orchestratorOf)?.orchestrator ?? "vacant";
-    if (orchestrator === "vacant") return null;
-    id = orchestrator.session;
-  }
-  const session = state.sessions.get(id);
-  return session && !session.ended ? id : null;
+  if ("orchestratorOf" in target) return holderOf(state, target.orchestratorOf, ORCHESTRATOR);
+  const session = state.sessions.get(target.session);
+  return session && !session.ended ? session.id : null;
+}
+
+/**
+ * Whose an attempt is that is out already. While the project is archived it stays with the session that has the role again with
+ * the project. If it went back to the mailbox, that session could get the same prompt twice, which only a person may decide.
+ */
+export function addressee(state: Pick<State, "projects" | "sessions">, target: Target): string | null {
+  const project = "orchestratorOf" in target ? state.projects.get(target.orchestratorOf) : undefined;
+  if (!project?.archived) return recipient(state, target);
+  const session = storedFor(project, ORCHESTRATOR);
+  return session === null ? null : recipient(state, { session });
 }
 
 /** One transition's copy of the state. Collections are replaced, never changed in place. */

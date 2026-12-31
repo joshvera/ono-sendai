@@ -58,7 +58,7 @@ struct Account {
     for_workers: Text,
     holder: Map<Place, Option<Who>>,
     open: Set<Who>,
-    // Of one that has ended only the role and the project count, and no text.
+    // Of one that has ended there is no text, and `Orchestrator` says that it is still the last holder of the role (RFD 0018).
     told: Map<Who, Assignment>,
     has: Map<Who, Option<Assignment>>,
     up: Bool,
@@ -180,7 +180,13 @@ impl Account {
         } else {
             Assignment { ..self.told[w], role: Orchestrator }
         };
-        Account { ..self.tell(w, next), holder: {o -> if o == p { Some(w) } else { self.holder[o] } for o: Place} }
+        let now = self.tell(w, next);
+        Account {
+            ..now,
+            holder: {o -> if o == p { Some(w) } else { self.holder[o] } for o: Place},
+            // Whoever had it before the end of its session is forgotten.
+            told: {o -> if o != w && !(o in now.open) && now.told[o].place == Some(p) { Assignment { ..now.told[o], role: Worker } } else { now.told[o] } for o: Who},
+        }
     }
 
     fn loses_the_role(self, w: Who, p: Place) -> Account {
@@ -213,7 +219,7 @@ impl Account {
         }
     }
 
-    // The role is vacant then. The session's own record keeps it, for `ono restart`.
+    // The role is vacant then, and this session its last holder, for `ono restart`.
     action end(self, w: Who) -> Account {
         require w in self.open && self.up;
         let last = Assignment { ..nothing(), role: self.told[w].role, place: self.told[w].place };
@@ -247,12 +253,12 @@ impl Account {
         self.opens(w)
     }
 
-    // `ono restart`: it gets the role back, unless somebody has it by now.
+    // `ono restart`: it gets the role back, unless somebody has had it since.
     action restart(self, w: Who) -> Account {
-        require !(w in self.open) && self.up && self.told[w].role == Orchestrator;
+        require !(w in self.open) && self.up;
         let now = self.opens(w);
         match self.told[w].place {
-            Some(p) => if self.holder[p] == None { now.takes_the_role(w, p) } else { now },
+            Some(p) => if self.told[w].role == Orchestrator { now.takes_the_role(w, p) } else { now },
             None => now,
         }
     }

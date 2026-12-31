@@ -34,6 +34,7 @@ export function roleInstructions({ texts: last }) {
     const { orchestrator } = w.state.projects.get(places[place]);
     return orchestrator === "vacant" ? null : names.find(name => ids[name] === orchestrator.session) ?? "Nobody known";
   };
+  const isLastHolder = name => Object.values(places).some(id => w.state.projects.get(id).lastHolders?.orchestrator === ids[name]);
   const read = ({ role, projectId, instructions }, isOver = false) => ({
     role: ROLES[role], place: some(placeOf(projectId)),
     shared: isOver ? 0 : readFrom(instructions, "Shared"),
@@ -96,7 +97,7 @@ export function roleInstructions({ texts: last }) {
       command("agents_wake", { agentId: ids[name] });
     },
     restart(name) {
-      if (isOpen(name) || !isUp() || session(name).assignment.role !== "orchestrator") return false;
+      if (isOpen(name) || !isUp()) return false;
       input({ type: "restart", session: ids[name] });
     },
     host_goes() {
@@ -121,7 +122,10 @@ export function roleInstructions({ texts: last }) {
         shared, for_orchestrator, for_workers,
         holder: Object.keys(places).map(place => [place, some(holder(place))]),
         open: names.filter(isOpen), up: isUp(), fresh, changed: some(changed),
-        told: names.map(name => [name, read(session(name).assignment, !isOpen(name))]),
+        told: names.map(name => {
+          const { assignment } = session(name);
+          return [name, isOpen(name) ? read(assignment) : read({ ...assignment, role: isLastHolder(name) ? "orchestrator" : "worker" }, true)];
+        }),
         has: names.map(name => [name, option(has.get(ids[name]))]),
         sent: names.map(name => [name, (sent.get(ids[name]) ?? []).map(assignment => read(assignment))]),
         opened: names.map(name => [name, option(opened.get(ids[name]))]),

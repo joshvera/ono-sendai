@@ -1,14 +1,15 @@
-// What a session is told of its project (RFD 0001, "Project context"): the instructions for everybody, then those for its own role,
-// and for a worker holding a project-defined role, that role's instructions last.
+// What a session is told of its project (RFD 0001, "Project context"): the instructions for everybody, then those for the orchestrator
+// or for workers, and then those of each project-defined role that it holds, by name (RFD 0018).
 // Put together here, so onod gets one text and need not know the difference.
 import type { Assignment, Project, Role } from "./contract";
+import { inOrder, ORCHESTRATOR } from "#otp/holders";
 
 // Claude Code takes at most 10,000 characters of hook context. The rest is for the framing
 // and the orchestrator's contract, which onod adds.
 export const ASSIGNMENT_LIMIT = 8_000;
 
 export const ROLE_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
-const RESERVED_ROLES = new Set(["orchestrator", "worker"]);
+const RESERVED_ROLES = new Set([ORCHESTRATOR, "worker"]);
 
 export function isValidRoleName(name: string): boolean {
   return ROLE_NAME.test(name) && !RESERVED_ROLES.has(name);
@@ -30,48 +31,47 @@ const join = (shared: string, role: Role, own: string) => `${shared && `${shared
 
 const joinCustom = (base: string, role: string, own: string) => `${base && `${base}\n\n`}${customHeading(role)}\n${own}`;
 
-export function customRoleOf(project: Pick<Project, "roleBindings"> | null | undefined, sessionId: string): string | null {
-  const bindings = project?.roleBindings;
-  if (!bindings) return null;
-  for (const [role, holder] of Object.entries(bindings)) {
-    if (holder === sessionId) return role;
-  }
-  return null;
-}
+const roleIn = (roles: readonly string[]): Role => roles.includes(ORCHESTRATOR) ? "orchestrator" : "worker";
 
-/** Without a text for the role, the shared one as it is. Custom role text is appended only for workers. */
-export function instructionsFor(project: Texts, role: Role, customRole?: string | null): string {
+const customIn = (project: Texts, roles: readonly string[]) => inOrder(roles).filter(role => role !== ORCHESTRATOR)
+  .map(role => ({ role, own: new Map(Object.entries(project.workerRoles ?? {})).get(role) ?? "" }));
+
+/** Without a text for the role, the shared one as it is. The orchestrator is not told what is for workers. */
+export function instructionsFor(project: Texts, roles: readonly string[]): string {
   const { instructions: shared } = project;
-  const own = ownOf(project, role);
-  const base = own.trim() ? join(shared.trim() && shared, role, own) : shared;
-  if (role !== "worker" || !customRole) return base;
-  const custom = project.workerRoles?.[customRole] ?? "";
-  return custom.trim() ? joinCustom(base.trim() && base, customRole, custom) : base;
+  const own = ownOf(project, roleIn(roles));
+  const base = own.trim() ? join(shared.trim() && shared, roleIn(roles), own) : shared;
+  return customIn(project, roles).filter(({ own }) => own.trim())
+    .reduce((text, { role, own }) => joinCustom(text.trim() && text, role, own), base);
 }
 
-export function assignmentFor(project: Project | null, role: Role, customRole?: string | null): Omit<Assignment, "revision"> {
+/** For a session with these roles, or as a plain worker with none. */
+export function assignmentFor(project: Project | null, roles: readonly string[]): Omit<Assignment, "revision"> {
   return project
-    ? { role, projectId: project.id, projectName: project.name, instructions: instructionsFor(project, role, role === "worker" ? customRole : null) }
-    : { role, projectId: null, projectName: null, instructions: "" };
+    ? { role: roleIn(roles), projectId: project.id, projectName: project.name, instructions: instructionsFor(project, roles) }
+    : { role: "worker", projectId: null, projectName: null, instructions: "" };
 }
+
+/** Whether a session would read the same again. Without a text of its own, an orchestrator can be told the same as a worker. */
+export const isToldAlready = (told: Assignment, next: Omit<Assignment, "revision">): boolean =>
+  next.role === told.role && next.projectId === told.projectId && next.projectName === told.projectName && next.instructions === told.instructions;
 
 /** onod sends both as JSON, so count what escaping adds. */
 const fits = (name: string, instructions: string) => JSON.stringify({ name, instructions }).length <= ASSIGNMENT_LIMIT;
 
-/** Blank texts count too. Nobody is told of them, but they are stored. */
-export function fitsFor(project: Texts, role: Role): boolean {
+/**
+ * Whether one session can be told all of these roles, or without any what a worker is told. Blank texts count too. Nobody is told
+ * of them, but they are stored.
+ */
+export function fitsFor(project: Texts, roles: readonly string[]): boolean {
   const { name, instructions: shared } = project;
-  const own = ownOf(project, role);
-  return fits(name, own ? join(shared, role, own) : shared);
+  const own = ownOf(project, roleIn(roles));
+  const base = own ? join(shared, roleIn(roles), own) : shared;
+  return fits(name, customIn(project, roles).filter(({ own }) => own).reduce((text, { role, own }) => joinCustom(text, role, own), base));
 }
 
-/** Checks shared + workerInstructions + custom role heading + custom role text (blank texts count too). */
-export function fitsForCustomRole(project: Texts, customRole: string): boolean {
-  const { name, instructions: shared } = project;
-  const own = ownOf(project, "worker");
-  const base = own ? join(shared, "worker", own) : shared;
-  const custom = project.workerRoles?.[customRole] ?? "";
-  return fits(name, custom ? joinCustom(base, customRole, custom) : base);
-}
+/** Those of `wants` that fit beside what a session has, the orchestrator's role first and then by name. */
+export const whatFits = (project: Texts, has: readonly string[], wants: readonly string[]): readonly string[] =>
+  inOrder(wants).reduce<readonly string[]>((kept, role) => fitsFor(project, [...has, ...kept, role]) ? [...kept, role] : kept, []);
 
 export const fitsShared = ({ name, instructions }: Texts): boolean => fits(name, instructions);

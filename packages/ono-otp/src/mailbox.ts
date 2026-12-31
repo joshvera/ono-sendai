@@ -1,7 +1,7 @@
 import { linkedOutcome } from "#otp/outcomes";
 import type { SettleAction, State, Unresolved } from "./contract";
 import {
-  DAY, recipient, sameKey, sameTarget,
+  addressee, DAY, recipient, sameKey, sameTarget,
   type Draft, type Mail, type Pending, type Queued, type Sent,
 } from "#otp/draft";
 import { closeWindows, doubt, settleDoubt } from "#otp/runs";
@@ -16,7 +16,7 @@ const RETAIN = 7 * DAY;
 const TYPING = 11_000;
 
 export const isCurrent = (state: State, pending: Pending) => isWake(pending) ? wakes.tellsItsReader(state, pending)
-  : recipient(state, pending.mail.target) === pending.key.session;
+  : addressee(state, pending.mail.target) === pending.key.session;
 
 /** Settle a message for good, with the turn of this attempt if any link named it. */
 function delivered(draft: Draft, pending: Pending, turn: string | null): void {
@@ -149,7 +149,7 @@ function takenLate(draft: Draft, key: Unresolved, turn: string | null): void {
   const asked = unresolved.find(isIt);
   const queued = mailbox.find(({ message }) => message === key.message);
   const mail = asked?.mail ?? (queued && promptOf(queued)) ?? inFlight.find(isIt)?.mail;
-  if (!mail || recipient(draft.next, mail.target) !== key.session) return;
+  if (!mail || addressee(draft.next, mail.target) !== key.session) return;
   draft.next.unresolved = unresolved.filter(other => other !== asked);
   if (asked && !sameKey(asked.key, key)) draft.settle(asked.key, "release");
   const known = asked && sameKey(asked.key, key) ? asked : null;
@@ -326,6 +326,8 @@ export function dispatch(draft: Draft): void {
     .filter(({ key }) => draft.online(key.session) && !sent.has(key.message))
     // Nor is one that was refused sent again before the turn has its answer. One that may have been typed is asked about.
     .filter(({ key, asked, refused }) => !asked && !(refused && held.has(key.session)))
+    // Nor is anything typed for a role that is suspended. Whoever has it again is asked then.
+    .filter(({ key, mail }) => recipient(draft.next, mail.target) === key.session)
     // A message being settled by a person is not asked about.
     .filter(({ key }) => !draft.next.unresolved.some(other => other.key.message === key.message))
     .sort((a, b) => interruptsFirst(a.mail, b.mail));

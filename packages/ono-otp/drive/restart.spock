@@ -1,5 +1,5 @@
 // ono-worker's half of specs/restart.spock, replayed against ono-otp: the step that opens an orchestrator's
-// conversation again and gives it the role. It never takes the role from another session, and opens it once.
+// conversation again and gives it the role, if nobody has had it since (RFD 0018). It never takes the role from another session, and opens it once.
 // NOT_WITH_UNDECIDED is here too: the end of a session sends an unconfirmed prompt again, so the question before the
 // close refuses while only a person may decide about one.
 
@@ -25,9 +25,9 @@ type Prompt =
 
 struct Restart {
     ended: Bool,
-    // Somebody took the role while it was still open, so it is a worker by now.
-    demoted: Bool,
     role: Role,
+    // It had the role when it ended, and nobody has had it since.
+    is_last: Bool,
     // How many open sessions resume it, and 2 is never right.
     resumed: 0..=2,
     supervises_itself: Bool,
@@ -40,7 +40,7 @@ struct Restart {
 impl Restart {
     action init() -> Restart {
         Restart {
-            ended: false, demoted: false, role: Old, resumed: 0, supervises_itself: false,
+            ended: false, role: Old, is_last: false, resumed: 0, supervises_itself: false,
             prompt: Unsent, answer: Nothing, refused: false,
         }
     }
@@ -57,7 +57,8 @@ impl Restart {
     action tab_ends(self) -> Restart {
         require !self.ended;
         Self {
-            ..self.after(), ended: true, role: if self.role == Old { Vacant } else { self.role }, prompt: self.released(),
+            ..self.after(), ended: true, role: if self.role == Old { Vacant } else { self.role }, is_last: self.role == Old,
+            prompt: self.released(),
         }
     }
 
@@ -74,7 +75,7 @@ impl Restart {
 
     action someone_else_takes_the_role(self) -> Restart {
         require self.role == Old || self.role == Vacant;
-        Self { ..self.after(), demoted: self.demoted || !self.ended, role: Another, prompt: self.released() }
+        Self { ..self.after(), role: Another, is_last: false, prompt: self.released() }
     }
 
     // `agents_wake`, by somebody else: a wake supervises for the role.
@@ -94,14 +95,14 @@ impl Restart {
         Self { ..self.after(), answer, refused: self.role != Old || self.ended || self.prompt == Undecided }
     }
 
-    // The step after the end.
+    // The step after the end. The conversation is opened whoever has the role.
     action restore(self) -> Restart {
-        if !self.ended || self.demoted {
+        if !self.ended {
             Self { ..self.after(), refused: true }
         } else {
-            let role = if self.role == Vacant { Successor } else { self.role };
+            let role = if self.is_last { Successor } else { self.role };
             let answer = if role == Successor { New } else { if role == Vacant { NoHolder } else { Other } };
-            Self { ..self.after(), resumed: 1, role, answer }
+            Self { ..self.after(), resumed: 1, role, is_last: false, answer }
         }
     }
 
@@ -114,6 +115,10 @@ impl Restart {
 
     fn opened_once(self) -> Bool {
         self.resumed <= 1
+    }
+
+    fn who_had_it_last_is_nobody_once_somebody_has_it(self) -> Bool {
+        self.is_last ==> self.ended && self.role == Vacant
     }
 
     // onod closes the tab after such an answer.
@@ -131,6 +136,7 @@ model restart {
     next = Restart::next;
     invariants = [
         Restart::opened_once, Restart::does_not_supervise_itself, Restart::nothing_is_sent_again_unasked,
+        Restart::who_had_it_last_is_nobody_once_somebody_has_it,
     ];
     deadlock = false;
 }

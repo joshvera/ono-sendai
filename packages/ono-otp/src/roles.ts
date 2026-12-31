@@ -1,54 +1,56 @@
-import type { EndReason, Lifecycle, MonitorOptions, Run, Said, Session, Signal, Supervision } from "./contract";
-import { assignmentFor, customRoleOf } from "#otp/assignment";
+import type { Lifecycle, MonitorOptions, Project, Run, Said, Session, Signal, Supervision } from "./contract";
+import { assignmentFor, isToldAlready } from "#otp/assignment";
 import { recipient, sameTarget, without, type Draft, type Mail, type Target } from "#otp/draft";
+import { given, lost, ORCHESTRATOR, rolesOf, rolesStoredFor, storedFor, stripped } from "#otp/holders";
 import { dropOwnMail, forget, place, promptOf, releaseMisdirected } from "#otp/mailbox";
 import { finish } from "#otp/outcomes";
 import { endRuns } from "#otp/runs";
 import { aboutOf, format, isTrouble } from "#otp/signals";
 import * as stuck from "#otp/stuck";
 
-// ─── The orchestrator is a role ───────────────────────────────────────────────
+// ─── The roles of a project (RFD 0018) ────────────────────────────────────────
 
-export function isOrchestrator(draft: Draft, session: string): boolean {
-  const project = draft.next.sessions.get(session)?.assignment.projectId;
-  if (!project) return false;
-  const orchestrator = draft.next.projects.get(project)?.orchestrator ?? "vacant";
-  return orchestrator !== "vacant" && orchestrator.session === session;
+export function setProject(draft: Draft, project: Project): void {
+  draft.next.projects = new Map(draft.next.projects).set(project.id, project);
 }
 
-export function vacate(draft: Draft, project: string, reason: EndReason | "moved"): void {
-  draft.project(project, { orchestrator: "vacant", vacancyReason: reason });
-  releaseMisdirected(draft);
+/** Tells a session what it is to do now, unless that is what it was told last: it is not to read its own text again. */
+export function tell(draft: Draft, id: string): void {
+  const session = draft.next.sessions.get(id);
+  if (!session || session.ended) return;
+  const { assignment } = session;
+  const project = assignment.projectId === null ? null : draft.next.projects.get(assignment.projectId) ?? null;
+  const next = assignmentFor(project, rolesOf(draft.next, session));
+  if (!isToldAlready(assignment, next)) draft.assign(id, next);
 }
 
-/** Fill the role or hand it over. Waiting mail follows the role, except mail about its new holder. */
+/** It leaves the project, so it has none of its roles any more, also not as the last holder. */
+export function strip(draft: Draft, projectId: string, session: string): void {
+  const project = draft.next.projects.get(projectId);
+  if (!project) return;
+  const vacates = storedFor(project, ORCHESTRATOR) === session;
+  setProject(draft, { ...stripped(project, session), ...(vacates && { vacancyReason: "moved" }) });
+  if (vacates) releaseMisdirected(draft);
+}
+
+/** Fill the orchestrator's role or hand it over. The other roles of both sessions stay. Waiting mail follows the role, except mail about its new holder. */
 export function promote(draft: Draft, project: string, session: string): void {
   const found = draft.next.projects.get(project);
   if (!found) return;
-  const old = found.orchestrator;
-  // Promoting a worker vacates any custom worker role it held so custom worker text never leaks to the orchestrator.
-  const customRole = customRoleOf(found, session);
-  let nextBindings = found.roleBindings;
-  if (customRole !== null && nextBindings) {
-    const copy = { ...nextBindings };
-    delete copy[customRole];
-    nextBindings = Object.keys(copy).length ? copy : undefined;
-  }
-  const { roleBindings: _oldBindings, ...foundRest } = found;
-  const updated = {
-    ...foundRest,
-    orchestrator: { session },
-    vacancyReason: null,
-    ...(nextBindings ? { roleBindings: nextBindings } : {}),
-  };
-  draft.next.projects = new Map(draft.next.projects).set(project, updated);
-  draft.assign(session, assignmentFor(updated, "orchestrator"));
-  if (old !== "vacant") {
+  const old = storedFor(found, ORCHESTRATOR);
+  setProject(draft, given(found, [ORCHESTRATOR], session));
+  tell(draft, session);
+  if (old !== null) {
     // Also takes back what only the orchestrator is told.
-    draft.assign(old.session, assignmentFor(updated, "worker", null));
-    superviseByRole(draft, old.session, project);
+    tell(draft, old);
+    superviseByRole(draft, old, project);
   }
-  untell(draft, project, session, old === "vacant" ? null : old.session);
+  beginsToRead(draft, project, session, old);
+}
+
+/** The role's mail has a reader who is not to hear of itself: somebody was given the role, or has it again with its project. */
+export function beginsToRead(draft: Draft, project: string, session: string, old: string | null): void {
+  untell(draft, project, session, old);
   stuck.untell(draft, project, session);
   releaseMisdirected(draft);
   dropOwnMail(draft);
@@ -157,7 +159,6 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
   draft.next.unplaced = new Map([...draft.next.unplaced].filter(([, o]) => o.key.session !== id));
   draft.next.origins = new Map([...draft.next.origins].filter(([, o]) => o.key.session !== id));
   const project = session.assignment.projectId;
-  const held = isOrchestrator(draft, id);
   draft.session(id, {
     ended, ready: false, activeTurn: null, awaitingSubagents: new Map(), blocks: new Map(),
   });
@@ -176,8 +177,11 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
     if (!isSupervised(draft, worker, role)) supervise(draft, worker, role, options);
   }
 
-  if (project && held) {
-    draft.project(project, { orchestrator: "vacant", vacancyReason: ended.reason });
+  const found = project === null ? undefined : draft.next.projects.get(project);
+  // Also a role that is suspended, or it would stay with a session that never comes back.
+  const roles = rolesStoredFor(found, id);
+  if (found && roles.length > 0) {
+    setProject(draft, { ...lost(found, id), ...(roles.includes(ORCHESTRATOR) && { vacancyReason: ended.reason }) });
     draft.next.revision += 1;
   }
   releaseMisdirected(draft);

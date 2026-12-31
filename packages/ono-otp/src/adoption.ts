@@ -4,8 +4,9 @@ import type { Commands, Project, Session, Supervision } from "./contract";
 import { assignmentFor } from "#otp/assignment";
 import { command, isRefusal, live, monitor } from "#otp/agents";
 import { invalid, notFound, sameTarget, type Draft, type Refusal, type Target } from "#otp/draft";
+import { holderOf, ORCHESTRATOR } from "#otp/holders";
 import { readLabel } from "#otp/label";
-import { isOrchestrator, promote, supervise } from "#otp/roles";
+import { promote, supervise } from "#otp/roles";
 
 type Args = Commands["agents_adopt"]["args"];
 
@@ -20,7 +21,7 @@ export function adopt(draft: Draft, args: Args): Refusal {
   if (!found) return notFound("session", agentId);
   const project = projectId === undefined ? null : draft.next.projects.get(projectId);
   if (project === undefined) return notFound("project", projectId ?? "");
-  const refusal = checkRole(project, orchestrator) ?? checkSupervisor(draft, args);
+  const refusal = checkRole(draft, project, orchestrator) ?? checkSupervisor(draft, args);
   if (refusal) return refusal;
 
   const { name, emoji } = args;
@@ -30,7 +31,7 @@ export function adopt(draft: Draft, args: Args): Refusal {
     // Nobody asked ono for either.
     requested: { model: null, effort: null }, placement: null, resumedFrom: null, adoption: "pending", renamesTaken: 0,
     sequence: 0, ready: false, activeTurn: null, awaitingSubagents: new Map(), blocks: new Map(), ended: null, archived: false,
-    assignment: { ...assignmentFor(project, "worker"), revision: 0 },
+    assignment: { ...assignmentFor(project, []), revision: 0 },
   };
   draft.next.sessions = new Map(draft.next.sessions).set(agentId, session);
   // It is not offered again before the next list, also if this fails.
@@ -54,13 +55,16 @@ export function adopt(draft: Draft, args: Args): Refusal {
   return undefined;
 }
 
-/** An adoption fills a vacant role. Taking one over is up to projects_orchestrate. */
-function checkRole(project: Project | null, orchestrator: boolean): Refusal {
+/**
+ * An adoption fills a vacant role. Taking one over is up to projects_orchestrate. The agent has no other role yet, and each fits alone, so
+ * there is no length to check.
+ */
+function checkRole(draft: Draft, project: Project | null, orchestrator: boolean): Refusal {
   if (project?.archived) return { code: "archived" };
   if (!orchestrator) return undefined;
   if (!project) return invalid("projectId", "Name the project that the agent is to orchestrate.");
-  return project.orchestrator === "vacant" ? undefined
-    : { code: "orchestrator_protected", session: project.orchestrator.session };
+  const holder = holderOf(draft.next, project.id, ORCHESTRATOR);
+  return holder === null ? undefined : { code: "orchestrator_protected", session: holder };
 }
 
 function checkSupervisor(draft: Draft, { agentId, supervisor }: Args): Refusal {
@@ -91,7 +95,7 @@ function agrees(draft: Draft, session: Session, args: Args): boolean {
   const project = session.assignment.projectId;
   const isAsNamed = (name ?? session.name) === session.name && (emoji ?? session.emoji) === session.emoji;
   if (!isAsNamed || (projectId ?? project) !== project) return false;
-  if (orchestrator && !isOrchestrator(draft, session.id)) return false;
+  if (orchestrator && holderOf(draft.next, project, ORCHESTRATOR) !== session.id) return false;
   // Without a supervisor the options are those of the role's supervision, as in the first call.
   const target = watcher(supervisor ?? undefined, project);
   const supervision = [...draft.next.supervisions.values()]

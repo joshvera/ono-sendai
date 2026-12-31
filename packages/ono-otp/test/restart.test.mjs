@@ -86,11 +86,21 @@ test("an open that fails leaves the role vacant, and says so", () => {
   assert.deepEqual([successor, role], [null, "vacant"]);
 });
 
-test("an open session or a worker is not restored", () => {
+test("an open session is not restored", () => {
   const a = Account.team();
+  const { sessions } = a.state;
   assert.equal(restart(a), false);
+  assert.equal(a.state.sessions, sessions);
+});
+
+test("the conversation of a worker without a role is opened again, and it gets none", () => {
+  const a = Account.team();
   a.end(a.worker);
-  assert.equal(restart(a, a.worker), false);
+  assert.equal(restart(a, a.worker), true);
+  const { successor, role, error } = restored(a.state, a.worker);
+  assert.equal(role, "other");
+  assert.match(error, /not the last holder of any role/);
+  assert.equal(session(a, successor).assignment.role, "worker");
   assert.equal(holder(a).session, a.orchestrator);
 });
 

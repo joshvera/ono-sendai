@@ -1,8 +1,9 @@
 // ono-otp's query and command interface over one account. Commands that a host has to carry out wait
 // for its answer, for a while. The state keeps what was asked, so giving up waiting loses nothing.
 import type {
-  Command, Commands, ContractError, HistoryPage, HostResult, Otp, Project, Queries, Result, State, Stop, Submission,
+  Command, Commands, ContractError, HistoryPage, HostResult, Otp, Queries, Result, ShownProject, State, Stop, Submission,
 } from "ono-otp/contract";
+import { shown } from "ono-otp/holders";
 import * as queries from "ono-otp/queries";
 import { waitsOn } from "ono-otp/queued";
 import { ownerOf, workerOfCommand } from "ono-otp/tabs";
@@ -200,8 +201,10 @@ export class AccountOtp implements Otp {
     return found(this.#state.sessions.get(id), "session", id);
   }
 
-  #project(applied: Result<Applied>, id: string): Result<Project> {
-    return applied.ok ? found(applied.value.state.projects.get(id), "project", id) : applied;
+  #project(applied: Result<Applied>, id: string): Result<ShownProject> {
+    if (!applied.ok) return applied;
+    const project = found(applied.value.state.projects.get(id), "project", id);
+    return project.ok ? ok(shown(applied.value.state, project.value)) : project;
   }
 
   /** Waits for the host_result of a command just sent. Only a failure is returned. */

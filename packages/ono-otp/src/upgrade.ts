@@ -1,4 +1,6 @@
-import type { Mail, State } from "./contract";
+import type { Mail, Project, Session, State } from "./contract";
+import { assignmentFor, isToldAlready, whatFits } from "#otp/assignment";
+import { isDefined, rolesOf, storedIn, withRoles } from "#otp/holders";
 import { unitsOf } from "#otp/units";
 
 type Pending = State["inFlight"][number];
@@ -32,8 +34,59 @@ function isStanding({ sessions }: Stored, { source }: Queued): boolean {
     || sessions.get(source.worker)?.blocks.get(source.record)?.eventId === source.eventId;
 }
 
+// ─── Roles (RFD 0018, section 3) ─────────────────────────────────────────────
+
+/**
+ * An older ono-worker does not know of last holders, and keeps what is stored of them as it was. It leaves a custom role with a session that has
+ * ended, and can leave one with a session that has moved, or more roles with one session than it can be told of. Nobody can be refused
+ * here, so each session keeps what fits, in the order in which it is told.
+ */
+function rolesPutRight(state: State, project: Project): Project {
+  const { held, last } = storedIn(project);
+  const isMember = (session: Session | undefined) => session?.assignment.projectId === project.id;
+  const hasEnded = (id: string) => {
+    const session = state.sessions.get(id);
+    return isMember(session) && session?.ended !== null;
+  };
+  const wanted = new Map<string, string[]>();
+  for (const [role, id] of held) {
+    const session = state.sessions.get(id);
+    if (isMember(session) && session?.ended === null && isDefined(project, role)) wanted.set(id, [...wanted.get(id) ?? [], role]);
+  }
+  const kept = new Map([...wanted].flatMap(([id, roles]) => whatFits(project, [], roles).map(role => [role, id] as const)));
+  const lastNow = new Map([...last].filter(([role]) => !held.has(role)));
+  for (const [role, id] of held) if (hasEnded(id)) lastNow.set(role, id);
+  const back = new Map([...lastNow].filter(([role, id]) => isDefined(project, role) && hasEnded(id)));
+  const isSame = kept.size === held.size && back.size === last.size && [...back].every(([role, id]) => last.get(role) === id);
+  return isSame ? project : withRoles(project, { held: kept, last: back });
+}
+
+/** What it is to do, put together anew. An older one told an orchestrator nothing of its custom roles, or somebody of a suspended one. */
+function toldAnew(state: State, session: Session): Session {
+  if (session.ended) return session;
+  const { assignment } = session;
+  const project = assignment.projectId === null ? null : state.projects.get(assignment.projectId) ?? null;
+  const next = assignmentFor(project, rolesOf(state, session));
+  return isToldAlready(assignment, next) ? session : { ...session, assignment: { ...next, revision: assignment.revision + 1 } };
+}
+
+/** The same map if nothing in it is another one. */
+function each<T>(from: ReadonlyMap<string, T>, change: (value: T) => T): ReadonlyMap<string, T> {
+  const next = new Map([...from].map(([id, value]) => [id, change(value)] as const));
+  return [...next].every(([id, value]) => from.get(id) === value) ? from : next;
+}
+
+function withRolesPutRight(state: State): State {
+  const projects = each(state.projects, project => rolesPutRight(state, project));
+  const settled = projects === state.projects ? state : { ...state, projects };
+  const sessions = each(state.sessions, session => toldAnew(settled, session));
+  return settled === state && sessions === state.sessions ? state : { ...settled, sessions, revision: state.revision + 1 };
+}
+
 /** The same object if there is nothing to do. */
-export function upgrade(state: Stored): State {
+export const upgrade = (state: Stored): State => withRolesPutRight(withWakes(state));
+
+function withWakes(state: Stored): State {
   if (isCurrent(state)) return state;
   const undecided = state.unresolved.filter(isOld);
   // A block that is over is not told any more, but the person's answer still frees the tab.

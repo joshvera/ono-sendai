@@ -94,9 +94,9 @@ test("atomic transfer updates both holders once, self-reassign is a no-op, and e
   assert.equal(told(w2).instructions, forWorkers);
 });
 
-test("validates role slugs, reserved names, duplicate bindings, stale/foreign/orchestrator targets, delete-while-bound, and size limit", () => {
+test("validates role slugs, reserved names, stale/foreign targets, delete-while-bound, and size limit", () => {
   const account = teamWithRoles();
-  const { projectId, orchestrator, worker, w2 } = account;
+  const { projectId, worker, w2 } = account;
   const other = account.project("Other");
   const outsider = account.open(other);
 
@@ -114,20 +114,13 @@ test("validates role slugs, reserved names, duplicate bindings, stale/foreign/or
     code: "revision_conflict", current: account.state.revision,
   });
 
-  // Cannot bind orchestrator or foreign session.
-  refuses(account, command("projects_role", { projectId, role: "director", session: orchestrator }), {
-    code: "orchestrator_protected", session: orchestrator,
-  });
+  // Cannot bind foreign session.
   refuses(account, command("projects_role", { projectId, role: "director", session: outsider }), {
     code: "not_a_member",
   });
 
-  // Bind worker to director; cannot bind same worker to critic or delete director while bound.
+  // Bind worker to director; cannot delete director while bound.
   account.run("projects_role", { projectId, role: "director", session: worker });
-  refuses(account, command("projects_role", { projectId, role: "critic", session: worker }), {
-    code: "invalid_argument", field: "session",
-    reason: `Session ${worker} already holds role "director". Unassign or transfer it first.`,
-  });
   refuses(account, command("projects_update", { projectId, workerRoles: { director: null } }), {
     code: "invalid_argument", field: "workerRoles",
     reason: `Role "director" is bound to session ${worker}. Unassign it with projects_role before deleting.`,
@@ -152,7 +145,7 @@ test("validates role slugs, reserved names, duplicate bindings, stale/foreign/or
   assert.equal(account.proj().workerRoles.director, DIRECTOR);
 });
 
-test("rename and host reconnect preserve binding and text; promote and move (live or ended) vacate custom role", () => {
+test("rename and host reconnect preserve binding and text; promote keeps the custom role, move (live or ended) vacates it", () => {
   const account = teamWithRoles();
   const { projectId, worker, w2, told, proj } = account;
   account.run("projects_role", { projectId, role: "director", session: worker });
@@ -169,9 +162,11 @@ test("rename and host reconnect preserve binding and text; promote and move (liv
   const resent = account.sent("assign").find(({ session }) => session === worker);
   assert.equal(resent?.assignment.instructions, forDirector);
 
-  // Promote vacates custom role so orchestrator never gets custom worker text.
+  // Promote keeps the custom role. The text for workers goes, that of the role stays.
   account.run("projects_orchestrate", { projectId, session: worker });
-  assert.equal(proj().roleBindings, undefined);
+  assert.deepEqual(proj().roleBindings, { director: worker });
+  assert.equal(told(worker).instructions, `${forOrchestrator}\n\nFor the director role only:\n${DIRECTOR}`);
+  account.run("projects_role", { projectId, role: "director", session: null });
   assert.equal(told(worker).instructions, forOrchestrator);
 
   // Move out (live) vacates custom role.
@@ -189,7 +184,7 @@ test("rename and host reconnect preserve binding and text; promote and move (liv
   assert.deepEqual(sentTo(account), []);
 });
 
-test("plain wake leaves stale binding on old ID while erase drops only the erased ID; restart transfers atomically", () => {
+test("an ended session holds nothing and stays the last holder over a plain wake, until it is erased; restart transfers atomically", () => {
   // Plain wake + distinct old/live IDs + erase(old) vs erase(new).
   const a1 = teamWithRoles();
   a1.run("projects_role", { projectId: a1.projectId, role: "director", session: a1.worker });
@@ -199,23 +194,24 @@ test("plain wake leaves stale binding on old ID while erase drops only the erase
   const s2 = a1.newestSession();
   assert.notEqual(s1, s2);
   assert.equal(a1.told(s2).instructions, forWorkers);
-  assert.equal(a1.proj().roleBindings.director, s1);
+  assert.equal(a1.proj().roleBindings, undefined);
+  assert.deepEqual(a1.proj().lastHolders, { director: s1 });
 
-  // expectedSession: s2 does not match stale s1.
-  refuses(a1, command("projects_role", { projectId: a1.projectId, role: "director", session: null, expectedSession: s2 }), {
+  // expectedSession: the role is vacant, and the answer says so of the last holder too.
+  refuses(a1, command("projects_role", { projectId: a1.projectId, role: "director", session: s2, expectedSession: s1 }), {
     code: "invalid_argument", field: "expectedSession",
-    reason: `Role "director" is bound to ${s1}, not ${s2}.`,
+    reason: `Role "director" is bound to no session, not ${s1}. That session had it last, and has ended.`,
   });
 
-  // Erasing ended s2 must not drop s1's binding.
+  // Erasing ended s2 must not forget s1.
   a1.run("projects_role", { projectId: a1.projectId, role: "critic", session: s2 });
   a1.end(s2);
   a1.run("agents_delete", { agentId: s2, mode: "erase" });
-  assert.deepEqual(a1.proj().roleBindings, { director: s1 });
+  assert.deepEqual(a1.proj().lastHolders, { director: s1 });
 
   // Erasing s1 drops director.
   a1.run("agents_delete", { agentId: s1, mode: "erase" });
-  assert.equal(a1.proj().roleBindings, undefined);
+  assert.equal(a1.proj().lastHolders, undefined);
 
   // Restart transfers binding atomically in a single assign ahead of host_command.
   const a2 = teamWithRoles();
@@ -250,5 +246,6 @@ test("existing projects with no custom roles stay clean", () => {
   const project = account.state.projects.get(account.projectId);
   assert.equal("workerRoles" in project, false);
   assert.equal("roleBindings" in project, false);
+  assert.equal("lastHolders" in project, false);
   assert.equal(account.state.sessions.get(account.worker).assignment.instructions, "");
 });

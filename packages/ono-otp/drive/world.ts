@@ -1,5 +1,5 @@
 import { digest } from "./digest.mjs";
-import type { CommandResponse, Command, Effect, Event, HostFeature, Input, Lifecycle, State } from "../src/contract";
+import type { CommandResponse, Command, ContractError, Effect, Event, HostFeature, Input, Lifecycle, State } from "../src/contract";
 import { empty, transition } from "#otp/transition";
 
 type Request = Extract<Command, { name: "agents_prompt" | "agents_create" }>;
@@ -30,6 +30,7 @@ export class World {
   effects: readonly Effect[] = [];
   /** The last input's error code, or null. */
   refused: string | null = null;
+  error: ContractError | null = null;
   response: CommandResponse | undefined;
   private inputs = 0;
   /** In milliseconds, and how far each input moves it. */
@@ -41,7 +42,8 @@ export class World {
     this.clock += this.tick;
     const result = transition(this.state, prepare(input), { now: this.clock, inputId: `i${n}`, mailboxLimit: 50 });
     this.response = result.ok ? result.value.response : undefined;
-    this.refused = result.ok ? null : result.error.code;
+    this.error = result.ok ? null : result.error;
+    this.refused = this.error?.code ?? null;
     this.effects = result.ok ? result.value.effects : [];
     if (result.ok) this.state = result.value.state;
     return result.ok;

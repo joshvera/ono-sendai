@@ -2,12 +2,13 @@ import type {
   Command, Commands, HostCommand, MonitorOptions, Opening, Placement, Project, Requested, Session, Signal,
 } from "./contract";
 import { assignmentFor } from "#otp/assignment";
+import { holderOf, ORCHESTRATOR, storedFor } from "#otp/holders";
 import { labelOf } from "#otp/label";
 import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Sent, type Target } from "#otp/draft";
 import { erase, requestStop, understands } from "#otp/host";
 import { deliver, forget, isFull, place } from "#otp/mailbox";
 import { rests } from "#otp/queries";
-import { isOrchestrator, supervise, superviseByRole, unsupervise } from "#otp/roles";
+import { supervise, superviseByRole, tell, unsupervise } from "#otp/roles";
 import * as silence from "#otp/silence";
 import { ownerOf, placementFor, tabFor, tabOf } from "#otp/tabs";
 
@@ -57,7 +58,7 @@ function open(draft: Draft, plan: Plan, project: Project | null, opening: Openin
   draft.next.sessions = new Map(draft.next.sessions).set(id, {
     ...plan, id, host, createdAt: draft.now, sequence: 0, ready: false, activeTurn: null, awaitingSubagents: new Map(),
     blocks: new Map(), ended: null, archived: false, renamesTaken: 0, adoption: null,
-    assignment: { ...assignmentFor(project, "worker"), revision: 0 },
+    assignment: { ...assignmentFor(project, []), revision: 0 },
   });
   draft.next.revision += 1;
   draft.assign(id, {});
@@ -156,7 +157,11 @@ export function remove(draft: Draft, request: Extract<Command, { name: "agents_d
   if (projectId !== undefined && session.assignment.projectId !== projectId) {
     return { code: "forbidden" };
   }
-  if (isOrchestrator(draft, agentId)) return { code: "orchestrator_protected", session: agentId };
+  // Also while its role is suspended with the project: it has it again when that comes back.
+  const project = draft.next.projects.get(session.assignment.projectId ?? "");
+  if (project && storedFor(project, ORCHESTRATOR) === agentId) {
+    return { code: "orchestrator_protected", session: agentId, ...(project.archived && { suspended: true as const }) };
+  }
   if (session.ended) {
     if (mode === "erase") erase(draft, agentId);
     else draft.session(agentId, { archived: true });
@@ -168,6 +173,8 @@ export function remove(draft: Draft, request: Extract<Command, { name: "agents_d
   if (!draft.online(agentId)) return { code: "host_offline", session: agentId };
   // It ends when onod says so. Its last signals still arrive.
   draft.session(agentId, { archived: true });
+  // Its roles are suspended until it has ended, or the delete has failed.
+  tell(draft, agentId);
   silence.withdraw(draft, agentId);
   command(draft, agentId, {
     type: "host_command", request: draft.id("request"), host: session.host, session: tabOf(session), command: request,
@@ -189,7 +196,7 @@ export function prompt(draft: Draft, args: Args<"agents_prompt">): Refusal {
   if (isRefusal(session)) return session;
   const project = session.assignment.projectId;
   // The orchestrator's mail belongs to the role. Only an immediate turn is for this session alone.
-  const target = project && delivery !== "turn" && isOrchestrator(draft, agentId)
+  const target = project && delivery !== "turn" && holderOf(draft.next, project, ORCHESTRATOR) === agentId
     ? { orchestratorOf: project } : { session: agentId };
   const mail: Mail & Sent = {
     delivery, message, target, text, createdAt: draft.now,

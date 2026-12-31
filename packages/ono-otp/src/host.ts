@@ -2,11 +2,12 @@ import type {
   ActiveHold, AttemptState, Clear, DeliveryResult, FoundAgent, Host, HostCommand, HostReport, Input, OwnFeature, Settle, State, Stop, Unresolved,
 } from "./contract";
 import { notFound, sameKey, without, type Draft, type Refusal } from "#otp/draft";
+import { givenBack, rolesStoredFor, stripped } from "#otp/holders";
 import { replaceHostHolds } from "#otp/holds";
 import { readRename } from "#otp/label";
 import { abandoned, busy, forget, forgetAsked, isCurrent, receive, resolve, taken } from "#otp/mailbox";
 import { linkedOutcome } from "#otp/outcomes";
-import { end } from "#otp/roles";
+import { end, setProject, tell } from "#otp/roles";
 import { settleDoubt } from "#otp/runs";
 import * as silence from "#otp/silence";
 import * as stuck from "#otp/stuck";
@@ -310,6 +311,7 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
     case "agents_delete":
       if (result.type === "failed") {
         draft.session(worker, { archived: false });
+        tell(draft, worker);
         silence.renew(draft, worker);
       } else if (command.args.mode === "erase") {
         const target = draft.next.sessions.get(worker);
@@ -324,25 +326,28 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
   }
 }
 
-/** Whatever was given to it is free again, a role as well. */
-function neverThere(draft: Draft, session: string): void {
-  end(draft, session, { type: "ended", reason: "crashed", stranded: false, evidence: null });
-  erase(draft, session);
+/**
+ * Whatever was given to it is free again. If it was to resume a conversation, the session before it is the last holder of its roles
+ * again: otherwise one failed restart would lose them for good.
+ */
+function neverThere(draft: Draft, id: string): void {
+  const session = draft.next.sessions.get(id);
+  if (!session) return;
+  const { resumedFrom, assignment: { projectId } } = session;
+  const roles = rolesStoredFor(draft.next.projects.get(projectId ?? ""), id);
+  end(draft, id, { type: "ended", reason: "crashed", stranded: false, evidence: null });
+  erase(draft, id);
+  const before = resumedFrom === null ? undefined : draft.next.sessions.get(resumedFrom);
+  const project = draft.next.projects.get(projectId ?? "");
+  if (project && before?.ended && before.assignment.projectId === projectId) setProject(draft, givenBack(project, roles, before.id));
 }
 
 export function erase(draft: Draft, session: string): void {
   if (draft.next.sessions.has(session)) draft.next.revision = draft.before.revision + 1;
-  // Drop any stale custom worker role bindings pointing to the erased session.
-  for (const [id, project] of draft.next.projects) {
-    const bindings = project.roleBindings;
-    if (!bindings) continue;
-    const entries = Object.entries(bindings).filter(([, holder]) => holder !== session);
-    if (entries.length === Object.keys(bindings).length) continue;
-    const { roleBindings: _old, ...rest } = project;
-    draft.next.projects = new Map(draft.next.projects).set(
-      id, entries.length ? { ...rest, roleBindings: Object.fromEntries(entries) } : rest,
-    );
-  }
+  const { projectId = null } = draft.next.sessions.get(session)?.assignment ?? {};
+  const project = draft.next.projects.get(projectId ?? "");
+  // Nobody can give it a role back any more.
+  if (project) setProject(draft, stripped(project, session));
   draft.next.sessions = without(draft.next.sessions, session);
   draft.next.pendingSettles = draft.next.pendingSettles.filter(key => key.session !== session);
   draft.next.pendingConfirmations = draft.next.pendingConfirmations.filter(key => key.session !== session);

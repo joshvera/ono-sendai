@@ -739,8 +739,8 @@ function restart(): Fixture {
       const sessions = resumers();
       return {
         ended: world.state.sessions.get(old)?.ended !== null,
-        demoted: world.state.sessions.get(old)?.assignment.role !== "orchestrator",
         role: role(),
+        is_last: world.state.projects.get(project)?.lastHolders?.orchestrator === old,
         resumed: sessions.length,
         supervises_itself: [...world.state.supervisions.values()]
           .some(({ worker }) => sessions.includes(worker) && worker === holder()),
