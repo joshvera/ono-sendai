@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::Path;
 use std::process::Command;
 use std::thread;
 
@@ -464,11 +466,110 @@ fn a_ref_that_cannot_be_followed_holds_its_task_and_is_listed() {
     common::writable(&file, 0o000);
     held("a file that cannot be read");
     fs::remove_file(&file).unwrap();
-    std::os::unix::fs::symlink("nowhere", &file).unwrap();
+    symlink("nowhere", &file).unwrap();
     held("a link to nowhere");
     fs::remove_file(&file).unwrap();
     fs::write(&file, &whole).unwrap();
     assert_eq!(tip(&store, &one(), &[]), Ok(first));
+}
+
+/// Git takes the older one out of the list of packed refs then, and says nothing.
+#[test]
+fn a_packed_revision_does_not_stand_in_for_a_later_one_that_cannot_be_reached() {
+    let repository = Repository::new();
+    let store = open(&repository);
+    let other = task("project-other", "one");
+    let beside = publish(&store, &other, 1).remove(0).tip;
+    let first = publish(&store, &one(), 1).remove(0).tip;
+    repository.git(&["pack-refs", "--all"], b"");
+    let next = request(&one(), "2", Some(&first), contents("2", vec![]));
+    let second = store.publish(&next).unwrap().tip;
+
+    let file = repository.0.join(ref_of(&one()));
+    let dir = file.parent().unwrap();
+    let kept = repository.0.join("kept");
+    let link = |to: &Path, at: &Path| symlink(to, at).unwrap();
+    // Git would wait for somebody to write to it.
+    let pipe = |at: &Path| assert!(Command::new("mkfifo").arg(at).status().unwrap().success());
+    type Make<'a> = &'a dyn Fn(&Path);
+    let instead: [(&str, &Path, Make); 6] = [
+        ("a link to nowhere", &file, &|at| link(Path::new("x"), at)),
+        ("a link to the file", &file, &|at| link(&kept, at)),
+        ("a pipe", &file, &pipe),
+        ("a directory that is a link to nowhere", dir, &|at| {
+            link(Path::new("x"), at);
+        }),
+        ("a directory that is a link to it", dir, &|at| {
+            link(&kept, at);
+        }),
+        ("a directory that is a file", dir, &|at| {
+            fs::write(at, "").unwrap();
+        }),
+    ];
+    let mut trusted = Vec::new();
+    let mut look = |what: &'static str| {
+        match tip(&store, &one(), &[]) {
+            Ok(tip) => trusted.push((what, tip.revision)),
+            Err(trouble) => {
+                assert_eq!(corrupt_at(trouble), None, "{what}");
+                let published = store.publish(&next);
+                let is_held = matches!(
+                    published,
+                    Err(PublishError::Trouble(Trouble::Broken { .. }))
+                );
+                assert!(is_held, "{what}: {published:?}");
+            }
+        }
+        assert_eq!(tip(&store, &other, &[]), Ok(beside.clone()), "{what}");
+        store.tasks()
+    };
+    for (what, at, make) in instead {
+        fs::rename(at, &kept).unwrap();
+        make(at);
+        let tasks = look(what).unwrap();
+        assert!(tasks.contains(&Listed::Task(one())), "{what}: {tasks:?}");
+        fs::remove_file(at).unwrap();
+        fs::rename(&kept, at).unwrap();
+    }
+    let modes = [
+        ("a directory that cannot be read", 0o000),
+        ("a directory that cannot be listed", 0o300),
+    ];
+    for (what, mode) in modes {
+        common::writable(dir, mode);
+        let tasks = look(what);
+        common::writable(dir, 0o755);
+        assert!(matches!(tasks, Err(Trouble::Unavailable(_))), "{what}");
+    }
+    assert_eq!(trusted, [], "each of these holds the task");
+    assert_eq!(tip(&store, &one(), &[]), Ok(second));
+}
+
+/// Git follows it as well, and what is behind it can be anything, or the store itself once more.
+#[test]
+fn a_link_is_listed_once_and_nothing_behind_it() {
+    let (repository, elsewhere) = (Repository::new(), Repository::directory());
+    let store = open(&repository);
+    publish(&store, &one(), 1);
+    fs::write(elsewhere.0.join("no ref"), "").unwrap();
+    fs::write(elsewhere.0.join("file"), "").unwrap();
+    let project = format!("{NAMESPACE}project-example");
+    let links = [
+        ("away", elsewhere.0.as_path()),
+        ("loop", Path::new("..")),
+        ("nowhere", Path::new("nothing")),
+    ];
+    for (name, to) in links {
+        symlink(to, repository.0.join(&project).join(name)).unwrap();
+    }
+    // Such a name could be that of a task, and the link is no ref. So each is held, and none is left out.
+    let named = links.map(|(name, _)| Listed::Task(task("project-example", name)));
+    let expected = [&named[..], &[Listed::Task(one())]].concat();
+    assert_eq!(store.tasks().unwrap(), expected);
+    for (name, _) in links {
+        let trouble = tip(&store, &task("project-example", name), &[]).unwrap_err();
+        assert_eq!(corrupt_at(trouble), None, "{name}");
+    }
 }
 
 /// Git says nothing at all of that.
@@ -486,6 +587,16 @@ fn a_list_that_may_lack_a_task_is_an_error() {
     common::writable(&dir, 0o755);
     assert!(matches!(tasks, Err(Trouble::Unavailable(_))), "{tasks:?}");
     assert_eq!(store.tasks().unwrap().len(), 2);
+
+    let all = repository.0.join(NAMESPACE.trim_end_matches('/'));
+    let kept = repository.0.join("kept");
+    fs::rename(&all, &kept).unwrap();
+    for to in [Path::new("nowhere"), &kept] {
+        symlink(to, &all).unwrap();
+        let tasks = store.tasks();
+        assert!(matches!(tasks, Err(Trouble::Unavailable(_))), "{tasks:?}");
+        fs::remove_file(&all).unwrap();
+    }
 }
 
 #[test]
@@ -726,7 +837,7 @@ fn a_repository_that_is_not_its_own_is_refused() {
     let linked = Repository::new();
     let elsewhere = linked.0.join("elsewhere");
     fs::rename(linked.0.join("objects"), &elsewhere).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, linked.0.join("objects")).unwrap();
+    symlink(&elsewhere, linked.0.join("objects")).unwrap();
     refused(&linked, "objects are elsewhere");
 }
 

@@ -18,7 +18,7 @@ mod objects;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -180,6 +180,8 @@ impl GitStore {
     /// Where the ref leads, or None if there is none. What cannot be read is not absent.
     fn tip(&self, name: &str) -> Result<Option<Id>, Trouble> {
         let broken = |reason: String| trouble(Failure::Corrupt(reason), None);
+        self.check_way(name)
+            .map_err(|failure| trouble(failure, None))?;
         // Each question is a git of its own, and somebody can publish between two of them.
         for _ in 0..3 {
             let format = "--format=%(refname) %(objectname) %(symref)";
@@ -209,17 +211,53 @@ impl GitStore {
             match exists.code {
                 0 => {}
                 1 => return Err(broken(format!("{name}: {}", exists.reason()))),
-                2 if !self.has_file(name) => return Ok(None),
-                2 => {}
+                2 => return Ok(None),
                 _ => return Err(Trouble::Unavailable(exists.reason())),
             }
         }
         Err(broken(format!("{name} is there, and leads nowhere")))
     }
 
-    /// Such as a link to a file that is not there. Git calls that absent.
-    fn has_file(&self, name: &str) -> bool {
-        fs::symlink_metadata(self.git.dir().join(name)).is_ok_and(|found| !found.is_dir())
+    /// Whether the way to the file of a ref is as Git makes it: directories that can be read, and then a file. It can also end
+    /// early, since a packed ref needs none of them. Anything else on it, such as a link to nowhere, Git takes for a ref that has no
+    /// file. Then it calls the ref absent, or gives the older value that is packed, and says nothing.
+    fn check_way(&self, name: &str) -> Result<(), Failure> {
+        let mut way = PathBuf::new();
+        for part in name.split('/') {
+            way.push(part);
+            let place = self.git.dir().join(&way);
+            let found = fs::symlink_metadata(&place).and_then(|found| {
+                if found.is_dir() {
+                    fs::read_dir(&place)?;
+                }
+                Ok(found)
+            });
+            match found {
+                Ok(found) if found.is_dir() => {}
+                Ok(found) if found.is_file() && way == Path::new(name) => {}
+                Ok(_) => {
+                    let reason = format!("{}: git did not make this", way.display());
+                    return Err(Failure::Corrupt(reason));
+                }
+                Err(error) => {
+                    let reason = format!("{}: {error}", way.display());
+                    return match error.kind() {
+                        ErrorKind::NotFound => Ok(()),
+                        ErrorKind::PermissionDenied => Err(Failure::Corrupt(reason)),
+                        // Such as too many open files.
+                        _ => Err(Failure::Unavailable(reason)),
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Git follows one that leads to a directory, wherever that is.
+    fn is_behind_a_link(&self, name: &str) -> bool {
+        Path::new(name).ancestors().skip(1).any(|parent| {
+            fs::symlink_metadata(self.git.dir().join(parent)).is_ok_and(|found| found.is_symlink())
+        })
     }
 
     /// Whether each object has the bytes that its name stands for. From a tip alone, Git does not look at every tree and every
@@ -290,10 +328,14 @@ impl GitStore {
         Ok(self.git.run(&args, bytes)?.text()?.trim_end().to_owned())
     }
 
-    /// The names of all files where the refs are. Git says nothing of a directory that it cannot read.
+    /// The names of all files and links where the refs are. Git says nothing of a directory that it cannot read.
     fn files(&self) -> Result<BTreeSet<String>, String> {
         let mut names = BTreeSet::new();
-        let mut left = vec![NAMESPACE.trim_end_matches('/').to_owned()];
+        let top = NAMESPACE.trim_end_matches('/');
+        self.check_way(top).map_err(|failure| match failure {
+            Failure::Corrupt(reason) | Failure::Unavailable(reason) => reason,
+        })?;
+        let mut left = vec![top.to_owned()];
         while let Some(parent) = left.pop() {
             let failed = |error: std::io::Error| format!("{parent}: {error}");
             let entries = match fs::read_dir(self.git.dir().join(&parent)) {
@@ -309,7 +351,7 @@ impl GitStore {
                     continue;
                 }
                 let name = format!("{parent}/{name}");
-                if fs::metadata(entry.path()).is_ok_and(|found| found.is_dir()) {
+                if fs::symlink_metadata(entry.path()).is_ok_and(|found| found.is_dir()) {
                     left.push(name);
                 } else {
                     names.insert(name);
@@ -339,6 +381,8 @@ impl GitStore {
         }
         let listed = String::from_utf8(listed.stdout).map_err(|error| error.to_string())?;
         names.extend(listed.lines().map(str::to_owned));
+        // The link itself is among them. A task stays, whatever its ref is behind.
+        names.retain(|name| task_of(name).is_some() || !self.is_behind_a_link(name));
         Ok(names)
     }
 }

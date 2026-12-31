@@ -94,6 +94,17 @@ echo "--- what makes a history look shorter"
 echo "whole: $(g rev-list --count $Q)"
 echo $Q > s.git/shallow; echo "with shallow: rev-list $(g rev-list --count $Q), parents by cat-file $(g cat-file commit $Q | grep -c ^parent)"; rm s.git/shallow
 mkdir -p s.git/info; echo $Q > s.git/info/grafts; echo "with grafts: rev-list $(g rev-list --count $Q 2>/dev/null), parents by cat-file $(g cat-file commit $Q | grep -c ^parent)"; rm s.git/info/grafts
+echo "--- an older value is packed, and the file with the later one cannot be reached"
+X=refs/ono-handoff/v1/q/x; at=s.git/$X; dir=s.git/refs/ono-handoff/v1/q
+g update-ref $X $P $Z; g pack-refs --all 2>/dev/null; g update-ref $X $Q $P
+says() { local v; v=$(g for-each-ref --format='%(objectname)' $X 2>said); echo "$1: exit $?, the $(case $v in $P) echo older;; $Q) echo later;; *) echo "none, $v";; esac) one, and $(grep -c . said) lines on stderr"; }
+says "as it was"
+mv $at kept-ref; ln -s nowhere $at; says "a link to nowhere"; rm $at
+mkfifo $at; says "a pipe"; perl -e 'alarm 2; exec @ARGV' git --git-dir=s.git show-ref --exists $X 2>/dev/null; echo "  show-ref --exists: exit $? (142 is a limit of two seconds)"; rm $at; mv kept-ref $at
+mv $dir kept-dir; ln -s nowhere $dir; says "its directory is a link to nowhere"; rm $dir
+echo > $dir; says "its directory is a file"; rm $dir; mv kept-dir $dir
+for mode in 000 300; do chmod $mode $dir; says "its directory has mode $mode"; chmod 755 $dir; done
+ln -s .. $dir/loop; echo "with a link to the directory above: for-each-ref lists $(g for-each-ref --format='%(refname)' refs/ono-handoff/v1/ 2>/dev/null | grep -c /loop/) names behind it"; rm $dir/loop
 echo "--- refs that for-each-ref leaves out without a word"
 g update-ref refs/ono-handoff/v1/hidden/x $A $Z; g symbolic-ref refs/ono-handoff/v1/p/nowhere refs/ono-handoff/v1/p/none; ln -s gone s.git/refs/ono-handoff/v1/p/link
 chmod 000 s.git/refs/ono-handoff/v1/hidden
