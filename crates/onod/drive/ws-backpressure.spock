@@ -123,10 +123,16 @@ impl WsDrive {
         }
     }
 
+    action interrupted_read(self) -> WsDrive {
+        require !self.closed_by_false_reset;
+        self
+    }
+
     action next(self) -> WsDrive {
         any {
             self.say_step(),
             self.tcp_drain(),
+            self.interrupted_read(),
         }
     }
 
@@ -170,4 +176,9 @@ test say_ignores_blocked_mutant {
     seeds = 16;
     steps = 8;
     expect = diverges;
+}
+
+test interrupted_read_drops_the_connection {
+    ..say_ignores_blocked_mutant;
+    args = ["ws_backpressure", "drops_on_interrupt"];
 }

@@ -30,7 +30,7 @@ use onod::{
     log::Log,
     names::Names,
     process::ProcessIdentity,
-    worker::WorkerStatus,
+    worker::{WorkerStatus, read_message},
 };
 use records::{OTHER, PROJECT, Repository, SCOPE, offer, prompt, text};
 use rex_server::RexServer;
@@ -772,12 +772,7 @@ impl Served {
     }
     fn next_lookup(mut read: impl FnMut() -> tungstenite::Result<Message>) -> LookUp {
         loop {
-            let message = match read() {
-                Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::Interrupted => {
-                    continue;
-                }
-                result => result.unwrap(),
-            };
+            let message = read_message(&mut read).unwrap();
             let said: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
             if said["type"] == "look_up" {
                 return serde_json::from_value(said).unwrap();

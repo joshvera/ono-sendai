@@ -15,7 +15,7 @@ use onod::{
     ipc,
     names::{Era, Names, Now},
     report::Summary,
-    worker::{WorkerStatus, link::Link},
+    worker::{WorkerStatus, link::Link, read_message},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -93,7 +93,7 @@ impl Worker {
         self.0.send(Message::text(message.to_string())).unwrap();
     }
     fn hear(&mut self) -> Said {
-        let message = self.0.read().unwrap();
+        let message = read_message(|| self.0.read()).unwrap();
         serde_json::from_str(message.to_text().unwrap()).unwrap()
     }
     fn holds(&mut self) -> Vec<ActiveHold> {
@@ -840,7 +840,7 @@ fn an_approval_taken_back_during_the_handshake_ends_the_connection_before_it_say
     // onod has sent its request, and waits for the answer.
     fs::remove_file(machine.dir.0.join("approval.json")).unwrap();
     let mut worker = Worker(tungstenite::accept(stream).unwrap());
-    if let Ok(message) = worker.0.read() {
+    if let Ok(message) = read_message(|| worker.0.read()) {
         assert!(!message.is_text(), "{message:?}");
     }
     machine.until(

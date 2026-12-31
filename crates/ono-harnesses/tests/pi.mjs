@@ -7,6 +7,7 @@ const source = readFileSync(new URL("../src/extension.ts", import.meta.url), "ut
 /** The extension with an `ono` that writes down what it is told. While there is a file `hang`, it does not end. */
 export async function start(t, options = {}) {
   const { envTokens, initialUsage = null, idle = true } = options;
+  const extension = options.mutate ? options.mutate(source) : source;
   const prevTokens = process.env.ONO_AUTO_COMPACT_TOKENS;
   if (envTokens === undefined) delete process.env.ONO_AUTO_COMPACT_TOKENS;
   else process.env.ONO_AUTO_COMPACT_TOKENS = envTokens;
@@ -25,7 +26,7 @@ if (existsSync(${JSON.stringify(hang)}) && process.argv.includes("agent_settled"
 `);
   chmodSync(ono, 0o755);
   const path = join(dir, "extension.ts");
-  writeFileSync(path, source.replace('"__ONO__"', () => JSON.stringify(ono)));
+  writeFileSync(path, extension.replace('"__ONO__"', () => JSON.stringify(ono)));
   const mod = await import(path);
   const { default: install, parseAutoCompactTokens } = mod;
   const handlers = new Map();

@@ -1,15 +1,16 @@
 //! Spock drive harness for `crates/onod/drive/ws-backpressure.spock`.
-//! Exercises the real `onod::worker::drive_say_with` backpressure loop.
+//! Exercises the worker's backpressure loop and interrupted reads.
 use ono_harnesses::event::HostReport;
-use onod::worker::drive_say_with;
+use onod::worker::{drive_say_with, read_message};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, ErrorKind, Write},
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
+use tungstenite::Error;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -55,6 +56,25 @@ impl Harness {
     fn step(&mut self, action: &str) -> Result<bool, String> {
         let action = action.strip_prefix("WsDrive::").unwrap_or(action);
         match action {
+            "interrupted_read" => {
+                if self.closed_by_false_reset {
+                    return Ok(false);
+                }
+                let mut errors = [
+                    ErrorKind::Interrupted,
+                    ErrorKind::Interrupted,
+                    ErrorKind::WouldBlock,
+                ]
+                .into_iter();
+                let result = read_message(|| {
+                    Err(errors
+                        .next()
+                        .map_or(Error::ConnectionClosed, |kind| Error::Io(kind.into())))
+                });
+                self.closed_by_false_reset =
+                    !matches!(result, Err(Error::Io(e)) if e.kind() == ErrorKind::WouldBlock);
+                Ok(true)
+            }
             "tcp_drain" => {
                 if self.closed_by_false_reset || self.tcp_free >= 1 {
                     return Ok(false);

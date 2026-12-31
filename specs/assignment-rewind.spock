@@ -134,9 +134,23 @@ test pi_tree_drive {
     expect = ok;
 }
 
+test pi_ignores_tree_navigation {
+    ..pi_tree_drive;
+    args = ["ignore_tree"];
+    expect = diverges;
+}
+
 test agy_steps_drive {
     ..pi_tree_drive;
     runtime = exec;
     entry = "cargo";
     args = ["run", "-q", "--locked", "-p", "onod", "--example", "assignment_rewind", "--", "agy"];
+}
+
+test agy_trusts_abandoned_steps {
+    ..agy_steps_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["agy", "agy_trusts_abandoned_steps"];
+    expect = diverges;
 }
