@@ -1,3 +1,5 @@
+const checksOwner = "if (args.sessionId !== undefined && conversationOwner(draft.next, resumed?.id ?? args.sessionId))";
+
 export const parkingRules = {
   the_clock_runs_before_the_result_is_read: ["parking", "if (parkAt !== undefined)", "if (!draft.next.refusals.has(id) && parkAt !== undefined)"],
   the_clock_runs_while_the_host_is_away: ["parking", "if (parkAt !== undefined)", "if (draft.online(id) && parkAt !== undefined)"],
@@ -40,14 +42,14 @@ export const parkingRules = {
   a_change_during_a_resume_is_kept_back: ["draft", 'if (session.ended || session.compute === "parked")', 'if (session.ended || session.compute === "resuming" || session.compute === "parked")'],
   a_new_tab_has_no_assignment: ["parking", 'draft.send(id, { type: "assign", session: id, assignment });', ""],
   a_tab_that_never_was_is_resumed: ["host", "dropTab(draft, worker, session);", ""],
-  // Both, since `done` counts only with the lastTurn that it was stored with.
-  a_woken_worker_is_parked_again: ["tabs", "done: _done, opening: _opening, parkAt: _parkAt,\n    lastTurn: _lastTurn,", "opening: _opening, parkAt: _parkAt,"],
+  // Carry the whole proof of completion across the change of tabs.
+  a_woken_worker_is_parked_again: ["tabs", "...kept, tabs:", "...kept, lastTurn: old.lastTurn, done: old.done && { ...old.done, through: 0 }, tabs:"],
   an_early_end_ends_the_worker: ["parking", 'if (compute === "resuming" && !session.archived)', "if (false)"],
   a_typed_prompt_counts_as_failed: ["parking", 'if (compute === "resuming" && !session.archived)', 'if ((compute === "resuming" || (!compute && session.tabs && draft.next.inFlight.some(p => p.key.session === id))) && !session.archived)'],
   a_tab_that_a_person_closes_parks_the_worker: ["parking", 'if (compute === "resuming" && !session.archived)', 'if ((compute === "resuming" || (!compute && session.tabs && !session.lastTurn)) && !session.archived)'],
   a_failed_resume_is_tried_for_ever: ["parking", "for (const mail of draft.next.mailbox)", "for (const mail of [])"],
   a_question_at_the_start_costs_the_worker: ["parking", 'compute === "resuming" && event.type !== "blocked"', 'compute === "resuming"'],
-  nobody_hears_of_a_failed_resume: ["parking", "if (projectId) readers.push", "if (false) readers.push"],
+  nobody_hears_of_a_failed_resume: ["parking", "}, readers);", "}, []);"],
   a_failed_resume_ends_the_worker: ["parking", "if (session.archived) {", "if (true) {"],
 
   // The two translations and the worker's names.
@@ -57,8 +59,18 @@ export const parkingRules = {
   ono_settle_cannot_settle_a_resumed_worker: ["tabs", "return owner && tabOf(owner) === tab ? owner : undefined;", "return state.sessions.get(tab);"],
   a_parked_worker_gets_the_role: ["projects", "const needs = needsTab(session);\n  if (needs) return needs;", ""],
   a_parked_worker_leaves_its_project: ["projects", "const needs = needsTab(session);\n    if (needs) return needs;", ""],
-  a_second_worker_gets_the_conversation: ["agents", "if (resumed && !resumed.ended)", "if (false)"],
+  a_second_worker_gets_the_conversation: ["agents", checksOwner, "if (false)"],
   a_later_tabs_name_starts_a_second_worker: ["agents", "ownerOf(draft.next, args.sessionId)", "draft.next.sessions.get(args.sessionId)"],
+
+  // Recovery across a restart, reconnect, or rollback.
+  create_checks_only_the_named_worker: ["agents", checksOwner, "if (resumed && !resumed.ended)"],
+  wake_sees_only_one_generation: ["agents", "conversationOwner(draft.next, agentId)",
+    "[...draft.next.sessions.values()].some(s => s.resumedFrom === agentId && !s.ended)"],
+  erasing_the_middle_hides_the_owner: ["tabs", "if (current.resumeRoot !== undefined) return current.resumeRoot;", ""],
+  the_other_role_hears_nothing: ["parking", 's.worker === id && (!s.on', 's.worker === id && "session" in s.target && (!s.on'],
+  a_split_outlives_its_tab: ["parking", "draft.session(worker, { placement: opening.placement });", ""],
+  a_late_clear_brings_the_composer_back: ["host", '"attempt" in key && session && hasTab(session)', '"attempt" in key && session'],
+  last_turn_alone_is_enough: ["parking", " && done.through === sequence", ""],
 
   // Additional faults from RFD 0014 section 13.
   only_one_prompt_fails: ["parking", 'draft.submission(mail, { status: "failed", reason });', 'draft.submission(mail, { status: "failed", reason }); break;'],

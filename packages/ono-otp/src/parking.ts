@@ -1,5 +1,5 @@
 // RFD 0014. The worker survives an ended tab. Only a park can do this, and only while the last turn is still finished.
-import type { Event, Host, Opening, Session, State } from "./contract";
+import type { Event, Host, HostCommand, Opening, Session, State } from "./contract";
 import { command } from "#otp/agents";
 import { recipient, without, type Draft, type Refusal } from "#otp/draft";
 import { holderOf, ORCHESTRATOR } from "#otp/holders";
@@ -8,7 +8,7 @@ import { labelOf } from "#otp/label";
 import { forget } from "#otp/mailbox";
 import { waitsFor } from "#otp/queries";
 import { end, store } from "#otp/roles";
-import { addTab, forgetComposer, ownerOf, tabOf, workerOfCommand } from "#otp/tabs";
+import { addTab, conversationOwner, forgetComposer, ownerOf, tabOf, workerOfCommand } from "#otp/tabs";
 
 // Lane 4 owns rollout. Neither a project write nor a value left in storage can enable it yet.
 const AVAILABLE = false;
@@ -19,12 +19,15 @@ export function needsTab(session: Session | undefined): Refusal {
   if (session?.compute) return { code: "unavailable", reason: "This worker has no available tab. Wake it first." };
 }
 
-/**
- * A report alone does not mean that the worker's turn ended, or that it was ono's. An older ono-worker that ran in between has
- * counted later turns in lastTurn, but has left `done` alone.
- */
-function finished({ done, report, lastTurn }: Session): boolean {
-  return !!done && done.prompted && done.sequence === lastTurn && report?.state === "done" && report.turn === done.turn;
+/** An older ono-worker counts events but leaves done alone. Even a block and unblock can have happened without another turn. */
+export function currentDone({ done, lastTurn, sequence }: Session): Session["done"] {
+  return done && done.sequence === lastTurn && done.through === sequence ? done : undefined;
+}
+
+function finished(session: Session): boolean {
+  const done = currentDone(session);
+  const { report } = session;
+  return !!done && done.prompted && report?.state === "done" && report.turn === done.turn;
 }
 
 function hasBusiness(state: State, id: string): boolean {
@@ -126,8 +129,24 @@ export function downgrade(draft: Draft, host: Host): void {
   }
 }
 
+/** A reply or the first event proves the tab opened. The project may have changed since the request. */
+export function opened(draft: Draft, worker: string, opening: HostCommand): void {
+  const session = draft.next.sessions.get(worker);
+  if (session?.compute === "resuming" && tabOf(session) === opening.session && "placement" in opening) {
+    draft.session(worker, { placement: opening.placement });
+  }
+}
+
+export function pendingResume(state: State, session: Session) {
+  return [...state.pendingHostCommands.values()].find(p => p.session === tabOf(session) && p.command.name === "agents_wake");
+}
+
 export function life(draft: Draft, session: Session, event: Event["event"]): void {
   const { compute, id } = session;
+  if (compute === "resuming" && session.sequence === 0) {
+    const opening = pendingResume(draft.next, session);
+    if (opening) opened(draft, id, opening);
+  }
   if (event.type !== "ready" && event.type !== "working" && event.type !== "blocked") return;
   if (compute === "resuming" && event.type !== "blocked") draft.session(id, { compute: undefined });
   if (compute === "parking" && ![...draft.next.pendingHostCommands.values()]
@@ -164,9 +183,18 @@ export function tabEnded(draft: Draft, session: Session, eventId: string, reason
   return false;
 }
 
+export function resumePlacement(state: State, { assignment }: Session) {
+  const project = state.projects.get(assignment.projectId ?? "");
+  const group = project?.placement?.group ?? assignment.projectName;
+  return group === null ? null : { group };
+}
+
 /** The ordinary wake command with a fresh tab, on the same worker. */
-export function reopen(draft: Draft, session: Session): { code: "unsupported"; reason: string } | undefined {
+export function reopen(draft: Draft, session: Session): { code: "unsupported" | "unavailable"; reason: string } | undefined {
   const { id, assignment, requested, harness, workspace, host } = session;
+  if (conversationOwner(draft.next, id, id)) {
+    return { code: "unavailable", reason: "Another worker already owns this conversation." };
+  }
   const request = draft.id("request");
   const opening = { name: "agents_wake", args: { agentId: id, ...requested } } satisfies Opening;
   const machine = draft.next.hosts.get(host);
@@ -177,11 +205,9 @@ export function reopen(draft: Draft, session: Session): { code: "unsupported"; r
   addTab(draft, id, tab);
   draft.session(id, { compute: "resuming" });
   draft.send(id, { type: "assign", session: id, assignment });
-  const project = draft.next.projects.get(assignment.projectId ?? "");
-  const group = project?.placement?.group ?? assignment.projectName;
   command(draft, id, {
     type: "host_command", request, host, session: tab, command: opening, harness, workspace,
-    placement: group === null ? null : { group },
+    placement: resumePlacement(draft.next, session),
     resumedFrom: tabOf(session), label: labelOf(session), role: assignment.role,
   });
 }
@@ -202,8 +228,8 @@ export function failed(draft: Draft, session: Session, eventId: string, why: str
     draft.submission(mail, { status: "failed", reason });
   }
   const readers = [...draft.next.supervisions.values()].filter(s =>
-    s.worker === id && "session" in s.target && (!s.on || s.on.includes("failed")));
-  if (projectId) readers.push({
+    s.worker === id && (!s.on || s.on.includes("failed")));
+  if (projectId && !readers.some(({ target }) => "orchestratorOf" in target && target.orchestratorOf === projectId)) readers.push({
     id: eventId, worker: id, target: { orchestratorOf: projectId }, createdAt: draft.now, updatedAt: draft.now,
   });
   store(draft, session, {

@@ -5,6 +5,7 @@ import { wake } from "#otp/agents";
 import { invalid, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
 import { given, holderOf, inOrder, ORCHESTRATOR, rolesLastOf, rolesOf, rolesStoredFor } from "#otp/holders";
 import { promote, setProject, tell, unsupervise } from "#otp/roles";
+import { conversationOwner } from "#otp/tabs";
 
 const projectOf = ({ projects }: Pick<State, "projects">, { assignment: { projectId } }: Session): Project | undefined =>
   projectId === null ? undefined : projects.get(projectId);
@@ -33,10 +34,6 @@ export function restartable(state: State, id: string): RestartAnswer {
   return { successor: null, role, error };
 }
 
-/** The open session that resumes this one. */
-const successorOf = (state: State, id: string) =>
-  [...state.sessions.values()].find(({ resumedFrom, ended }) => resumedFrom === id && !ended);
-
 /** The project in which this session can be given a role, or null. */
 const givesRoles = (project: Project | undefined, { archived, assignment }: Session): Project | null =>
   project && !project.archived && !archived && assignment.projectId === project.id ? project : null;
@@ -52,7 +49,8 @@ export function restored(state: State, id: string): RestartAnswer {
   const old = state.sessions.get(id);
   if (!old) return { successor: null, role: "unknown", error: "There is no such session." };
   const project = projectOf(state, old);
-  const successor = successorOf(state, id);
+  const owner = conversationOwner(state, id, id);
+  const successor = owner?.compute ? undefined : owner;
   const waiting = rolesLastOf(project, id);
   const holds = successor ? rolesOf(state, successor) : [];
   const roles = inOrder([ORCHESTRATOR, ...Object.keys(project?.workerRoles ?? {})]).map((role): RestartedRole => ({
@@ -100,11 +98,13 @@ export function restart(draft: Draft, id: string): Refusal {
   if (!old) return notFound("session", id);
   if (old.compute) return invalid("session", "This worker has no available tab. Wake it first.");
   if (!old.ended) return invalid("session", "Only a session that has ended can be restored.");
-  if (!successorOf(draft.next, id)) {
+  let successor = conversationOwner(draft.next, id, id);
+  if (successor?.compute) return invalid("session", "This worker has no available tab. Wake it first.");
+  if (!successor) {
     const refusal = wake(draft, { name: "agents_wake", args: { agentId: id } });
     if (refusal) return refusal;
+    successor = conversationOwner(draft.next, id, id);
   }
-  const successor = successorOf(draft.next, id);
   const project = successor && givesRoles(projectOf(draft.next, old), successor);
   if (!successor || !project) return undefined;
   const back = givesBack(project, id, successor.id);

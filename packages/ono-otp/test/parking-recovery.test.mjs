@@ -12,7 +12,7 @@ const { tabOf } = await import("#otp/tabs");
 const { AccountOtp } = await import("../../ono-worker/src/otp.ts");
 const { Machine } = await import("../../ono-worker/src/machine.ts");
 
-const createFrom = (a, sessionId) => a.run("agents_create", { sessionId, projectId: a.projectId, idempotencyKey: "another" });
+const createFrom = (a, sessionId) => a.run("agents_create", { sessionId, projectId: a.projectId, idempotencyKey: "from-" + sessionId });
 const failures = a => a.state.mailbox.filter(m => m.source.kind === "failed" && m.source.worker === a.worker);
 
 test("a live owner reserves every predecessor and tab, even when the new worker has no process", () => {
@@ -75,6 +75,7 @@ test("an erased middle or an ended sibling cannot hide the conversation's owner"
   wake(a, first);
   const [open] = a.sent("host_command");
   assert.equal(createFrom(a, sibling), false);
+  assert.equal(a.error.field, "sessionId");
   wake(a, sibling);
   assert.deepEqual(a.sent("host_command"), []);
   answer(a, open, "missing");
@@ -85,8 +86,12 @@ test("a legacy branch of the same conversation still owns it after a reload", ()
   const { a, first, middle } = chain();
   // Old rows have only the predecessor. The older worker could also store its tab's name.
   change(a, { resumedFrom: tabOf(a.state.sessions.get(first)) }, middle);
-  const { resumeRoot: _root, ...old } = worker(a);
-  a.state = { ...a.state, sessions: new Map(a.state.sessions).set(a.worker, old) };
+  const sessions = new Map(a.state.sessions);
+  for (const id of [middle, a.worker]) {
+    const { resumeRoot: _root, ...old } = sessions.get(id);
+    sessions.set(id, old);
+  }
+  a.state = { ...a.state, sessions };
   reload(a);
   assert.equal(wake(a, first), true);
   assert.deepEqual(a.sent("host_command"), []);
@@ -172,6 +177,7 @@ for (const first of ["ok", "ready", "working"]) {
     assert.deepEqual(a.sent("host_command")[0].placement, { group: "Updated" });
     if (first === "ok") answer(a, open);
     else say(a, { type: first });
+    assert.deepEqual(worker(a).placement, { group: "Updated" });
     reload(a);
     assert.deepEqual(worker(a).placement, { group: "Updated" });
     if (first !== "ok") answer(a, open);

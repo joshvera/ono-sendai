@@ -11,7 +11,7 @@ import { deliver, forget, isFull, place } from "#otp/mailbox";
 import { rests } from "#otp/queries";
 import { end, supervise, superviseByRole, tell, unsupervise } from "#otp/roles";
 import * as silence from "#otp/silence";
-import { ownerOf, placementFor, tabFor, tabOf } from "#otp/tabs";
+import { conversationOwner, ownerOf, placementFor, rootOf, tabFor, tabOf } from "#otp/tabs";
 
 type Args<K extends keyof Commands> = Commands[K]["args"];
 
@@ -62,6 +62,7 @@ function open(draft: Draft, plan: Plan, project: Project | null, opening: Openin
   const id = draft.id("session");
   draft.next.sessions = new Map(draft.next.sessions).set(id, {
     ...(opening.name === "agents_create" && opening.args.prompt && { opening: true }),
+    ...(plan.resumedFrom !== null && { resumeRoot: rootOf(draft.next, plan.resumedFrom) }),
     ...plan, id, host, createdAt: draft.now, sequence: 0, ready: false, activeTurn: null, awaitingSubagents: new Map(),
     blocks: new Map(), ended: null, archived: false, renamesTaken: 0, adoption: null,
     assignment: { ...assignmentFor(project, []), revision: 0 },
@@ -94,7 +95,9 @@ export function create(draft: Draft, opening: Extract<Command, { name: "agents_c
   const resumed = args.sessionId === undefined ? undefined : ownerOf(draft.next, args.sessionId);
   const refusal = resumed && cannotResume(resumed);
   if (refusal) return refusal;
-  if (resumed && !resumed.ended) return invalid("sessionId", "That worker has not ended. Use agents_wake.");
+  if (args.sessionId !== undefined && conversationOwner(draft.next, resumed?.id ?? args.sessionId)) {
+    return invalid("sessionId", "That conversation has a worker that has not ended. Use agents_wake.");
+  }
   const harness = args.harness ?? resumed?.harness ?? project?.harness;
   if (!harness) return invalid("harness", "Neither the request nor the project names a harness.");
   const workspace = args.workspace ?? resumed?.workspace;
@@ -133,8 +136,7 @@ export function wake(draft: Draft, opening: Extract<Command, { name: "agents_wak
     if (!draft.online(agentId)) return { code: "host_offline", session: agentId };
     return reopen(draft, old);
   }
-  const isOpen = [...draft.next.sessions.values()].some(({ resumedFrom, ended }) => resumedFrom === agentId && !ended);
-  if (!old.ended || isOpen) return undefined;
+  if (!old.ended || conversationOwner(draft.next, agentId)) return undefined;
   const project = old.assignment.projectId === null ? null
     : draft.next.projects.get(old.assignment.projectId) ?? null;
   const { harness, workspace, name, emoji, placement, requested } = old;

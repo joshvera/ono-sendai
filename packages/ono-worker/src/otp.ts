@@ -6,7 +6,7 @@ import type {
 import { shown } from "ono-otp/holders";
 import * as queries from "ono-otp/queries";
 import { waitsOn } from "ono-otp/queued";
-import { ownerOf, workerOfCommand } from "ono-otp/tabs";
+import { conversationOwner, ownerOf, workerOfCommand } from "ono-otp/tabs";
 import type { Applied, Machine } from "#worker/machine";
 import type { Answer } from "#worker/protocol";
 
@@ -128,9 +128,8 @@ export class AccountOtp implements Otp {
       const applied = this.#run({ name: "agents_wake", args });
       if (!applied.ok) return applied;
       // Awake already, or opened again by an earlier call: then that session is the answer.
-      const open = [...applied.value.state.sessions.values()]
-        .find(({ resumedFrom, ended }) => resumedFrom === args.agentId && !ended);
-      const id = applied.value.before.sessions.get(args.agentId)?.ended ? open?.id ?? args.agentId : args.agentId;
+      const id = applied.value.before.sessions.get(args.agentId)?.ended
+        ? conversationOwner(applied.value.state, args.agentId)?.id ?? args.agentId : args.agentId;
       return await this.#hostAnswer(id, "agents_wake") ?? this.#session(id);
     },
     agents_update: args => {

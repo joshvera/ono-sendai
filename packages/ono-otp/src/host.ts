@@ -12,7 +12,7 @@ import { end, setProject, tell } from "#otp/roles";
 import { settleDoubt } from "#otp/runs";
 import * as silence from "#otp/silence";
 import * as stuck from "#otp/stuck";
-import { dropTab, hasTab, workerOfCommand } from "#otp/tabs";
+import { dropTab, hasTab, tabOf, workerOfCommand } from "#otp/tabs";
 import * as waiting from "#otp/waiting";
 
 // ─── Answers to deliveries ───────────────────────────────────────────────────
@@ -191,7 +191,8 @@ export function report(draft: Draft, input: HostReport): Refusal {
     case "clear_failed": {
       const { key } = input;
       draft.next.pendingClears = draft.next.pendingClears.filter(other => !sameClear(other, key));
-      if ("attempt" in key && draft.next.sessions.has(key.session)) {
+      const session = draft.next.sessions.get(key.session);
+      if ("attempt" in key && session && hasTab(session)) {
         draft.next.failedClears = new Map(draft.next.failedClears).set(key.session, key.attempt);
       }
       return undefined;
@@ -300,11 +301,16 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
   switch (command.name) {
     case "agents_create":
     case "agents_wake":
-      if (result.type === "ok") return undefined;
+      if (result.type === "ok") {
+        if (worker !== session) parking.opened(draft, worker, pending);
+        return undefined;
+      }
       if (worker !== session) {
-        dropTab(draft, worker, session);
         const target = draft.next.sessions.get(worker);
-        if (target?.compute === "resuming") {
+        // Older pending opens have no compute phase. An event already proves the tab existed.
+        if (!target || tabOf(target) !== session || target.sequence !== 0) return undefined;
+        dropTab(draft, worker, session);
+        if (target.compute === "resuming") {
           parking.failed(draft, target, request, result.reason);
           eraseEnded(draft, worker);
         }

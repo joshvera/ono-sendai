@@ -28,7 +28,7 @@ test("the delay starts with the confirmed wake, not the report, end, ready or de
   a.pass(6);
   noClock(a);
   say(a, completed(turn));
-  assert.deepEqual(worker(a).done, { turn, prompted: true, read: false, sequence: worker(a).lastTurn });
+  assert.deepEqual(worker(a).done, { turn, prompted: true, read: false, sequence: worker(a).lastTurn, through: worker(a).sequence });
   assert.equal(a.state.origins.size, 0);
   ready(a);
   a.pass(6);
@@ -61,7 +61,7 @@ test("an opening prompt counts once, even across an initial permission question"
   say(a, { type: "unblocked", record: null });
   const first = finish(a, { prompt: false });
   read(a);
-  assert.deepEqual(worker(a).done, { turn: first.turn, prompted: true, read: true, sequence: worker(a).lastTurn });
+  assert.deepEqual(worker(a).done, { turn: first.turn, prompted: true, read: true, sequence: worker(a).lastTurn, through: worker(a).sequence });
   expectDelay(a);
   finish(a, { prompt: false });
   read(a);
@@ -79,7 +79,7 @@ test("a late link counts only for its own turn, even after the wake has been rea
   a.must({ type: "turn_linked", ...old });
   noClock(a);
   a.must({ type: "turn_linked", ...current });
-  assert.deepEqual(worker(a).done, { turn: current.turn, prompted: true, read: true, sequence: worker(a).lastTurn });
+  assert.deepEqual(worker(a).done, { turn: current.turn, prompted: true, read: true, sequence: worker(a).lastTurn, through: worker(a).sequence });
   expectDelay(a);
 });
 

@@ -25,7 +25,11 @@ export function ingest(draft: Draft, event: Event): Refusal {
   draft.next.seenEvents = new Set(draft.next.seenEvents).add(event.id);
   const { type } = event.event;
   const isTurn = type === "working" || type === "turn_ended" || type === "gap" || type === "continued";
-  draft.session(session.id, { sequence: expected, ...(isTurn && { lastTurn: expected }) });
+  const done = parking.currentDone(session);
+  draft.session(session.id, {
+    sequence: expected, ...(isTurn && { lastTurn: expected }),
+    ...(session.done && { done: done && { ...done, through: expected } }),
+  });
   if (!session.ended) apply(draft, session, event);
   ack();
   return undefined;
@@ -118,7 +122,7 @@ function apply(draft: Draft, session: Session, { id, sequence, event }: Event): 
   if (event.type === "turn_ended") {
     const prompted = session.opening === event.turn || origin !== undefined;
     const done: Session["done"] = event.outcome === "completed" && event.subagents === 0 && !event.asked
-      ? { turn: event.turn, prompted, read: false, sequence, ...(origin?.quiet && { quiet: true }) } : undefined;
+      ? { turn: event.turn, prompted, read: false, sequence, through: sequence, ...(origin?.quiet && { quiet: true }) } : undefined;
     draft.session(worker, { opening: undefined, done });
   }
   const report = reportOn(event, session);

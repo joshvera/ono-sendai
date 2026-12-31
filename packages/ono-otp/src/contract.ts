@@ -82,8 +82,8 @@ export type Session = {
   compute?: "parking" | "parked" | "resuming" | undefined;
   // A create with a prompt, then the ID of its first turn.
   opening?: true | string | undefined;
-  // sequence is that of the turn's end.
-  done?: { turn: string; prompted: boolean; read: boolean; quiet?: true; sequence: number } | undefined;
+  // sequence is the turn's end. through is the last consecutive event checked since then.
+  done?: { turn: string; prompted: boolean; read: boolean; quiet?: true; sequence: number; through?: number } | undefined;
   parkAt?: number | undefined;
   host: string;
   name: string;
@@ -97,6 +97,8 @@ export type Session = {
   harness: Harness;
   workspace: string;
   resumedFrom: string | null;
+  // The earliest known worker on this conversation, retained even if an intermediate worker is erased.
+  resumeRoot?: string;
   requested: Requested;
   assignment: Assignment;
   placement: Placement | null;

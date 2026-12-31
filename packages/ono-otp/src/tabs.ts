@@ -19,6 +19,29 @@ export const tabOf = ({ id, tabs }: Pick<Session, "id" | "tabs">): string => tab
 export const ownerOf = ({ sessions }: Sessions, tab: string): Session | undefined =>
   sessions.get(tab) ?? [...sessions.values()].find(({ tabs }) => tabs?.includes(tab));
 
+/** Follow old rows too. A predecessor there can be named by a tab, or have been erased. */
+export function rootOf(state: Sessions, id: string): string {
+  let current = state.sessions.get(id);
+  const seen = new Set<string>();
+  while (current && current.resumedFrom !== null && !seen.has(current.id)) {
+    if (current.resumeRoot !== undefined) return current.resumeRoot;
+    seen.add(current.id);
+    const parent = ownerOf(state, current.resumedFrom);
+    if (!parent) return current.resumedFrom;
+    current = parent;
+  }
+  return current?.id ?? id;
+}
+
+/** A worker owns the conversation even between tabs. Branches from an earlier worker share that ownership check. */
+export function conversationOwner(state: Sessions, id: string, except?: string): Session | undefined {
+  const root = rootOf(state, id);
+  for (const worker of state.sessions.values()) {
+    if (worker.ended || worker.id === except) continue;
+    if (worker.resumedFrom === id || rootOf(state, worker.id) === root) return worker;
+  }
+}
+
 /** The worker whose current tab this is. An older one is nobody's. */
 export function workerOf(state: Sessions, tab: string): Session | undefined {
   const owner = ownerOf(state, tab);
@@ -145,7 +168,7 @@ export function toHost({ before, next }: Pick<Draft, "before" | "next">, effect:
 export const hasTab = ({ ended, compute }: Pick<Session, "ended" | "compute">): boolean => !ended && compute !== "parked";
 
 /** What was in the way of a prompt there, and what was asked for to get it out of the way. */
-export function forgetComposer({ next }: Draft, worker: string): void {
+export function forgetComposer({ next }: Pick<Draft, "next">, worker: string): void {
   const isOther = ({ session }: Named) => session !== worker;
   next.uncleared = next.uncleared.filter(({ key }) => isOther(key));
   next.stops = next.stops.filter(({ stop }) => isOther(stop));

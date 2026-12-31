@@ -12,7 +12,12 @@ if (broken === "a_prompt_in_flight_is_forgotten") patch("unanswered turn", ["mai
   "for (const session of held) draft.session(session, { ready: false });", ""]);
 const rules = model === "upkeep" ? upkeepRules[broken] : [parkingRules[broken]];
 if (broken) for (const rule of rules) patch(broken, rule);
-const { make } = await import({ clock: "./parking-clock.mjs", upkeep: "./parking-upkeep.mjs" }[model] ?? "./parking.mjs");
+const recovery = "./parking-recovery.mjs";
+const module = {
+  clock: "./parking-clock.mjs", upkeep: "./parking-upkeep.mjs",
+  family: recovery, return: recovery, result: recovery,
+};
+const { make } = await import(module[model] ?? "./parking.mjs");
 let fixture;
 for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
