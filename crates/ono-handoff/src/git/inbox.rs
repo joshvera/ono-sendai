@@ -1,6 +1,6 @@
 //! One ref per local inbox entry or staged request, outside published record history.
 //! The same digest can always be written again, even if the previous blob
-//! cannot be unpacked. Only the entry inside the envelope has that digest.
+//! cannot be unpacked. Only the entry or request inside has that digest.
 use crate::git::{GitStore, trouble};
 use crate::inbox::Entry;
 use crate::names::{Digest, ProjectId};
@@ -24,6 +24,20 @@ struct Blob {
     // a damaged object. No ordering, uniqueness or trust in the clock is needed.
     copy: u128,
     entry: Entry,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Staged {
+    copy: u128,
+    request: Request,
+}
+
+fn copy_number() -> Result<u128, Trouble> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(unavailable)?
+        .as_nanos())
 }
 
 impl GitStore {
@@ -70,10 +84,7 @@ impl GitStore {
         }
         self.check_way(&name)
             .map_err(|failure| trouble(failure, None))?;
-        let copy = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(unavailable)?
-            .as_nanos();
+        let copy = copy_number()?;
         let bytes = serde_json::to_vec(&Blob {
             copy,
             entry: entry.clone(),
@@ -92,8 +103,19 @@ impl GitStore {
         let bytes = crate::record::stored(request).map_err(unavailable)?;
         let digest = Digest::of(&bytes);
         let name = request_ref(&digest);
+        match self.staged(&digest) {
+            Ok(found) if &found == request => return Ok(digest),
+            Ok(_) => return Err(broken(format!("conflicting request at {name}"))),
+            Err(Trouble::Nothing | Trouble::Broken { .. }) => {}
+            Err(other) => return Err(other),
+        }
         self.check_way(&name)
             .map_err(|failure| trouble(failure, None))?;
+        let bytes = serde_json::to_vec(&Staged {
+            copy: copy_number()?,
+            request: request.clone(),
+        })
+        .map_err(unavailable)?;
         self.put_blob(&name, &bytes)?;
         if self.staged(&digest)? != *request {
             return Err(broken(format!("request changed at {name}")));
@@ -103,10 +125,16 @@ impl GitStore {
 
     pub fn staged(&self, digest: &Digest) -> Result<Request, Trouble> {
         let bytes = self.blob(&request_ref(digest))?;
-        if &Digest::of(&bytes) != digest {
+        // A request staged before envelopes were introduced can still be in flight.
+        if &Digest::of(&bytes) == digest {
+            return serde_json::from_slice(&bytes).map_err(|e| broken(e.to_string()));
+        }
+        let blob: Staged = serde_json::from_slice(&bytes).map_err(|e| broken(e.to_string()))?;
+        let canonical = crate::record::stored(&blob.request).map_err(unavailable)?;
+        if &Digest::of(&canonical) != digest {
             return Err(broken("wrong request digest".into()));
         }
-        serde_json::from_slice(&bytes).map_err(|e| broken(e.to_string()))
+        Ok(blob.request)
     }
 
     fn blob(&self, name: &str) -> Result<Vec<u8>, Trouble> {
