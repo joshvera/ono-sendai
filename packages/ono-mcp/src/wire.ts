@@ -90,7 +90,10 @@ export function wireSubmission(host: string, agentId: string, submission: Submis
   return { id: address(host, id), quiet: submission.quiet ?? false, agentId, requestId, delivery, createdAt, updatedAt, ...submissionState(submission) };
 }
 
-function submissionState(submission: Submission) {
+type WireState = { state: "queued" | "cancelled" | "running" | "completed" | "failed"; error?: { code: string; message: string } };
+
+/** With its type, so that a new status cannot be left out. */
+function submissionState(submission: Submission): WireState {
   switch (submission.status) {
     case "queued":
     case "cancelled":
@@ -108,6 +111,9 @@ function submissionState(submission: Submission) {
       return { state: "running" };
     case "busy":
       return { state: "failed", error: { code: "busy", message: `The agent could not take a turn (${submission.state}).` } };
+    // RFD 0014, section 5: its worker had no tab, and none could be opened.
+    case "failed":
+      return { state: "failed", error: { code: "not_reopened", message: `${submission.reason}. Nothing was typed, so it is safe to send again.` } };
     // Not terminal, and not safe to resend: the text may already be in the tab.
     case "unconfirmed":
       return {
