@@ -1,6 +1,6 @@
 # RFD 0017: a role's inbox
 
-- Status: Draft, for review. The rules were accepted by an independent critic of another model after four rounds. This text was reviewed, and tightened after that by a second design for the tools: a repeat compares the whole request, a result names the accepted offer, and `read` also reads one task. Those changes were reviewed too. A model was written from an earlier version and approved. What it found is taken in here, and so are two more reviews, the last of the caller rules in section 3. All of it was approved on 2026-12-30. The model does not have the latest rules yet. Nothing is built
+- Status: Draft, for review. The rules were accepted by an independent critic of another model after four rounds. This text was reviewed, and tightened after that by a second design for the tools: a repeat compares the whole request, a result names the accepted offer, and `read` also reads one task. Those changes were reviewed too. A model was written from an earlier version and approved. What it found is taken in here, and so are two more reviews, the last of the caller rules in section 3. All of it was approved on 2026-12-30. The model does not have the latest rules yet. On 2026-12-31 the rules were changed for sessions with several roles ([RFD 0018](RFD0018-who-holds-a-role.md)), and nobody takes up their own offer any more. That change is in the model and waits for review. Nothing is built
 - Date: 2026-12-30
 - Step 2 of [RFD 0016](RFD0016-handoffs.md). Builds on how a caller is identified in [RFD 0013](RFD0013-report-status.md)
 - Model: `specs/handoff-inbox.spock`, from sections 2 and 4, reviewed before any code
@@ -45,8 +45,9 @@ In this text, *Research* is the role that offers and *Eng* the role that the tas
 2. `onod` stores the entry durably, and has seen that it is whole.
 3. `onod` asks `ono-otp` to commit. In **one transition** `ono-otp` does this, in this order:
    - It looks up the operation ID in the project and task that the request names. If it is known, rule 3 decides, and nothing below is checked.
-   - It checks that the session belongs to that project now and holds the needed role now. A session holds one named role at most, so `ono-otp` knows which, and the caller does not say.
-   - It checks that a new offer is for a named role of the project, other than the caller's.
+   - It checks that the session belongs to that project now and holds the needed role now. A session can hold several roles (RFD 0018). For most writes the role follows from the task (rule 4), and the caller does not say it. A new offer and a challenge name the role in whose name they are made, and are refused if the caller does not hold that one.
+   - It checks that a new offer is for a named role of the project, other than the one that it is made in.
+   - It checks that an `accept` or a `decline` is not for the caller's own offer (rule 4).
    - It checks the task's state, the entries that are named, and, for all but a challenge and an answer, that the head is still the one the caller named.
    - It appends the entry, and notes a hint for each role that it concerns (rule 4).
 
@@ -67,27 +68,37 @@ The tools are those of the local MCP server `ono_handoff`. It is registered besi
 
 | Tool | Fields |
 | --- | --- |
-| `offer` | new: the home role. Amended: the head. One of the two, never both |
+| `offer` | new: the home role, and `as`, the role in whose name it is made. Amended: the head. Either the first two or the head, never both |
 | `accept`, `decline`, `close` | the head |
 | `result` | the head and the accepted offer |
-| `challenge` | the entry that it questions |
+| `challenge` | the entry that it questions, and `as`, the role in whose name it is made |
 | all but `challenge` and a new offer | the challenges that it answers, or that a close ends. For `answer` at least one |
 
 `onod` refuses a request that names a challenge twice, or has a field too many or too few, before it stores anything. So no entry can have that, and no repeat is lost by it.
 
 | Tool | Who may | Allowed in | State afterwards |
 | --- | --- | --- | --- |
-| `offer`, new | a holder of a named role in the project | no such task yet | offered |
+| `offer`, new | a holder of the named role that `as` says | no such task yet | offered |
 | `offer`, amended | the offering role | offered, declined, returned | offered |
 | | | accepted | accepted, and a newer version waits |
-| `accept` | the home role. Accepts the latest offer | offered, accepted | accepted, and no newer version waits |
-| `decline` | the home role. Its text says where its own decision is | offered, declined | declined |
+| `accept` | the home role, but not whoever made the latest offer. Accepts that offer | offered, accepted | accepted, and no newer version waits |
+| `decline` | the home role, but not whoever made the latest offer. Its text says where its own decision is | offered, declined | declined |
 | `result` | the home role. Names the accepted offer, which is older than the latest one if a newer version waits | accepted, returned | returned |
 | `close` | the offering role | offered (that withdraws it), declined, returned | closed, for good |
-| `challenge` | a holder of a named role, on an offer, accept, decline or result of another role | all but closed | unchanged |
+| `challenge` | a holder of the named role that `as` says, on an offer, accept, decline or result of another role | all but closed | unchanged |
 | `answer` | the role that the challenges are addressed to. Names one or more of them | all but closed | unchanged |
 
 All but the challenge and the answer are written against the head, and all but those two and the close become the new head. Doing the same again corrects or answers. An amended offer after a decline or a result clears the accepted version, so the task has to be accepted anew.
+
+**Several roles on one session.** `as` is part of the entry's digest, so the same request in the name of another role is another request. `ono-otp` never picks a role for the caller where two would do: without `as`, a new offer or a challenge is refused, also if the caller holds only one role. An `answer` counts as that of the role that was asked.
+
+**Nobody takes up their own offer.** An `accept` and a `decline` are refused if the session that calls made the latest offer, or goes on with the conversation of the one that did, through any number of restarts and wakes (`resumedFrom`). Otherwise a session with both roles could agree with itself, and an acceptance would say nothing. A holder of both roles can still do everything else:
+
+- As the offering role it withdraws the offer with `close`, or amends it.
+- It accepts what another session offered. Only the latest offer counts, so if somebody else in the offering role amends the task, that offer is theirs.
+- `result`, `close` and `answer` go by the role alone. They come after an acceptance by somebody else, or accept nothing.
+
+Until then the task waits for its home role as before and stays on its list. It needs another holder of one of the two roles, or it is withdrawn. The refusal says so. **The rule compares sessions and no more.** Two sessions that one agent started are two, and that they agree is no independent review.
 
 **A result names the offer that is accepted now**, and is refused with any other. If a newer version waits, the result says nothing about that one, and the lists show it as not satisfied. Who accepts the newer version has taken that one up. If the work was still done for the older one, the text of the result says so.
 
@@ -220,8 +231,10 @@ It comes first, and is reviewed by a different model before any code. Git is onl
   - (j) An open challenge ends only by an entry of the addressed role that names it, or by a close that names it.
   - (k) An accepted task stays accepted until a result, and every task that is not closed waits for exactly one role, apart from challenges. The project has every role that offered such a task, that it is for, or that asked or is asked in an open challenge.
   - (l) A result names the offer that was accepted at that step.
-- **Mutants, each has to break the one named:** believe the role that the caller states, take an ended or archived session for a holder, check and commit in two steps (a); a repeat has a second effect, or is refused because of damage, or because the project is checked before the operation ID (b); commit before the entry is durable, or take a damaged entry for a stored one (c); list only what had a hint, or leave out the answers to a role's own challenges (d); one damaged entry fails the whole list, or a lost hint goes to `unresolved` (e); ignore the head (f); report an unverified read as empty (g); a challenge moves the head, or an answer takes up the newer version (h); answer an ID that comes with another text, with the same text and another tool, offer or challenge, or from another session, with the earlier receipt (i); a new head ends all challenges (j); a close or a decline takes an accepted task, or a role is deleted that has an open task as its home role, that offered one, or that asked an open challenge (k); a result may name any offer of the task (l).
-- **Reachable:** a former holder is refused, and accepted again after A → B → A; a write is committed just before a transfer and the new holder sees it; an offer comes while the role is vacant; a reply is lost, the role moves, and the repeat gives the first receipt; a successor repeats it and is refused; a challenge and an amendment cross, and the challenge is still open; a result names the accepted offer while a newer one waits; a damaged entry beside a healthy task; a session goes to another project, and its repeat gives the first receipt; one entry answers challenges of two roles, and both get a hint; an answer and a close come before the asking role reads, and it still finds the answer; a repeat that puts its damaged entry right; Eng answers a challenge while a newer version waits, and the asking role finds the answer; a decline and an accept of the same head cross, and one is refused; an accepted task with a newer version waiting, then a result for the older one.
+  - (r) No accept and no decline was written by the session that made the offer before it, or by one that goes on with that session's conversation. So (e) and (k) mean that a holder of the role who did not make the offer can go on.
+  - (s) A new offer and a challenge count in the name of the role that they name, and the caller held it.
+- **Mutants, each has to break the one named:** believe the role that the caller states, take an ended or archived session for a holder, check and commit in two steps (a); a repeat has a second effect, or is refused because of damage, or because the project is checked before the operation ID (b); commit before the entry is durable, or take a damaged entry for a stored one (c); list only what had a hint, or leave out the answers to a role's own challenges (d); one damaged entry fails the whole list, or a lost hint goes to `unresolved` (e); ignore the head (f); report an unverified read as empty (g); a challenge moves the head, or an answer takes up the newer version (h); answer an ID that comes with another text, with the same text and another tool, offer or challenge, or from another session, with the earlier receipt (i); a new head ends all challenges (j); a close or a decline takes an accepted task, or a role is deleted that has an open task as its home role, that offered one, or that asked an open challenge (k); a result may name any offer of the task (l); whoever offered accepts, or its successor does (r); a write counts in another role of the caller than the one it names (s); a holder of both roles answers in the one that was not asked (e); a repeat in the name of another role gets the first receipt (i).
+- **Reachable:** a former holder is refused, and accepted again after A → B → A; a write is committed just before a transfer and the new holder sees it; an offer comes while the role is vacant; a reply is lost, the role moves, and the repeat gives the first receipt; a successor repeats it and is refused; a challenge and an amendment cross, and the challenge is still open; a result names the accepted offer while a newer one waits; a damaged entry beside a healthy task; a session goes to another project, and its repeat gives the first receipt; one entry answers challenges of two roles, and both get a hint; an answer and a close come before the asking role reads, and it still finds the answer; a repeat that puts its damaged entry right; Eng answers a challenge while a newer version waits, and the asking role finds the answer; a decline and an accept of the same head cross, and one is refused; an accepted task with a newer version waiting, then a result for the older one; one session holds both roles, is refused its own offer, and accepts what another session offered; a successor is refused what the earlier session offered.
 
 Then the real `ono-otp`, `onod` and store are driven with the steps that the model picks. The drive has to notice when (a), (b), (c), (i) or (j) is broken in the code.
 
@@ -236,6 +249,7 @@ Then the real `ono-otp`, `onod` and store are driven with the steps that the mod
 - **7 · Damaged entry.** One entry is gone. That task says so, the others go on.
 - **8 · Accepted.** Eng accepts and is replaced before there is a handoff record. The new holder finds the task, looks for a start that is not on record, and writes one. If it cannot rule out a start, the task is held. Research amends. The new holder sees that a newer version waits, cannot decline, and accepts it or returns a result. Research closes. At no step is the task on nobody's list.
 - **9 · Work for an older version.** Accept V1, start, amend, accept V2, and a result that names V2 for the work of V1. ono takes the result. Whoever follows the chain of rule 4 finds V1, and must not credit V2. Beside it two that are right: V2 only waits, and the result and the work are both for V1; and V2 is accepted and has a start of its own, made after a record that names V2.
+- **10 · One session with both roles.** It offers as Research and tries to accept as Eng: refused, also after `ono restart`. It gives Eng to another session, which finds the offer and accepts it.
 
 ## 6. Considered and dropped
 
@@ -248,7 +262,7 @@ Then the real `ono-otp`, `onod` and store are driven with the steps that the mod
 
 ## 7. What it does not do
 
-- **It proves who writes and that they hold the role, not that they got it rightly.** Any agent with the account's token can still give a role to a session, also to itself. That needs a rule of its own before live use.
+- **It proves who writes and that they hold the role, not that they got it rightly.** Who may give a role is decided in RFD 0018: the orchestrator. As long as that is not built, any agent with the account's token can still do it, so the inbox is not used live before that.
 - **It does not stop an agent that forges a call from a shell**, neither the main agent nor a subagent. Section 3 refuses a subagent that calls the tools as they are, which could otherwise decline in the role's name. A command that a shell `exec`s, and that makes up the sign of a main agent, passes, unless the harness's own sandbox keeps the shell from `onod`'s socket, as Codex's default one does. So an entry shows which session wrote it, and is no proof against its own agents. RFD 0013 has the same limit.
 - It starts nothing, and does not limit how much is started.
 - It is for roles of one project whose holders are on the machine that has the store. Workers without a named role, other projects, Pi and `agy` are left out.
@@ -272,7 +286,7 @@ A worker has no named role, so by section 2 it can write nothing. `report_status
 
 **A worker can hand in a text for a task.** It lasts, waits on Eng's list until Eng has answered it, and accepts nothing.
 
-One more tool, whose name is a proposal, and one more use of `answer`:
+One more tool, whose name the user chose on 2026-12-31, and one more use of `answer`:
 
 | Tool | Who may | Allowed in | State afterwards |
 | --- | --- | --- | --- |
