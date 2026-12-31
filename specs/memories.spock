@@ -960,6 +960,25 @@ model an_old_line_names_one_that_never_had_its_fact {
     expect = invariant(Chains::an_old_line_names_one_that_has_had_its_fact);
 }
 
+// Each of these asks one question alone, since another rule fails sooner in the variants above.
+model an_old_line_names_what_was_erased {
+    ..one_is_put_behind_what_is_being_erased;
+    invariants = [Chains::an_old_line_names_one_that_is_there];
+    expect = invariant(Chains::an_old_line_names_one_that_is_there);
+}
+
+model a_replacement_was_erased {
+    ..one_is_put_behind_what_is_being_erased;
+    invariants = [Chains::nothing_names_an_erased_one];
+    expect = invariant(Chains::nothing_names_an_erased_one);
+}
+
+model a_chain_is_a_circle {
+    ..two_memories_are_put_in_each_others_place;
+    invariants = [Chains::no_chain_is_a_circle];
+    expect = invariant(Chains::no_chain_is_a_circle);
+}
+
 model a_person_puts_one_behind_another {
     ..two_memories;
     const ONLY_AGENTS_NAME_A_REPLACEMENT = false;

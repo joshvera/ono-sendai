@@ -636,7 +636,7 @@ A role goes by the project's ID and the role's name, as in `ono`, which has no w
 | A line counts by its place | a session's old lines move with it |
 | A subagent keeps what it began with | its lines move with its parent |
 
-**A second file, [`specs/recalld-roles.spock`](../../specs/recalld-roles.spock), checks which line follows which,** against what the agent had in front of it. An agent that did not write this text wrote it. All 30 models end as expected.
+**A second file, [`specs/recalld-roles.spock`](../../specs/recalld-roles.spock), checks which line follows which,** against what the agent had in front of it. An agent that did not write this text wrote it. All 31 models end as expected.
 
 | Model | States | Checks |
 |---|--:|---|

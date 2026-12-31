@@ -425,6 +425,12 @@ model a_later_file_of_codex_follows_nothing {
     expect = invariant(Follows::each_line_counts_for_what_the_agent_had_in_front_of_it);
 }
 
+model a_search_after_a_rewind_has_no_scope {
+    ..a_later_file_of_codex_follows_nothing;
+    invariants = [Follows::a_search_has_the_scope_that_the_agent_was_told];
+    expect = invariant(Follows::a_search_has_the_scope_that_the_agent_was_told);
+}
+
 model a_hook_counts_only_from_its_own_line {
     ..rewinds_in_one_file;
     const A_HOOK_COUNTS_FROM_ITS_PROMPT = false;

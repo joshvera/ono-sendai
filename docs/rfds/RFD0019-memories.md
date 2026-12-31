@@ -192,7 +192,7 @@ An agent gets the task, with `search`, `open` and `remember`, and no other right
 
 ## 8. What the model checks
 
-An agent that did not write this text wrote the models from it. All 71 end as expected with Spock v0.18.0: 16 are checked in full, the others leave out a rule, read the text in another way, or show that an interesting case happens.
+An agent that did not write this text wrote the models from it. All 78 end as expected with Spock v0.18.0: 16 are checked in full, the others leave out a rule, read the text in another way, or show that an interesting case happens.
 
 | Model | States | Checks |
 |---|--:|---|
@@ -230,7 +230,7 @@ An agent that did not write this text wrote the models from it. All 71 end as ex
 
 **What the bounds leave out:** chains of more than three memories, more than 5 versions of two memories or 8 changes to three, and more than two answers at once. That a corrected memory really has the other one's facts is up to the agent, and the models assume it.
 
-**Not in the models, so they need tests:** ranking, limits, the redactor itself, whether SQLite and FTS5 leave no byte behind, migration of `memory.db`, and what a model does with what it reads.
+**Not in the models, so they need tests:** that a line names every memory that came from it, also from an older version, that `remember` refuses a secret of the session in the `reason` too, that `project` and `role` give the memories of the repository, ranking, limits, the redactor itself, whether SQLite and FTS5 leave no byte behind, migration of `memory.db`, and what a model does with what it reads.
 
 ## 9. How it is tested
 

@@ -507,6 +507,7 @@ model wipes {
     const NOTES_IT_AFTER_IT_IS_MADE = true;
     const REMEMBERS_ONLY_AFTER_THE_NOTE = true;
     const LOOKS_AT_THE_NOTE = true;
+    const A_PERSON_CAN_LET_IT_BEGIN_ANEW = true;
     // Of `Answers`.
     const ONE_SNAPSHOT_OF_THE_MEMORIES = true;
     const SEARCH_GIVES_UP = true;
@@ -541,6 +542,13 @@ model an_erasure_is_never_stuck {
     type Id = {m1};
     symmetry = [];
     properties = [Wipes::an_erasure_can_always_end];
+}
+
+model an_erasure_is_stuck_after_a_restart {
+    ..an_erasure_is_never_stuck;
+    const ERASURE_IS_WRITTEN_DOWN = false;
+    invariants = [];
+    expect = property(Wipes::an_erasure_can_always_end);
 }
 
 model new_answers_keep_the_log_busy {
@@ -856,6 +864,7 @@ model one_stays_and_one_goes {
 const NOTES_IT_AFTER_IT_IS_MADE: Bool;
 const REMEMBERS_ONLY_AFTER_THE_NOTE: Bool;
 const LOOKS_AT_THE_NOTE: Bool;
+const A_PERSON_CAN_LET_IT_BEGIN_ANEW: Bool;
 
 struct Begins {
     // `memory.db`, and the note in `record.db` that there is one.
@@ -926,7 +935,7 @@ impl Begins {
     }
 
     action a_person_lets_it_begin_anew(self) -> Begins {
-        require self.is_up && self.says_it_is_lost;
+        require A_PERSON_CAN_LET_IT_BEGIN_ANEW && self.is_up && self.says_it_is_lost;
         Begins { ..self, is_noted: false, says_it_is_lost: false, memories_were_lost: false }
     }
 
@@ -969,6 +978,12 @@ model an_empty_one_takes_the_place_of_a_lost_one {
     const LOOKS_AT_THE_NOTE = false;
     properties = [];
     expect = invariant(Begins::a_lost_file_is_not_replaced_in_silence);
+}
+
+model nobody_can_remember_after_a_loss {
+    ..begins;
+    const A_PERSON_CAN_LET_IT_BEGIN_ANEW = false;
+    expect = property(Begins::it_can_always_remember_again);
 }
 
 model the_note_comes_after_the_first_memory {
@@ -1109,6 +1124,10 @@ impl Answered {
         Answered { ..self, forget: Deletes }
     }
 
+    fn nobody_is_waited_for(self) -> Bool {
+        WAITS_FOR != ForAllAnswers || all c: Caller { self.searches[c] == NoCall }
+    }
+
     action erase_goes_on(self) -> Answered {
         any {
             self.the_memory_is_deleted(),
@@ -1122,7 +1141,7 @@ impl Answered {
     }
 
     action erase_is_done(self) -> Answered {
-        require self.erase == Empties && all c: Caller { self.searches[c] == NoCall };
+        require self.erase == Empties && self.nobody_is_waited_for();
         Answered { ..self, erase: Finished }
     }
 
@@ -1139,7 +1158,7 @@ impl Answered {
     }
 
     action forget_is_done(self) -> Answered {
-        require self.forget == Empties && all c: Caller { self.searches[c] == NoCall };
+        require self.forget == Empties && self.nobody_is_waited_for();
         Answered { ..self, forget: Finished }
     }
 
@@ -1237,6 +1256,20 @@ model a_search_waits_for_the_writer_that_waits_for_it {
     ..answers;
     const SEARCH_GIVES_UP = false;
     expect = property(Answered::both_end);
+}
+
+model a_search_is_never_answered {
+    ..a_search_waits_for_the_writer_that_waits_for_it;
+    properties = [Answered::a_search_is_answered];
+    expect = property(Answered::a_search_is_answered);
+}
+
+model an_answer_has_what_is_done {
+    ..answers;
+    const WAITS_FOR = ForSearches;
+    properties = [];
+    fairness = [];
+    expect = invariant(Answered::no_answer_has_what_is_done);
 }
 
 model a_memorys_source_can_be_forgotten {
