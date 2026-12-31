@@ -23,7 +23,7 @@ export const parkingRules = {
   a_prompt_in_flight_is_forgotten: ["parking", "|| state.inFlight.some(({ key }) => mine(key))", ""],
   a_lead_is_parked: ["parking", "of next.supervisions.values()", "of []"],
   the_orchestrator_is_parked: ["parking", "if (holderOf(next, project.id, ORCHESTRATOR) === id)", "if (false)"],
-  a_worker_without_a_project_is_parked: ["parking", 'next.projects.get(assignment.projectId ?? "")', 'next.projects.get(assignment.projectId ?? "") ?? next.projects.values().next().value'],
+  a_worker_without_a_project_is_parked: ["parking", 'const project = next.projects.get(assignment.projectId ?? "")', 'const project = next.projects.get(assignment.projectId ?? "") ?? next.projects.values().next().value'],
   an_older_onod_is_asked: ["parking", '|| !draft.knows(id, "park")', ""],
 
   // Closing and resuming.
