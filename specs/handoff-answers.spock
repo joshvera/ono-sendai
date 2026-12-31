@@ -12,6 +12,8 @@
 // - `Look`: one answer about a content, which can change at any time, or about an action that has begun, which stays so.
 // - `Weighing`: all that the product has seen of one action, which can be several looks. "Started" has the span of the look that was
 //   answered first among those that say so. A look that does not count proves nothing, but it can still speak against another.
+// - `Clearing`: what the crate returns for a list of looks at one start, and whether that clears it, as RFD 0016 has it from now on
+//   (section 10, "What the crate gets"). The crate does not do so yet. `returned_before` with `goes_by` is what it does today.
 // - `Asking`: the project's answers, if `onod` has to ask a program for them (RFD 0016, section 10). There is no code for it yet. One
 //   run, one question after the other. The program says what it saw, and it can say it late, twice, unasked, unreadably or not at
 //   all. What it says of itself is taken for right: that it was wrong is no matter here. A time limit can come at any time. Which
@@ -49,6 +51,14 @@ const SAYS_NOTHING_OF_THE_MOMENT_ITSELF: Bool;
 const REFUSES_A_TURNED_SPAN: Bool;
 const HEEDS_AN_OLD_LOOK_AGAINST_IT: Bool;
 const TAKES_THE_SPAN_OF_WHAT_SAYS_SO: Bool;
+// Only for `Clearing`. Rules of the crate from now on.
+const LOOKS: Int;
+const A_CONTRADICTION_COMES_FIRST: Bool;
+const NOT_ANSWERED_COMES_BEFORE_ANY_LOOK: Bool;
+const RETURNS_ONLY_WHAT_COUNTS: Bool;
+const AN_EMPTY_LIST_IS_UNREAD: Bool;
+const ONLY_WHAT_COUNTS_CLEARS: Bool;
+const ONLY_WHAT_A_LOOK_SAID_CLEARS: Bool;
 // Only for `Asking`.
 const QUESTIONS: Int;
 const LINES: Int;
@@ -56,11 +66,11 @@ const LINES: Int;
 const NOT_ANSWERED_IS_KEPT_APART: Bool;
 // Prompts that ono's word alone lets go, though the project has not answered.
 const LET_GO_WITHOUT_AN_ANSWER: Set<Told>;
-const HOLDS_WHAT_CAME_TOO_EARLY: Bool;
+const HOLDS_WHAT_IS_UNREAD: Bool;
 const NO_EVIDENCE_LETS_A_PROMPT_GO: Bool;
 // Rules of `onod`.
 const ASKS_ONLY_LATER: Bool;
-// One "no evidence" with the times of the question, in place of an empty list.
+// One `NoEvidence` with the times of the question, in place of an empty list.
 const AN_EMPTY_LIST_GETS_ITS_TIMES: Bool;
 const IDS_CANNOT_BE_GUESSED: Bool;
 const CHECKS_THE_ID: Bool;
@@ -979,6 +989,297 @@ impl Weighing {
     }
 }
 
+// ─── What clears a start ─────────────────────────────────────────────────────
+
+// `ActionFact`, as one look has it.
+type WhatItSays =
+    | ItStarted
+    | ItNeverStarts
+    | InPartOnly
+    // `Why::NoEvidence`: the product has looked and found nothing.
+    | NothingFound
+    // `Why::Contradictory`, by the product's own word.
+    | BothOfThem
+    // `Why::NotAnswered`.
+    | NoAnswer
+    // Any other `Why`, such as `Unread`.
+    | AnotherWhy
+
+// The start, and what ono says of its prompt.
+type Behind =
+    | TakenPrompt
+    | RefusedPrompt
+    // Or its end is unknown.
+    | CancelledPrompt
+    // ono can still deliver it, or nobody can tell.
+    | OpenPrompt
+    | ACreate
+    | AJob
+
+struct ALook {
+    fact: WhatItSays,
+    span: Span,
+}
+
+struct Judged {
+    result: ALook,
+    is_clear: Bool,
+}
+
+fn speaks_for_it(seen: ALook) -> Bool {
+    seen.fact in {ItStarted, InPartOnly, BothOfThem}
+}
+
+fn speaks_against_it(seen: ALook) -> Bool {
+    seen.fact in {ItNeverStarts, BothOfThem}
+}
+
+fn is_proof(seen: ALook) -> Bool {
+    seen.fact in {ItStarted, ItNeverStarts}
+}
+
+fn is_since(seen: ALook) -> Bool {
+    counts(seen.span, 0)
+}
+
+// The record was read in the first millisecond.
+fn at_the_record(fact: WhatItSays) -> ALook {
+    ALook { fact, span: Span { asked: 0, answered: 0 } }
+}
+
+// The list is as the product gives it, so its order is no rule but a fact.
+struct Clearing {
+    behind: Behind,
+    list: Seq<ALook>,
+    found: Option<Judged>,
+}
+
+impl Clearing {
+    action init() -> Clearing {
+        any behind: Behind {
+            Clearing { behind, list: [], found: None }
+        }
+    }
+
+    // At any time, and also with the two times the wrong way round.
+    action the_product_adds(self, fact: WhatItSays, asked: Time, answered: Time) -> Clearing {
+        require self.found == None && self.list.len() < LOOKS;
+        Self {
+            ..self,
+            list: self.list.push(ALook { fact, span: Span { asked, answered } }),
+        }
+    }
+
+    action assess(self) -> Clearing {
+        require self.found == None;
+        let result = Clearing::returned(self.list);
+        Self {
+            ..self,
+            found: Some(Judged { result, is_clear: self.is_clear(result) }),
+        }
+    }
+
+    action next(self) -> Clearing {
+        any {
+            any fact: WhatItSays,
+            asked: Time,
+            answered: Time {
+                self.the_product_adds(fact, asked, answered)
+            },
+            self.assess(),
+        }
+    }
+
+    fn has(list: Seq<ALook>, is_so: fn(ALook) -> Bool) -> Bool {
+        exists i in 0..list.len() {
+            is_so(list[i])
+        }
+    }
+
+    fn is_contradictory(list: Seq<ALook>) -> Bool {
+        Clearing::has(list, speaks_for_it) && Clearing::has(list, speaks_against_it)
+    }
+
+    fn first(list: Seq<ALook>, is_so: fn(ALook) -> Bool) -> Option<ALook> {
+        let those = {i for i in 0..list.len() if is_so(list[i])};
+        if those == {} { None } else { Some(list[those.min()]) }
+    }
+
+    // A proof, else a match in part, else the first look. Which of several proofs has the span is in `Weighing`.
+    fn picked(list: Seq<ALook>, is_new: fn(ALook) -> Bool) -> Option<ALook> {
+        match Clearing::first(list, fn(e: ALook) { is_new(e) && is_proof(e) }) {
+            Some(seen) => Some(seen),
+            None => match Clearing::first(list, fn(e: ALook) { is_new(e) && speaks_for_it(e) }) {
+                Some(seen) => Some(seen),
+                None => Clearing::first(list, is_new),
+            },
+        }
+    }
+
+    // `action`.
+    fn returned(list: Seq<ALook>) -> ALook {
+        let has_no_answer = Clearing::has(list, fn(e: ALook) { e.fact == NoAnswer });
+        if Clearing::is_contradictory(list) && (A_CONTRADICTION_COMES_FIRST || !has_no_answer) {
+            at_the_record(BothOfThem)
+        } else if has_no_answer && NOT_ANSWERED_COMES_BEFORE_ANY_LOOK {
+            at_the_record(NoAnswer)
+        } else {
+            match Clearing::picked(
+                list,
+                fn(e: ALook) {
+                    is_since(e) || !RETURNS_ONLY_WHAT_COUNTS
+                }
+            ) {
+                Some(seen) => seen,
+                None => at_the_record(
+                    if list == [] && !AN_EMPTY_LIST_IS_UNREAD { NothingFound } else { AnotherWhy }
+                ),
+            }
+        }
+    }
+
+    // `is_clear`.
+    fn is_clear(self, result: ALook) -> Bool {
+        (is_since(result) || !ONLY_WHAT_COUNTS_CLEARS)
+        && (
+            result.fact in {ItStarted, ItNeverStarts, InPartOnly, NothingFound}
+            || !ONLY_WHAT_A_LOOK_SAID_CLEARS
+        )
+        && self.goes_by(result)
+    }
+
+    // The rules of today, by the kind of the start and what ono says of the prompt.
+    fn goes_by(self, result: ALook) -> Bool {
+        result.fact != BothOfThem
+        && match self.behind {
+            TakenPrompt => true,
+            // Not even by a look that was too early to count.
+            RefusedPrompt => !Clearing::has(self.list, speaks_for_it),
+            CancelledPrompt => is_proof(result),
+            OpenPrompt => false,
+            ACreate => result.fact == ItStarted,
+            AJob => is_proof(result),
+        }
+    }
+
+    // What the crate does today, whatever rule is off. It has no `NotAnswered`.
+    fn returned_before(list: Seq<ALook>) -> ALook {
+        if Clearing::is_contradictory(list) {
+            at_the_record(BothOfThem)
+        } else {
+            match Clearing::picked(list, is_since) {
+                Some(seen) => seen,
+                None => at_the_record(if list == [] { NothingFound } else { AnotherWhy }),
+            }
+        }
+    }
+
+    fn found_all(self, holds: fn(Judged) -> Bool) -> Bool {
+        match self.found {
+            Some(judged) => holds(judged),
+            None => true,
+        }
+    }
+
+    // By the list alone, and not by what `action` made of it.
+    fn only_a_look_that_counts_clears(self) -> Bool {
+        self.found_all(
+            fn(f: Judged) {
+                f.is_clear
+                ==> Clearing::has(
+                    self.list,
+                    fn(e: ALook) {
+                        is_since(e)
+                        && e.fact in {ItStarted, ItNeverStarts, InPartOnly, NothingFound}
+                    }
+                )
+            }
+        )
+    }
+
+    // What could not be asked may say the opposite.
+    fn nothing_is_clear_beside_not_answered(self) -> Bool {
+        self.found_all(
+            fn(f: Judged) {
+                f.is_clear ==> !Clearing::has(self.list, fn(e: ALook) { e.fact == NoAnswer })
+            }
+        )
+    }
+
+    // It only holds more than before, and after an answer that counts it is the same.
+    fn after_an_answer_all_is_as_before(self) -> Bool {
+        let before = Clearing::returned_before(self.list);
+        let is_answered = is_since(before)
+        && before.fact in {ItStarted, ItNeverStarts, InPartOnly, NothingFound}
+        && !Clearing::has(self.list, fn(e: ALook) { e.fact == NoAnswer });
+        self.found_all(
+            fn(f: Judged) {
+                (f.is_clear ==> self.goes_by(before))
+                && (is_answered ==> f.result == before && f.is_clear == self.goes_by(before))
+            }
+        )
+    }
+
+    // The next three are about the reason that the tools show.
+    fn a_contradiction_is_called_so(self) -> Bool {
+        self.found_all(
+            fn(f: Judged) {
+                Clearing::is_contradictory(self.list) ==> f.result.fact == BothOfThem
+            }
+        )
+    }
+
+    fn not_answered_is_called_so(self) -> Bool {
+        self.found_all(
+            fn(f: Judged) {
+                Clearing::has(self.list, fn(e: ALook) { e.fact == NoAnswer })
+                && !Clearing::is_contradictory(self.list)
+                ==> f.result.fact == NoAnswer
+            }
+        )
+    }
+
+    fn an_empty_list_is_called_unread(self) -> Bool {
+        self.found_all(fn(f: Judged) { self.list == [] ==> f.result.fact == AnotherWhy })
+    }
+
+    // Witnesses.
+    fn no_empty_list_was_enough(self) -> Bool {
+        self.found_all(
+            fn(f: Judged) {
+                self.list == []
+                && !f.is_clear
+                ==> !self.goes_by(Clearing::returned_before(self.list))
+            }
+        )
+    }
+
+    fn no_match_in_part_clears(self) -> Bool {
+        self.found_all(fn(f: Judged) { !(f.is_clear && f.result.fact == InPartOnly) })
+    }
+
+    fn no_proof_is_held_beside_not_answered(self) -> Bool {
+        self.found_all(
+            fn(f: Judged) {
+                !(
+                    f.result.fact == NoAnswer
+                    && Clearing::has(self.list, fn(e: ALook) { is_proof(e) && is_since(e) })
+                )
+            }
+        )
+    }
+
+    // The same two looks, the other way round.
+    fn the_order_is_no_matter(self) -> Bool {
+        self.found_all(
+            fn(f: Judged) {
+                self.list.len() == 2
+                ==> f.is_clear == self.is_clear(Clearing::returned([self.list[1], self.list[0]]))
+            }
+        )
+    }
+}
+
 // ─── What the project's program is asked ─────────────────────────────────────
 
 // RFD 0016, section 10. The record was read in the first millisecond, by the same clock.
@@ -1036,8 +1337,9 @@ type Outcome =
     | NotAnswered
     // "Unknown", of a content or of the work.
     | CalledUnknown
-    // `Why::Unread`, or unknown for the same reason. It proves nothing. What it said is kept for the control.
-    | CameTooEarly(Reading)
+    // `Why::Unread`, or unknown for the same reason: it was asked for too early, or is an empty list. It proves nothing. What it
+    // said is kept for the control.
+    | IsUnread(Reading)
     | Found(Reading)
 
 struct Finding {
@@ -1097,8 +1399,8 @@ fn is_let_go(told: Told, outcome: Outcome) -> Bool {
             _ => false,
         },
         NotAnswered => told in LET_GO_WITHOUT_AN_ANSWER,
-        CameTooEarly(reading) => match reading {
-            Has(pieces) => !HOLDS_WHAT_CAME_TOO_EARLY && told != CalledOff && goes_by(told, pieces),
+        IsUnread(reading) => match reading {
+            Has(pieces) => !HOLDS_WHAT_IS_UNREAD && told != CalledOff && goes_by(told, pieces),
             _ => false,
         },
         CalledUnknown => false,
@@ -1257,21 +1559,12 @@ impl Asking {
         self.fails(EarlyEnd)
     }
 
-    // What the crate makes of an answer that `onod` hands on.
+    // What the crate makes of an answer that `onod` hands on. To the crate an empty list says that nobody has looked.
     fn weighed(reading: Reading, span: Span) -> Outcome {
-        if counts(span, 0) || reading == Has({}) && !AN_EMPTY_LIST_GETS_ITS_TIMES {
+        if counts(span, 0) && (reading != Has({}) || AN_EMPTY_LIST_GETS_ITS_TIMES) {
             Found(reading)
         } else {
-            CameTooEarly(reading)
-        }
-    }
-
-    // An empty list without times gets that of the record, as today.
-    fn span_of(reading: Reading, span: Span) -> Span {
-        if reading == Has({}) && !AN_EMPTY_LIST_GETS_ITS_TIMES {
-            Span { asked: 0, answered: 0 }
-        } else {
-            span
+            IsUnread(reading)
         }
     }
 
@@ -1303,7 +1596,7 @@ impl Asking {
             asked: if NOTES_THE_TIME_BEFORE_IT_ASKS { asked } else { self.clock },
             answered: if NOTES_THE_TIME_AFTER_THE_ANSWER { self.clock } else { asked },
         };
-        self.settled(Asking::weighed(reading, span), Asking::span_of(reading, span), Some(line))
+        self.settled(Asking::weighed(reading, span), span, Some(line))
     }
 
     fn is_told_unknown(self, line: Line, asked: Time) -> Asking {
@@ -1319,7 +1612,7 @@ impl Asking {
     }
 
     fn unanswered() -> Outcome {
-        if NOT_ANSWERED_IS_KEPT_APART { NotAnswered } else { CameTooEarly(Has({})) }
+        if NOT_ANSWERED_IS_KEPT_APART { NotAnswered } else { IsUnread(Has({})) }
     }
 
     // What is left is not answered either.
@@ -1502,23 +1795,19 @@ impl Asking {
     fn no_answer_is_dropped_by_the_crate(self) -> Bool {
         self.all_found(
             fn(n: Nth, f: Finding) {
-                Asking::has_a_reading(f) ==> !Asking::is_too_early(f)
+                Asking::has_a_reading(f) ==> !Asking::is_unread(f)
             }
         )
     }
 
     // (a) Otherwise the tools name the wrong reason. It lets nothing go: see `unread_holds_as_well`.
     fn what_was_not_answered_is_called_so(self) -> Bool {
-        self.all_found(
-            fn(n: Nth, f: Finding) {
-                Asking::is_too_early(f) ==> Asking::has_a_reading(f)
-            }
-        )
+        self.all_found(fn(n: Nth, f: Finding) { Asking::is_unread(f) ==> Asking::has_a_reading(f) })
     }
 
-    fn is_too_early(f: Finding) -> Bool {
+    fn is_unread(f: Finding) -> Bool {
         match f.outcome {
-            CameTooEarly(reading) => true,
+            IsUnread(reading) => true,
             _ => false,
         }
     }
@@ -1651,11 +1940,18 @@ model who_has_the_role {
     const REFUSES_A_TURNED_SPAN = true;
     const HEEDS_AN_OLD_LOOK_AGAINST_IT = true;
     const TAKES_THE_SPAN_OF_WHAT_SAYS_SO = true;
+    const LOOKS = 3;
+    const A_CONTRADICTION_COMES_FIRST = true;
+    const NOT_ANSWERED_COMES_BEFORE_ANY_LOOK = true;
+    const RETURNS_ONLY_WHAT_COUNTS = true;
+    const AN_EMPTY_LIST_IS_UNREAD = true;
+    const ONLY_WHAT_COUNTS_CLEARS = true;
+    const ONLY_WHAT_A_LOOK_SAID_CLEARS = true;
     const QUESTIONS = 2;
     const LINES = 2;
     const NOT_ANSWERED_IS_KEPT_APART = true;
     const LET_GO_WITHOUT_AN_ANSWER = {};
-    const HOLDS_WHAT_CAME_TOO_EARLY = true;
+    const HOLDS_WHAT_IS_UNREAD = true;
     const NO_EVIDENCE_LETS_A_PROMPT_GO = true;
     const ASKS_ONLY_LATER = true;
     const AN_EMPTY_LIST_GETS_ITS_TIMES = true;
@@ -1698,6 +1994,22 @@ model several_looks {
         Weighing::started_had_begun_in_that_span,
         Weighing::what_is_said_of_a_moment_was_so,
     ];
+}
+
+model clearing {
+    ..who_has_the_role;
+    const END = 1;
+    init = Clearing::init;
+    next = Clearing::next;
+    invariants = [
+        Clearing::only_a_look_that_counts_clears,
+        Clearing::nothing_is_clear_beside_not_answered,
+        Clearing::after_an_answer_all_is_as_before,
+        Clearing::a_contradiction_is_called_so,
+        Clearing::not_answered_is_called_so,
+        Clearing::an_empty_list_is_called_unread,
+    ];
+    deadlock = false;
 }
 
 model asking {
@@ -1885,6 +2197,82 @@ model takes_unknown_for_no_evidence {
     expect = invariant(Asking::no_start_is_let_go_without_an_answer);
 }
 
+// As the crate would do today with a reason that it does not know.
+model clears_beside_not_answered {
+    ..clearing;
+    const NOT_ANSWERED_COMES_BEFORE_ANY_LOOK = false;
+    invariants = [Clearing::nothing_is_clear_beside_not_answered];
+    expect = invariant(Clearing::nothing_is_clear_beside_not_answered);
+}
+
+// Both hold. The tools name the wrong reason.
+model not_answered_hides_a_contradiction {
+    ..clearing;
+    const A_CONTRADICTION_COMES_FIRST = false;
+    invariants = [Clearing::a_contradiction_is_called_so];
+    expect = invariant(Clearing::a_contradiction_is_called_so);
+}
+
+// Only the wrong reason, since the time of the record does not count: see `an_empty_list_has_no_time_that_counts`.
+model takes_an_empty_list_for_no_evidence {
+    ..clearing;
+    const AN_EMPTY_LIST_IS_UNREAD = false;
+    invariants = [Clearing::an_empty_list_is_called_unread];
+    expect = invariant(Clearing::an_empty_list_is_called_unread);
+}
+
+// As the crate does today. Each of the two rules is enough alone.
+model clears_by_an_empty_list {
+    ..clearing;
+    const AN_EMPTY_LIST_IS_UNREAD = false;
+    const ONLY_WHAT_COUNTS_CLEARS = false;
+    invariants = [Clearing::only_a_look_that_counts_clears];
+    expect = invariant(Clearing::only_a_look_that_counts_clears);
+}
+
+model an_empty_list_has_no_time_that_counts {
+    ..clearing;
+    const AN_EMPTY_LIST_IS_UNREAD = false;
+    invariants = [Clearing::only_a_look_that_counts_clears,];
+}
+
+// Here too, each of the two rules is enough alone.
+model clears_by_a_look_that_is_too_early {
+    ..clearing;
+    const RETURNS_ONLY_WHAT_COUNTS = false;
+    const ONLY_WHAT_COUNTS_CLEARS = false;
+    invariants = [Clearing::only_a_look_that_counts_clears];
+    expect = invariant(Clearing::only_a_look_that_counts_clears);
+}
+
+model returns_an_early_look_and_holds {
+    ..clearing;
+    const RETURNS_ONLY_WHAT_COUNTS = false;
+    invariants = [Clearing::only_a_look_that_counts_clears,];
+}
+
+model clears_by_whatever_is_returned {
+    ..clearing;
+    const ONLY_WHAT_COUNTS_CLEARS = false;
+    invariants = [Clearing::only_a_look_that_counts_clears,];
+}
+
+// It hides a later look that counts.
+model returns_a_look_that_is_too_early {
+    ..clearing;
+    const RETURNS_ONLY_WHAT_COUNTS = false;
+    invariants = [Clearing::after_an_answer_all_is_as_before];
+    expect = invariant(Clearing::after_an_answer_all_is_as_before);
+}
+
+// A product that calls its look unread, and gives it a time that counts.
+model clears_by_any_reason {
+    ..clearing;
+    const ONLY_WHAT_A_LOOK_SAID_CLEARS = false;
+    invariants = [Clearing::only_a_look_that_counts_clears];
+    expect = invariant(Clearing::only_a_look_that_counts_clears);
+}
+
 model lets_a_refusal_go_without_an_answer {
     ..asking;
     const LET_GO_WITHOUT_AN_ANSWER = {TurnedAway};
@@ -1911,7 +2299,7 @@ model a_failure_frees_a_task {
 // As the crate does today. `onod` never asks too early, but a project that links the crate can.
 model lets_go_by_an_answer_that_is_too_early {
     ..asking;
-    const HOLDS_WHAT_CAME_TOO_EARLY = false;
+    const HOLDS_WHAT_IS_UNREAD = false;
     const ASKS_ONLY_LATER = false;
     invariants = [Asking::no_start_is_let_go_without_an_answer];
     expect = invariant(Asking::no_start_is_let_go_without_an_answer);
@@ -1944,25 +2332,17 @@ model unread_holds_as_well {
 model not_answered_becomes_unread_and_is_let_go {
     ..asking;
     const NOT_ANSWERED_IS_KEPT_APART = false;
-    const HOLDS_WHAT_CAME_TOO_EARLY = false;
+    const HOLDS_WHAT_IS_UNREAD = false;
     invariants = [Asking::no_start_is_let_go_without_an_answer];
     expect = invariant(Asking::no_start_is_let_go_without_an_answer);
 }
 
+// The program has looked and found nothing, and the start is held all the same.
 model hands_on_an_empty_list {
     ..asking;
     const AN_EMPTY_LIST_GETS_ITS_TIMES = false;
-    invariants = [Asking::every_fact_has_the_time_of_its_look];
-    expect = invariant(Asking::every_fact_has_the_time_of_its_look);
-}
-
-// It has no time, so the crate cannot drop it.
-model an_empty_list_counts_from_that_millisecond {
-    ..asking;
-    const AN_EMPTY_LIST_GETS_ITS_TIMES = false;
-    const ASKS_ONLY_LATER = false;
-    invariants = [Asking::no_start_is_let_go_without_an_answer];
-    expect = invariant(Asking::no_start_is_let_go_without_an_answer);
+    invariants = [Asking::no_answer_is_dropped_by_the_crate];
+    expect = invariant(Asking::no_answer_is_dropped_by_the_crate);
 }
 
 // With its times it is dropped like any other answer that is too early, and holds.
@@ -2101,6 +2481,32 @@ model a_later_moment_can_be_known {
     ..one_look;
     invariants = [Look::nothing_is_known_of_a_later_moment];
     expect = invariant(Look::nothing_is_known_of_a_later_moment);
+}
+
+// The price for a project that links the crate and does not change its code.
+model an_empty_list_can_hold_what_went_before {
+    ..clearing;
+    invariants = [Clearing::no_empty_list_was_enough];
+    expect = invariant(Clearing::no_empty_list_was_enough);
+}
+
+model a_match_in_part_can_clear {
+    ..clearing;
+    invariants = [Clearing::no_match_in_part_clears];
+    expect = invariant(Clearing::no_match_in_part_clears);
+}
+
+model a_proof_can_be_held_beside_not_answered {
+    ..clearing;
+    invariants = [Clearing::no_proof_is_held_beside_not_answered];
+    expect = invariant(Clearing::no_proof_is_held_beside_not_answered);
+}
+
+// "No evidence" and another reason, both by looks that count: `action` takes the first.
+model the_order_of_the_list_can_decide {
+    ..clearing;
+    invariants = [Clearing::the_order_is_no_matter];
+    expect = invariant(Clearing::the_order_is_no_matter);
 }
 
 model a_refusal_can_be_let_go {

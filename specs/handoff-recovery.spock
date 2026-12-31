@@ -31,6 +31,7 @@
 //   `recovery_with_a_wrong_word` it may not, or the product's proof may be wrong.
 // - A turn is linked only by the agent's own hook with the text of S.
 // - An attempt that ono gave up on without a word from the host, a day after it was sent, is not still on its way.
+// - The product has looked for this start, after the record was read, and leaves nothing out.
 // - The product's evidence is right, unless it has evidence for the opposite as well. Then either can be the wrong one.
 // - The host opens at most one agent for one `agents_create`.
 //
@@ -124,7 +125,9 @@ type Voucher =
     | ThisHost
     | AnotherHost
 
-// What the product has on the action.
+// What the product has on the action, by a look that counts. If it has none of the three, it says so with one `NoEvidence` that has
+// the times of its look. An empty list says that nobody has looked, and holds every start: `Clearing` in
+// specs/handoff-answers.spock.
 struct Evidence {
     // It never ran and never can.
     never: Bool,

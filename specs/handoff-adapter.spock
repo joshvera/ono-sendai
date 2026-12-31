@@ -8,7 +8,7 @@
 //   change the file at the path, damage a copy or exchange it, write another `PATH` into the configuration, and call `ono` or
 //   `onod`. Only a person has the password.
 // - `Runs`: calls of `status` and `pending` come at any time, each for one project. Some programs never answer, and one leaves a child
-//   that keeps the output open. Hooks come as well.
+//   that keeps both outputs open. Hooks come as well.
 //
 // Begins with: `Approval` with nothing set, any file at each path; `Runs` with no call.
 //
@@ -425,7 +425,8 @@ const ONE_FOR_EACH_PROJECT: Bool;
 const NO_LIMIT_FOR_THE_MACHINE: Bool;
 const OUTSIDE_THE_LOCK: Bool;
 const WAITS_UNTIL_IT_HAS_ENDED: Bool;
-const WAITS_FOR_NO_OUTPUT: Bool;
+// Of those that a child can keep open, which `onod` waits for.
+const WAITS_FOR_THE_END_OF: Set<Stream>;
 const THE_LIMIT_COUNTS_FROM_THE_CALL: Bool;
 const NO_PROJECT_WAITS_FOR_ANOTHER: Bool;
 // A duty of the program. `onod` cannot check it.
@@ -450,9 +451,13 @@ struct ACall {
     was_answered: Bool,
 }
 
+type Stream =
+    | Answers
+    | Errors
+
 struct Runs {
     hanging: Set<Project>,
-    // Its program leaves a child with a session of its own, which keeps the output open.
+    // Its program leaves a child with a session of its own, which keeps both outputs open.
     leaves_a_child: Option<Project>,
     calls: Map<Call, ACall>,
     // In the order in which they came.
@@ -615,9 +620,9 @@ impl Runs {
         }
     }
 
-    // The control waits for the end of the output, which never comes if a child has it.
+    // The controls wait for the end of an output, which never comes if a child has it.
     fn is_kept_open(self, c: Call) -> Bool {
-        !WAITS_FOR_NO_OUTPUT && self.leaves_a_child == Some(self.calls[c].project)
+        WAITS_FOR_THE_END_OF != {} && self.leaves_a_child == Some(self.calls[c].project)
     }
 
     // The group is killed, and the program itself is gone.
@@ -823,7 +828,7 @@ model approval {
     const NO_LIMIT_FOR_THE_MACHINE = true;
     const OUTSIDE_THE_LOCK = true;
     const WAITS_UNTIL_IT_HAS_ENDED = true;
-    const WAITS_FOR_NO_OUTPUT = true;
+    const WAITS_FOR_THE_END_OF = {};
     const THE_LIMIT_COUNTS_FROM_THE_CALL = true;
     const NO_PROJECT_WAITS_FOR_ANOTHER = true;
     const ENDS_WITH_ITS_INPUT = true;
@@ -1016,7 +1021,14 @@ model the_limit_counts_from_the_start_of_the_program {
 
 model waits_for_the_output_to_close {
     ..runs;
-    const WAITS_FOR_NO_OUTPUT = false;
+    const WAITS_FOR_THE_END_OF = {Answers};
+    invariants = [Runs::no_call_takes_longer_than_its_limit];
+    expect = invariant(Runs::no_call_takes_longer_than_its_limit);
+}
+
+model waits_for_the_error_output_to_close {
+    ..runs;
+    const WAITS_FOR_THE_END_OF = {Errors};
     invariants = [Runs::no_call_takes_longer_than_its_limit];
     expect = invariant(Runs::no_call_takes_longer_than_its_limit);
 }
