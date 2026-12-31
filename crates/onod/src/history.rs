@@ -55,11 +55,13 @@ pub(crate) fn answer(shared: &Shared, state: &Path, read: &HistoryRead) -> Histo
             items,
             cursor,
             partial,
+            rewound,
         }) => HistoryReply::Page {
             id,
             items,
             cursor,
             partial,
+            rewound,
         },
         Err(reason) => HistoryReply::Refuse { id, reason },
     }
@@ -109,6 +111,7 @@ struct Found {
     items: Vec<HistoryItem>,
     cursor: Option<String>,
     partial: bool,
+    rewound: bool,
 }
 
 /// Where this harness writes its transcripts. A hook could name any file.
@@ -196,6 +199,7 @@ fn page(
                 items: vec![],
                 cursor: None,
                 partial: is_older_left,
+                rewound: false,
             }),
         };
     };
@@ -237,6 +241,7 @@ fn page(
         items,
         next,
         partial,
+        rewound,
     } = transcript.read(&Query {
         turn,
         from: read.from,
@@ -253,6 +258,7 @@ fn page(
     Ok(Found {
         items,
         partial: partial || next.is_none() && is_older_left,
+        rewound,
         cursor: next.map(|cursor| cursor.to_string()),
     })
 }

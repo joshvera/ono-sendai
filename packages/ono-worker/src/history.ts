@@ -3,7 +3,7 @@
 import type {
   HistoryEnd, HistoryItem, HistoryProblem, HistoryReader, HistoryRefusal, HistoryReply, HistoryRequest, ToolStatus,
 } from "ono-otp/contract";
-import { flag, json, list, Malformed, nullable, object, oneOf, record, text } from "#worker/parse";
+import { flag, json, list, Malformed, nullable, object, oneOf, optional, record, text } from "#worker/parse";
 import type { Parse } from "#worker/parse";
 
 /** Longer than onod looks for the end of a turn. */
@@ -94,8 +94,8 @@ export class Reads {
     const asked = this.#waiting.get(reply.id);
     if (asked?.host !== host) return;
     if (reply.type === "refuse") return asked.done({ type: "problem", reason: reply.reason });
-    const { items, cursor, partial } = reply;
-    asked.done({ type: "page", page: { items, cursor, partial } });
+    const { items, cursor, partial, rewound } = reply;
+    asked.done({ type: "page", page: { items, cursor, partial, rewound } });
   }
 
   /** The connection that they were asked on is gone. */
@@ -123,7 +123,10 @@ export function parseHistoryReply(source: string): HistoryReply {
   const { type } = record(value, at);
   switch (type) {
     case "hello": return { type, ...object({ viewer: flag, mcp: flag })(value, at) };
-    case "page": return { type, ...object({ id: text, items: list(item), cursor: nullable(text), partial: flag })(value, at) };
+    case "page": {
+      const page = object({ id: text, items: list(item), cursor: nullable(text), partial: flag, rewound: optional(flag) })(value, at);
+      return { type, ...page, rewound: page.rewound ?? false };
+    }
     case "refuse": return { type, ...object({ id: text, reason: refusal })(value, at) };
     default: throw new Malformed("unknown message type");
   }

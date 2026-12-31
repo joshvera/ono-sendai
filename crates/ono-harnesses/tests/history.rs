@@ -46,6 +46,8 @@ struct Written {
     root: PathBuf,
     path: PathBuf,
     linked: Vec<Linked>,
+    // Some fixtures deliberately omit all branch metadata.
+    sequence: Option<u32>,
 }
 
 const CONVERSATION: &str = "c0";
@@ -68,6 +70,7 @@ impl Written {
             root,
             path,
             linked: vec![],
+            sequence: None,
         };
         match harness {
             Harness::Codex => {
@@ -86,7 +89,23 @@ impl Written {
         all.extend_from_slice(text.as_bytes());
         fs::write(&self.path, all).unwrap();
     }
-    fn line(&mut self, line: Value) {
+    fn line(&mut self, mut line: Value) {
+        if let Some(n) = &mut self.sequence {
+            let parent = n.checked_sub(1).map(|id| id.to_string());
+            match self.harness {
+                Harness::Claude => {
+                    line["uuid"] = json!(n.to_string());
+                    line["parentUuid"] = json!(parent);
+                }
+                Harness::Pi => {
+                    line["id"] = json!(n.to_string());
+                    line["parentId"] = json!(parent);
+                }
+                Harness::Agy => line["step_index"] = json!(*n),
+                Harness::Codex => {}
+            }
+            *n += 1;
+        }
         self.raw(&format!("{line}\n"));
     }
     fn prompt(&mut self, native: &str, text: &str) {
@@ -354,10 +373,11 @@ fn check_rewind(name: &str) {
             })
             .unwrap();
         assert_eq!(answers(&old.items), ["ANSWER-b5"]);
+        assert!(!old.rewound);
         let page = transcript.read(&query).unwrap();
         assert_eq!(answers(&page.items), ["ANSWER-a5", "ANSWER-b5"]);
         assert_eq!(page.items.len(), 4);
-        assert!(!page.partial);
+        assert!(page.rewound && !page.partial);
         // The words are identical. Only the original has a link.
         assert!(page.items.iter().all(|item| !old.items.contains(item)));
         assert!(page.items[2..].iter().all(|item| item.turn.is_none()));
@@ -372,7 +392,7 @@ fn whole_history_keeps_text_and_warns_when_a_parent_or_step_is_missing() {
         file.turn("b", "two", "ANSWER-b");
         let page = file.whole(Start, None, 200);
         assert_eq!(texts(&page), ["one", "ANSWER-a", "two", "ANSWER-b"]);
-        assert!(page.partial, "{harness:?}");
+        assert!(page.partial && !page.rewound, "{harness:?}");
     }
 }
 
@@ -422,8 +442,8 @@ fn reading_a_whole_recording_gives_the_same_items_from_both_ends_and_in_any_page
             assert_eq!(all(End, limit), items, "{} {limit}", row.file);
             assert_eq!(all(Start, limit), items, "{} {limit}", row.file);
         }
-        // The turns that can be asked for are marked here too, and nothing else is.
-        for linked in &linked {
+        // A linked prompt that was later replaced is still readable by turn.
+        for (i, linked) in linked.iter().enumerate() {
             let own: Vec<_> = items
                 .iter()
                 .filter(|i| i.turn.as_ref() == Some(&linked.turn))
@@ -435,7 +455,20 @@ fn reading_a_whole_recording_gives_the_same_items_from_both_ends_and_in_any_page
                 position: None,
                 limit: 200,
             });
-            assert_eq!(own, page.unwrap().items, "{} {}", row.file, linked.turn);
+            let recorded = page.unwrap().items;
+            let replaced = i == 1
+                && matches!(
+                    row.file.as_str(),
+                    "claude-rewound-0.jsonl"
+                        | "claude-interrupted-0.jsonl"
+                        | "agy-rewound-0.jsonl"
+                        | "pi-rewound-0.jsonl"
+                );
+            if replaced {
+                assert!(own.is_empty() && !recorded.is_empty(), "{}", row.file);
+            } else {
+                assert_eq!(own, recorded, "{} {}", row.file, linked.turn);
+            }
         }
     }
 }
@@ -939,6 +972,7 @@ fn reasoning_tool_arguments_results_and_system_text_never_leave_the_file() {
 fn a_page_is_at_most_8_kib_of_json_and_ends_between_items() {
     for harness in HARNESSES {
         let mut file = Written::new(harness);
+        file.sequence = Some(0);
         for n in 0..12 {
             file.turn(
                 &n.to_string(),
@@ -1051,6 +1085,7 @@ fn a_line_over_4_mib_is_left_out_of_the_session_and_ends_a_turn() {
 #[test]
 fn a_page_ends_with_a_position_once_4_mib_were_parsed() {
     let mut file = Written::new(Harness::Claude);
+    file.sequence = Some(0);
     file.turn("a", "one", "ANSWER");
     let quiet = format!(
         "{}\n",
@@ -1205,6 +1240,7 @@ fn a_file_of_another_conversation_or_format_is_not_read() {
 fn a_line_that_cannot_be_read_is_left_out_with_partial() {
     for harness in HARNESSES {
         let mut file = Written::new(harness);
+        file.sequence = Some(0);
         file.turn("a", "one", "ANSWER-a");
         file.raw("{\"type\":\"us\n");
         file.turn("b", "two", "ANSWER-b");
@@ -1217,7 +1253,7 @@ fn a_line_that_cannot_be_read_is_left_out_with_partial() {
             "{harness:?}"
         );
         assert!(page.partial);
-        // Only the page that passed the line says so.
+        // A broken branch can affect every page. Codex has no in-file tree.
         for from in [Start, End] {
             let mut partial = vec![];
             let mut position = None;
@@ -1229,7 +1265,16 @@ fn a_line_that_cannot_be_read_is_left_out_with_partial() {
                     break;
                 }
             }
-            assert_eq!(partial.iter().filter(|is| **is).count(), 1, "{harness:?}");
+            let warned = if harness == Harness::Codex {
+                1
+            } else {
+                partial.len()
+            };
+            assert_eq!(
+                partial.iter().filter(|is| **is).count(),
+                warned,
+                "{harness:?}"
+            );
         }
     }
 }
@@ -1240,5 +1285,271 @@ fn a_session_without_text_has_an_empty_page() {
         let file = Written::new(harness);
         let page = file.whole(End, None, 200);
         assert_eq!((page.items, page.next, page.partial), (vec![], None, false));
+    }
+}
+
+#[test]
+fn pi_can_return_to_an_old_branch_without_inheriting_its_other_tool_result() {
+    let mut file = Written::new(Harness::Pi);
+    file.line(json!({"type":"message","id":"a","parentId":null,
+    "message":{"role":"assistant","content":[
+        {"type":"toolCall","id":"t","name":"read"},
+        {"type":"text","text":"first"}
+    ]}}));
+    file.line(json!({"type":"message","id":"b","parentId":"a",
+        "message":{"role":"toolResult","toolCallId":"t","isError":false}}));
+    file.line(json!({"type":"message","id":"c","parentId":"b",
+        "message":{"role":"assistant","content":[{"type":"text","text":"second"}]}}));
+    let before = file.with((0, None), |t| t.snapshot().unwrap());
+    let start = file.whole(Start, None, 1);
+    let end = file.whole(End, None, 1);
+    file.line(json!({"type":"branch_summary","id":"d","parentId":"a"}));
+    file.line(json!({"type":"message","id":"e","parentId":"d",
+        "message":{"role":"toolResult","toolCallId":"t","isError":true}}));
+    file.line(json!({"type":"message","id":"f","parentId":"e",
+        "message":{"role":"assistant","content":[{"type":"text","text":"third"}]}}));
+    for (from, page, expected) in [
+        (Start, start, ["first", "second"]),
+        (End, end, ["read", "first"]),
+    ] {
+        let more = file.with((0, None), |t| {
+            t.at(before)
+                .unwrap()
+                .read(&Query {
+                    turn: None,
+                    from,
+                    position: page.next,
+                    limit: 200,
+                })
+                .unwrap()
+        });
+        assert_eq!(texts(&more), expected);
+        assert!(!more.partial && !more.rewound);
+    }
+    assert_eq!(
+        texts(&file.whole(Start, None, 200)),
+        ["read", "first", "third"]
+    );
+    file.line(json!({"type":"label","id":"g","parentId":"c"}));
+    for from in [Start, End] {
+        let all = file.whole(from, None, 200);
+        assert!(all.rewound && !all.partial);
+        assert_eq!(texts(&all), ["read", "first", "second"]);
+        let mut items = vec![];
+        let mut position = None;
+        loop {
+            let page = file.whole(from, position, 1);
+            assert!(page.rewound && !page.partial);
+            assert_eq!(page.items.len(), 1);
+            items.extend(page.items);
+            let Some(next) = page.next else { break };
+            assert_ne!(position, Some(next));
+            position = Some(next);
+        }
+        if from == End {
+            items.reverse();
+        }
+        assert_eq!(items, all.items);
+        assert!(matches!(
+            items[0].content,
+            HistoryContent::Tool {
+                status: ToolStatus::Ok,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn claude_parallel_results_and_compaction_do_not_undo_a_turn() {
+    let mut file = Written::new(Harness::Claude);
+    file.line(
+        json!({"type":"user","origin":{"kind":"human"},"uuid":"p","parentUuid":null,
+        "message":{"content":"go"}}),
+    );
+    for (call, parent) in [("a", "p"), ("b", "a")] {
+        file.line(json!({"type":"assistant","uuid":call,"parentUuid":parent,
+            "message":{"content":[{"type":"tool_use","id":call,"name":call}]}}));
+    }
+    for call in ["a", "b"] {
+        file.line(
+            json!({"type":"user","uuid":format!("r{call}"),"parentUuid":call,
+            "message":{"content":[{"type":"tool_result","tool_use_id":call}]}}),
+        );
+    }
+    file.line(json!({"type":"assistant","uuid":"done","parentUuid":"rb",
+        "message":{"content":"both"}}));
+    file.line(json!({"type":"system","subtype":"compact_boundary","uuid":"s","parentUuid":null}));
+    file.line(
+        json!({"type":"user","uuid":"t","parentUuid":"s","isCompactSummary":true,
+        "message":{"content":"summary"}}),
+    );
+    file.line(
+        json!({"type":"user","uuid":"u","parentUuid":"t","origin":{"kind":"human"},
+        "message":{"content":"after"}}),
+    );
+    file.line(json!({"type":"last-prompt","leafUuid":"p"}));
+    file.line(
+        json!({"type":"user","uuid":"other","parentUuid":null,"isSidechain":true,
+        "origin":{"kind":"human"},"message":{"content":"child"}}),
+    );
+    let page = file.whole(Start, None, 200);
+    assert_eq!(texts(&page), ["go", "a", "b", "both", "after"]);
+    assert!(!page.rewound && !page.partial);
+    for item in &page.items[1..3] {
+        assert!(matches!(
+            item.content,
+            HistoryContent::Tool {
+                status: ToolStatus::Ok,
+                ..
+            }
+        ));
+    }
+    file.line(
+        json!({"type":"user","uuid":"v","parentUuid":"t","origin":{"kind":"human"},
+        "message":{"content":"again"}}),
+    );
+    let page = file.whole(End, None, 200);
+    assert_eq!(texts(&page), ["go", "a", "b", "both", "again"]);
+    assert!(page.rewound && !page.partial);
+}
+
+#[test]
+fn agy_replaces_the_whole_suffix_including_unrepeated_steps() {
+    let mut file = Written::new(Harness::Agy);
+    for (step, text) in [
+        (0, "base"),
+        (1, "old"),
+        (2, "tail"),
+        (1, "other"),
+        (1, "new"),
+    ] {
+        file.line(json!({"type":"PLANNER_RESPONSE","step_index":step,"content":text}));
+    }
+    let page = file.whole(End, None, 200);
+    assert_eq!(texts(&page), ["base", "new"]);
+    assert!(page.rewound && !page.partial);
+}
+
+#[test]
+fn history_does_not_guess_a_branch_from_a_duplicate_identifier() {
+    let mut file = Written::new(Harness::Pi);
+    for (id, parent, text) in [
+        ("root", None, "base"),
+        ("dup", Some("root"), "old"),
+        ("dup", Some("root"), "new"),
+    ] {
+        file.line(json!({"type":"message","id":id,"parentId":parent,
+            "message":{"role":"user","content":text}}));
+    }
+    let page = file.whole(Start, None, 200);
+    assert_eq!(texts(&page), ["base", "old", "new"]);
+    assert!(page.partial && !page.rewound);
+}
+
+#[test]
+fn an_over_budget_snapshot_is_still_pageable_with_a_warning_at_either_end() {
+    use std::io::{Seek, SeekFrom, Write};
+    let file = Written::new(Harness::Agy);
+    let mut out = File::options().write(true).open(&file.path).unwrap();
+    for (at, words) in [
+        (0, ["first", "second", "third"]),
+        (1024 * 1024 * 1024, ["fourth", "fifth", "last"]),
+    ] {
+        out.seek(SeekFrom::Start(at)).unwrap();
+        if at > 0 {
+            writeln!(out).unwrap();
+        }
+        for word in words {
+            let entry = json!({"type":"USER_INPUT","step_index":out.stream_position().unwrap(),"content":word});
+            writeln!(out, "{entry}").unwrap();
+        }
+    }
+    for (from, first, second) in [(Start, "first", "second"), (End, "last", "fifth")] {
+        let one = file.whole(from, None, 1);
+        assert_eq!(texts(&one), [first]);
+        assert!(one.partial && !one.rewound);
+        let two = file.whole(from, Some(one.next.unwrap()), 1);
+        assert_eq!(texts(&two), [second]);
+        assert!(two.partial && !two.rewound);
+    }
+}
+
+#[test]
+fn an_adopted_pi_part_can_return_to_its_first_external_parent_only() {
+    let mut file = Written::new(Harness::Pi);
+    file.line(json!({"type":"message","id":"before","parentId":null,
+        "message":{"role":"user","content":"outside"}}));
+    let begin = file.length();
+    let read = |file: &Written| {
+        file.with((begin, None), |t| {
+            t.read(&Query {
+                turn: None,
+                from: Start,
+                position: None,
+                limit: 200,
+            })
+            .unwrap()
+        })
+    };
+    for word in ["old", "current"] {
+        file.line(json!({"type":"message","id":word,"parentId":"before",
+            "message":{"role":"user","content":word}}));
+    }
+    let page = read(&file);
+    assert!(page.rewound && !page.partial);
+    assert_eq!(texts(&page), ["current"]);
+    file.line(json!({"type":"message","id":"later","parentId":"unknown",
+        "message":{"role":"user","content":"later"}}));
+    let page = read(&file);
+    assert!(page.partial && !page.rewound);
+    assert_eq!(texts(&page), ["old", "current", "later"]);
+}
+
+#[test]
+fn a_dense_part_past_the_line_limit_keeps_the_unresolved_suffix() {
+    let mut file = Written::new(Harness::Agy);
+    file.line(json!({"type":"USER_INPUT","step_index":0,"content":"first"}));
+    let mut lines = String::new();
+    for step in 1..65_536 {
+        lines.push_str(&format!(
+            "{{\"type\":\"CHECKPOINT\",\"step_index\":{step}}}\n"
+        ));
+    }
+    file.raw(&lines);
+    file.line(json!({"type":"USER_INPUT","step_index":0,"content":"second"}));
+    let page = file.whole(Start, None, 200);
+    assert!(page.partial && !page.rewound);
+    assert_eq!(texts(&page), ["first", "second"]);
+}
+
+#[test]
+fn codex_whole_history_shows_the_new_file_and_warns_of_the_missing_prefix() {
+    let old = recorded()
+        .into_iter()
+        .find(|r| r.file == "codex-rewound-0.jsonl")
+        .unwrap();
+    let file = File::open(fixture("codex-rewound-1.jsonl")).unwrap();
+    let transcript = Transcript::open(
+        Harness::Codex,
+        &old.conversation,
+        &named(&old),
+        &file,
+        (0, None),
+        &[],
+    )
+    .unwrap();
+    for from in [Start, End] {
+        let page = transcript
+            .read(&Query {
+                turn: None,
+                from,
+                position: None,
+                limit: 200,
+            })
+            .unwrap();
+        assert!(page.partial && page.rewound);
+        assert_eq!(answers(&page.items), ["ANSWER-b5"]);
+        assert!(page.items.iter().all(|i| i.turn.is_none()));
     }
 }

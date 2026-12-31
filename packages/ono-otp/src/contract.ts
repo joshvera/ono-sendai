@@ -342,8 +342,8 @@ type Page = { cursor?: string; limit?: number };
 type List<T> = { items: readonly T[]; cursor: string | null };
 /** turnId and submissionId only where it is proven. */
 export type HistoryEntry = { id: string; turnId: string | null; submissionId: string | null } & HistoryContent;
-/** partial: something is missing that no other page brings. */
-export type HistoryPage = List<HistoryEntry> & { partial: boolean };
+/** A partial page lacks content or proof of the active branch. A rewind omits abandoned entries. */
+export type HistoryPage = List<HistoryEntry> & { partial: boolean; rewound: boolean };
 type MonitorFilter = { supervisor?: string; worker?: string };
 type Revision = { revision?: number };
 type ProjectFields = Partial<Pick<
