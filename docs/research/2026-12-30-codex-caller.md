@@ -155,8 +155,43 @@ Two ways to use it:
 `_meta` and a hook's input come from the caller's side, and may only refuse. Neither stops a process of the agent's own
 shell that passes the ancestry check and writes what it likes.
 
-Not tried: Claude Code in its terminal UI, background and forked subagents, teammates, workflow agents, a subagent with
-MCP servers of its own, a newer or older version of either harness; for Codex, a call from `/review` or a side chat.
+Not tried in this round: a subagent with MCP servers of its own, another version of either harness; for Codex, a call
+from `/review` or a side chat. Claude Code's terminal UI came in a third round, below.
 
 Side effects of this round: one Codex prompt and five short `claude -p` runs (`--no-session-persistence`), in a second
 private Rex server that is stopped. Codex wrote its usual session files. Its configuration did not change.
+
+## Claude Code in its terminal UI
+
+A third round, the same day: Claude Code 2.1.358 in its terminal UI, Haiku for every agent, in a private Rex server,
+without the user's settings. Each caller sent a label of its own, so a `PreToolUse` hook's input and the call that the
+server got could be matched.
+
+| Caller | `agent_id` in the hook's input | `agent_type` | As the rule needs? |
+|---|---|---|---|
+| main agent | absent | absent | **yes** |
+| main agent, in a turn that a finished background agent had opened | absent | absent | **yes** |
+| main agent after `/compact` | absent | absent | **yes** |
+| main agent after `--resume` | absent | absent | **yes** |
+| foreground subagent | present | `general-purpose` | **yes** |
+| background subagent | present | `general-purpose` | **yes** |
+| forked subagent (`subagent_type: "fork"`) | present | `fork` | **yes** |
+| workflow agent | present | `workflow-subagent` | **yes** |
+| teammate, in the same process (experimental agent teams) | present | its name | **yes** |
+| subagent after `/compact` | present | `general-purpose` | **yes** |
+
+- **The id.** In all 11 calls of this round the hook's `tool_use_id` equalled the call's `claudecode/toolUseId`. All
+  came through the session's one server process (a new one after the resume).
+- **Foreground.** In the first session, a subagent asked to run in the foreground ran in the background all the same.
+  The foreground row is from the resumed session, with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`.
+- **Set for these runs only:** that variable, `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` and
+  `CLAUDE_CODE_SUBAGENT_MODEL`.
+
+**Not run:** a teammate in a process of its own (in a terminal pane), compaction that starts by itself, a `/fork` typed
+by a person, a subagent of a subagent, a subagent that is resumed, `--agent` in the terminal UI (seen headless above).
+
+A teammate in a process of its own would be a whole Claude Code, not a subagent. Whether its hooks say `agent_id` is
+not known. Its server would not be a child of the tab's agent if the teammate is not (inferred), and then the ancestry
+rule would refuse it.
+
+Side effects: Claude Code kept the probe session's transcript under this worktree. The private Rex server is stopped.
