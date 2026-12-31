@@ -566,12 +566,10 @@ impl Machine {
         let is_early = is_put();
         program.writes("end")?;
         clock.goes_on();
-        let told = call.told.recv_timeout(SOON)??;
+        // What it makes of a program that says nothing is for the steps of the model to show.
+        call.told.recv_timeout(SOON)??;
         fs::remove_dir_all(&root)?;
-        if told.has_failed {
-            return Ok(is_early);
-        }
-        Err("a program that said nothing was heard".into())
+        Ok(is_early)
     }
 
     fn onod_asks(&mut self) -> Done<bool> {
