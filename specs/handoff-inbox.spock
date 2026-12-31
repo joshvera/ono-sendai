@@ -35,8 +35,9 @@
 // - `onod` opens a session that goes on with another one only if it has the file of that one and it has ended, and files its ID with
 //   the new one (`resumed` and `follow` in engine.rs, read at 0ba99f8). v0.1.0 did so too.
 // - `agents_delete` with `erase` takes a session out of `ono-otp`. `onod` hears of it only if the session still ran (`remove` in
-//   agents.ts). Then it forgets the file once the end is acknowledged, and that of an agent that a person started a minute after its
-//   end (`sweep`, `forget_the_ended`). It forgets no other. That it keeps those that others go on with is new.
+//   agents.ts).
+// - `onod` forgets a session in three ways, all of them through `Log::forget`: see `Way`. That it leaves a note then is new. An older
+//   one reads only `*.session` in that folder and deletes nothing else there, so it does not touch the notes.
 // - A resume goes on under the same ID of the harness. A copy, `/clear` and `/new` get a new one.
 // - A custom role went on naming a session that has ended, and the orchestrator's became vacant with the end (`end` in roles.ts). Since
 //   RFD 0018 both become vacant. Here the binding always stays, and `role_becomes_vacant` can come next. That has all of it in it.
@@ -130,9 +131,11 @@ const TAKES_THE_CONVERSATION_FROM_THE_CALL: Bool;
 const AN_ENTRY_KEEPS_WHO_WROTE_IT: Bool;
 // `onod` finds the first session in its own files. Otherwise `ono-otp` does, among the sessions that it has.
 const GOES_BACK_THROUGH_THE_FILES_OF_ONOD: Bool;
-// `onod` forgets no session that another one goes on with.
-const KEEPS_WHOM_OTHERS_GO_ON_WITH: Bool;
-// If one is missing on the way, nobody knows the first. Otherwise the last that is named is taken for it.
+// If `onod` forgets a session in one of these ways, it leaves a note that says which one was the first.
+const LEAVES_A_NOTE_IF: Set<Way>;
+// Always, and not only if somebody goes on with it by then.
+const LEAVES_A_NOTE_OF_EVERYBODY: Bool;
+// If one is missing on the way and there is no note, nobody knows the first. Otherwise the last that is named is taken for it.
 const REFUSES_IF_ONE_IS_MISSING: Bool;
 // No rule but a fact, on which the upgrade rests: an older `onod` files whom a session goes on with too.
 const AN_OLDER_ONOD_FILES_IT_TOO: Bool;
@@ -215,6 +218,15 @@ struct Talk {
     of: Session,
     nth: 0..=CHANGES,
 }
+
+// How `onod` comes to forget a session that has ended.
+type Way =
+// It was erased while it ran, and the worker has all its events (`sweep`).
+    | WasErased
+    // A person started it, and it ended a minute ago (`forget_the_ended`).
+    | WasByHand
+    // The same, and `ono-otp` says that it has no such session (`refused_ended`). That can be at once.
+    | IsNotKnown
 
 type Role =
     | Research
@@ -472,8 +484,9 @@ struct Inbox {
     erased: Set<Session>,
     // `onod` is to forget these once they have ended,
     leaving: Set<Session>,
-    // and it has no file of these.
+    // and it has no file of these. Of some it has a note with the first session.
     forgotten: Set<Session>,
+    notes: Map<Session, Option<Session>>,
     // The conversation that it is in now, and how many have begun in it since its first.
     talk: Map<Session, Talk>,
     begun: Map<Session, 0..=CHANGES>,
@@ -564,6 +577,7 @@ impl Inbox {
             erased: {},
             leaving: {},
             forgotten: {},
+            notes: {s -> None for s: Session},
             talk: {s -> Talk { of: s, nth: 0 } for s: Session},
             begun: {s -> 0 for s: Session},
             changes: 0,
@@ -783,7 +797,7 @@ impl Inbox {
         || COMPARES_THE_CONVERSATION && talk == r.talk
     }
 
-    // Back from each session to the one that it goes on with. None if one of them is missing.
+    // Back from each session to the one that it goes on with, until there is none or a note. None if one of them is missing.
     fn first_of(self, s: Session) -> Option<Session> {
         let missing = if GOES_BACK_THROUGH_THE_FILES_OF_ONOD {
             self.forgotten
@@ -794,6 +808,8 @@ impl Inbox {
             None => Some(s),
             Some(before) => if !(before in missing) {
                 self.first_of(before)
+            } else if GOES_BACK_THROUGH_THE_FILES_OF_ONOD && self.notes[before] != None {
+                self.notes[before]
             } else if REFUSES_IF_ONE_IS_MISSING {
                 None
             } else {
@@ -1672,11 +1688,12 @@ impl Inbox {
         }
     }
 
-    // `ono restart`, a wake, `ono open --resume`, or `agents_create` with its ID, also if `ono-otp` has erased it. `onod` opens it only
-    // if it has the file of the other one, and that one has ended. Several can go on with the same one, at the same time too.
+    // `ono restart`, a wake, `ono open --resume`, or `agents_create` with its ID, also if `ono-otp` has erased it. Several can go on
+    // with the same one, at the same time too. `onod` looks for the file of the other one before it opens the tab, and files the new
+    // session after that. In between it can forget the other one. So here that one can be forgotten, however long ago.
     action session_goes_on_in(self, earlier: Session, s: Session) -> Inbox {
         require SESSIONS_ARE_REPLACED && self.life[earlier] == Ended && self.life[s] == Live;
-        require !(earlier in self.forgotten) && self.is_new(s);
+        require self.is_new(s);
         Self {
             ..self,
             replaces:
@@ -1739,18 +1756,25 @@ impl Inbox {
         }
     }
 
-    // It also forgets one that a person started, a minute after its end. That one goes on with nobody.
-    action onod_forgets(self, s: Session) -> Inbox {
+    // One that a person started goes on with nobody. The notes that nobody can ask for any more are removed some time. That is not
+    // here, since it changes nothing.
+    action onod_forgets(self, s: Session, way: Way) -> Inbox {
         require SESSIONS_ARE_REPLACED && self.life[s] == Ended && !(s in self.forgotten);
-        require s in self.leaving || self.replaces[s] == None;
-        require KEEPS_WHOM_OTHERS_GO_ON_WITH
-        && !self.is_older
-        ==> all other: Session {
-            self.replaces[other] != Some(s)
+        require match way {
+            WasErased => s in self.leaving,
+            WasByHand => self.replaces[s] == None,
+            IsNotKnown => self.replaces[s] == None && s in self.erased,
         };
+        let is_named = exists other: Session {
+            self.replaces[other] == Some(s)
+        };
+        let leaves_a_note = !self.is_older
+        && way in LEAVES_A_NOTE_IF
+        && (LEAVES_A_NOTE_OF_EVERYBODY || is_named);
         Self {
             ..self,
             forgotten: self.forgotten | {s},
+            notes: if leaves_a_note { self.notes.update(s, self.first_of(s)) } else { self.notes },
         }
     }
 
@@ -1958,7 +1982,9 @@ impl Inbox {
                 self.session_ends(s),
                 self.session_is_erased(s),
                 self.session_is_erased_while_it_runs(s),
-                self.onod_forgets(s),
+                any way: Way {
+                    self.onod_forgets(s, way)
+                },
                 self.conversation_begins_anew(s),
                 self.conversation_is_copied(s),
                 any of: Session,
@@ -3068,6 +3094,25 @@ impl Inbox {
         }
     }
 
+    // `onod` has forgotten the session before it, and only a note says that the latest offer is that of its own line. The conversation
+    // is another one by now.
+    fn no_note_tells_who_offered(self) -> Bool {
+        let book = self.books[One];
+        match self.call {
+            Some(call) => !(
+                call.step == Replied(Refused(ItsOwnOffer))
+                && call.request.talk != Inbox::entry(book, book.offer).talk
+                && match self.replaces[call.request.session] {
+                    Some(second) => second in self.forgotten
+                    && second != Inbox::entry(book, book.offer).by
+                    && self.notes[second] == Some(Inbox::entry(book, book.offer).by),
+                    None => false,
+                }
+            ),
+            None => true,
+        }
+    }
+
     // It goes on with nobody, but it has the conversation in which the offer was made.
     fn no_conversation_is_found_elsewhere(self) -> Bool {
         match self.call {
@@ -3512,7 +3557,8 @@ model agreement {
     const TAKES_THE_CONVERSATION_FROM_THE_CALL = true;
     const AN_ENTRY_KEEPS_WHO_WROTE_IT = true;
     const GOES_BACK_THROUGH_THE_FILES_OF_ONOD = true;
-    const KEEPS_WHOM_OTHERS_GO_ON_WITH = true;
+    const LEAVES_A_NOTE_IF = {WasErased, WasByHand, IsNotKnown};
+    const LEAVES_A_NOTE_OF_EVERYBODY = true;
     const REFUSES_IF_ONE_IS_MISSING = true;
     const AN_OLDER_ONOD_FILES_IT_TOO = true;
     const REFUSES_WITHOUT_A_ROLE = true;
@@ -4112,18 +4158,41 @@ model is_locked_out_by_an_erase {
     expect = invariant(Inbox::everybody_has_a_first_session);
 }
 
-// The same two, if `onod` forgets a session with which another one goes on.
+// The same two, if `onod` forgets a session and leaves no note.
 model takes_the_last_that_is_named {
     ..own_offers;
-    const KEEPS_WHOM_OTHERS_GO_ON_WITH = false;
+    const LEAVES_A_NOTE_IF = {};
     const REFUSES_IF_ONE_IS_MISSING = false;
     invariants = [Inbox::nobody_takes_up_its_own_offer];
     expect = invariant(Inbox::nobody_takes_up_its_own_offer);
 }
 
-model forgets_whom_others_go_on_with {
+// One of the three ways is enough for that.
+model leaves_no_note_of_an_erased_one {
     ..own_offers;
-    const KEEPS_WHOM_OTHERS_GO_ON_WITH = false;
+    const LEAVES_A_NOTE_IF = {WasByHand, IsNotKnown};
+    invariants = [Inbox::everybody_has_a_first_session];
+    expect = invariant(Inbox::everybody_has_a_first_session);
+}
+
+model leaves_no_note_a_minute_after_the_end {
+    ..own_offers;
+    const LEAVES_A_NOTE_IF = {WasErased, IsNotKnown};
+    invariants = [Inbox::everybody_has_a_first_session];
+    expect = invariant(Inbox::everybody_has_a_first_session);
+}
+
+model leaves_no_note_if_ono_otp_does_not_know_it {
+    ..own_offers;
+    const LEAVES_A_NOTE_IF = {WasErased, WasByHand};
+    invariants = [Inbox::everybody_has_a_first_session];
+    expect = invariant(Inbox::everybody_has_a_first_session);
+}
+
+// The tab of the one that goes on with it is only being opened, so no file names it yet.
+model leaves_a_note_only_if_somebody_goes_on_with_it {
+    ..own_offers;
+    const LEAVES_A_NOTE_OF_EVERYBODY = false;
     invariants = [Inbox::everybody_has_a_first_session];
     expect = invariant(Inbox::everybody_has_a_first_session);
 }
@@ -4219,6 +4288,13 @@ model goes_on_with_somebody_who_was_erased {
     const ENDS = 2;
     invariants = [Inbox::no_offer_is_kept_from_the_third_session];
     expect = invariant(Inbox::no_offer_is_kept_from_the_third_session);
+}
+
+model a_note_tells_who_offered {
+    ..own_offers_meanwhile;
+    const ENDS = 2;
+    invariants = [Inbox::no_note_tells_who_offered];
+    expect = invariant(Inbox::no_note_tells_who_offered);
 }
 
 model a_conversation_is_found_elsewhere {
