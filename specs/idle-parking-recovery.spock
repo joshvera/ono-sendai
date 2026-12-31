@@ -505,6 +505,30 @@ test shipped_a_late_clear_brings_the_composer_back {
     expect = invariant(Return::no_clear_of_a_gone_tab);
 }
 
+test shipped_a_question_confirms_an_open {
+    ..return_walks;
+    model = a_question_confirms_an_open;
+    args = ["return", "a_question_confirms_an_open"];
+    coverage = partial;
+    expect = invariant(Return::the_place_of_the_last_tab);
+}
+
+test shipped_a_question_outlives_a_refused_open {
+    ..return_walks;
+    model = a_question_outlives_a_refused_open;
+    args = ["return", "a_question_outlives_a_refused_open"];
+    coverage = partial;
+    expect = invariant(Return::only_a_live_question_is_told);
+}
+
+test shipped_an_old_question_survives_reload {
+    ..return_walks;
+    model = an_old_question_survives_reload;
+    args = ["return", "an_old_question_survives_reload"];
+    coverage = partial;
+    expect = invariant(Return::only_a_live_question_is_told);
+}
+
 test shipped_last_turn_alone_is_enough {
     ..result_walks;
     model = last_turn_alone_is_enough;

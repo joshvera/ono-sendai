@@ -5,7 +5,7 @@ import { recipient, without, type Draft, type Refusal } from "#otp/draft";
 import { holderOf, ORCHESTRATOR } from "#otp/holders";
 import { understands } from "#otp/host";
 import { labelOf } from "#otp/label";
-import { forget } from "#otp/mailbox";
+import { forget, replaceBlocks } from "#otp/mailbox";
 import { waitsFor } from "#otp/queries";
 import { end, store } from "#otp/roles";
 import { addTab, conversationOwner, forgetComposer, ownerOf, tabOf, workerOfCommand } from "#otp/tabs";
@@ -129,7 +129,7 @@ export function downgrade(draft: Draft, host: Host): void {
   }
 }
 
-/** A reply or the first event proves the tab opened. The project may have changed since the request. */
+/** Use the group sent to the host. The project may have changed since the request. */
 export function opened(draft: Draft, worker: string, opening: HostCommand): void {
   const session = draft.next.sessions.get(worker);
   if (session?.compute === "resuming" && tabOf(session) === opening.session && "placement" in opening) {
@@ -143,7 +143,8 @@ export function pendingResume(state: State, session: Session) {
 
 export function life(draft: Draft, session: Session, event: Event["event"]): void {
   const { compute, id } = session;
-  if (compute === "resuming" && session.sequence === 0) {
+  // A question alone leaves the open pending. A tab that takes work, or has ended, really opened.
+  if (compute === "resuming" && (event.type === "ready" || event.type === "working" || event.type === "ended")) {
     const opening = pendingResume(draft.next, session);
     if (opening) opened(draft, id, opening);
   }
@@ -215,6 +216,7 @@ export function reopen(draft: Draft, session: Session): { code: "unsupported" | 
 /** No prompt could have been typed before ready. Fail all of them, and leave nothing that would reopen the tab again. */
 export function failed(draft: Draft, session: Session, eventId: string, why: string): void {
   const { id, assignment: { projectId } } = session;
+  if (session.blocks.size) replaceBlocks(draft, id, undefined);
   if (session.archived) {
     draft.session(id, { compute: undefined });
     end(draft, id, { type: "ended", reason: "crashed", stranded: false, evidence: null });

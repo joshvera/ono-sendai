@@ -98,7 +98,7 @@ function withTabs(state: State): State {
       // Older rows kept the original split. An unanswered open may still fail. After a lost reply the command
       // still has the exact group. If the command is gone, only the current group is known.
       const opening = pendingResume(state, session);
-      if (!opening || session.sequence > 0) {
+      if (!opening || (session.compute !== "resuming" && session.sequence > 0)) {
         next = { ...next, placement: opening && "placement" in opening ? opening.placement : resumePlacement(state, session) };
       }
     }
@@ -112,8 +112,10 @@ function withTabs(state: State): State {
     const session = sessions.get(id);
     return session && !hasTab(session);
   });
-  if (!gone.length && sessions === state.sessions) return state;
-  const next = { ...state, sessions };
+  // A refused open could leave the tab's question queued beside the failure notice.
+  const mailbox = state.mailbox.filter(mail => isStanding(state, mail));
+  if (!gone.length && sessions === state.sessions && mailbox.length === state.mailbox.length) return state;
+  const next = { ...state, sessions, mailbox };
   for (const id of gone) forgetComposer({ next }, id);
   return next;
 }

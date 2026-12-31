@@ -69,6 +69,9 @@ export const parkingRules = {
   erasing_the_middle_hides_the_owner: ["tabs", "if (current.resumeRoot !== undefined) return current.resumeRoot;", ""],
   the_other_role_hears_nothing: ["parking", 's.worker === id && (!s.on', 's.worker === id && "session" in s.target && (!s.on'],
   a_split_outlives_its_tab: ["parking", "draft.session(worker, { placement: opening.placement });", ""],
+  a_question_confirms_an_open: ["parking", 'compute === "resuming" && (event.type === "ready"', 'compute === "resuming" && (event.type === "blocked" || event.type === "ready"'],
+  a_question_outlives_a_refused_open: ["parking", "if (session.blocks.size) replaceBlocks(draft, id, undefined);", ""],
+  an_old_question_survives_reload: ["upgrade", "state.mailbox.filter(mail => isStanding(state, mail))", "state.mailbox"],
   a_late_clear_brings_the_composer_back: ["host", '"attempt" in key && session && hasTab(session)', '"attempt" in key && session'],
   last_turn_alone_is_enough: ["parking", " && done.through === sequence", ""],
 

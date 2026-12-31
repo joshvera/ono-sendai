@@ -57,7 +57,7 @@ export const mutations = {
   lifting_is_not_shown: ["host", 'if (input.state === "freed") {', 'if (input.state === "freed") {\n        return undefined;'],
   any_clear_lifts_the_hold: ["host", '"hold" in key ? clear.hold === key.hold', '"hold" in key ? true'],
   hold_hides_the_attempt: ["host", '|| (other.state === "held") !== (hold.state === "held")', ""],
-  ended_session_keeps_its_hold: ["roles", "draft.next.uncleared = draft.next.uncleared.filter(({ key }) => key.session !== id);", ""],
+  ended_session_keeps_its_hold: ["tabs", "next.uncleared = next.uncleared.filter(({ key }) => isOther(key));", ""],
   // blocks.spock
   blocks_are_replaced_by_worker: ["mailbox", "if (record === undefined || source.record === record)", "if (true)"],
   second_block_waits_beside_the_first: ["events", 'case "blocked":\n      replaceBlocks(draft, worker, event.record);', 'case "blocked":'],

@@ -307,8 +307,9 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
       }
       if (worker !== session) {
         const target = draft.next.sessions.get(worker);
-        // Older pending opens have no compute phase. An event already proves the tab existed.
-        if (!target || tabOf(target) !== session || target.sequence !== 0) return undefined;
+        // A question can precede a refusal. Older pending opens have no compute phase and no events.
+        if (!target || tabOf(target) !== session) return undefined;
+        if (target.compute !== "resuming" && target.sequence !== 0) return undefined;
         dropTab(draft, worker, session);
         if (target.compute === "resuming") {
           parking.failed(draft, target, request, result.reason);
