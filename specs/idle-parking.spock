@@ -66,6 +66,7 @@ const TELLS_OF_CHANGES: Set<Compute>;
 const SENDS_THE_ASSIGNMENT_FIRST: Bool;
 const SEES_A_PROCESS_BY_HAND: Bool;
 const RESUMES_FROM_A_TAB_THAT_WAS: Bool;
+const A_NEW_TAB_HAS_FINISHED_NOTHING: Bool;
 const AN_EARLY_END_IS_A_FAILED_RESUME: Bool;
 const READY_ENDS_A_RESUME: Bool;
 const A_QUESTION_ENDS_NO_RESUME: Bool;
@@ -122,7 +123,7 @@ type Kind =
     | Adopted
     | OtherHarness
 
-// How the last turn really went.
+// How the last turn of the newest tab really went.
 type Last =
     | Never
     // Completed, and the worker had said `done` in it (RFD 0013).
@@ -686,14 +687,21 @@ impl Otp {
     }
 
     fn reopens(self, tab: Tab) -> Otp {
-        Self {
+        let opening = Self {
             ..self,
             compute: Resuming,
             command: Open,
             tab,
-            turn: NoneYet,
-            is_of_the_last_turn: false,
-            read: false,
+        };
+        if A_NEW_TAB_HAS_FINISHED_NOTHING {
+            Self {
+                ..opening,
+                turn: NoneYet,
+                is_of_the_last_turn: false,
+                read: false,
+            }
+        } else {
+            opening
         }
     }
 }
@@ -1292,6 +1300,7 @@ impl World {
                     tabs: self.real.tabs | {t},
                     away: false,
                     agent: Starting,
+                    last: Never,
                     extra,
                     wrote: false,
                 },
@@ -1652,6 +1661,12 @@ impl World {
         self.swept && self.otp.compute == Over ==> self.otp.archived
     }
 
+    // A worker that was only woken stays open until it has finished another turn. onod would refuse, since no `Stop` of that tab has come,
+    // and ono-otp would ask again every hour.
+    fn no_park_before_a_turn(self) -> Bool {
+        self.otp.command == Park ==> self.real.last != Never
+    }
+
     fn a_deleted_worker_is_not_parked(self) -> Bool {
         self.otp.archived ==> self.otp.compute != Parked
     }
@@ -1811,6 +1826,7 @@ model whatever_it_did {
     const SENDS_THE_ASSIGNMENT_FIRST = true;
     const SEES_A_PROCESS_BY_HAND = true;
     const RESUMES_FROM_A_TAB_THAT_WAS = true;
+    const A_NEW_TAB_HAS_FINISHED_NOTHING = true;
     const AN_EARLY_END_IS_A_FAILED_RESUME = true;
     const READY_ENDS_A_RESUME = true;
     const A_QUESTION_ENDS_NO_RESUME = true;
@@ -1837,6 +1853,7 @@ model whatever_it_did {
     invariants = [
         World::nothing_is_lost,
         World::a_park_ends_nobody,
+        World::no_park_before_a_turn,
         World::a_deleted_worker_is_not_parked,
         World::one_process_has_the_conversation,
         World::no_second_worker_has_the_conversation,
@@ -2173,6 +2190,13 @@ model a_tab_that_never_was_is_resumed {
     ..whatever_comes_between;
     const RESUMES_FROM_A_TAB_THAT_WAS = false;
     expect = invariant(World::no_resume_fails_for_nothing);
+}
+
+// What it had finished with in the tab before still counts, and so does the report, which is kept.
+model a_woken_worker_is_parked_again {
+    ..whatever_comes_between;
+    const A_NEW_TAB_HAS_FINISHED_NOTHING = false;
+    expect = invariant(World::no_park_before_a_turn);
 }
 
 model an_early_end_ends_the_worker {

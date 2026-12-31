@@ -1,6 +1,6 @@
 # RFD 0014: the tab of a worker that is done is closed
 
-- Status: accepted after five reviews, with a clock of an hour. **Revised on 2026-12-30: now the worker's own `done` starts a park.** The revision waits for a review. Of the lanes (section 13), lane 1 is on `main`, and lane 3 is being built and not touched by the revision
+- Status: accepted after five reviews, with a clock of an hour. **Revised on 2026-12-30: now the worker's own `done` starts a park.** The revision was approved after a review by another model. Of the lanes (section 13), lane 1 is on `main`, and lane 3 is being built and not touched by the revision
 - Date: 2026-12-30
 - Models: [`specs/idle-parking.spock`](../../specs/idle-parking.spock) (one worker, its tabs, `onod` and `ono-otp`) and [`specs/idle-parking-clock.spock`](../../specs/idle-parking-clock.spock) (the delay, several workers on one host)
 - Measurements: [2026-12-29-idle-parking-probes.md](../research/2026-12-29-idle-parking-probes.md)
@@ -63,7 +63,7 @@ A worker is one entry in `ono-otp`, and each of its tabs is a session of `onod`.
 - **Out.** Each effect names the current tab. The refusal of an event names the tab that the event did.
 - **A host command is stored under its worker, with the tabs that it names.** Those are its own and the ones in `resumedFrom` and `splitWith`. They are set when it is first sent and never again, so a repeat says the same, whatever has become of the list. The stored command gets one optional field, `worker`. Absent: its `session`. So `hostResult`, `eraseEnded` and the question of section 2 find a worker's commands as today.
 - **The answer to a command is found by its request, never by its tab.** It counts if it names the tab that the command was sent with, and is then about the command's worker, also if that tab is off the list by then. That happens: a delete that waits behind an open which fails names a tab that never was. `onod` says `ok` of a session that it does not know, and that answer takes the command away and erases the worker if that was asked, as it does today after a failed `agents_create`.
-- **What belongs to a tab starts anew with the next one:** the event sequence, the open turn, blocks, subagents, silence, the count of taken renames, doubts, holds, refusals and stops. `lastTurn` and `activeSince` are numbers in that sequence and go with it: left alone, `unresolvedView` compares the old tab's `lastTurn` with a sequence that starts at 0 again, and says of a prompt in doubt that a turn has run since. So do `unexplained` and the worker's entries in `failedClears`, `pendingSettles`, `pendingClears`, `pendingConfirmations`, `unplaced`, `origins` and `endedTurns`.
+- **What belongs to a tab starts anew with the next one:** the event sequence, the open turn, blocks, subagents, silence, the count of taken renames, doubts, holds, refusals and stops. So do `done`, `opening` and `parkAt`: `report` stays, and with the old `done` beside it a worker that was only woken would count as finished, and `onod` would be asked for a park every hour. `lastTurn` and `activeSince` are numbers in that sequence and go with it: left alone, `unresolvedView` compares the old tab's `lastTurn` with a sequence that starts at 0 again, and says of a prompt in doubt that a turn has run since. So do `unexplained` and the worker's entries in `failedClears`, `pendingSettles`, `pendingClears`, `pendingConfirmations`, `unplaced`, `origins` and `endedTurns`.
 - **A tab whose open has failed is taken off the list again.** `onod` writes down a session only once its tab exists, so nothing can ever come from that one. A tab that opened and ended at once stays on the list, since its events have to be answered.
 - **`ono-worker` asks one helper, `workerOf(state, tab)`,** wherever a host asks about a session: `#settle`, `#restart` and the answer to `ask_unresolved`. Three places need the owner of an older tab as well (`ownerOf`): `#hear`, so that no other host can speak of it, `#carryOut`, so that its rename is answered, and `#adopt`, to say that it is not there. `#history` gets the worker's ID and goes through `tabs` itself. Two places have to change that the helper does not reach:
   - **`#hostAnswer` finds the command under the worker** (`worker ?? session`) **and takes the answer that names the tab the command was sent with** (`pending.session`). Its listener gets the host's message as it came (`Machine#apply`), with the tab in it. Compared with the worker's ID, as today, every answer about a later tab is missed, the command is gone when it looks again, and `agents_wake`, `agents_delete` and `agents_configure` report the error that is meant for an adoption although they worked.
@@ -313,12 +313,12 @@ Order: lanes 5 and 6 of RFD 0013 first, and some days to count who says `done`. 
 | Model | States | |
 |---|---|---|
 | `whatever_it_did` | 821,345 | Every way that the last turn can have ended, with and without a report, with everything that can be running, for all kinds of workers. A `Stop` can come late. One can come before the end of its turn: beside a job, after which the agent goes on or the turn just ends, or with nothing running and the agent goes on unheard |
-| `whatever_comes_between` | 519,059 | Two mishaps between a park, a resume and a delete, with edits, promotion, move, wake, downgrade, a second worker and a prompt in doubt that a person settles |
-| `two_prompts` | 121,102 | Two prompts at any time, with a question or a failure at the resume |
-| `whatever_waits_is_settled` | 112,061 | Liveness: every prompt gets an outcome, or the worker shows that it asks something. Every delete gets its answer |
+| `whatever_comes_between` | 519,163 | Two mishaps between a park, a resume and a delete, with edits, promotion, move, wake, downgrade, a second worker and a prompt in doubt that a person settles |
+| `two_prompts` | 121,180 | Two prompts at any time, with a question or a failure at the resume |
+| `whatever_waits_is_settled` | 112,080 | Liveness: every prompt gets an outcome, or the worker shows that it asks something. Every delete gets its answer |
 | `three_finished_workers`, `each_gets_its_turn` | 1,199,097 and 27,518 | The delay, the second try, and that each gets its turn although others are refused, for a while or always |
 
-**Each rule is a constant at the top of its spec, and a negative control turns it off.** There are 58 and 9. The name of a control says what goes wrong without its rule, for example `a_result_that_nobody_read_is_closed` or `an_early_end_ends_the_worker`. Section 10 names those that answer a finding.
+**Each rule is a constant at the top of its spec, and a negative control turns it off.** There are 59 and 9. The name of a control says what goes wrong without its rule, for example `a_result_that_nobody_read_is_closed` or `an_early_end_ends_the_worker`. Section 10 names those that answer a finding.
 
 Eight witnesses show that the models get that far: a worker comes back with new instructions, is parked twice, gets a prompt after a failed resume, is parked although `onod` was downgraded, hears an old tab's end during a turn of the new one, has a prompt settled in its second tab, and is deleted by a command whose tab never was. The eighth is the accepted case of section 3.
 
@@ -334,6 +334,7 @@ Eight witnesses show that the models get that far: a worker comes back with new 
 |---|---|---|
 | Only `done` counts | A worker that stopped halfway and said nothing is closed | `a_worker_that_says_nothing_is_closed` |
 | The report is of the last turn | The `done` of an earlier turn closes a worker that said nothing of the later one | `an_earlier_done_counts_for_a_later_turn` |
+| A new tab has finished nothing (review of the revision) | A worker that was only woken is asked to park again, every hour | `a_woken_worker_is_parked_again` |
 | The delay counts from the last thing in the way | The tab closes as soon as the result is read, before anybody can answer | `the_clock_runs_before_the_result_is_read` |
 | A refusal is followed by another try | A conversation that is compacted later stays open for good | `a_refusal_is_final` |
 | That try comes after an hour | A worker with a cron is looked at every five minutes, for ever | `a_refused_tab_is_asked_about_at_once` |
@@ -446,7 +447,6 @@ Lanes 1 to 3 are about persistence and concurrency, and each needs a review of i
 
 **Mutants.** Each negative control of the two specs becomes a mutant of the real code and has to diverge from its drive. These have no control:
 
-- `parkAt` counts from the report, or from the end of the turn. A report of another turn counts because its state is `done`.
 - Only the first waiting prompt fails. A failed resume erases the worker, as `neverThere` does today.
 - An old tab's event gets no answer. A host's list of holds is matched by the worker's ID. A repeated open names other tabs than the first.
 - A missing `session_crons`, a missing `background_tasks`, an unreadable file or an unknown transcript counts as nothing found.
