@@ -193,7 +193,19 @@ An assignment on the wire says `orchestrator` or `worker`. It gets a third value
 
 **With an `onod` that does not know it**, a lead has its text and the list, but not the contract. It is told to use `report_status`, which does no harm. And `ono restart` does not find it: it has to be woken with `agents_wake` and given the role again.
 
-`ono restart PROJECT` goes on meaning the orchestrator. `--role NAME` names another lead. The approval lists the sessions, as today.
+**`ono restart` means every lasting role** (decided by the user on 2026-12-31). New mods, MCP servers and versions concern all of them, not the orchestrator alone.
+
+| Command | Restarts |
+|---|---|
+| `ono restart PROJECT` | Whoever holds a lead or another custom role of the project, and is open on this machine |
+| `ono restart PROJECT --role NAME` | The holder of that role alone |
+| `ono restart --all` | The same as the first, for each project. It replaces `--all-orchestrators` |
+
+- It is one approval with one password, and it lists all sessions with their roles, and why one cannot be restarted.
+- They are restarted one after the other, **the orchestrator last**, so that somebody hears if another lead does not come back. A failure or a refusal does not stop the rest.
+- A session with several roles is restarted once, and gets all of them back.
+- **Spawned agents are not restarted.** They go on, and what they report waits for their lead.
+- It is so without a team as well: the orchestrator and the holders of custom roles. `ono-otp` allows both already (`restartable`). `onod` has to ask it who holds a role, since an assignment on the wire says only `worker` for a custom one.
 
 ### Who may talk to whom
 
@@ -321,7 +333,7 @@ Each gets a control that breaks without its rule. At least these: the reports of
 | Step | Contains | Useful alone because |
 |---|---|---|
 | 1 | Leads in `ono-otp` and `ono-mcp`: section 2 without `spawns`, sections 3 and 4, and `projects_team_set` and its removal | `research` has a team whose reports follow the role. Limits: section 6, "an `onod` that does not know it" |
-| 2 | `lead` on the wire, the contract for leads, and `ono restart --role` | A lead can be restarted, and knows how to lead |
+| 2 | `lead` on the wire, the contract for leads, and `ono restart` for all lasting roles, with `--role` and `--all` | A lead can be restarted, and knows how to lead |
 | 3 | Spawned roles: `spawns` in `projects_team_set`, `role` in `agents_create`, `max` | A lead starts agents with one word |
 | 4 | `ono team` | The team is a file |
 
