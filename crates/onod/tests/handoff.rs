@@ -23,7 +23,7 @@ use onod::{
     config::{self, Config},
     handoff::{
         self, HeldBy, ListedState, Offer, Ono, Pending, PromptState, Refused, Standing, Status,
-        TextState, Unanswered, Untold, Wanted, WorkState,
+        TextState, Unanswered, Untold, Wanted, WorkState, adapter::Limits,
     },
     ipc::{self, Receiver, Request, Response},
     log::Log,
@@ -693,7 +693,11 @@ struct Served {
 }
 impl Served {
     fn new(features: &[&str]) -> Self {
+        Self::with(features, Limits::USUAL)
+    }
+    fn with(features: &[&str], limits: Limits) -> Self {
         let mut machine = Machine::new(None);
+        machine.limits = limits;
         let mut log = Log::open(machine.state().join("sessions")).unwrap();
         let place = rex_server::place(&machine.dir.0);
         log.place("s", Harness::Claude, "boot", place, Names::default(), None)
@@ -844,6 +848,116 @@ fn an_older_worker_is_asked_nothing_and_a_lost_one_leaves_its_part_unknown() {
     let notes = status.notes.join(" ");
     assert!(notes.contains("connection to the worker broke"), "{notes}");
     assert_eq!(status.state, Standing::Held);
+}
+
+/// The answer has to be there before a harness gives up, and to say what is missing.
+#[test]
+fn a_worker_that_does_not_answer_keeps_a_call_no_longer_than_its_limit() {
+    let limits = Limits {
+        with_ono: Duration::from_millis(1_500),
+        ..Limits::USUAL
+    };
+    let mut served = Served::with(&["lookups"], limits);
+    let began = Instant::now();
+    let asked = served.status();
+    let first = served.hears();
+    // The first answer takes most of the time, and what is left is not enough for the second.
+    thread::sleep(Duration::from_secs(1));
+    served.answers(&first.request, &json!([project()]));
+    let status = found(asked);
+    let took = began.elapsed();
+    assert!(took >= Duration::from_millis(1_400), "{took:?}");
+    // For one question alone the worker has ten.
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    let notes = status.notes.join(" ");
+    assert!(notes.contains("in time"), "{notes}");
+    let prompt = status.record.unwrap().starts[0].prompt.clone().unwrap();
+    assert_eq!((prompt.state, prompt.seen), (PromptState::Unknown, None));
+    assert_eq!(status.state, Standing::Held);
+}
+
+/// The project has less time if the call began long before it is asked.
+#[test]
+fn an_adapter_that_does_not_answer_keeps_a_call_no_longer_than_its_limit() {
+    let long = Duration::from_secs(60);
+    let limits = Limits {
+        question: long,
+        call: long,
+        with_ono: Duration::from_millis(1_500),
+    };
+    let served = Served::with(&["lookups"], limits);
+    Setup::new(&served.machine.dir.0).set(&id(PROJECT), "sleep 30");
+    let began = Instant::now();
+    let status = found(served.status());
+    let took = began.elapsed();
+    assert!(took >= Duration::from_millis(1_400), "{took:?}");
+    assert!(took < Duration::from_secs(15), "{took:?}");
+    assert_eq!(status.state, Standing::Held);
+}
+
+/// Codex gives up a call after 60 seconds, and any harness can cancel one. The next call must not wait for what nobody will read.
+#[test]
+fn a_caller_that_hangs_up_leaves_the_adapter_to_the_next_one() {
+    let long = Duration::from_secs(60);
+    let limits = Limits {
+        question: long,
+        call: long,
+        with_ono: long,
+    };
+    let mut served = Served::with(&["lookups"], limits);
+    let root = served.machine.dir.0.clone();
+    let (runs, goes_on) = (root.join("runs"), root.join("goes-on"));
+    let answers = saying(r#""matches""#, "[]", r#""over""#);
+    let script = format!(
+        "echo $$ >> '{}'\nwhile [ ! -e '{}' ]; do sleep 0.02; done\n{answers}",
+        runs.display(),
+        goes_on.display()
+    );
+    Setup::new(&root).set(&id(PROJECT), &script);
+    let list = |served: &Served| {
+        let onod = UnixStream::connect(ipc::socket(&served.machine.state())).unwrap();
+        ipc::send(&onod, &Request::HandoffPending { wakes: vec![] }).unwrap();
+        onod
+    };
+    let until = |what: &str, is_so: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + LIMIT;
+        while !is_so() {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let pids = || fs::read_to_string(&runs).unwrap_or_default();
+    let is_alive = |pid: &str| {
+        let pid: libc::pid_t = pid.parse().unwrap();
+        // SAFETY: signal 0 only asks.
+        unsafe { libc::kill(pid, 0) == 0 }
+    };
+    let first = list(&served);
+    until("the first one does not run", &|| pids().ends_with('\n'));
+    let program = pids().trim().to_owned();
+    let second = list(&served);
+    thread::sleep(Duration::from_millis(300));
+    assert!(is_alive(&program), "nobody has hung up yet");
+
+    // As `ono mcp` does it for a call that is cancelled. The one in the line never has a turn.
+    for hangs_up in [second, first] {
+        hangs_up.shutdown(std::net::Shutdown::Both).unwrap();
+        thread::sleep(Duration::from_millis(300));
+    }
+    until("its program goes on", &|| !is_alive(&program));
+    fs::write(&goes_on, "").unwrap();
+    let third = list(&served);
+    match Receiver::new(&third).receive().unwrap().unwrap() {
+        Response::HandoffPending { pending } => assert_eq!(pending.tasks, []),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(pids().lines().count(), 2, "one ran for nobody");
+    // Nobody asked the worker for them either.
+    let asked = served.status();
+    let question = served.hears();
+    assert_eq!(question.wanted, json!([{"tool": "projects_get"}]));
+    served.answers(&question.request, &Value::Null);
+    asked.join().unwrap();
 }
 
 /// The engine's lock is not held while an adapter runs, and what it says reaches the caller and onod's log.

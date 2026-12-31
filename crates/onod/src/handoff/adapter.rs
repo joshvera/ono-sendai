@@ -36,16 +36,23 @@ const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 /// Of a program, in bytes. onod reads all of it before each run.
 pub const LARGEST: u64 = 128 * 1024 * 1024;
 
-/// How long an answer may take, and how long all of a call may, from its beginning.
+/// How often onod looks whether anybody still waits for the answer.
+const GLANCE: Duration = Duration::from_millis(200);
+
+/// How long an answer may take, how long the project may take for all of its answers and the wait for its turn, and how long a call may
+/// take from its beginning, with what ono is asked.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub question: Duration,
     pub call: Duration,
+    pub with_ono: Duration,
 }
 impl Limits {
+    /// Codex waits 60 seconds for a tool. `ono mcp` gives up shortly before that, and onod before `ono mcp`.
     pub const USUAL: Self = Self {
         question: Duration::from_secs(5),
         call: Duration::from_secs(30),
+        with_ono: Duration::from_secs(50),
     };
 }
 
@@ -96,6 +103,9 @@ impl ProjectAdapters {
 
     pub fn with_limits(self, limits: Limits) -> Self {
         Self { limits, ..self }
+    }
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 
     fn owner(&self) -> u32 {
@@ -281,8 +291,13 @@ impl Turns {
         self.lines.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// None if it does not come in time.
-    fn wait<'a>(&'a self, project: &'a ProjectId, until: Instant) -> Option<Turn<'a>> {
+    /// Until it comes, the time is over, or nobody waits for the answer any more.
+    fn wait<'a>(
+        &'a self,
+        project: &'a ProjectId,
+        until: Instant,
+        is_waited_for: &dyn Fn() -> bool,
+    ) -> Result<Turn<'a>, Failure> {
         let mut lines = self.lines();
         lines.last += 1;
         let number = lines.last;
@@ -302,15 +317,22 @@ impl Turns {
         };
         while !is_next(&lines) {
             let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            let failure = if left.is_zero() {
+                Some(Failure::NoTurn)
+            } else if !is_waited_for() {
+                Some(Failure::NobodyWaits)
+            } else {
+                None
+            };
+            if let Some(failure) = failure {
                 // The turn takes the lock as it is dropped.
                 drop(lines);
-                return None;
+                return Err(failure);
             }
-            let waited = self.moved.wait_timeout(lines, left);
+            let waited = self.moved.wait_timeout(lines, left.min(GLANCE));
             (lines, _) = waited.unwrap_or_else(PoisonError::into_inner);
         }
-        Some(turn)
+        Ok(turn)
     }
 }
 
@@ -343,6 +365,8 @@ pub enum Failure {
     NotRun(String),
     /// Others had the adapter all the time.
     NoTurn,
+    /// Whoever asked has hung up.
+    NobodyWaits,
     TooSlow,
     /// The time of the call is over.
     OutOfTime,
@@ -390,6 +414,7 @@ impl fmt::Display for Failure {
             Self::NotRun(why) => {
                 return write!(f, "the project's adapter cannot be run: {why}");
             }
+            Self::NobodyWaits => "nobody waits for the answer any more",
             Self::NoTurn => "other calls kept the project's adapter busy until the time was over",
             Self::TooSlow => "the project's adapter took too long for this answer",
             Self::OutOfTime => "the time for all answers of the project's adapter was over",
@@ -420,6 +445,7 @@ pub struct Asking<'a> {
     adapters: &'a ProjectAdapters,
     project: &'a ProjectId,
     turns: &'a Turns,
+    is_waited_for: &'a dyn Fn() -> bool,
     until: Instant,
     run: Run<'a>,
     by: Option<Approved>,
@@ -438,16 +464,30 @@ enum Run<'a> {
 }
 
 impl<'a> Asking<'a> {
-    /// Its time counts from now on.
-    pub fn new(adapters: &'a ProjectAdapters, project: &'a ProjectId, turns: &'a Turns) -> Self {
+    /// Its time counts from now on. `is_waited_for` says whether anybody will still read the answer. It must not wait for anything.
+    pub fn new(
+        adapters: &'a ProjectAdapters,
+        project: &'a ProjectId,
+        turns: &'a Turns,
+        is_waited_for: &'a dyn Fn() -> bool,
+    ) -> Self {
         Self {
             adapters,
             project,
             turns,
+            is_waited_for,
             until: Instant::now() + adapters.limits.call,
             run: Run::NotYet,
             by: None,
             aside: vec![],
+        }
+    }
+
+    /// The call that this is for is over then, however much time the project would have.
+    pub fn within(self, until: Instant) -> Self {
+        Self {
+            until: self.until.min(until),
+            ..self
         }
     }
 
@@ -462,7 +502,7 @@ impl<'a> Asking<'a> {
             Run::NotYet | Run::On { .. } | Run::Done => None,
             Run::Failed(why) => match why.cause() {
                 // That is no failure of anybody.
-                Failure::NoAdapter => None,
+                Failure::NoAdapter | Failure::NobodyWaits => None,
                 cause => Some(cause.to_string()),
             },
         };
@@ -487,7 +527,8 @@ impl<'a> Asking<'a> {
         }
         let answer = match &mut self.run {
             Run::On { program, .. } => {
-                exchange(program, question, self.adapters.limits, self.until)
+                let limits = self.adapters.limits;
+                exchange(program, question, limits, self.until, self.is_waited_for)
             }
             Run::Failed(why) => return Err(why.clone()),
             Run::NotYet | Run::Done => return Err(Failure::Ended),
@@ -500,8 +541,13 @@ impl<'a> Asking<'a> {
     }
 
     fn begin(&mut self) -> Result<(Program, Turn<'a>), Failure> {
-        let turn = self.turns.wait(self.project, self.until);
-        let turn = turn.ok_or(Failure::NoTurn)?;
+        let turn = self
+            .turns
+            .wait(self.project, self.until, self.is_waited_for)?;
+        // It can have come only because the caller before this one is gone too.
+        if !(self.is_waited_for)() {
+            return Err(Failure::NobodyWaits);
+        }
         let approved = self.adapters.approved(self.project);
         let approved = approved.map_err(|error| Failure::Approval(error.to_string()))?;
         let approved = approved.ok_or(Failure::NoAdapter)?;
@@ -526,13 +572,14 @@ fn exchange<Q: Question>(
     question: &Q,
     limits: Limits,
     end_of_call: Instant,
+    is_waited_for: &dyn Fn() -> bool,
 ) -> Result<Q::Answer, Failure> {
     // Nobody can guess it, so an answer from before the question has another one.
     let id = new_id().map_err(|error| Failure::NotRun(error.to_string()))?;
     let line = asked(&id, question).map_err(Failure::NotRun)?;
     let until = (Instant::now() + limits.question).min(end_of_call);
     let said = program
-        .exchange(&line, until)
+        .exchange(&line, until, is_waited_for)
         .map_err(|failure| match failure {
             Failure::TooSlow if until == end_of_call => Failure::OutOfTime,
             other => other,

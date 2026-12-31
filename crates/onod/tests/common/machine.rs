@@ -5,7 +5,7 @@ use onod::{
     daemon::Daemon,
     decision::{Decisions, Restarts},
     engine::Settings,
-    handoff::adapter::ProjectAdapters,
+    handoff::adapter::{Limits, ProjectAdapters},
     worker::{
         WorkerStatus,
         link::{Approval, Approvals, HostName, Link, Token, WorkerUrl},
@@ -41,6 +41,8 @@ pub struct Machine {
     /// Where nobody answers, unless a test puts a server there.
     pub rex: PathBuf,
     pub dir: Directory,
+    /// Of the calls that ask a project's adapter.
+    pub limits: Limits,
     /// The host's own directory, where its transcripts can be.
     host: Option<Directory>,
 }
@@ -65,6 +67,7 @@ impl Machine {
             daemon: None,
             worker: TcpListener::bind("127.0.0.1:0").unwrap(),
             rex: dir.0.join("no-rex.sock"),
+            limits: Limits::USUAL,
             dir,
         }
     }
@@ -106,7 +109,8 @@ impl Machine {
             project_adapters: ProjectAdapters::at(
                 self.dir.0.join("etc"),
                 fs::metadata(&self.dir.0).unwrap().uid(),
-            ),
+            )
+            .with_limits(self.limits),
         };
         self.daemon = Some(Daemon::start(settings).unwrap());
     }

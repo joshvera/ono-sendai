@@ -1,6 +1,6 @@
 //! Who may read the records of handoffs (RFD 0017, section 3), and where these are.
 use super::*;
-use crate::handoff::{self, Refused};
+use crate::handoff::{self, Refused, adapter::Limits};
 use ono_handoff::names::ProjectId;
 
 /// The agent that asks.
@@ -17,6 +17,11 @@ impl Engine {
     /// Whether the worker of this connection has said that it knows `look_up`.
     pub(crate) fn worker_takes_lookups(&mut self, does: bool) {
         self.questions.takes_lookups = does;
+    }
+
+    /// How long a call may take.
+    pub(crate) fn adapter_limits(&self) -> Limits {
+        self.settings.project_adapters.limits()
     }
 
     /// Nothing is read under the engine's lock but this.

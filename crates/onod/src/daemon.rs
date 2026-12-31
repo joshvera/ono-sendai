@@ -406,7 +406,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             ipc::send(stream, &response)
         }
         Request::Undecided { session } => {
-            let told = ask_worker(shared, stream, Question::Prompts { session })?;
+            let told = ask_worker(shared, stream, Question::Prompts { session }, None)?;
             let response = match told {
                 Ok(Told::Prompts(prompts)) => Response::Undecided { prompts },
                 Ok(Told::Settled | Told::Restart(_) | Told::Found(_)) => Response::Done,
@@ -418,7 +418,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             let approved = shared.engine()?.approved(&settle);
             let response = match approved {
                 None => Response::NotApproved,
-                Some(decide) => match ask_worker(shared, stream, decide)? {
+                Some(decide) => match ask_worker(shared, stream, decide, None)? {
                     Ok(_) => Response::Done,
                     Err(message) => Response::Error { message },
                 },
@@ -508,7 +508,7 @@ fn take_report(
         Err(why) => return Ok(Err(Untaken::Summary(why))),
     };
     wait_for_tab(shared, caller)?;
-    wait_for_hello(shared)?;
+    wait_for_hello(shared, || true)?;
     let taken = change(shared, |engine| {
         let waits = || said.patience() == Patience::Waits;
         engine.report_status(caller, marks, state, &summary, waits)
@@ -525,7 +525,7 @@ fn adopt(
     name: Option<String>,
     emoji: Option<String>,
 ) -> io::Result<Result<(), String>> {
-    wait_for_hello(shared)?;
+    wait_for_hello(shared, || true)?;
     let asked = change(shared, |engine| engine.ask_to_adopt(session, name, emoji))?;
     let request = match asked {
         Ok(request) => request,
@@ -538,13 +538,18 @@ fn adopt(
     Ok(Err("nobody waits for it".into()))
 }
 
-/// For `ono settle`, and for what an agent reads of a task.
+/// For `ono settle`, and for what an agent reads of a task. `until` is when the whole call has to be over, if it has an end.
 fn ask_worker(
     shared: &Shared,
     stream: &UnixStream,
     question: Question,
+    until: Option<Instant>,
 ) -> io::Result<Result<Told, String>> {
-    wait_for_hello(shared)?;
+    let has_time = || until.is_none_or(|until| Instant::now() < until);
+    if !wait_for_hello(shared, || has_time() && (until.is_none() || !gone(stream)))? || !has_time()
+    {
+        return Ok(Err("the time for this call was over".into()));
+    }
     let late = match question {
         Question::LookUp { .. } => "the worker did not answer in time",
         Question::Prompts { .. } | Question::Restart { .. } => {
@@ -558,7 +563,8 @@ fn ask_worker(
         Ok(request) => request,
         Err(message) => return Ok(Err(message)),
     };
-    let limit = Some(WORKER_ANSWERS);
+    let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+    let limit = Some(left.map_or(WORKER_ANSWERS, |left| left.min(WORKER_ANSWERS)));
     if let Some(told) = wait_for(shared, stream, limit, |engine| engine.told(&request))? {
         return Ok(told);
     }
@@ -566,12 +572,15 @@ fn ask_worker(
     Ok(Err(late.into()))
 }
 
-/// A worker may still say what it knows.
-fn wait_for_hello(shared: &Shared) -> io::Result<()> {
+/// A worker may still say what it knows. False if it has not, and there is no more reason to wait for it.
+fn wait_for_hello(shared: &Shared, is_worth_it: impl Fn() -> bool) -> io::Result<bool> {
     while shared.engine()?.awaits_hello() {
+        if !is_worth_it() {
+            return Ok(false);
+        }
         shared.wait_for_change(Duration::from_millis(100))?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// None once the caller has gone, or after `limit`.
@@ -713,11 +722,9 @@ fn watch(shared: &Shared, stream: &UnixStream, only: Option<&str>, all: bool) ->
     Ok(())
 }
 
-fn gone(mut stream: &UnixStream) -> bool {
-    match io::Read::read(&mut stream, &mut [0]) {
-        Ok(_) => true,
-        Err(e) => e.kind() != io::ErrorKind::WouldBlock,
-    }
+/// Nothing more is said on these connections, so anything to read is the end. It never waits, also if the stream would.
+fn gone(stream: &UnixStream) -> bool {
+    !ipc::is_silent(stream)
 }
 
 fn default_rex_dir(home: &Path) -> PathBuf {

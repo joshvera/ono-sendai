@@ -584,7 +584,7 @@ fn nothing_is_run_that_others_than_an_administrator_can_change() {
     let owner = fs::metadata(&etc).unwrap().uid();
     let foreign = ProjectAdapters::at(etc, owner + 1);
     others_can(foreign.whole(&p, &sha256), "another owner");
-    let mut asking = Asking::new(&foreign, &p, &setup.turns);
+    let mut asking = Asking::new(&foreign, &p, &setup.turns, &|| true);
     assert!(matches!(
         content(&mut asking, &p),
         Err(Failure::Approval(_))
@@ -751,8 +751,9 @@ fn whoever_waits_too_long_gets_no_answer_and_leaves_the_line() {
     let short = setup.adapters.clone().with_limits(adapter::Limits {
         question: Duration::from_secs(20),
         call: Duration::from_millis(200),
+        ..adapters::LONG
     });
-    let mut waits = Asking::new(&short, &p, &setup.turns);
+    let mut waits = Asking::new(&short, &p, &setup.turns, &|| true);
     let began = Instant::now();
     assert_eq!(content(&mut waits, &p), Err(Failure::NoTurn));
     assert!(began.elapsed() >= Duration::from_millis(190));
@@ -762,4 +763,45 @@ fn whoever_waits_too_long_gets_no_answer_and_leaves_the_line() {
     has_it.end();
     let mut next = setup.asking(&p);
     assert_eq!(content(&mut next, &p), Ok(ContentFact::Matches));
+}
+
+/// A harness gives up a call long before onod would, and then asks again. What it left behind must not be in the way of that.
+#[test]
+fn a_call_that_nobody_waits_for_ends_its_program_or_leaves_the_line() {
+    let dir = Directory::create();
+    let (setup, p) = (Setup::new(&dir.0), project("p"));
+    let pid = dir.0.join("pid");
+    let script = format!("echo $$ >> '{}'\nsleep 60", pid.display());
+    setup.set(&p, &script);
+    let (runs, waits) = (AtomicBool::new(true), AtomicBool::new(true));
+    let ask = |is_waited_for: &AtomicBool| {
+        let is_waited_for = || is_waited_for.load(Ordering::Relaxed);
+        let mut asking = Asking::new(&setup.adapters, &p, &setup.turns, &is_waited_for);
+        let answer = content(&mut asking, &p);
+        assert!(asking.notes().is_empty(), "{:?}", asking.notes());
+        answer
+    };
+    thread::scope(|scope| {
+        let first = scope.spawn(|| ask(&runs));
+        let program = written(&pid);
+        let second = scope.spawn(|| ask(&waits));
+        thread::sleep(Duration::from_millis(50));
+
+        // The one in the line goes first. The other is not disturbed.
+        let began = Instant::now();
+        waits.store(false, Ordering::Relaxed);
+        assert_eq!(second.join().unwrap(), Err(Failure::NobodyWaits));
+        assert!(is_alive(&program) && !first.is_finished());
+        runs.store(false, Ordering::Relaxed);
+        assert_eq!(first.join().unwrap(), Err(Failure::NobodyWaits));
+        assert!(!is_alive(&program));
+        assert!(began.elapsed() < Duration::from_secs(10));
+    });
+    // Its turn has come, and nobody is there for it.
+    let mut asking = Asking::new(&setup.adapters, &p, &setup.turns, &|| false);
+    assert_eq!(content(&mut asking, &p), Err(Failure::NobodyWaits));
+    assert_eq!(fs::read_to_string(&pid).unwrap().lines().count(), 1);
+
+    setup.set(&p, &saying(r#""matches""#, "[]", r#""open""#));
+    assert_eq!(content(&mut setup.asking(&p), &p), Ok(ContentFact::Matches));
 }

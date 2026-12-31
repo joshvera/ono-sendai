@@ -16,6 +16,7 @@ pub const APPROVED_AT: u64 = 1_700_000_000_000;
 pub const LONG: Limits = Limits {
     question: Duration::from_secs(20),
     call: Duration::from_secs(40),
+    with_ono: Duration::from_secs(60),
 };
 
 /// One onod's directory and the administrator's.
@@ -42,12 +43,14 @@ impl Setup {
         self.adapters = self.adapters.with_limits(Limits {
             question: Duration::from_millis(question),
             call: Duration::from_millis(call),
+            ..LONG
         });
         self
     }
 
+    /// For a caller that waits as long as it takes.
     pub fn asking<'a>(&'a self, project: &'a ProjectId) -> Asking<'a> {
-        Asking::new(&self.adapters, project, &self.turns)
+        Asking::new(&self.adapters, project, &self.turns, &|| true)
     }
 
     /// Where a person has the program, before `ono handoff adapter set` keeps a copy of it.

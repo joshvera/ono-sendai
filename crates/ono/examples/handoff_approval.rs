@@ -249,6 +249,7 @@ fn command(
 const LIMITS: Limits = Limits {
     question: Duration::from_secs(60),
     call: Duration::from_secs(120),
+    with_ono: Duration::from_secs(120),
 };
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize)]
@@ -501,7 +502,7 @@ impl Machine {
             fs::remove_file(file)?;
         }
         let id: &ProjectId = kept(project.id()?);
-        let mut asking = Asking::new(self.adapters, id, self.turns);
+        let mut asking = Asking::new(self.adapters, id, self.turns, &|| true);
         let content = ContentRef {
             locator: "notes/a.md".try_into()?,
             sha256: Digest::of(b"text"),

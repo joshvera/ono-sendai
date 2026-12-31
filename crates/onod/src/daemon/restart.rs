@@ -404,7 +404,7 @@ fn ask(shared: &Shared, session: &str, apply: bool) -> io::Result<Result<Restart
         session: session.to_owned(),
         apply,
     };
-    wait_for_hello(shared)?;
+    wait_for_hello(shared, || true)?;
     let request = match change(shared, |engine| engine.pose(question))? {
         Ok(request) => request,
         Err(refusal) => return Ok(Err(refusal)),

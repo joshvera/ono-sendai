@@ -9,7 +9,7 @@ use crate::{Outcome, args::Args, config::State};
 use ono_handoff::names::Scope;
 use ono_harnesses::{event::ReportState, report};
 use onod::{
-    handoff::{self, Known, KnownOf},
+    handoff::{self, Known, KnownOf, adapter::Limits},
     ipc::{self, Receiver, Request, Response},
     report::{MOST, Mark, Summary},
 };
@@ -148,13 +148,11 @@ impl Tools {
     }
     /// How long onod may take.
     fn timeout(self) -> Duration {
-        Duration::from_secs(match self {
+        match self {
             // It reads the tab meanwhile, which takes it less than a second.
-            Self::Report => 5,
-            // It has 30 seconds for the project's adapter. Then it asks the worker three times or more, with
-            // up to ten seconds each, and it runs git.
-            Self::Handoff => 80,
-        })
+            Self::Report => Duration::from_secs(5),
+            Self::Handoff => HANDOFF_WAITS,
+        }
     }
     /// What the model reads if onod was not asked, or said no.
     fn failed(self, why: impl Display) -> String {
@@ -222,6 +220,14 @@ impl Tools {
         }
     }
 }
+
+/// onod gives up the adapter and the worker by itself before this. What is left is for git.
+const HANDOFF_WAITS: Duration = Limits::USUAL
+    .with_ono
+    .saturating_add(Duration::from_secs(5));
+/// Codex hangs up on a tool after so long, unless its configuration says otherwise, and the model then reads nothing of what is here.
+const CODEX_WAITS: Duration = Duration::from_secs(60);
+const _: () = assert!(HANDOFF_WAITS.as_secs() < CODEX_WAITS.as_secs());
 
 /// So that no failure reads as an empty list.
 const NOTHING_SAID: &str = "This says nothing about any task: something can be open or started.";

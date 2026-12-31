@@ -1,5 +1,5 @@
 //! One run of an adapter: a process group of its own, with nothing of onod's but three pipes.
-use crate::handoff::adapter::{Failure, PATH};
+use crate::handoff::adapter::{Failure, GLANCE, PATH};
 use std::{
     env,
     io::{self, ErrorKind, Read, Write},
@@ -95,7 +95,12 @@ impl Program {
     }
 
     /// Writes the question, and gives the line that comes next. That can be one from before the question.
-    pub fn exchange(&mut self, question: &[u8], until: Instant) -> Result<Vec<u8>, Failure> {
+    pub fn exchange(
+        &mut self,
+        question: &[u8],
+        until: Instant,
+        is_waited_for: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>, Failure> {
         let Self {
             pipes, said, aside, ..
         } = self;
@@ -120,6 +125,9 @@ impl Program {
             let is_full = said.len() >= LONGEST;
             if is_full && left.is_empty() {
                 return Err(Failure::TooLong);
+            }
+            if !is_waited_for() {
+                return Err(Failure::NobodyWaits);
             }
             let ready = pipes.wait(!left.is_empty(), !is_full, until)?;
             if ready.errors {
@@ -183,7 +191,7 @@ struct Ready {
 }
 
 impl Pipes {
-    /// Until one of them is ready. The error output is always read, so that it cannot block the program.
+    /// Until one of them is ready, and not for long at once. The error output is always read, so that it cannot block the program.
     fn wait(&self, writes: bool, reads: bool, until: Instant) -> Result<Ready, Failure> {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -201,6 +209,7 @@ impl Pipes {
             wanted(reads.then(|| self.answers.as_raw_fd()), libc::POLLIN),
             wanted(errors, libc::POLLIN),
         ];
+        let left = left.min(GLANCE);
         // Not less than what is left, or it would turn in circles at the end.
         let left = libc::c_int::try_from(left.as_millis() + 1).unwrap_or(libc::c_int::MAX);
         // SAFETY: `files` is writable for its length.

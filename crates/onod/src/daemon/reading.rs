@@ -5,7 +5,7 @@ use crate::{
     clock::SystemClock,
     delivery::Clock,
     engine::Reader,
-    handoff::{self, Ono, Unanswered, Untold, Wanted, adapter::Asking},
+    handoff::{self, Ono, Refused, Unanswered, Untold, Wanted, adapter::Asking},
 };
 use ono_handoff::{
     git::GitStore,
@@ -18,6 +18,8 @@ pub(super) struct Worker<'a> {
     shared: &'a Shared,
     stream: &'a UnixStream,
     reader: &'a Reader,
+    /// All of the call has to be over then.
+    until: Instant,
 }
 
 impl Ono for Worker<'_> {
@@ -31,7 +33,10 @@ impl Ono for Worker<'_> {
             project: self.reader.project.clone(),
             wanted,
         };
-        let told = ask_worker(self.shared, self.stream, question)
+        if gone(self.stream) {
+            return Err(Unanswered::Because("nobody waits for the answer".into()));
+        }
+        let told = ask_worker(self.shared, self.stream, question, Some(self.until))
             .map_err(|error| Unanswered::Because(error.to_string()))?;
         match told.map_err(Unanswered::Because)? {
             Told::Found(Some(answers)) => Ok(answers),
@@ -50,8 +55,13 @@ pub(super) fn read<T>(
     caller: &Caller,
     read: impl FnOnce(&GitStore, &ProjectId, &mut Worker, &mut Asking) -> Result<T, Untold>,
 ) -> io::Result<Result<T, Untold>> {
+    let began = Instant::now();
     wait_for_tab(shared, caller)?;
-    wait_for_hello(shared)?;
+    let limits = shared.engine()?.adapter_limits();
+    let until = began + limits.with_ono;
+    if !wait_for_hello(shared, || Instant::now() < until && !gone(stream))? {
+        return Ok(Err(Refused::TooEarly.into()));
+    }
     let reader = match shared.engine()?.reader(caller) {
         Ok(reader) => reader,
         Err(refused) => return Ok(Err(refused.into())),
@@ -60,6 +70,7 @@ pub(super) fn read<T>(
         shared,
         stream,
         reader: &reader,
+        until,
     };
     let Reader {
         project,
@@ -67,7 +78,8 @@ pub(super) fn read<T>(
         adapters,
         ..
     } = &reader;
-    let mut adapter = Asking::new(adapters, project, &shared.turns);
+    let is_waited_for = || !gone(stream);
+    let mut adapter = Asking::new(adapters, project, &shared.turns, &is_waited_for).within(until);
     let found = handoff::open(state, project)
         .and_then(|store| read(&store, project, &mut worker, &mut adapter));
     adapter.end();

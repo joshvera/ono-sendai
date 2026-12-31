@@ -360,6 +360,11 @@ impl Receiver<&UnixStream> {
     }
 }
 
+/// Whether nothing has come and the other end is open. Does not wait. What has come is lost.
+pub(crate) fn is_silent(stream: &UnixStream) -> bool {
+    matches!(glance(stream, &mut [0]), Ok(None))
+}
+
 /// What has come, up to this much of it: None if nothing has, and 0 bytes at the end of the
 /// stream. Does not wait, whatever the stream's own timeouts are.
 fn glance(stream: &UnixStream, room: &mut [u8]) -> io::Result<Option<usize>> {
