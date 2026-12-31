@@ -225,6 +225,11 @@ impl Rest {
         Self { ..self.after(), closed: self.is_quiet() }
     }
 
+    // The caller was there before the lock and leaves during the last look.
+    action close_as_caller_leaves(self) -> Rest {
+        Self { ..self.after(), closed: false }
+    }
+
     // The shell starts between the look and the close.
     action close_as_work_starts(self) -> Rest {
         require !self.job;
@@ -242,7 +247,7 @@ impl Rest {
     action closing(self) -> Rest {
         any {
             self.person_types(), self.person_clears(), self.job_starts(), self.job_ends(), self.close(), self.close_as_work_starts(),
-            self.rex_was_gone(), self.it_had_ended(),
+            self.close_as_caller_leaves(), self.rex_was_gone(), self.it_had_ended(),
         }
     }
 
@@ -429,6 +434,11 @@ test the_close_does_not_look_again {
     model = closing;
     coverage = partial;
     args = ["restart", "the_close_does_not_look_again"];
+}
+
+test the_close_ignores_cancellation {
+    ..the_close_does_not_look_again;
+    args = ["restart", "the_close_ignores_cancellation"];
 }
 
 test a_lost_rex_is_told_as_an_end {

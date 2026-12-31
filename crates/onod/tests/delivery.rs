@@ -13,7 +13,7 @@ use onod::log::Log;
 use onod::names::Names;
 use onod::process::ProcessIdentity;
 use onod::report::{MOST, Refused as Unreported, Summary};
-use onod::restarted::{Closing, close_at_rest};
+use onod::restarted::{Closing, RestartStep, close_at_rest, close_for_restart};
 use onod::worker::link::Approvals;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -1020,8 +1020,8 @@ fn only_a_later_stop_says_that_agys_background_work_is_over() {
     }
 }
 
-/// A session at rest, whose shell starts to work while the close looks at it.
-struct Late(Host);
+/// A session at rest. During the last look either the caller leaves or a shell starts.
+struct Late(Host, Option<std::os::unix::net::UnixStream>);
 
 impl Closing for Late {
     type Done = ();
@@ -1031,6 +1031,10 @@ impl Closing for Late {
     }
 
     fn hear(&mut self) -> io::Result<()> {
+        if let Some(caller) = self.1.take() {
+            drop(caller);
+            return Ok(());
+        }
         self.0
             .queue(RecordId::Named("shell".into()), Status::Working);
         self.0.flush();
@@ -1051,8 +1055,20 @@ fn what_comes_in_during_the_last_look_keeps_the_tab_open() {
     let mut h = Host::new(Harness::Claude);
     h.report(Status::Idle);
     assert_eq!(
-        close_at_rest(&mut Late(h)).unwrap(),
+        close_at_rest(&mut Late(h, None)).unwrap(),
         Err(Unrest::Busy(BusyState::Working))
+    );
+}
+
+#[test]
+fn a_caller_that_leaves_during_the_last_look_keeps_the_tab_open() {
+    let (stream, caller) = std::os::unix::net::UnixStream::pair().unwrap();
+    stream.set_nonblocking(true).unwrap();
+    let mut steps = Late(ready(), Some(caller));
+    let result = close_for_restart(&mut steps, &stream).unwrap();
+    assert!(
+        matches!(result, RestartStep::Refused(why) if why.contains("ono went away")),
+        "the restart did not report cancellation"
     );
 }
 

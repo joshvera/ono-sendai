@@ -10,13 +10,13 @@ use onod::{
     delivery::Unrest,
     ipc::{Holder, Outcome},
     process::ProcessIdentity,
-    restarted::{Closing, Finish, Successor, close_at_rest, not_closed},
+    restarted::{Closing, Finish, Successor, close_for_restart, not_closed},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, BufRead},
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, net::UnixStream},
 };
 
 #[derive(Deserialize)]
@@ -70,6 +70,8 @@ struct Close<'a> {
     host: &'a mut Host,
     work_starts: bool,
     started: bool,
+    leaving: Option<UnixStream>,
+    closed: bool,
 }
 
 impl Closing for Close<'_> {
@@ -81,6 +83,7 @@ impl Closing for Close<'_> {
     }
 
     fn hear(&mut self) -> io::Result<()> {
+        drop(self.leaving.take());
         if self.work_starts {
             self.started = true;
             let shell = RecordId::Named("shell".into());
@@ -95,6 +98,7 @@ impl Closing for Close<'_> {
     }
 
     fn close(&mut self) -> io::Result<()> {
+        self.closed = true;
         Ok(())
     }
 }
@@ -216,14 +220,23 @@ impl Driver {
                 next.kept = found == Some(Unrest::Background);
             }
             "close_as_work_starts" if next.job => return Ok("refused"),
-            "close" | "close_as_work_starts" => {
+            "close" | "close_as_work_starts" | "close_as_caller_leaves" => {
+                let (stream, caller) = UnixStream::pair()?;
+                stream.set_nonblocking(true)?;
                 let work_starts = action == "close_as_work_starts";
                 let close = &mut Close {
                     host: h,
                     work_starts,
                     started: false,
+                    leaving: if action == "close_as_caller_leaves" {
+                        Some(caller)
+                    } else {
+                        None
+                    },
+                    closed: false,
                 };
-                next.closed = close_at_rest(close)?.is_ok();
+                close_for_restart(close, &stream)?;
+                next.closed = close.closed;
                 next.job |= close.started;
             }
             "rex_was_gone" | "it_had_ended" => {

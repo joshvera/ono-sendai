@@ -8,7 +8,7 @@ use crate::{
     delivery::Unrest,
     engine::{Action, CloseOf, HostCommand, Next, Question, Refused, Restarted, Told, new_id},
     ipc::{self, Candidate, Holder, Outcome, Response, Targets},
-    restarted::{Successor, close_at_rest, not_closed},
+    restarted::{CANCELLED, RestartStep, Successor, close_for_restart, not_closed},
 };
 use ono_harnesses::event::HostReport;
 use std::{
@@ -216,7 +216,7 @@ fn close(
     loop {
         stream.set_nonblocking(true)?;
         let refused = if gone(stream) {
-            Some("ono went away, so nothing was closed".to_owned())
+            Some(CANCELLED.to_owned())
         } else if looked && !rested && Instant::now() >= deadline {
             Some(format!("it was not at rest in time: {last}"))
         } else {
@@ -253,24 +253,21 @@ fn close(
         // The last checks and the close are one step, so nothing of onod's comes between.
         let next = change(shared, |engine| {
             if let Some(why) = engine.restart_refusal(session, caller) {
-                return Ok(Err(why));
+                return Ok(RestartStep::Refused(why));
             }
             let steps = &mut CloseOf {
                 engine,
                 command: &command,
             };
-            close_at_rest(steps).map(Ok)
+            close_for_restart(steps, stream)
         })?;
-        let next = match next {
-            Ok(next) => next,
-            Err(why) => {
+        match next {
+            RestartStep::Refused(why) => {
                 outcome.error = Some(why);
                 return Ok(false);
             }
-        };
-        match next {
-            Err(why) => last = why,
-            Ok(Next::Rex(work)) => {
+            RestartStep::Wait(why) => last = why,
+            RestartStep::Started(Next::Rex(work)) => {
                 let finished = work.run();
                 let report = change(shared, |engine| engine.complete(finished))?;
                 let confirmed = matches!(
@@ -287,11 +284,11 @@ fn close(
                 }
                 return Ok(true);
             }
-            Ok(Next::Done(report)) => {
+            RestartStep::Started(Next::Done(report)) => {
                 outcome.error = Some(not_closed(&report));
                 return Ok(false);
             }
-            Ok(Next::Wait | Next::Unknown) => shared.wait_for_change(AGAIN)?,
+            RestartStep::Started(Next::Wait | Next::Unknown) => shared.wait_for_change(AGAIN)?,
         }
     }
 }

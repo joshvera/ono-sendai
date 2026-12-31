@@ -5,7 +5,7 @@ use crate::{
     ipc::{Holder, Outcome},
 };
 use ono_harnesses::event::{BusyState, HostReport, HostResult};
-use std::io;
+use std::{io, os::unix::net::UnixStream};
 
 /// How far the new tab has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,16 +127,43 @@ pub trait Closing {
     fn close(&mut self) -> io::Result<Self::Done>;
 }
 
-/// Closes a session that is at rest. The error says why it is not.
-pub fn close_at_rest<C: Closing>(steps: &mut C) -> io::Result<Result<C::Done, Unrest>> {
+fn unrest<C: Closing>(steps: &mut C) -> io::Result<Option<Unrest>> {
     if let Some(why) = steps.look()? {
-        return Ok(Err(why));
+        return Ok(Some(why));
     }
     steps.hear()?;
-    if let Some(why) = steps.known()? {
+    steps.known()
+}
+
+/// Closes a session that is at rest. The error says why it is not.
+pub fn close_at_rest<C: Closing>(steps: &mut C) -> io::Result<Result<C::Done, Unrest>> {
+    if let Some(why) = unrest(steps)? {
         return Ok(Err(why));
     }
     steps.close().map(Ok)
+}
+
+pub(crate) const CANCELLED: &str = "ono went away, so nothing was closed";
+
+pub enum RestartStep<T> {
+    Refused(String),
+    Wait(Unrest),
+    Started(T),
+}
+
+/// Under the engine lock. The caller can leave while we wait for the lock
+/// or read the tab, so check its nonblocking socket just before starting the close.
+pub fn close_for_restart<C: Closing>(
+    steps: &mut C,
+    stream: &UnixStream,
+) -> io::Result<RestartStep<C::Done>> {
+    if let Some(why) = unrest(steps)? {
+        return Ok(RestartStep::Wait(why));
+    }
+    if crate::daemon::gone(stream) {
+        return Ok(RestartStep::Refused(CANCELLED.into()));
+    }
+    steps.close().map(RestartStep::Started)
 }
 
 #[cfg(test)]

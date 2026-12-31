@@ -11,6 +11,7 @@ const LOOKS_AT_COMPOSER: Bool;
 const SEES_BACKGROUND: Bool;
 const TYPES_NOTHING_WHILE_WAITING: Bool;
 const STOPS_IF_CALLER_GONE: Bool;
+const RECHECKS_CALLER_AT_CLOSE: Bool;
 const FINISHES_WITHOUT_CALLER: Bool;
 const WAITS_FOR_THE_WORKER_TO_HEAR: Bool;
 const ONLY_A_VACANT_ROLE: Bool;
@@ -254,6 +255,7 @@ impl World {
 
     action close(self) -> World {
         require self.phase == Looked;
+        require RECHECKS_CALLER_AT_CLOSE ==> self.caller;
         Self {
             ..self,
             phase: Closing,
@@ -392,6 +394,11 @@ impl World {
         !self.closed_unopenable
     }
 
+    // The caller can leave after the look, even while onod waits for the engine.
+    fn caller_is_there_at_close(self, after: World) -> Bool {
+        self.old == Open && after.old == Closed ==> self.caller
+    }
+
     // At the moment it is said.
     fn what_is_said_is_true(self, after: World) -> Bool {
         self.phase != Over && after.phase == Over ==> match after.said {
@@ -416,6 +423,7 @@ model restart {
     const SEES_BACKGROUND = true;
     const TYPES_NOTHING_WHILE_WAITING = true;
     const STOPS_IF_CALLER_GONE = true;
+    const RECHECKS_CALLER_AT_CLOSE = true;
     const FINISHES_WITHOUT_CALLER = true;
     const WAITS_FOR_THE_WORKER_TO_HEAR = true;
     const ONLY_A_VACANT_ROLE = true;
@@ -438,7 +446,7 @@ model restart {
         World::no_newer_conversation_is_left_behind,
         World::nothing_is_closed_that_cannot_be_reopened,
     ];
-    step_properties = [World::what_is_said_is_true];
+    step_properties = [World::what_is_said_is_true, World::caller_is_there_at_close];
     deadlock = false;
 }
 
@@ -503,6 +511,12 @@ model says_restored_whatever_happened {
     ..restart;
     const SAYS_WHERE_THE_ROLE_IS = false;
     expect = step_property(World::what_is_said_is_true);
+}
+
+model checks_the_caller_only_before_the_lock {
+    ..restart;
+    const RECHECKS_CALLER_AT_CLOSE = false;
+    expect = step_property(World::caller_is_there_at_close);
 }
 
 model leaves_it_to_a_caller_that_is_gone {

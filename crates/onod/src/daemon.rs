@@ -723,7 +723,7 @@ fn watch(shared: &Shared, stream: &UnixStream, only: Option<&str>, all: bool) ->
 }
 
 /// Nothing more is said on these connections, so anything to read is the end. It never waits, also if the stream would.
-fn gone(stream: &UnixStream) -> bool {
+pub(crate) fn gone(stream: &UnixStream) -> bool {
     !ipc::is_silent(stream)
 }
 
