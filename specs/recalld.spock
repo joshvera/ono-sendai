@@ -404,6 +404,45 @@ impl Store {
         }
     }
 
+    // Collapse the discovery, read and atomic commit to a completed pass.
+    action record_copy(self) -> Store {
+        require self.up;
+        require let Some(lines) = self.file;
+        require lines != [];
+        if self.forgetting == Done {
+            self
+        } else {
+            let continues = Store::begins_with(lines, self.record[self.generation]);
+            let g = if continues { self.generation } else { self.generation + 1 };
+            require g <= REWRITES;
+            Store {
+                ..self,
+                known: true,
+                record: self.record.update(g, lines),
+                generation: g,
+                position: lines.len(),
+            }
+        }
+    }
+
+    action record_rewrite(self) -> Store {
+        require let Some(lines) = self.file;
+        require lines.len() > 1 && self.record[self.generation] == lines;
+        Store { ..self, age: 2, had_time: true }.harness_writes_it_anew()
+    }
+
+    action record_forget(self) -> Store {
+        require self.up && self.forgetting == Nobody;
+        Store { ..self.without_its_lines(), known: false, forgetting: Done }
+    }
+
+    action record_next(self) -> Store {
+        any {
+            self.harness_writes(), self.crashes(), self.starts(), self.record_copy(),
+            self.record_rewrite(), self.record_forget(),
+        }
+    }
+
     action next(self) -> Store {
         any {
             self.harness_writes(),
@@ -818,6 +857,15 @@ impl Files {
         }
     }
 
+    action record_next(self) -> Files {
+        any f: File {
+            self.harness_writes(f),
+            any to: Line { self.person_goes_back(f, to), },
+            self.harness_writes_it_anew(f),
+            any s: Source { self.pass_goes_on(f, s), self.pass_begins_a_source(f, s), },
+        }
+    }
+
     action next(self) -> Files {
         any {
             any f: File {
@@ -1017,7 +1065,9 @@ struct Cleans {
 }
 
 impl Cleans {
-    action init() -> Cleans {
+    action init() -> Cleans { Cleans::empty_record() }
+
+    fn empty_record() -> Cleans {
         Cleans {
             up: true,
             is_newer: false,
@@ -1373,6 +1423,51 @@ impl Cleans {
         Self {
             ..self,
             is_between: true,
+        }
+    }
+
+    // Start with a bare line from older rules. A command releases its
+    // outstanding reader only after SQLite has reported a busy checkpoint.
+    action record_init() -> Cleans {
+        let empty = Cleans::empty_record();
+        Cleans {
+            ..empty, is_newer: true, has_row: true,
+            record: empty.record.update(RepeatsIt, Some(WithSecret)),
+        }
+    }
+
+    action late_name(self) -> Cleans {
+        require self.search == None && self.record[NamesIt] == None;
+        let now = self.into_the_record(Rewritten {
+            spots: self.stored(), knows_the_secret: true, is_for_a_copy: true,
+        }, self.stored());
+        Cleans {
+            ..now.with_an_empty_log(), knows: true,
+            record: now.record.update(NamesIt, Some(Redacted)),
+            by_newer: now.by_newer.update(NamesIt, true),
+        }
+    }
+
+    action record_redact(self) -> Cleans {
+        require !self.by_newer[RepeatsIt];
+        let now = self.into_the_record(Rewritten {
+            spots: self.stored(), knows_the_secret: false, is_for_a_copy: false,
+        }, self.stored());
+        Cleans { ..now, search: None }.with_an_empty_log()
+    }
+
+    action record_forget(self) -> Cleans {
+        Cleans {
+            ..self, has_row: false, record: {s -> None for s: Spot},
+            knows: false, has_tombstone: true, traces: {}, search: None, said_forgotten: true,
+        }
+    }
+
+    action record_next(self) -> Cleans {
+        require !self.has_tombstone;
+        any {
+            self.late_name(), self.search_begins(), self.search_ends(),
+            self.record_redact(), self.record_forget(),
         }
     }
 
@@ -2437,6 +2532,19 @@ impl Family {
         }
     }
 
+    // While the tombstones are committed, the next transaction can only
+    // remove the family. A restart finishes that transaction too.
+    action record_next(self) -> Family {
+        if self.is_asked && !self.is_done {
+            self.removes()
+        } else {
+            any {
+                any m: Member { self.begins(m), self.pass_sees(m), },
+                self.person_forgets(),
+            }
+        }
+    }
+
     action next(self) -> Family {
         any {
             any m: Member { self.begins(m), self.file_goes_away(m), self.pass_sees(m), },
@@ -2462,6 +2570,83 @@ model family {
     invariants = [Family::no_subagent_brings_it_back];
     step_properties = [];
 }
+
+// Real SQLite drives for step 2. Use the original state types and their
+// invariants, with no index. Commands finish when they would reply to a caller.
+
+model store_record {
+    ..store;
+    next = Store::record_next;
+}
+
+test store_drive {
+    model = store_record;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "recalld", "--example", "record", "--", "store"];
+    seeds = 48;
+    steps = 18;
+    disabled_every = 0;
+    coverage = strict;
+    expect = ok;
+}
+
+model files_record {
+    ..files;
+    next = Files::record_next;
+}
+
+test files_drive {
+    model = files_record;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "recalld", "--example", "record", "--", "files"];
+    seeds = 48;
+    steps = 18;
+    disabled_every = 0;
+    coverage = strict;
+    expect = ok;
+}
+
+model cleans_record {
+    ..cleans;
+    init = Cleans::record_init;
+    next = Cleans::record_next;
+}
+
+test cleans_drive {
+    model = cleans_record;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "recalld", "--example", "record", "--", "cleans"];
+    seeds = 48;
+    steps = 18;
+    disabled_every = 0;
+    coverage = strict;
+    expect = ok;
+}
+
+model family_record {
+    ..family;
+    next = Family::record_next;
+}
+
+test family_drive {
+    model = family_record;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "recalld", "--example", "record", "--", "family"];
+    seeds = 48;
+    steps = 18;
+    disabled_every = 0;
+    coverage = strict;
+    expect = ok;
+}
+
 
 model only_the_first_gets_a_tombstone {
     ..family;

@@ -1,0 +1,264 @@
+//! One writer. The listener queues complete requests. Only read-only requests
+//! may run while the writer holds a staged batch of harness input.
+use crate::{Record, Result, Status, db, directory, maintenance::Family};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, Permissions},
+    io::{self, BufRead, BufReader, Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{FileTypeExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
+    },
+    path::Path,
+    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    thread,
+    time::{Duration, Instant},
+};
+
+const PERIOD: Duration = Duration::from_secs(300);
+const SOCKET: &str = "recalld.sock";
+
+#[derive(Serialize, Deserialize)]
+pub enum Request {
+    Status,
+    Preview(String),
+    Forget(String),
+    Redact,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Reply {
+    Status(Status),
+    Preview(Family),
+    Waiting,
+    Forgotten,
+    Redacted(usize),
+    Failed(String),
+}
+
+fn send(socket: &mut UnixStream, reply: &Reply) -> Result<()> {
+    let mut data = serde_json::to_vec(reply)?;
+    data.push(b'\n');
+    socket.write_all(&data)?;
+    Ok(())
+}
+
+fn same_user(socket: &UnixStream) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let user = {
+        let (mut uid, mut gid) = (0, 0);
+        // SAFETY: both outputs are live and the descriptor belongs to socket.
+        if unsafe { libc::getpeereid(socket.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        uid
+    };
+    #[cfg(target_os = "linux")]
+    let user = {
+        let mut peer = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut size = size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: the supplied buffer is a ucred of the stated size.
+        if unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut peer).cast(),
+                &mut size,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        peer.uid
+    };
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if user != unsafe { libc::geteuid() } {
+        return Err("wrong socket owner".into());
+    }
+    Ok(())
+}
+
+struct Job {
+    socket: UnixStream,
+    request: Request,
+}
+
+impl Job {
+    fn read(socket: UnixStream) -> Result<Self> {
+        same_user(&socket)?;
+        let timeout = Some(Duration::from_secs(5));
+        socket.set_read_timeout(timeout)?;
+        socket.set_write_timeout(timeout)?;
+        let mut data = Vec::new();
+        BufReader::new((&socket).take(4096)).read_until(b'\n', &mut data)?;
+        if !data.ends_with(b"\n") {
+            return Err("expected a short command".into());
+        }
+        Ok(Self {
+            request: serde_json::from_slice(&data)?,
+            socket,
+        })
+    }
+
+    fn answer(mut self, reply: Result<Reply>) {
+        let _ = send(
+            &mut self.socket,
+            &reply.unwrap_or_else(|e| Reply::Failed(e.to_string())),
+        );
+    }
+
+    fn answer_read(self, record: &Record) -> Option<Self> {
+        let response = match &self.request {
+            Request::Status => record.status().map(Reply::Status),
+            Request::Preview(name) => record.family(name).map(Reply::Preview),
+            _ => return Some(self),
+        };
+        self.answer(response);
+        None
+    }
+
+    fn run(mut self, record: &mut Record) {
+        let mut told = false;
+        let mut progress = |state: &Record| {
+            if state.progress.waiting_for_readers && !told {
+                let _ = send(&mut self.socket, &Reply::Waiting);
+                told = true;
+            }
+            Ok(())
+        };
+        let reply = match &self.request {
+            Request::Forget(name) => record
+                .forget_with(name, &mut progress)
+                .map(|()| Reply::Forgotten),
+            Request::Redact => record.redact(&mut progress).map(Reply::Redacted),
+            _ => {
+                self.answer_read(record);
+                return;
+            }
+        };
+        self.answer(reply)
+    }
+}
+
+fn writer(mut record: Record, jobs: Receiver<Job>) -> Result<()> {
+    let mut due = Instant::now();
+    loop {
+        if due <= Instant::now() {
+            let mut next = None;
+            let start = Instant::now();
+            let _ = record.pass_with(&mut |record, _| {
+                if let Ok(job) = jobs.try_recv() {
+                    next = job.answer_read(record);
+                    if next.is_some() {
+                        return Err("pass interrupted by maintenance".into());
+                    }
+                }
+                Ok(())
+            });
+            if let Some(job) = next {
+                // pass_with has returned and dropped its entire in-flight batch.
+                record.progress.last_error = None;
+                job.run(&mut record);
+                continue;
+            }
+            due = start + PERIOD;
+        }
+        match jobs.recv_timeout(due.saturating_duration_since(Instant::now())) {
+            Ok(job) => job.run(&mut record),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Err("listener stopped".into()),
+        }
+    }
+}
+
+pub fn run(home: &Path) -> Result<()> {
+    let record = Record::open(home)?;
+    let path = directory(home).join(SOCKET);
+    match path.symlink_metadata() {
+        Ok(m) if m.file_type().is_socket() => fs::remove_file(&path)?,
+        Ok(_) => return Err("unexpected file at the socket path".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let listener = UnixListener::bind(&path)?;
+    fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+    let (sender, jobs) = mpsc::sync_channel(32);
+    thread::Builder::new()
+        .name("recalld commands".into())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                if let Ok(job) = Job::read(stream)
+                    && sender.send(job).is_err()
+                {
+                    break;
+                }
+            }
+        })?;
+    writer(record, jobs)
+}
+
+/// A command never opens the databases. The caller can ask launchd for a
+/// start, but cannot take the lock or become a second writer.
+pub fn ask(home: &Path, command: Request, start: impl FnOnce() -> Result<()>) -> Result<Reply> {
+    let dir = directory(home);
+    let connect = || -> Result<UnixStream> {
+        db::private_directory(&dir)?;
+        let socket = UnixStream::connect(dir.join(SOCKET))?;
+        same_user(&socket)?;
+        Ok(socket)
+    };
+    let mut socket = match connect() {
+        Ok(s) => s,
+        Err(_) => {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let started = start();
+            loop {
+                if let Ok(s) = connect() {
+                    break s;
+                }
+                if Instant::now() >= deadline {
+                    let reason = started.err().map(|e| format!(" ({e})")).unwrap_or_default();
+                    return Err(format!("recalld did not answer within 5 seconds{reason}").into());
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    serde_json::to_writer(&socket, &command)?;
+    socket.write_all(b"\n")?;
+    for line in BufReader::new(socket).lines() {
+        match serde_json::from_str(&line?)? {
+            Reply::Waiting => eprintln!("Waiting for active readers to release the record log."),
+            Reply::Failed(reason) => return Err(reason.into()),
+            reply => return Ok(reply),
+        }
+    }
+    Err("recalld disconnected before completing the command".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_local_peer_can_ask_for_status_over_a_socket_pair() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        serde_json::to_writer(&client, &Request::Status).unwrap();
+        client.write_all(b"\n").unwrap();
+        let job = Job::read(server).unwrap();
+        assert!(matches!(job.request, Request::Status));
+        job.answer(Ok(Reply::Redacted(17)));
+        assert!(matches!(
+            serde_json::from_reader(client).unwrap(),
+            Reply::Redacted(17)
+        ));
+    }
+}
