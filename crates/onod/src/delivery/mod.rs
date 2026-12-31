@@ -2,6 +2,7 @@
 //! The worker owns prompt text. Only identity and the pasted assignment survive.
 mod background;
 mod cause;
+mod clean_stop;
 mod held;
 mod input;
 mod marker;
@@ -12,6 +13,7 @@ mod rest;
 mod status;
 
 pub use background::Moved;
+pub use clean_stop::CleanStop;
 pub use note::{Abandoned, Ignored, Note, Refused, Unread};
 pub use parts::{FileId, Part, Sighting, Source};
 pub use rest::Unrest;
@@ -383,6 +385,9 @@ pub struct Session {
     /// Of the hook that is being handled.
     #[serde(skip)]
     spot: Option<parts::Spot>,
+    /// The last `Stop`, if it left nothing behind. An older file does not say.
+    #[serde(default)]
+    clean_stop: Option<CleanStop>,
     assignment: Option<Assignment>,
     pasted: Option<Assignment>,
     /// The assignment revision that the conversation is known to hold.
@@ -508,6 +513,7 @@ impl Session {
             located: BTreeMap::new(),
             parts: vec![],
             spot: None,
+            clean_stop: None,
             assignment: None,
             pasted: None,
             injected: None,

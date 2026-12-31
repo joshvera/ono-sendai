@@ -176,6 +176,19 @@ impl Session {
             native: sighting.native.clone(),
         });
     }
+    /// What a `Stop` that left nothing behind says, while its hook waits. None if no turn
+    /// is open, or if there is no file in which a later reply could be seen.
+    pub(super) fn stop_now(&self) -> Option<CleanStop> {
+        let spot = self.spot.as_ref()?;
+        let part = self.parts.get(spot.part)?;
+        part.file?;
+        Some(CleanStop {
+            turn: self.turn.as_ref()?.id.clone(),
+            conversation: part.conversation.clone(),
+            part: spot.part,
+            place: spot.hooked,
+        })
+    }
     pub(super) fn link(&mut self, key: Unresolved, turn: String, spot: Option<Spot>) {
         if let Some(spot) = spot {
             self.located.entry(turn.clone()).or_insert(Located {
@@ -207,6 +220,7 @@ impl Session {
         self.parts.clear();
         self.located.clear();
         self.spot = None;
+        self.clean_stop = None;
     }
     /// From here on the transcript is the account's that adopts the agent.
     pub(super) fn begin_parts_here(&mut self) {

@@ -1874,11 +1874,13 @@ impl Engine {
             // Without the worker nobody else may answer, so the agent asks in its tab.
             self.note(&format!("session {id} asks for an approval in its tab"));
         }
+        // What a process in the background left behind is not the tab's.
+        let left_nothing = sender == Sender::Tab && parsed.hook.left_nothing();
         if is_caught_up {
-            typed = self.pass_on(&id, &parsed, sighting.as_ref())?;
+            typed = self.pass_on(&id, &parsed, sighting.as_ref(), left_nothing)?;
         } else {
             self.without_rex(|engine| {
-                typed = engine.pass_on(&id, &parsed, sighting.as_ref())?;
+                typed = engine.pass_on(&id, &parsed, sighting.as_ref(), left_nothing)?;
                 Ok(())
             })?;
         }
@@ -1984,6 +1986,7 @@ impl Engine {
         id: &str,
         parsed: &Parsed,
         sighting: Option<&Sighting>,
+        left_nothing: bool,
     ) -> io::Result<bool> {
         let (moment, prompt) = (parsed.moment.clone(), parsed.prompt.as_deref());
         self.log.see(id, sighting)?;
@@ -2000,6 +2003,9 @@ impl Engine {
         let failure = parsed.hook.failure(self.clock.unix_ms() / 1000);
         if failure.is_some() || matches!(moment, Moment::Stopped { .. }) {
             self.log.stopped(id, failure)?;
+        }
+        if matches!(moment, Moment::Stopped { .. }) {
+            self.log.note_stop(id, left_nothing)?;
         }
         self.with_tab(id, Purpose::Look, |log, tab, clock| {
             log.hook(id, moment, prompt, tab, clock)

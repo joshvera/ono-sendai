@@ -619,6 +619,7 @@ impl Session {
             self.freeing.turned = true;
         }
         self.mark_end(turn, *outcome, gap);
+        self.forget_stop_of_another(turn);
         if matches!(subagents, Subagents::Count(n) if *n > 0) {
             self.owed.insert(turn.clone(), agents);
         }
