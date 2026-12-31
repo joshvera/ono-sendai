@@ -6,6 +6,7 @@ What `crates/ono-handoff` has to do, as models, and how its code is held to them
 - [`specs/handoff-recovery.spock`](../../specs/handoff-recovery.spock): what a new holder may conclude from the answers. `facts::assess`
 - [`specs/handoff-answers.spock`](../../specs/handoff-answers.spock): which answers count, and what each proves of which moment. `facts::Observed` and `facts::assess`
 - [`specs/handoff-store.spock`](../../specs/handoff-store.spock): who may add a revision, and which tasks are pending. `store::Store` and `pending::rebuild`
+- What was added to `handoff-answers.spock` since, for section 10 of the RFD, is in [a note of its own](2026-12-31-project-facts-model.md). It is not counted here
 - The head of each file has the first state, the steps, what a caller sees, the bounds and what is taken for granted
 - What was probed first: [ono](2026-12-30-what-ono-answers-a-new-holder.md) and [Git](2026-12-30-git-as-a-store.md)
 

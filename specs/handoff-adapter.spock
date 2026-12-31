@@ -1,0 +1,932 @@
+// Which program `onod` runs for a project, and how many at a time (RFD 0016, section 10). There is no code yet.
+//
+// What the program is asked, and which of its answers count, is `Asking` in specs/handoff-answers.spock: that needs the rules for
+// times which are there. Here nothing is asked and no fact is found. This is about files, a password and processes, so it is a spec
+// of its own. The two meet in one place: `has_program` there is what `Approval` decides here.
+//
+// - `Approval`: a person sets the program of a project, and `onod` starts a copy of it. Any process of the user can change the file
+//   at the path, damage a copy or exchange it, and call `ono` or `onod`. Only a person has the password.
+// - `Runs`: calls of `status` and `pending` come at any time, each for one project. Some programs never answer. Hooks come as well.
+//
+// Begins with: `Approval` with nothing set, any file at each path; `Runs` with no call.
+//
+// Steps of `Approval`: somebody puts another file at a path, exchanges or removes a copy. `ono handoff adapter set` copies and shows
+// the digest, then a person agrees or not. `onod` looks at the copy and starts it. The run ends. Steps of `Runs`: a call comes,
+// starts, is answered or runs out of time, its processes are ended. Time goes on only if nothing is left that `onod` would do at
+// once. `onod` can be started anew.
+//
+// A digest stands for the content that it is of, so two contents never have the same. The time is in steps, of which a call has
+// `LIMIT`. The five seconds for one question are no matter here.
+//
+// Taken for granted: only an administrator can write the approval, and killing the group ends all that the program has started. In
+// `Approval`, nobody exchanges a copy between the look and the start: `a_copy_can_be_exchanged_after_the_look` has what comes if
+// somebody does.
+
+type Project;
+
+// ─── Which program ───────────────────────────────────────────────────────────
+
+type Build;
+
+// Rules. A control turns one off.
+const RUNS_ONLY_THE_COPY: Bool;
+const LOOKS_BEFORE_EACH_RUN: Bool;
+const LOOKS_AND_STARTS_IN_ONE_STEP: Bool;
+const ONLY_A_PASSWORD_SETS_IT: Bool;
+const REFUSES_IF_NO_PASSWORD_IS_ASKED: Bool;
+const AN_APPROVAL_IS_FOR_ONE_PROJECT: Bool;
+const APPROVES_WHAT_IT_COPIED: Bool;
+const A_COPY_HAS_THE_NAME_OF_ITS_DIGEST: Bool;
+const COPIES_AGAIN_WHAT_IS_THERE: Bool;
+
+struct Setting {
+    project: Project,
+    shown: Build,
+}
+
+struct Run {
+    name: Build,
+    // What it really is.
+    content: Build,
+    // When it was started, a person had agreed to this very content for this project, and to nothing else since.
+    was_agreed: Bool,
+}
+
+struct Approval {
+    // `sudo` has a rule by which it asks for nothing.
+    asks_for_a_password: Bool,
+    at_path: Map<Project, Build>,
+    // In the folder of the project, by name.
+    copies: Map<Project, Map<Build, Option<Build>>>,
+    // In the file of the administrator.
+    approved: Map<Project, Option<Build>>,
+    setting: Option<Setting>,
+    // `onod` has looked at the copy and found it whole.
+    looked: Map<Project, Bool>,
+    running: Map<Project, Option<Run>>,
+    // No step looks at the rest. To what a person has agreed last.
+    agreed: Map<Project, Option<Build>>,
+    // `set` took away the approved copy, or changed the file of a run, before anybody had agreed to anything.
+    was_disturbed: Bool,
+    // `set` ended its first step, and the copy is not what it shows.
+    left_a_damaged_one: Bool,
+}
+
+impl Approval {
+    action init() -> Approval {
+        let at_path = one_of(maps({p for p: Project}, {b for b: Build}));
+        any asks_for_a_password: Bool {
+            Approval {
+                asks_for_a_password,
+                at_path,
+                copies: {p -> {b -> None for b: Build} for p: Project},
+                approved: {p -> None for p: Project},
+                setting: None,
+                looked: {p -> false for p: Project},
+                running: {p -> None for p: Project},
+                agreed: {p -> None for p: Project},
+                was_disturbed: false,
+                left_a_damaged_one: false,
+            }
+        }
+    }
+
+    // ─── Any process of the user ─────────────────────────────────────────────
+
+    action somebody_puts_another_file_there(self, p: Project, b: Build) -> Approval {
+        require self.at_path[p] != b;
+        Self {
+            ..self,
+            at_path: self.at_path.update(p, b),
+        }
+    }
+
+    action somebody_changes_a_copy(self, p: Project, name: Build, to: Option<Build>) -> Approval {
+        require self.copies[p][name] != None && self.copies[p][name] != to;
+        Self {
+            ..self,
+            copies: self.copies.update(p, self.copies[p].update(name, to)),
+        }
+    }
+
+    // ─── `ono handoff adapter set`, which an agent can call too ──────────────
+
+    // Under a fixed name, all copies of a project would be one file.
+    fn name_of(b: Build) -> Build {
+        if A_COPY_HAS_THE_NAME_OF_ITS_DIGEST {
+            b
+        } else {
+            choose any_name in {x for x: Build} {
+                true
+            }
+        }
+    }
+
+    action set_copies_and_shows(self, p: Project) -> Approval {
+        require self.setting == None;
+        let b = self.at_path[p];
+        let name = Approval::name_of(b);
+        let is_kept = self.copies[p][name] != None && !COPIES_AGAIN_WHAT_IS_THERE;
+        let copy = if is_kept { self.copies[p][name] } else { Some(b) };
+        let was_good = match self.approved[p] {
+            Some(good) => good != b
+            && self.copies[p][Approval::name_of(good)] == Some(good)
+            && Approval::name_of(good) == name,
+            None => false,
+        };
+        Self {
+            ..self,
+            copies: self.copies.update(p, self.copies[p].update(name, copy)),
+            setting: Some(Setting { project: p, shown: b }),
+            was_disturbed: self.was_disturbed || was_good,
+            left_a_damaged_one: self.left_a_damaged_one || copy != Some(b),
+        }
+    }
+
+    // What the administrator's file gets. The control takes the digest of the file at the path once more.
+    fn to_approve(self, s: Setting) -> Build {
+        if APPROVES_WHAT_IT_COPIED { s.shown } else { self.at_path[s.project] }
+    }
+
+    fn with_approved(self, p: Project, b: Build) -> Approval {
+        Approval {
+            ..self,
+            approved: self.approved.update(p, Some(b)),
+            // The control has copied what it approves.
+            copies:
+                if APPROVES_WHAT_IT_COPIED {
+                    self.copies
+                } else {
+                    self.copies.update(p, self.copies[p].update(b, Some(b)))
+                },
+            setting: None,
+        }
+    }
+
+    // A person has seen the project and the digest, and gives the password.
+    action a_person_agrees(self) -> Approval {
+        require let Some(s) = self.setting;
+        require self.asks_for_a_password;
+        let set = self.with_approved(s.project, self.to_approve(s));
+        Approval {
+            ..set,
+            agreed: self.agreed.update(s.project, Some(s.shown)),
+        }
+    }
+
+    action nobody_agrees(self) -> Approval {
+        require self.setting != None;
+        Self {
+            ..self,
+            setting: None,
+        }
+    }
+
+    // An agent called it, and `sudo` let it through.
+    action nobody_is_asked(self) -> Approval {
+        require let Some(s) = self.setting;
+        require !self.asks_for_a_password && !REFUSES_IF_NO_PASSWORD_IS_ASKED;
+        self.with_approved(s.project, self.to_approve(s))
+    }
+
+    action an_agent_asks_onod_to_set_it(self, p: Project) -> Approval {
+        require !ONLY_A_PASSWORD_SETS_IT && self.setting == None;
+        let b = self.at_path[p];
+        Self {
+            ..self,
+            copies: self.copies.update(p, self.copies[p].update(b, Some(b))),
+            approved: self.approved.update(p, Some(b)),
+        }
+    }
+
+    // ─── onod ────────────────────────────────────────────────────────────────
+
+    // Whose approval it goes by. The control takes that of any project, since the digest is an approved one.
+    fn may_run(self, p: Project, name: Build) -> Bool {
+        self.approved[p] == Some(name)
+        || !AN_APPROVAL_IS_FOR_ONE_PROJECT
+        && exists other: Project {
+            self.approved[other] == Some(name)
+        }
+    }
+
+    fn copy_of(self, p: Project, name: Build) -> Option<Build> {
+        self.copies[p][Approval::name_of(name)]
+    }
+
+    fn is_whole(self, p: Project, name: Build) -> Bool {
+        self.copy_of(p, name) == Some(name)
+    }
+
+    action onod_looks(self, p: Project, name: Build) -> Approval {
+        require !LOOKS_AND_STARTS_IN_ONE_STEP && !self.looked[p] && self.running[p] == None;
+        require self.may_run(p, name) && self.is_whole(p, name);
+        Self {
+            ..self,
+            looked: self.looked.update(p, true),
+        }
+    }
+
+    action onod_starts_it(self, p: Project, name: Build) -> Approval {
+        require self.running[p] == None && self.may_run(p, name);
+        require if LOOKS_AND_STARTS_IN_ONE_STEP {
+            self.is_whole(p, name) || !LOOKS_BEFORE_EACH_RUN
+        } else {
+            self.looked[p]
+        };
+        require let Some(copy) = self.copy_of(p, name);
+        let content = if RUNS_ONLY_THE_COPY { copy } else { self.at_path[p] };
+        Self {
+            ..self,
+            looked: self.looked.update(p, false),
+            running:
+                self.running.update(
+                    p,
+                    Some(Run { name, content, was_agreed: self.agreed[p] == Some(content) })
+                ),
+        }
+    }
+
+    action it_ends(self, p: Project) -> Approval {
+        require self.running[p] != None;
+        Self {
+            ..self,
+            running: self.running.update(p, None),
+        }
+    }
+
+    action next(self) -> Approval {
+        any {
+            any p: Project {
+                any b: Build {
+                    self.somebody_puts_another_file_there(p, b),
+                    self.somebody_changes_a_copy(p, b, None),
+                    any to: Build {
+                        self.somebody_changes_a_copy(p, b, Some(to))
+                    },
+                    self.onod_looks(p, b),
+                    self.onod_starts_it(p, b),
+                },
+                self.set_copies_and_shows(p),
+                self.an_agent_asks_onod_to_set_it(p),
+                self.it_ends(p),
+            },
+            self.a_person_agrees(),
+            self.nobody_agrees(),
+            self.nobody_is_asked(),
+        }
+    }
+
+    fn all_running(self, holds: fn(Project, Run) -> Bool) -> Bool {
+        all p: Project {
+            match self.running[p] {
+                Some(run) => holds(p, run),
+                None => true,
+            }
+        }
+    }
+
+    // (d)
+    fn only_what_a_person_agreed_to_is_run(self) -> Bool {
+        self.all_running(fn(p: Project, run: Run) { run.was_agreed })
+    }
+
+    fn only_a_whole_copy_is_run(self) -> Bool {
+        self.all_running(fn(p: Project, run: Run) { run.content == run.name })
+    }
+
+    // Until a person agrees, the earlier one goes on answering, and a run is never disturbed.
+    fn a_set_alone_disturbs_nothing(self) -> Bool {
+        !self.was_disturbed
+    }
+
+    fn set_again_mends_a_copy(self) -> Bool {
+        !self.left_a_damaged_one
+    }
+
+    // Witnesses.
+    fn nothing_runs(self) -> Bool {
+        self.all_running(fn(p: Project, run: Run) { false })
+    }
+
+    fn whoever_runs_is_the_approved_one(self) -> Bool {
+        self.all_running(fn(p: Project, run: Run) { self.approved[p] == Some(run.name) })
+    }
+
+    fn the_file_is_still_the_approved_one(self) -> Bool {
+        self.all_running(fn(p: Project, run: Run) { self.at_path[p] == run.content })
+    }
+
+    fn an_approved_copy_is_whole(self) -> Bool {
+        all p: Project {
+            match self.approved[p] {
+                Some(b) => self.is_whole(p, b),
+                None => true,
+            }
+        }
+    }
+}
+
+// ─── How many at a time ──────────────────────────────────────────────────────
+
+type Call;
+
+// Of a call, from its beginning.
+const LIMIT: Int;
+// Programs that never answer.
+const HOW_MANY_HANG: Int;
+const ONOD_STARTS_ANEW: Bool;
+// Rules.
+const ONE_FOR_EACH_PROJECT: Bool;
+const TWO_ON_THE_MACHINE: Bool;
+const OUTSIDE_THE_LOCK: Bool;
+const WAITS_UNTIL_ALL_OF_IT_HAS_ENDED: Bool;
+const THE_LIMIT_COUNTS_FROM_THE_CALL: Bool;
+const A_BUSY_PROJECT_HOLDS_UP_NO_OTHER: Bool;
+// Not in the RFD.
+const A_RUN_ENDS_WITH_ITS_ONOD: Bool;
+
+type Phase =
+    | NotYet
+    | Waits
+    | Asks
+    // Answered or out of time. Its processes are still to be ended.
+    | Ends
+    | Over
+
+type Age = 0..=2 * LIMIT + 1;
+
+struct ACall {
+    project: Project,
+    phase: Phase,
+    // Since it came, and since its program was started.
+    age: Age,
+    ran_for: Age,
+    was_answered: Bool,
+}
+
+struct Runs {
+    hanging: Set<Project>,
+    calls: Map<Call, ACall>,
+    // In the order in which they came.
+    line: Seq<Call>,
+    // Whose processes are there, also after `onod` has let go of them.
+    alive: Set<Call>,
+    // Of an `onod` that is gone.
+    orphans: Set<Call>,
+    hook_waits: Bool,
+    // No step looks at these. A hook waited while time went on.
+    a_hook_was_kept: Bool,
+}
+
+impl Runs {
+    action init() -> Runs {
+        let project = one_of(maps({c for c: Call}, {p for p: Project}));
+        let hanging = one_of({p for p: Project}.subsets());
+        require hanging.len() == HOW_MANY_HANG;
+        Runs {
+            hanging,
+            calls:
+                {
+                    c -> ACall {
+                        project: project[c],
+                        phase: NotYet,
+                        age: 0,
+                        ran_for: 0,
+                        was_answered: false,
+                    } for c: Call
+                },
+            line: [],
+            alive: {},
+            orphans: {},
+            hook_waits: false,
+            a_hook_was_kept: false,
+        }
+    }
+
+    fn with(self, c: Call, call: ACall) -> Runs {
+        Runs {
+            ..self,
+            calls: self.calls.update(c, call),
+        }
+    }
+
+    // Which runs `onod` knows of. Those of an earlier `onod` it does not.
+    fn known(self) -> Set<Call> {
+        {
+            c for c: Call if self.calls[c].phase == Asks
+            || WAITS_UNTIL_ALL_OF_IT_HAS_ENDED && self.calls[c].phase == Ends
+        }
+    }
+
+    fn has_room(self, c: Call) -> Bool {
+        (self.known().len() < 2 || !TWO_ON_THE_MACHINE)
+        && (
+            !ONE_FOR_EACH_PROJECT
+            || all other in self.known() {
+                self.calls[other].project != self.calls[c].project
+            }
+        )
+    }
+
+    fn may_start(self, c: Call) -> Bool {
+        self.calls[c].phase == Waits
+        && self.has_room(c)
+        && all i in 0..self.line.len() {
+            // Whoever came before it cannot start now, or it is not its turn.
+            exists j in 0..=i {
+                self.line[j] == c
+            }
+            || A_BUSY_PROJECT_HOLDS_UP_NO_OTHER && !self.has_room(self.line[i])
+        }
+    }
+
+    fn without(line: Seq<Call>, c: Call) -> Seq<Call> {
+        if line == [] {
+            []
+        } else if line.head() == c {
+            line.tail()
+        } else {
+            [line.head()] ++ Runs::without(line.tail(), c)
+        }
+    }
+
+    fn is_out_of_time(self, c: Call) -> Bool {
+        let call = self.calls[c];
+        call.phase in {Waits, Asks}
+        && (if THE_LIMIT_COUNTS_FROM_THE_CALL { call.age } else { call.ran_for }) >= LIMIT
+    }
+
+    fn has_the_lock(self) -> Bool {
+        !OUTSIDE_THE_LOCK
+        && exists c: Call {
+            self.calls[c].phase == Asks
+        }
+    }
+
+    action a_call_comes(self, c: Call) -> Runs {
+        require self.calls[c].phase == NotYet;
+        let come = self.with(
+            c,
+            ACall {
+                ..self.calls[c],
+                phase: Waits,
+            }
+        );
+        Runs {
+            ..come,
+            line: self.line.push(c),
+        }
+    }
+
+    action its_program_starts(self, c: Call) -> Runs {
+        require self.may_start(c) && !self.is_out_of_time(c);
+        let started = self.with(
+            c,
+            ACall {
+                ..self.calls[c],
+                phase: Asks,
+            }
+        );
+        Runs {
+            ..started,
+            line: Runs::without(self.line, c),
+            alive: self.alive | {c},
+        }
+    }
+
+    action it_is_answered(self, c: Call) -> Runs {
+        require self.calls[c].phase == Asks && !(self.calls[c].project in self.hanging);
+        self.with(
+            c,
+            ACall {
+                ..self.calls[c],
+                phase: Ends,
+                was_answered: true,
+            }
+        )
+    }
+
+    // Nothing of what is left is answered.
+    action it_runs_out_of_time(self, c: Call) -> Runs {
+        require self.is_out_of_time(c);
+        let has_run = self.calls[c].phase == Asks;
+        let ended = self.with(
+            c,
+            ACall {
+                ..self.calls[c],
+                phase: if has_run { Ends } else { Over },
+            }
+        );
+        Runs {
+            ..ended,
+            line: Runs::without(self.line, c),
+        }
+    }
+
+    // The whole group is killed and gone.
+    action its_processes_have_ended(self, c: Call) -> Runs {
+        require self.calls[c].phase == Ends;
+        let ended = self.with(
+            c,
+            ACall {
+                ..self.calls[c],
+                phase: Over,
+            }
+        );
+        Runs {
+            ..ended,
+            alive: self.alive - {c},
+        }
+    }
+
+    action a_hook_comes(self) -> Runs {
+        require !self.hook_waits;
+        Self {
+            ..self,
+            hook_waits: true,
+        }
+    }
+
+    action a_hook_is_answered(self) -> Runs {
+        require self.hook_waits && !self.has_the_lock();
+        Self {
+            ..self,
+            hook_waits: false,
+        }
+    }
+
+    // launchd does that. Whoever called sees the connection end.
+    action onod_starts_anew(self) -> Runs {
+        require ONOD_STARTS_ANEW;
+        let left = if A_RUN_ENDS_WITH_ITS_ONOD { {} } else { self.alive };
+        Self {
+            ..self,
+            calls:
+                {
+                    c -> if self.calls[c].phase == NotYet {
+                        self.calls[c]
+                    } else {
+                        ACall {
+                            ..self.calls[c],
+                            phase: Over,
+                        }
+                    } for c: Call
+                },
+            line: [],
+            alive: left,
+            orphans: left,
+            hook_waits: false,
+        }
+    }
+
+    // Only once nothing is left that is done at once. A program that does not hang answers at once.
+    action time_goes_on(self) -> Runs {
+        require all c: Call {
+            !self.is_out_of_time(c)
+            && !self.may_start(c)
+            && self.calls[c].phase != Ends
+            && (self.calls[c].phase == Asks ==> self.calls[c].project in self.hanging)
+        };
+        require self.hook_waits ==> self.has_the_lock();
+        require exists c: Call {
+            self.calls[c].phase in {Waits, Asks}
+        };
+        Self {
+            ..self,
+            calls:
+                {
+                    c -> if self.calls[c].phase in {Waits, Asks} {
+                        ACall {
+                            ..self.calls[c],
+                            age: self.calls[c].age + 1,
+                            ran_for:
+                                if self.calls[c].phase == Asks {
+                                    self.calls[c].ran_for + 1
+                                } else {
+                                    0
+                                },
+                        }
+                    } else {
+                        self.calls[c]
+                    } for c: Call
+                },
+            a_hook_was_kept: self.a_hook_was_kept || self.hook_waits,
+        }
+    }
+
+    action next(self) -> Runs {
+        any {
+            any c: Call {
+                self.a_call_comes(c),
+                self.its_program_starts(c),
+                self.it_is_answered(c),
+                self.it_runs_out_of_time(c),
+                self.its_processes_have_ended(c),
+            },
+            self.a_hook_comes(),
+            self.a_hook_is_answered(),
+            self.onod_starts_anew(),
+            self.time_goes_on(),
+        }
+    }
+
+    // By what really runs, and not by what `onod` knows.
+    fn one_runs_for_a_project(self) -> Bool {
+        all c in self.alive,
+        other in self.alive {
+            c != other ==> self.calls[c].project != self.calls[other].project
+        }
+    }
+
+    fn two_run_on_the_machine(self) -> Bool {
+        self.alive.len() <= 2
+    }
+
+    fn no_hook_waits_for_a_run(self) -> Bool {
+        !self.a_hook_was_kept
+    }
+
+    // So `ono mcp` knows how long it has to wait.
+    fn no_call_takes_longer_than_its_limit(self) -> Bool {
+        all c: Call {
+            self.calls[c].age <= LIMIT
+        }
+    }
+
+    fn a_sound_project_gets_its_answers(self) -> Bool {
+        all c: Call {
+            self.calls[c].phase == Over
+            && !(self.calls[c].project in self.hanging)
+            ==> self.calls[c].was_answered
+        }
+    }
+
+    // Witnesses.
+    fn no_two_run_at_once(self) -> Bool {
+        self.alive.len() < 2
+    }
+
+    fn nobody_runs_out_of_time_while_it_waits(self) -> Bool {
+        all c: Call {
+            !(self.calls[c].phase == Waits && self.is_out_of_time(c))
+        }
+    }
+
+    fn no_hook_is_answered_beside_a_run(self) -> Bool {
+        !(
+            exists c: Call {
+                self.calls[c].phase == Asks && self.calls[c].age > 0
+            }
+            && self.hook_waits
+            && !self.has_the_lock()
+        )
+    }
+}
+
+model approval {
+    type Project = {p, q};
+    type Build = {b1, b2};
+    type Call = {c1, c2, c3};
+    const RUNS_ONLY_THE_COPY = true;
+    const LOOKS_BEFORE_EACH_RUN = true;
+    const LOOKS_AND_STARTS_IN_ONE_STEP = true;
+    const ONLY_A_PASSWORD_SETS_IT = true;
+    const REFUSES_IF_NO_PASSWORD_IS_ASKED = true;
+    const AN_APPROVAL_IS_FOR_ONE_PROJECT = true;
+    const APPROVES_WHAT_IT_COPIED = true;
+    const A_COPY_HAS_THE_NAME_OF_ITS_DIGEST = true;
+    const COPIES_AGAIN_WHAT_IS_THERE = true;
+    const LIMIT = 2;
+    const HOW_MANY_HANG = 1;
+    const ONOD_STARTS_ANEW = false;
+    const ONE_FOR_EACH_PROJECT = true;
+    const TWO_ON_THE_MACHINE = true;
+    const OUTSIDE_THE_LOCK = true;
+    const WAITS_UNTIL_ALL_OF_IT_HAS_ENDED = true;
+    const THE_LIMIT_COUNTS_FROM_THE_CALL = true;
+    const A_BUSY_PROJECT_HOLDS_UP_NO_OTHER = true;
+    const A_RUN_ENDS_WITH_ITS_ONOD = false;
+    init = Approval::init;
+    next = Approval::next;
+    invariants = [
+        Approval::only_what_a_person_agreed_to_is_run,
+        Approval::only_a_whole_copy_is_run,
+        Approval::a_set_alone_disturbs_nothing,
+        Approval::set_again_mends_a_copy,
+    ];
+    deadlock = false;
+}
+
+model runs {
+    ..approval;
+    type Project = {p, q, r};
+    init = Runs::init;
+    next = Runs::next;
+    invariants = [
+        Runs::one_runs_for_a_project,
+        Runs::two_run_on_the_machine,
+        Runs::no_hook_waits_for_a_run,
+        Runs::no_call_takes_longer_than_its_limit,
+        Runs::a_sound_project_gets_its_answers,
+    ];
+}
+
+// None of these programs hangs, two of them do, or `onod` is started anew and ends the runs of the one before.
+model runs_that_all_answer {
+    ..runs;
+    const HOW_MANY_HANG = 0;
+}
+
+model runs_of_which_two_hang {
+    ..runs;
+    const HOW_MANY_HANG = 2;
+    invariants = [
+        Runs::one_runs_for_a_project,
+        Runs::two_run_on_the_machine,
+        Runs::no_hook_waits_for_a_run,
+        Runs::no_call_takes_longer_than_its_limit,
+    ];
+}
+
+// Not in the RFD: the programs of an `onod` end with it.
+model runs_that_end_with_their_onod {
+    ..runs_of_which_two_hang;
+    const ONOD_STARTS_ANEW = true;
+    const A_RUN_ENDS_WITH_ITS_ONOD = true;
+}
+
+// Controls. In each one a rule is off, and what it protects has to fail.
+model runs_the_file_at_the_path {
+    ..approval;
+    const RUNS_ONLY_THE_COPY = false;
+    invariants = [Approval::only_what_a_person_agreed_to_is_run];
+    expect = invariant(Approval::only_what_a_person_agreed_to_is_run);
+}
+
+model looks_only_when_it_is_set {
+    ..approval;
+    const LOOKS_BEFORE_EACH_RUN = false;
+    invariants = [Approval::only_a_whole_copy_is_run];
+    expect = invariant(Approval::only_a_whole_copy_is_run);
+}
+
+model runs_what_was_put_in_place_of_the_copy {
+    ..approval;
+    const LOOKS_BEFORE_EACH_RUN = false;
+    invariants = [Approval::only_what_a_person_agreed_to_is_run];
+    expect = invariant(Approval::only_what_a_person_agreed_to_is_run);
+}
+
+model a_request_to_onod_sets_it {
+    ..approval;
+    const ONLY_A_PASSWORD_SETS_IT = false;
+    invariants = [Approval::only_what_a_person_agreed_to_is_run];
+    expect = invariant(Approval::only_what_a_person_agreed_to_is_run);
+}
+
+// The RFD does not name this rule. `ono settle` and `ono restart` have it, and `ono link` does not.
+model sets_it_where_no_password_is_asked {
+    ..approval;
+    const REFUSES_IF_NO_PASSWORD_IS_ASKED = false;
+    invariants = [Approval::only_what_a_person_agreed_to_is_run];
+    expect = invariant(Approval::only_what_a_person_agreed_to_is_run);
+}
+
+model runs_what_another_project_has_approved {
+    ..approval;
+    const AN_APPROVAL_IS_FOR_ONE_PROJECT = false;
+    invariants = [Approval::only_what_a_person_agreed_to_is_run];
+    expect = invariant(Approval::only_what_a_person_agreed_to_is_run);
+}
+
+model approves_the_file_as_it_is_by_then {
+    ..approval;
+    const APPROVES_WHAT_IT_COPIED = false;
+    invariants = [Approval::only_what_a_person_agreed_to_is_run];
+    expect = invariant(Approval::only_what_a_person_agreed_to_is_run);
+}
+
+model copies_under_one_name {
+    ..approval;
+    const A_COPY_HAS_THE_NAME_OF_ITS_DIGEST = false;
+    invariants = [Approval::a_set_alone_disturbs_nothing];
+    expect = invariant(Approval::a_set_alone_disturbs_nothing);
+}
+
+// The name is there, and nobody looks whether the content is.
+model leaves_a_copy_that_is_there {
+    ..approval;
+    const COPIES_AGAIN_WHAT_IS_THERE = false;
+    invariants = [Approval::set_again_mends_a_copy];
+    expect = invariant(Approval::set_again_mends_a_copy);
+}
+
+model runs_a_project_twice_at_once {
+    ..runs;
+    const ONE_FOR_EACH_PROJECT = false;
+    invariants = [Runs::one_runs_for_a_project];
+    expect = invariant(Runs::one_runs_for_a_project);
+}
+
+model runs_as_many_as_are_asked_for {
+    ..runs;
+    const TWO_ON_THE_MACHINE = false;
+    invariants = [Runs::two_run_on_the_machine];
+    expect = invariant(Runs::two_run_on_the_machine);
+}
+
+model runs_with_the_lock {
+    ..runs;
+    const OUTSIDE_THE_LOCK = false;
+    invariants = [Runs::no_hook_waits_for_a_run];
+    expect = invariant(Runs::no_hook_waits_for_a_run);
+}
+
+model does_not_wait_for_the_end_of_the_processes {
+    ..runs;
+    const WAITS_UNTIL_ALL_OF_IT_HAS_ENDED = false;
+    invariants = [Runs::one_runs_for_a_project];
+    expect = invariant(Runs::one_runs_for_a_project);
+}
+
+model the_limit_counts_from_the_start_of_the_program {
+    ..runs;
+    const THE_LIMIT_COUNTS_FROM_THE_CALL = false;
+    invariants = [Runs::no_call_takes_longer_than_its_limit];
+    expect = invariant(Runs::no_call_takes_longer_than_its_limit);
+}
+
+// The first in line waits for its own project, and one behind it could go.
+model a_busy_project_holds_up_the_line {
+    ..runs;
+    const A_BUSY_PROJECT_HOLDS_UP_NO_OTHER = false;
+    invariants = [Runs::a_sound_project_gets_its_answers];
+    expect = invariant(Runs::a_sound_project_gets_its_answers);
+}
+
+// Witnesses, and what the RFD leaves open.
+model a_program_can_run {
+    ..approval;
+    invariants = [Approval::nothing_runs];
+    expect = invariant(Approval::nothing_runs);
+}
+
+// So "answered by the approved copy" is the one that was approved when the run began.
+model a_copy_can_be_replaced_during_its_run {
+    ..approval;
+    invariants = [Approval::whoever_runs_is_the_approved_one];
+    expect = invariant(Approval::whoever_runs_is_the_approved_one);
+}
+
+model an_earlier_build_can_go_on_answering {
+    ..approval;
+    invariants = [Approval::the_file_is_still_the_approved_one];
+    expect = invariant(Approval::the_file_is_still_the_approved_one);
+}
+
+model an_approved_copy_can_be_damaged {
+    ..approval;
+    invariants = [Approval::an_approved_copy_is_whole];
+    expect = invariant(Approval::an_approved_copy_is_whole);
+}
+
+// The RFD says so: a hostile process without a sandbox can do it.
+model a_copy_can_be_exchanged_after_the_look {
+    ..approval;
+    const LOOKS_AND_STARTS_IN_ONE_STEP = false;
+    invariants = [Approval::only_a_whole_copy_is_run];
+    expect = invariant(Approval::only_a_whole_copy_is_run);
+}
+
+model two_can_run_at_once {
+    ..runs;
+    invariants = [Runs::no_two_run_at_once];
+    expect = invariant(Runs::no_two_run_at_once);
+}
+
+model a_call_can_run_out_of_time_in_the_line {
+    ..runs;
+    invariants = [Runs::nobody_runs_out_of_time_while_it_waits];
+    expect = invariant(Runs::nobody_runs_out_of_time_while_it_waits);
+}
+
+model a_hook_can_be_answered_beside_a_run {
+    ..runs;
+    invariants = [Runs::no_hook_is_answered_beside_a_run];
+    expect = invariant(Runs::no_hook_is_answered_beside_a_run);
+}
+
+model two_broken_programs_can_cost_a_third_project_its_answers {
+    ..runs_of_which_two_hang;
+    invariants = [Runs::a_sound_project_gets_its_answers];
+    expect = invariant(Runs::a_sound_project_gets_its_answers);
+}
+
+// It has a process group of its own, so launchd does not end it together with `onod`.
+model a_program_can_outlive_its_onod {
+    ..runs;
+    const ONOD_STARTS_ANEW = true;
+    invariants = [Runs::one_runs_for_a_project];
+    expect = invariant(Runs::one_runs_for_a_project);
+}

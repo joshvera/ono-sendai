@@ -12,6 +12,10 @@
 // - `Look`: one answer about a content, which can change at any time, or about an action that has begun, which stays so.
 // - `Weighing`: all that the product has seen of one action, which can be several looks. "Started" has the span of the look that was
 //   answered first among those that say so. A look that does not count proves nothing, but it can still speak against another.
+// - `Asking`: the project's answers, if `onod` has to ask a program for them (RFD 0016, section 10). There is no code for it yet. One
+//   run, one question after the other. The program says what it saw, and it can say it late, twice, unasked, unreadably or not at
+//   all. What it says of itself is taken for right: that it was wrong is no matter here. A time limit can come at any time. Which
+//   program runs is specs/handoff-adapter.spock.
 //
 // All times are by the clock of the process that asks, in whole milliseconds, and two things in the same one can have come in
 // either order. So an answer counts only if it was asked for in a later millisecond than the one in which the reader began, and
@@ -45,6 +49,28 @@ const SAYS_NOTHING_OF_THE_MOMENT_ITSELF: Bool;
 const REFUSES_A_TURNED_SPAN: Bool;
 const HEEDS_AN_OLD_LOOK_AGAINST_IT: Bool;
 const TAKES_THE_SPAN_OF_WHAT_SAYS_SO: Bool;
+// Only for `Asking`.
+const QUESTIONS: Int;
+const LINES: Int;
+// Rules of the crate.
+const NOT_ANSWERED_IS_KEPT_APART: Bool;
+const HOLDS_A_REFUSAL_WITHOUT_AN_ANSWER: Bool;
+const AN_EMPTY_LIST_CLEARS_A_REFUSAL: Bool;
+// Not in the RFD: see `a_failure_can_let_a_contradiction_go`.
+const HOLDS_A_TAKEN_ONE_WITHOUT_AN_ANSWER: Bool;
+// Rules of `onod`.
+const ASKS_ONLY_LATER: Bool;
+const IDS_CANNOT_BE_GUESSED: Bool;
+const CHECKS_THE_ID: Bool;
+const A_FAILURE_ENDS_THE_RUN: Bool;
+// Failures that are taken to say that the project has looked and found nothing.
+const TAKEN_FOR_A_LOOK: Set<Failure>;
+const CANNOT_SAY_IS_NO_EMPTY_LIST: Bool;
+const GOES_ON_AFTER_AN_UNKNOWN: Bool;
+const NOTES_THE_TIME_BEFORE_IT_ASKS: Bool;
+const NOTES_THE_TIME_AFTER_THE_ANSWER: Bool;
+// A duty of the program. `onod` cannot check it.
+const LOOKS_FOR_EACH_QUESTION: Bool;
 
 type Time = 0..=END;
 
@@ -951,6 +977,631 @@ impl Weighing {
     }
 }
 
+// ─── What the project's program is asked ─────────────────────────────────────
+
+// RFD 0016, section 10. The record was read in the first millisecond, by the same clock.
+type Nth = 0..QUESTIONS;
+
+type Subject =
+    | AContent
+    | AStart
+    // Whether it is over.
+    | TheWork
+
+// Of the evidence that the project has on a start.
+type Piece =
+    | ItRan
+    | ItNeverCan
+
+// What ono said of the prompt behind a start.
+type Told =
+    | TurnedAway
+    | TakenUp
+    | CalledOff
+
+type Reading =
+    | ContentIs(Content)
+    // All of it. Empty if the project looked and has none.
+    | Has(Set<Piece>)
+    | StillOpen
+    | AllOver
+
+type Said =
+    | Says(Reading)
+    // "Unknown", which is a proper answer.
+    | CannotSay
+    // It cannot be read, is too long, or has a word or a field that there is not.
+    | Garbled
+
+struct Line {
+    // None is one that no question has had.
+    id: Option<Nth>,
+    said: Said,
+    // Nobody can see the rest: what it is really about, when the program looked, and whether that was after it had been asked.
+    about: Nth,
+    seen_at: Time,
+    was_asked: Bool,
+}
+
+type Failure =
+    | TimeLimit
+    | EarlyEnd
+    | AnotherId
+    | Unreadable
+    | NoProgram
+
+type Outcome =
+    | NotAnswered
+    // "Unknown", of a content or of the work.
+    | CalledUnknown
+    // `Why::Unread`, or unknown for the same reason.
+    | CameTooEarly
+    | Found(Reading)
+
+struct Finding {
+    outcome: Outcome,
+    span: Span,
+    // No step looks at these two. The second: it came for a question that was given up.
+    comes_from: Option<Line>,
+    is_late: Bool,
+}
+
+struct Asking {
+    clock: Time,
+    subjects: Map<Nth, Subject>,
+    told: Map<Nth, Told>,
+    // Approved and whole: specs/handoff-adapter.spock.
+    has_program: Bool,
+    // How many questions are settled. The next one is open once it has a time.
+    at: 0..=QUESTIONS,
+    asked: Option<Time>,
+    // What the program has written and `onod` has not read.
+    pipe: Seq<Line>,
+    written: 0..=LINES,
+    is_gone: Bool,
+    is_ended: Bool,
+    found: Map<Nth, Option<Finding>>,
+    // No step looks at it.
+    has_failed: Bool,
+}
+
+fn fits(reading: Reading, subject: Subject) -> Bool {
+    match reading {
+        ContentIs(content) => subject == AContent,
+        Has(pieces) => subject == AStart,
+        StillOpen => subject == TheWork,
+        AllOver => subject == TheWork,
+    }
+}
+
+const READINGS: Set<Reading> = {ContentIs(Matches), ContentIs(Differs), ContentIs(Missing)} | {
+    Has(pieces) for pieces in {ItRan, ItNeverCan}.subsets()
+} | {StillOpen, AllOver};
+
+// `is_clear`, for a start by a prompt that ono will not deliver any more.
+fn is_let_go(told: Told, outcome: Outcome) -> Bool {
+    match outcome {
+        Found(reading) => match reading {
+            Has(pieces) => match told {
+                TurnedAway => !(ItRan in pieces)
+                && (pieces != {} || AN_EMPTY_LIST_CLEARS_A_REFUSAL),
+                TakenUp => pieces != {ItRan, ItNeverCan},
+                CalledOff => pieces.len() == 1,
+            },
+            _ => false,
+        },
+        NotAnswered => match told {
+            TurnedAway => !HOLDS_A_REFUSAL_WITHOUT_AN_ANSWER,
+            TakenUp => !HOLDS_A_TAKEN_ONE_WITHOUT_AN_ANSWER,
+            CalledOff => false,
+        },
+        // As the crate has it today.
+        CameTooEarly => told != CalledOff,
+        CalledUnknown => false,
+    }
+}
+
+impl Asking {
+    action init() -> Asking {
+        let subjects = one_of(maps(0..QUESTIONS, {AContent, AStart, TheWork}));
+        let told = one_of(maps(0..QUESTIONS, {TurnedAway, TakenUp, CalledOff}));
+        // It makes no other difference.
+        require all n: Nth {
+            subjects[n] != AStart ==> told[n] == TurnedAway
+        };
+        any has_program: Bool {
+            Asking {
+                clock: 0,
+                subjects,
+                told,
+                has_program,
+                at: 0,
+                asked: None,
+                pipe: [],
+                written: 0,
+                is_gone: false,
+                is_ended: false,
+                found: {n -> None for n: Nth},
+                has_failed: false,
+            }
+        }
+    }
+
+    action time_goes_on(self) -> Asking {
+        require self.clock < END && !self.is_done();
+        Self {
+            ..self,
+            clock: self.clock + 1,
+        }
+    }
+
+    fn is_done(self) -> Bool {
+        self.is_ended || self.at == QUESTIONS
+    }
+
+    // ─── The program ─────────────────────────────────────────────────────────
+
+    fn can_write(self) -> Bool {
+        self.has_program && !self.is_gone && !self.is_ended && self.written < LINES
+    }
+
+    fn was_put(self, n: Nth) -> Bool {
+        n < self.at || n == self.at && self.asked != None
+    }
+
+    action writes(self, line: Line) -> Asking {
+        require self.can_write();
+        Self {
+            ..self,
+            pipe: self.pipe.push(line),
+            written: self.written + 1,
+        }
+    }
+
+    // It looks and says what it sees. It can do so at any time after the question, and again.
+    action the_program_answers(self, n: Nth, said: Said) -> Asking {
+        require self.was_put(n);
+        require match said {
+            Says(reading) => fits(reading, self.subjects[n]),
+            CannotSay => true,
+            Garbled => true,
+        };
+        self.writes(Line { id: Some(n), said, about: n, seen_at: self.clock, was_asked: true })
+    }
+
+    // It knows what will be asked, and not under which ID. If they are numbers in a row, it knows that too.
+    action the_program_writes_ahead(self, n: Nth, reading: Reading) -> Asking {
+        require !self.was_put(n) && fits(reading, self.subjects[n]);
+        self.writes(Line {
+            id: if IDS_CANNOT_BE_GUESSED { None } else { Some(n) },
+            said: Says(reading),
+            about: n,
+            seen_at: self.clock,
+            was_asked: false,
+        })
+    }
+
+    // What it saw before the question, perhaps in another run.
+    action the_program_answers_from_memory(self, n: Nth, reading: Reading) -> Asking {
+        require !LOOKS_FOR_EACH_QUESTION && self.was_put(n) && fits(reading, self.subjects[n]);
+        self.writes(Line {
+            id: Some(n),
+            said: Says(reading),
+            about: n,
+            seen_at: 0,
+            was_asked: false,
+        })
+    }
+
+    action the_program_ends(self) -> Asking {
+        require self.has_program && !self.is_gone && !self.is_done();
+        Self {
+            ..self,
+            is_gone: true,
+        }
+    }
+
+    // ─── onod ────────────────────────────────────────────────────────────────
+
+    action onod_asks(self) -> Asking {
+        require self.has_program && !self.is_done() && self.asked == None;
+        require self.clock > 0 || !ASKS_ONLY_LATER;
+        Self {
+            ..self,
+            asked: Some(self.clock),
+        }
+    }
+
+    // A program that is not there, not approved or damaged.
+    action onod_finds_no_program(self) -> Asking {
+        require !self.has_program && !self.is_done();
+        self.fails(NoProgram)
+    }
+
+    action onod_reads_a_line(self) -> Asking {
+        require let Some(asked) = self.asked;
+        require self.pipe != [] && !self.is_done();
+        let line = self.pipe.head();
+        let rest = Self {
+            ..self,
+            pipe: self.pipe.tail(),
+        };
+        let subject = self.subjects[self.at];
+        if line.id != Some(self.at) && CHECKS_THE_ID {
+            rest.fails(AnotherId)
+        } else {
+            match line.said {
+                Garbled => rest.fails(Unreadable),
+                CannotSay => rest.is_told_unknown(line, asked),
+                Says(reading) => if fits(reading, subject) {
+                    rest.is_told(line, reading, asked)
+                } else {
+                    rest.fails(Unreadable)
+                },
+            }
+        }
+    }
+
+    // After five seconds for the question, or thirty for the call.
+    action onod_gives_up(self) -> Asking {
+        require self.asked != None && !self.is_done();
+        self.fails(TimeLimit)
+    }
+
+    action onod_sees_the_end(self) -> Asking {
+        require self.asked != None && self.is_gone && self.pipe == [] && !self.is_done();
+        self.fails(EarlyEnd)
+    }
+
+    // Before it asks the next question. If it does not look then, it takes the line for the next answer.
+    action onod_sees_a_line_that_nobody_asked_for(self) -> Asking {
+        require self.asked == None && self.pipe != [] && !self.is_done();
+        self.fails(AnotherId)
+    }
+
+    // What the crate makes of an answer that `onod` hands on. An empty list has no time, so nothing can be too early about it.
+    fn weighed(reading: Reading, span: Span) -> Outcome {
+        if counts(span, 0) || reading == Has({}) { Found(reading) } else { CameTooEarly }
+    }
+
+    fn settled(self, outcome: Outcome, span: Span, line: Option<Line>) -> Asking {
+        let is_late = match line {
+            Some(l) => match l.id {
+                Some(n) => match self.found[n] {
+                    Some(f) => f.outcome == NotAnswered && f.comes_from == None,
+                    None => false,
+                },
+                None => false,
+            },
+            None => false,
+        };
+        Asking {
+            ..self,
+            at: self.at + 1,
+            asked: None,
+            found:
+                self.found.update(
+                    self.at,
+                    Some(Finding { outcome, span, comes_from: line, is_late: is_late })
+                ),
+        }
+    }
+
+    fn is_told(self, line: Line, reading: Reading, asked: Time) -> Asking {
+        let span = Span {
+            asked: if NOTES_THE_TIME_BEFORE_IT_ASKS { asked } else { self.clock },
+            answered: if NOTES_THE_TIME_AFTER_THE_ANSWER { self.clock } else { asked },
+        };
+        self.settled(Asking::weighed(reading, span), span, Some(line))
+    }
+
+    fn is_told_unknown(self, line: Line, asked: Time) -> Asking {
+        let span = Span { asked, answered: self.clock };
+        let settled = if self.subjects[self.at] != AStart {
+            self.settled(CalledUnknown, span, Some(line))
+        } else if CANNOT_SAY_IS_NO_EMPTY_LIST {
+            self.settled(Asking::unanswered(), Span { asked: 0, answered: 0 }, Some(line))
+        } else {
+            self.settled(Found(Has({})), span, Some(line))
+        };
+        if GOES_ON_AFTER_AN_UNKNOWN { settled } else { settled.ended() }
+    }
+
+    fn unanswered() -> Outcome {
+        if NOT_ANSWERED_IS_KEPT_APART { NotAnswered } else { CameTooEarly }
+    }
+
+    // What is left is not answered either.
+    fn ended(self) -> Asking {
+        Asking {
+            ..self,
+            asked: None,
+            is_ended: true,
+            found:
+                {
+                    n -> if self.found[n] != None {
+                        self.found[n]
+                    } else {
+                        Some(Finding {
+                            outcome: Asking::unanswered(),
+                            span: Span { asked: 0, answered: 0 },
+                            comes_from: None,
+                            is_late: false,
+                        })
+                    } for n: Nth
+                },
+        }
+    }
+
+    fn fails(self, why: Failure) -> Asking {
+        let failed = Asking {
+            ..self,
+            has_failed: true,
+        };
+        let as_if_it_had_looked = match self.subjects[self.at] {
+            AContent => ContentIs(Missing),
+            AStart => Has({}),
+            TheWork => AllOver,
+        };
+        let settled = if why in TAKEN_FOR_A_LOOK {
+            failed.settled(
+                Found(as_if_it_had_looked),
+                Span { asked: self.clock, answered: self.clock },
+                None
+            )
+        } else {
+            failed.settled(Asking::unanswered(), Span { asked: 0, answered: 0 }, None)
+        };
+        if A_FAILURE_ENDS_THE_RUN || why == NoProgram { settled.ended() } else { settled }
+    }
+
+    action next(self) -> Asking {
+        any {
+            self.time_goes_on(),
+            any n: Nth {
+                self.the_program_answers(n, CannotSay),
+                self.the_program_answers(n, Garbled),
+                any reading in READINGS {
+                    self.the_program_answers(n, Says(reading)),
+                    self.the_program_writes_ahead(n, reading),
+                    self.the_program_answers_from_memory(n, reading),
+                },
+            },
+            self.the_program_ends(),
+            self.onod_asks(),
+            self.onod_finds_no_program(),
+            self.onod_reads_a_line(),
+            self.onod_gives_up(),
+            self.onod_sees_the_end(),
+            self.onod_sees_a_line_that_nobody_asked_for(),
+        }
+    }
+
+    fn all_found(self, holds: fn(Nth, Finding) -> Bool) -> Bool {
+        all n: Nth {
+            match self.found[n] {
+                Some(f) => holds(n, f),
+                None => true,
+            }
+        }
+    }
+
+    fn is_fact(f: Finding) -> Bool {
+        match f.outcome {
+            Found(reading) => true,
+            _ => false,
+        }
+    }
+
+    // Whether the program looked for this very question and said just this.
+    fn is_answer_to(f: Finding, n: Nth) -> Bool {
+        match f.comes_from {
+            Some(line) => line.about == n
+            && match line.said {
+                Says(reading) => f.outcome == Found(reading),
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
+    // (a) Never "missing", "no evidence", "not started" or "over" from a failure, and nothing that is about something else.
+    fn every_fact_is_the_answer_to_its_question(self) -> Bool {
+        self.all_found(fn(n: Nth, f: Finding) { Asking::is_fact(f) ==> Asking::is_answer_to(f, n) })
+    }
+
+    // (a) ono's word that an agent took it is enough without the project. The other two need its answer.
+    fn no_start_is_let_go_without_an_answer(self) -> Bool {
+        self.all_found(
+            fn(n: Nth, f: Finding) {
+                self.subjects[n] == AStart
+                && self.told[n] != TakenUp
+                && is_let_go(self.told[n], f.outcome)
+                ==> Asking::is_answer_to(f, n)
+            }
+        )
+    }
+
+    fn an_empty_list_lets_a_refusal_go(self) -> Bool {
+        self.all_found(
+            fn(n: Nth, f: Finding) {
+                self.subjects[n] == AStart
+                && self.told[n] == TurnedAway
+                && f.outcome == Found(Has({}))
+                ==> is_let_go(TurnedAway, f.outcome)
+            }
+        )
+    }
+
+    // (b) By `rebuild`, if the history is sound: that rule is in specs/handoff-store.spock.
+    fn a_task_leaves_only_if_it_is_called_over(self) -> Bool {
+        self.all_found(
+            fn(n: Nth, f: Finding) {
+                self.subjects[n] == TheWork
+                && f.outcome == Found(AllOver)
+                ==> Asking::is_answer_to(f, n) && f.span.asked > 0
+            }
+        )
+    }
+
+    // (c)
+    fn what_comes_too_late_counts_for_nothing(self) -> Bool {
+        self.all_found(fn(n: Nth, f: Finding) { Asking::is_fact(f) ==> !f.is_late })
+    }
+
+    // (e) And no earlier one.
+    fn every_fact_has_the_time_of_its_look(self) -> Bool {
+        self.all_found(
+            fn(n: Nth, f: Finding) {
+                Asking::is_fact(f)
+                ==> match f.comes_from {
+                    Some(line) => line.was_asked
+                    && f.span.asked <= line.seen_at
+                    && line.seen_at <= f.span.answered,
+                    None => true,
+                }
+            }
+        )
+    }
+
+    fn nothing_counts_from_the_millisecond_of_the_record(self) -> Bool {
+        self.all_found(fn(n: Nth, f: Finding) { Asking::is_fact(f) ==> f.span.asked > 0 })
+    }
+
+    // And "not answered" never turns into "nobody asked in time".
+    fn no_answer_is_dropped_by_the_crate(self) -> Bool {
+        self.all_found(fn(n: Nth, f: Finding) { f.outcome != CameTooEarly })
+    }
+
+    fn only_a_failure_ends_a_run(self) -> Bool {
+        self.is_ended ==> self.has_failed
+    }
+
+    fn a_failure_ends_the_run(self) -> Bool {
+        self.has_failed ==> self.is_ended
+    }
+
+    // Not in the RFD. Whatever holds a start if the project answers does so if it does not.
+    fn a_failure_lets_nothing_go(self) -> Bool {
+        self.all_found(
+            fn(n: Nth, f: Finding) {
+                self.subjects[n] == AStart
+                && f.outcome == NotAnswered
+                && is_let_go(self.told[n], NotAnswered)
+                ==> all pieces in {ItRan, ItNeverCan}.subsets() {
+                    is_let_go(self.told[n], Found(Has(pieces)))
+                }
+            }
+        )
+    }
+
+    // The same for all of a task, which always has texts: each content matches, each start is let go, and one of those was not answered.
+    fn no_task_is_free_beside_a_failure(self) -> Bool {
+        let has_a_text = exists n: Nth {
+            self.subjects[n] == AContent
+        };
+        let is_free = has_a_text
+        && self.is_done()
+        && all n: Nth {
+            match self.found[n] {
+                Some(f) => match self.subjects[n] {
+                    AContent => f.outcome == Found(ContentIs(Matches)),
+                    AStart => is_let_go(self.told[n], f.outcome),
+                    TheWork => false,
+                },
+                None => false,
+            }
+        };
+        is_free ==> self.all_found(fn(n: Nth, f: Finding) { f.outcome != NotAnswered })
+    }
+
+    // Witnesses.
+    fn no_refusal_is_let_go(self) -> Bool {
+        self.all_found(
+            fn(n: Nth, f: Finding) {
+                !(
+                    self.subjects[n] == AStart && self.told[n] == TurnedAway
+                    && is_let_go(TurnedAway, f.outcome)
+                )
+            }
+        )
+    }
+
+    fn no_refusal_waits_for_an_answer(self) -> Bool {
+        self.all_found(
+            fn(n: Nth, f: Finding) {
+                !(
+                    self.subjects[n] == AStart && self.told[n] == TurnedAway
+                    && f.outcome == NotAnswered
+                )
+            }
+        )
+    }
+
+    fn no_task_leaves(self) -> Bool {
+        self.all_found(fn(n: Nth, f: Finding) { f.outcome != Found(AllOver) })
+    }
+
+    fn no_answer_comes_too_late(self) -> Bool {
+        all n: Nth {
+            match self.found[n] {
+                Some(f) => f.outcome == NotAnswered
+                && f.comes_from == None
+                ==> !self.is_waiting_for(n),
+                None => true,
+            }
+        }
+    }
+
+    fn is_waiting_for(self, n: Nth) -> Bool {
+        exists i in 0..self.pipe.len() {
+            self.pipe[i].id == Some(n)
+        }
+    }
+
+    fn no_question_is_answered_twice(self) -> Bool {
+        all n: Nth {
+            match self.found[n] {
+                Some(f) => Asking::is_fact(f) ==> !self.is_waiting_for(n),
+                None => true,
+            }
+        }
+    }
+
+    fn no_answer_follows_an_unknown(self) -> Bool {
+        !exists n: Nth,
+        later: Nth {
+            n < later && self.said_unknown(n) && self.has_a_fact(later)
+        }
+    }
+
+    fn no_fact_is_beside_a_failure(self) -> Bool {
+        !(
+            self.has_failed
+            && exists n: Nth {
+                self.has_a_fact(n)
+            }
+        )
+    }
+
+    fn said_unknown(self, n: Nth) -> Bool {
+        match self.found[n] {
+            Some(f) => match f.comes_from {
+                Some(line) => line.said == CannotSay,
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    fn has_a_fact(self, n: Nth) -> Bool {
+        match self.found[n] {
+            Some(f) => Asking::is_fact(f),
+            None => false,
+        }
+    }
+}
+
 model who_has_the_role {
     const END = 4;
     const CHANGES = 2;
@@ -967,6 +1618,22 @@ model who_has_the_role {
     const REFUSES_A_TURNED_SPAN = true;
     const HEEDS_AN_OLD_LOOK_AGAINST_IT = true;
     const TAKES_THE_SPAN_OF_WHAT_SAYS_SO = true;
+    const QUESTIONS = 2;
+    const LINES = 2;
+    const NOT_ANSWERED_IS_KEPT_APART = true;
+    const HOLDS_A_REFUSAL_WITHOUT_AN_ANSWER = true;
+    const AN_EMPTY_LIST_CLEARS_A_REFUSAL = true;
+    const HOLDS_A_TAKEN_ONE_WITHOUT_AN_ANSWER = false;
+    const ASKS_ONLY_LATER = true;
+    const IDS_CANNOT_BE_GUESSED = true;
+    const CHECKS_THE_ID = true;
+    const A_FAILURE_ENDS_THE_RUN = true;
+    const TAKEN_FOR_A_LOOK = {};
+    const CANNOT_SAY_IS_NO_EMPTY_LIST = true;
+    const GOES_ON_AFTER_AN_UNKNOWN = true;
+    const NOTES_THE_TIME_BEFORE_IT_ASKS = true;
+    const NOTES_THE_TIME_AFTER_THE_ANSWER = true;
+    const LOOKS_FOR_EACH_QUESTION = true;
     init = Holder::init;
     next = Holder::next;
     invariants = [
@@ -996,6 +1663,42 @@ model several_looks {
         Weighing::not_started_never_begins,
         Weighing::started_had_begun_in_that_span,
         Weighing::what_is_said_of_a_moment_was_so,
+    ];
+}
+
+model asking {
+    ..who_has_the_role;
+    const END = 3;
+    init = Asking::init;
+    next = Asking::next;
+    invariants = [
+        Asking::every_fact_is_the_answer_to_its_question,
+        Asking::no_start_is_let_go_without_an_answer,
+        Asking::an_empty_list_lets_a_refusal_go,
+        Asking::a_task_leaves_only_if_it_is_called_over,
+        Asking::what_comes_too_late_counts_for_nothing,
+        Asking::every_fact_has_the_time_of_its_look,
+        Asking::nothing_counts_from_the_millisecond_of_the_record,
+        Asking::no_answer_is_dropped_by_the_crate,
+        Asking::only_a_failure_ends_a_run,
+        Asking::a_failure_ends_the_run,
+    ];
+}
+
+model asking_three_questions {
+    ..asking;
+    const END = 2;
+    const QUESTIONS = 3;
+}
+
+// Not in the RFD: a prompt that an agent took is held as well, as long as the project was not asked.
+model asking_and_holding_what_was_taken {
+    ..asking;
+    const HOLDS_A_TAKEN_ONE_WITHOUT_AN_ANSWER = true;
+    invariants = [
+        Asking::a_failure_lets_nothing_go,
+        Asking::no_task_is_free_beside_a_failure,
+        Asking::no_start_is_let_go_without_an_answer,
     ];
 }
 
@@ -1107,6 +1810,170 @@ model takes_the_time_of_a_look_that_says_nothing {
     expect = invariant(Weighing::what_is_said_of_a_moment_was_so);
 }
 
+// Controls for what the project's program is asked.
+model takes_an_early_end_for_no_evidence {
+    ..asking;
+    const TAKEN_FOR_A_LOOK = {EarlyEnd};
+    invariants = [Asking::no_start_is_let_go_without_an_answer];
+    expect = invariant(Asking::no_start_is_let_go_without_an_answer);
+}
+
+model takes_an_early_end_for_a_missing_content {
+    ..asking;
+    const TAKEN_FOR_A_LOOK = {EarlyEnd};
+    invariants = [Asking::every_fact_is_the_answer_to_its_question];
+    expect = invariant(Asking::every_fact_is_the_answer_to_its_question);
+}
+
+model takes_a_garbled_answer_for_no_evidence {
+    ..asking;
+    const TAKEN_FOR_A_LOOK = {Unreadable};
+    invariants = [Asking::no_start_is_let_go_without_an_answer];
+    expect = invariant(Asking::no_start_is_let_go_without_an_answer);
+}
+
+model takes_an_answer_with_another_id_for_no_evidence {
+    ..asking;
+    const TAKEN_FOR_A_LOOK = {AnotherId};
+    invariants = [Asking::no_start_is_let_go_without_an_answer];
+    expect = invariant(Asking::no_start_is_let_go_without_an_answer);
+}
+
+model takes_no_program_for_no_evidence {
+    ..asking;
+    const TAKEN_FOR_A_LOOK = {NoProgram};
+    invariants = [Asking::no_start_is_let_go_without_an_answer];
+    expect = invariant(Asking::no_start_is_let_go_without_an_answer);
+}
+
+model a_time_limit_drops_the_task {
+    ..asking;
+    const TAKEN_FOR_A_LOOK = {TimeLimit};
+    invariants = [Asking::a_task_leaves_only_if_it_is_called_over];
+    expect = invariant(Asking::a_task_leaves_only_if_it_is_called_over);
+}
+
+model takes_unknown_for_no_evidence {
+    ..asking;
+    const CANNOT_SAY_IS_NO_EMPTY_LIST = false;
+    invariants = [Asking::no_start_is_let_go_without_an_answer];
+    expect = invariant(Asking::no_start_is_let_go_without_an_answer);
+}
+
+model not_answered_becomes_unread {
+    ..asking;
+    const NOT_ANSWERED_IS_KEPT_APART = false;
+    invariants = [Asking::no_start_is_let_go_without_an_answer];
+    expect = invariant(Asking::no_start_is_let_go_without_an_answer);
+}
+
+model lets_a_refusal_go_without_an_answer {
+    ..asking;
+    const HOLDS_A_REFUSAL_WITHOUT_AN_ANSWER = false;
+    invariants = [Asking::no_start_is_let_go_without_an_answer];
+    expect = invariant(Asking::no_start_is_let_go_without_an_answer);
+}
+
+model an_empty_list_holds_a_refusal {
+    ..asking;
+    const AN_EMPTY_LIST_CLEARS_A_REFUSAL = false;
+    invariants = [Asking::an_empty_list_lets_a_refusal_go];
+    expect = invariant(Asking::an_empty_list_lets_a_refusal_go);
+}
+
+model takes_any_line_for_the_answer {
+    ..asking;
+    const CHECKS_THE_ID = false;
+    invariants = [Asking::every_fact_is_the_answer_to_its_question];
+    expect = invariant(Asking::every_fact_is_the_answer_to_its_question);
+}
+
+// (c) has two rules behind it, and each is enough: see the two models after this one.
+model the_next_question_gets_the_late_answer {
+    ..asking;
+    const CHECKS_THE_ID = false;
+    const A_FAILURE_ENDS_THE_RUN = false;
+    invariants = [Asking::what_comes_too_late_counts_for_nothing];
+    expect = invariant(Asking::what_comes_too_late_counts_for_nothing);
+}
+
+model without_the_ids_nothing_late_counts {
+    ..asking;
+    const CHECKS_THE_ID = false;
+    invariants = [Asking::what_comes_too_late_counts_for_nothing];
+}
+
+model in_a_run_that_goes_on_nothing_late_counts {
+    ..asking;
+    const A_FAILURE_ENDS_THE_RUN = false;
+    invariants = [
+        Asking::what_comes_too_late_counts_for_nothing,
+        Asking::every_fact_is_the_answer_to_its_question,
+        Asking::no_start_is_let_go_without_an_answer,
+        Asking::a_task_leaves_only_if_it_is_called_over,
+        Asking::every_fact_has_the_time_of_its_look,
+    ];
+}
+
+// It shows only that the rule is there.
+model goes_on_after_a_failure {
+    ..asking;
+    const A_FAILURE_ENDS_THE_RUN = false;
+    invariants = [Asking::a_failure_ends_the_run];
+    expect = invariant(Asking::a_failure_ends_the_run);
+}
+
+// One record that the program does not know would leave all others without an answer.
+model an_unknown_ends_the_run {
+    ..asking;
+    const GOES_ON_AFTER_AN_UNKNOWN = false;
+    invariants = [Asking::only_a_failure_ends_a_run];
+    expect = invariant(Asking::only_a_failure_ends_a_run);
+}
+
+model numbers_the_questions {
+    ..asking;
+    const IDS_CANNOT_BE_GUESSED = false;
+    invariants = [Asking::every_fact_has_the_time_of_its_look];
+    expect = invariant(Asking::every_fact_has_the_time_of_its_look);
+}
+
+model answers_from_memory {
+    ..asking;
+    const LOOKS_FOR_EACH_QUESTION = false;
+    invariants = [Asking::every_fact_has_the_time_of_its_look];
+    expect = invariant(Asking::every_fact_has_the_time_of_its_look);
+}
+
+model notes_the_time_when_the_answer_is_there {
+    ..asking;
+    const NOTES_THE_TIME_BEFORE_IT_ASKS = false;
+    invariants = [Asking::every_fact_has_the_time_of_its_look];
+    expect = invariant(Asking::every_fact_has_the_time_of_its_look);
+}
+
+model notes_only_the_time_of_the_question {
+    ..asking;
+    const NOTES_THE_TIME_AFTER_THE_ANSWER = false;
+    invariants = [Asking::every_fact_has_the_time_of_its_look];
+    expect = invariant(Asking::every_fact_has_the_time_of_its_look);
+}
+
+model asks_in_the_millisecond_of_the_record {
+    ..asking;
+    const ASKS_ONLY_LATER = false;
+    invariants = [Asking::no_answer_is_dropped_by_the_crate];
+    expect = invariant(Asking::no_answer_is_dropped_by_the_crate);
+}
+
+// The crate drops what was asked for too early, and an empty list has no time. So only `onod` can see to it.
+model an_empty_list_counts_from_that_millisecond {
+    ..asking;
+    const ASKS_ONLY_LATER = false;
+    invariants = [Asking::nothing_counts_from_the_millisecond_of_the_record];
+    expect = invariant(Asking::nothing_counts_from_the_millisecond_of_the_record);
+}
+
 // Witnesses.
 model a_later_look_can_say_the_same {
     ..several_looks;
@@ -1148,6 +2015,61 @@ model a_later_moment_can_be_known {
     ..one_look;
     invariants = [Look::nothing_is_known_of_a_later_moment];
     expect = invariant(Look::nothing_is_known_of_a_later_moment);
+}
+
+// ono says that an agent took it, and the project has evidence for both. That holds the start, until the program fails.
+model a_failure_can_let_a_contradiction_go {
+    ..asking;
+    invariants = [Asking::a_failure_lets_nothing_go];
+    expect = invariant(Asking::a_failure_lets_nothing_go);
+}
+
+model a_task_can_be_free_beside_a_failure {
+    ..asking;
+    invariants = [Asking::no_task_is_free_beside_a_failure];
+    expect = invariant(Asking::no_task_is_free_beside_a_failure);
+}
+
+model a_refusal_can_be_let_go {
+    ..asking;
+    invariants = [Asking::no_refusal_is_let_go];
+    expect = invariant(Asking::no_refusal_is_let_go);
+}
+
+model a_refusal_can_wait_for_an_answer {
+    ..asking;
+    invariants = [Asking::no_refusal_waits_for_an_answer];
+    expect = invariant(Asking::no_refusal_waits_for_an_answer);
+}
+
+model a_task_can_leave {
+    ..asking;
+    invariants = [Asking::no_task_leaves];
+    expect = invariant(Asking::no_task_leaves);
+}
+
+model an_answer_can_come_too_late {
+    ..asking;
+    invariants = [Asking::no_answer_comes_too_late];
+    expect = invariant(Asking::no_answer_comes_too_late);
+}
+
+model a_question_can_be_answered_twice {
+    ..asking;
+    invariants = [Asking::no_question_is_answered_twice];
+    expect = invariant(Asking::no_question_is_answered_twice);
+}
+
+model an_answer_can_follow_an_unknown {
+    ..asking;
+    invariants = [Asking::no_answer_follows_an_unknown];
+    expect = invariant(Asking::no_answer_follows_an_unknown);
+}
+
+model a_fact_can_be_beside_a_failure {
+    ..asking;
+    invariants = [Asking::no_fact_is_beside_a_failure];
+    expect = invariant(Asking::no_fact_is_beside_a_failure);
 }
 
 // ─── The code ────────────────────────────────────────────────────────────────
