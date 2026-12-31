@@ -250,7 +250,7 @@ Then the real `ono-otp`, `onod` and store are driven with the steps that the mod
 
 ## 9. Amendment: a worker hands in what it did
 
-- Status: Proposed on 2026-12-30, not reviewed. There is no model and no code. The inbox can be built without it
+- Status: Proposed on 2026-12-30. An independent critic of another model found it needed, and asked for three changes, which are made here and not checked yet. There is no model and no code. The inbox can be built without it
 
 ### The problem
 
@@ -260,54 +260,47 @@ A worker has no named role, so by section 2 it can write nothing. `report_status
 
 **A worker can hand in a text for a task.** It lasts, waits on Eng's list until Eng has answered it, and accepts nothing.
 
-Two more tools, whose names are a proposal:
+One more tool, whose name is a proposal, and one more use of `answer`:
 
 | Tool | Who may | Allowed in | State afterwards |
 | --- | --- | --- | --- |
-| `deliver` | the main agent of any live session of the project | all but closed | unchanged |
-| `answer` | the home role, on one or more open deliveries of this task: `taken` or `sent back`, with a reason | all but closed | unchanged |
+| `deliver` | the main agent of a session of the project that has not ended or been archived, in a project that is not archived | all but closed | unchanged |
+| `answer`, to a delivery | the home role. Names one or more open deliveries of this task, each as `taken` or `sent back`, with a reason | all but closed | unchanged |
 
 - **Neither moves the head.** So they never make another's write stale, and several workers can deliver at once.
 - **A delivery stands alone.** It names the offer that the worker was given, by its digest, and says what was done, the exact commits, what was checked with which outcome, and what is open. ono checks that the offer is one of this task, and nothing else of it.
-- **It is written like every entry**: text first, then one transition in `ono-otp`, which checks that the session is alive and in the project, and that the task is not closed. The caller rules of section 3 and the repeats of rule 3 count unchanged.
+- **It is written like every entry**: text first, then one transition in `ono-otp`, which checks the conditions of the table. The caller rules of section 3 and the repeats of rule 3 count unchanged. The digest covers these fields too: the offer, the earlier delivery that it corrects, and which deliveries are taken, sent back or left open.
 - **A correction is a new delivery that names the earlier one.** Only the same session can do that, and only while the earlier one is open. The earlier one then leaves the list and stays in the history. A successor after `ono restart` is another session: it delivers anew, and both are on the list.
+- **A session can deliver ten times for one task, corrections included.** The number is a proposal. Without a limit on all of them, a worker that goes on correcting could make every answer, result and close come too late, and fill `ono-otp`.
 - **`taken` means that Eng goes on with it.** It does not say that the work is right, reviewed or landed. `sent back` starts nothing either. If the worker is to go on, Eng prompts it, and that is a start of its own.
 
-**No delivery is lost unseen.** It ends only by an `answer` that names it, by a correction, or by a `close` that names it. A `result` and a `close` are refused as long as a delivery is open that they do not name, and show it. A result that names one says that it was left open, and it stays on Eng's list. A close ends it for good.
+**No delivery is lost unseen.** It ends only by an `answer` of the home role that names it, by a correction of the same session, or by a `close` that names it. A `result` and a `close` are refused as long as a delivery is open that they do not name, and show it. A result that names one says that it was left open, and it stays on Eng's list. A close ends it for good. A delivery ID that is unknown, named twice or no longer open is refused, after rule 3.
 
-### Did a start ask for it?
+### Who delivered
 
-Whether a session was started for this task is no condition. ono cannot know it in `ono-otp`, since the starts are in the records on the machine (RFD 0016). And it need not: a delivery permits nothing. So `onod` works it out when somebody reads, and shows one of these:
+`inbox` and `read` show the session, its name, and the session that it was resumed from. **They do not say whether it was started for this task.** That is no condition either: `ono-otp` does not know the starts, which are in the records on the machine (RFD 0016), and a delivery permits nothing. Whoever answers it compares the session with the starts in the record.
 
-| Shown | When |
-|---|---|
-| started for this task | A start in the task's record names this session: as the one that was prompted, or by the key of the `agents_create` that opened it |
-| no start names it | The record was read and verified, and none does |
-| not known | The record is missing, held or not verified, or `ono-otp` does not know the key |
-
-For the second way `ono-otp` answers which session a key has opened. It keeps that today (`creations`), and no tool shows it. It forgets a key only if the tab never opened. "Not known" is never shown as "no start names it".
-
-That is the one place where a view of the inbox looks into the records. The rules of the inbox still do not.
+The first draft had `onod` work that out and show it. It can be wrong in both directions: a key of `agents_create` can be used again after its tab never opened, a prompt that names a session can have been cancelled or taken by another one, and a worker that was woken or restarted is a session that no start names. A hint that can be wrong is worse here than none.
 
 ### What follows
 
 - `report_status` stays as it is. It wakes Eng, and the delivery is what Eng then reads. A worker delivers first and reports after that.
 - Eng's hint covers deliveries (rule 6).
 - **A worker whose harness cannot be checked by section 3 cannot deliver.** For `agy`, RFD 0013 refuses a call with a `parent_conversation_id`. That has to be shown for these tools too. Pi stays out. What such a worker did goes through Eng, as today.
-- A session of the project that has nothing to do with the task can deliver. It is shown by whom, and whether a start names it. To limit how many open deliveries a session can have in a task is enough against a loop.
+- A session of the project that has nothing to do with the task can deliver. It is shown by whom, and the limit above holds for it.
 
 ### The model
 
 An extension of `specs/handoff-inbox.spock`, or one of its own with the state of a task as it is there.
 
 - **Holds always:**
-  - (m) A delivery or an answer never changes the state, the head, the accepted offer or a newer one that waits.
-  - (n) Every committed delivery is on Eng's list until an answer, a correction or a close ends it.
+  - (m) A delivery, or an answer to one, never changes the state, the head, the accepted offer or a newer one that waits.
+  - (n) Every committed delivery is on Eng's list until an answer by the home role, a correction by the same session, or a close that names it. So (k) reads "apart from challenges and deliveries": a task that Eng has returned can wait for Research, and a late delivery for it for Eng.
   - (o) No result and no close was committed while a delivery was open that it did not name.
-  - (p) A delivery was committed by a session that was alive and in the project at that step, and is shown as that session's.
-  - (q) "Started for this task" is shown only if a start names the session, and "no start names it" only after a verified read.
-- **Mutants:** a delivery moves the head (m); a new head ends the deliveries, or a session ends that of another (n); a result ignores one that came in between (o); an ended session delivers, or the text says who it is from (p); a missing record is shown as "no start names it" (q).
-- **Reachable:** the worker's tab ends right after the delivery and Eng is replaced, and the new holder finds it; a delivery and a result cross in both orders; two workers deliver for one task; a delivery comes after the result, and Eng answers it; a correction and an answer cross; a delivery for an offer that is not the accepted one any more; a reply is lost and repeated.
+  - (p) A delivery was committed by a session of the project at that step, with neither of them ended or archived, and is shown as that session's.
+  - (q) A session has at most ten deliveries in one task.
+- **Mutants:** a delivery moves the head (m); a new head ends the deliveries, or a session ends that of another (n); a result ignores one that came in between (o); an ended or archived session delivers, a session delivers in an archived project, or the text says who it is from (p); only open deliveries are counted (q).
+- **Reachable:** the worker's tab ends right after the delivery and Eng is replaced, and the new holder finds it; a delivery and a result cross in both orders; two workers deliver for one task; a delivery comes after the result, and Eng answers it; a correction and an answer cross, and the answer is refused and made again; an answer is repeated with the other verdict under the same ID, and is a conflict; a delivery for an offer that is not the accepted one any more; a reply is lost and repeated.
 
 ### Considered
 
@@ -316,10 +309,10 @@ An extension of `specs/handoff-inbox.spock`, or one of its own with the state of
 | Give each worker a named role | A role has one holder and lasts. A worker is one of many and ends |
 | Only the session that a start names may deliver | `ono-otp` would have to know the starts, or believe `onod`. A worker whose start was forgotten could not hand in its work, which is when it matters most |
 | Let the worker write into the task's record | The record is the owner's word on what was started. Two kinds of writers would share one tip |
-| Let Eng answer by `accept` or `result`, as with a challenge | They move the head, and an `accept` takes the latest offer. Eng could not answer a worker without accepting a newer version that it has not looked at |
+| Let Eng answer by `accept` or `result`, as with a challenge | They move the head, and an `accept` takes the latest offer. Eng could not answer a worker without accepting a newer version that it has not looked at. `answer` came into section 2 for the same reason |
 | A longer `report_status` | It is typed into Eng's prompt. A text by a worker belongs where it is read on purpose, and lasts |
 
 ### Open
 
-- Whether a challenge has the problem of the fourth row: in an accepted task with a newer version waiting, Eng can answer one only by accepting that version or by a result. `answer` could be for challenges too. That changes an accepted rule, so it is a question of its own.
-- How many open deliveries a session may have in one task.
+- How many deliveries a session needs. Ten is a guess.
+- `agents_get` could show the key that an agent was created with. `ono-otp` keeps it (`creations`), and no tool shows it. Then a holder of a role could compare it with a start in the record. That helps after every takeover, and not only here.
