@@ -131,6 +131,8 @@ How it was checked: models with controls and witnesses, drives that replay them 
 4. **Add a forgotten start later**, marked as late for good. The rule on offers in point 1 is not for it.
    - **It needs no offer.** A revision that brings only late starts may name none, and `record` takes it. Nobody has to invent one to put on record what happened.
    - **For which offer it was is unknown**, and the revision that adds it does not say so, whatever it names. If one revision brings an ordinary start for V2 and a late one, it names V2 for the ordinary one alone, and `status` shows "unknown" for the late one. That is why the mark has to stay for good. The same holds for a start that is only told of in the evidence.
+   - **It does not reopen a task that the project calls over.** ono has no memory of an "over": it asks at each call, with the record as it is by then, so with the late start in it. Whether the work is over with that start as well is the project's answer (section 10). `record` says in its answer that the project has to look again.
+   - **A forgotten start without the mark is not noticed.** If somebody adds it like an ordinary one, it is taken for one that was made against the revision that brings it, and for the offer that this one names. Both are wrong then, and no rule can prevent that, since only the writer knows when it was made.
    - **An unknown origin neither permits nor forbids an attempt**, and is no hold of its own. It only says that the work cannot be credited to an offer by this chain. Whether the start is held follows from section 3, and whether something may start is the project's decision, as for every other start.
 5. **A second project** has to recover a real task from the store, with a new holder that has no transcript.
 6. **A plan for the switch**: which project first, what it stops using, who decides, and how to go back.
@@ -291,7 +293,7 @@ A spec of its own, with `publish` as one step, since `specs/handoff-store.spock`
 
 ## 10. Amendment: how ono asks a project
 
-- Status: Proposed on 2026-12-30. An independent critic of another model found nothing to cut, and accepted it in the second round, after four changes. A review against the code then asked for changes in five points, three of them serious. They were made, and approved on the same day. A model of it then left eight points open. They are decided here, and that is not reviewed yet. Of the code there are only the first two points of "What the crate gets": the word for "not answered" and the rule for clearing. "Today" there means before that. There is no adapter and nothing that runs one
+- Status: Reviewed and approved, last on 2026-12-31. Of the code there are only the first two points of "What the crate gets": the word for "not answered" and the rule for clearing. "Today" there means before that. There is no adapter and nothing that runs one. A model has all of it ([note](../research/2026-12-31-project-facts-model.md))
 
 ### The problem
 
@@ -314,6 +316,7 @@ Three things about a task only its project knows: whether the texts that a recor
 - **It is not told who asks**, and nothing that the caller said is passed on.
 - **What it does not know, it calls "unknown"**: a version of a record or a form of the project's own state that is newer than the adapter. An old copy could otherwise answer "over" or "not started" by rules that the project has changed. ono cannot notice that, so the project's state should carry a version that the adapter checks.
 - **What it is asked about was written by agents.** An adapter takes a locator for a name to look up among its own things, and never for a path to open or a command to run as it stands. It runs without the sandbox of the agent that wrote it.
+- **"Over" is about the record that it was asked about, with every start in it.** A project can have decided before anybody knew of a start that was added late. So an adapter says "over" only if the project's decision took in every start of this record, and otherwise "open". If it cannot tell, that is "unknown". ono cannot check that. The price: after a late start somebody has to confirm in the project that the work is over.
 - **It only reads, and it ends when its input ends.** ono cannot enforce either. They are conditions for whoever writes one.
 
 ### How it is run
