@@ -1,6 +1,6 @@
 # RFD 0013: a worker says how its turn went
 
-- Status: `onod` and `ono mcp` take reports (lane 3). No harness starts `ono mcp` yet (lane 6)
+- Status: `onod` and `ono mcp` take reports (lane 3), and `ono-worker` keeps and tells them (lanes 4 and 5). No harness starts `ono mcp` yet (lane 6)
 - Date: 2026-12-29, revised 2026-12-30 after a review
 - Model: [`specs/report-status.spock`](../../specs/report-status.spock)
 - Measurements: [2026-12-29-report-status-probes.md](../research/2026-12-29-report-status-probes.md)
@@ -146,6 +146,7 @@ Nothing else carries one: not a turn that failed or was interrupted, a crash, `s
 - **The signal gets a copy when it is stored.** A wake that was given up on and is told again has the same words, and a later report changes neither a waiting nor a typed line.
 - **It is a field of its own, `SignalLine.report`.** It must never be part of `detail`: merged lines, moot failures and receipts look into that text.
 - A report does not count as activity against a silence.
+- **What a person sees waiting in the queue has the words without the report.** `agents_get` has it, and the wake.
 
 ### Trouble counts like a question
 
@@ -190,7 +191,13 @@ A wake has 1,500 characters. A full summary is a fifth of that.
 
 1. **Choose the signals by their length without reports.** The order is that of RFD 0004, in which trouble has the place of a question.
 2. Then add reports while the whole text fits: first trouble, then `done`, each in the order of the lines. One that does not fit is skipped, and a shorter one after it can still go in.
-3. If any was left out, and only then, one last line of fixed length says how many, and that `agents_get` has them. It may go a little beyond the 1,500.
+3. If any was left out, and only then, one last line says how many. It may go a little beyond the 1,500:
+
+   ```text
+   Reports left out for length: 2. agents_get has the last one of each agent.
+   ```
+
+`agents_get` has only the last one, so of two reports by one worker in the same wake the earlier can be lost to the reader. A summary of 300 `<` or quotes grows when it is quoted, and can be too long for any wake.
 
 A line that shows a `done` is not folded with other completions. The folding must not make the choice of step 1 different, so a line is unfolded only if that fits too.
 
@@ -256,13 +263,13 @@ The assignment gets one line, for workers only:
 
 ## 7. What the model checks
 
-`SPOCK_MAX_MEMORY=16G node tools/spock/check.mjs specs/report-status.spock` runs 50 models in 3 seconds, with 4 GB at the peak. It stays in the `rest` shard of CI. Three have all rules and are searched in full. They are three machines, since they share no state:
+`SPOCK_MAX_MEMORY=16G node tools/spock/check.mjs specs/report-status.spock` runs 50 models in 4 seconds, with 4 GB at the peak. It stays in the `rest` shard of CI. Three have all rules and are searched in full. They are three machines, since they share no state:
 
 | Model | Question | States |
 |---|---|---|
 | `binding` | Whose report is it, and of which turn? | 120,383 |
-| `telling` | Which signal has it, and does the supervisor get it? | 5,424,265 |
-| `room` | What does a wake show? | 500,094 |
+| `telling` | Which signal has it, and does the supervisor get it? | 5,844,491 |
+| `room` | What does a wake show? | 504,127 |
 
 **No property asks what a guard decided.** `binding` keeps who *really* called and in which turn the agent *really* was. `telling` keeps what was said last in each turn, which signals there would have been without reports, and what the supervisor has read. `room` compares with the wake that there would have been without reports, if each worker in trouble had asked a question.
 
@@ -344,9 +351,11 @@ Lanes 3 and 5 add their drives to `tools/spock/discover.mjs`.
 |---|---|---|
 | `crates/onod/drive` (lane 3) | `binding`, with real processes for each caller: own agent, script, nested agent with and without a shell, another tab, a conversation in the background | a tab whose agent has ended; an agent that a person started; one that nobody has adopted; a root that is a wrapper; Codex and Pi; events of Rex that have not been handled; no connection to Rex; a caller that hangs up while `onod` asks Rex; a prompt during a rest whose hook comes before, after and never; a call beside a blocked one; a restart between the report and its acknowledgement; a worker without `reports`; the 21st report, also after a restart; a second rest with and without trouble |
 | `packages/ono-otp/drive` (lanes 4 and 5) | `telling` against `transition`, with several supervisions that differ in `on` | events sent twice; `superviseOnce`; a merged completion; a held failure; an idle crash; a gap that hides the end of a turn; a new holder of the role; `agents_wake` |
-| The same | `room` against `compose` | joined with the priority model: **with only `done` reports, the signals of every wake and when it goes are the same as without. With trouble they are the same as if those completions had asked a question** |
+| The same | `room` against `transition`, from the events to the text of the wake | joined with the priority model: **with only `done` reports, the signals of every wake and when it goes are the same as without. With trouble they are the same as if those completions had asked a question** |
 
-The last comparison is for supervisions that hear of completions. For the others trouble adds signals, and `telling` checks that nothing else does.
+The tests are at the end of `specs/report-status.spock`. The last comparison is in `specs/wake-batching.spock`, whose models are driven once more with a `done` on each plain completion, and with trouble in the place of each question.
+
+That comparison is for supervisions that hear of completions. For the others trouble adds signals, and `telling` checks that nothing else does.
 
 Text tests, not drives:
 

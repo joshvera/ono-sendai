@@ -11,6 +11,7 @@ test("every broken rule has a control that expects a divergence", () => {
     new URL("../../../specs/failure-causes.spock", import.meta.url),
     new URL("../../../specs/one-copy.spock", import.meta.url),
     new URL("../../../specs/queued-reason.spock", import.meta.url),
+    new URL("../../../specs/report-status.spock", import.meta.url),
     new URL("../../../specs/role-instructions.spock", import.meta.url),
     new URL("../../../specs/role-timer.spock", import.meta.url),
     new URL("../../../specs/stuck-prompt.spock", import.meta.url),

@@ -1,5 +1,5 @@
 // The text of a wake: who gets a place in it, and what is left for the next one.
-import { clip } from "#otp/signals";
+import { clip, isTrouble, says } from "#otp/signals";
 import type { Unit } from "#otp/units";
 
 const WORKERS = 8;
@@ -36,9 +36,13 @@ export function compose(again: readonly Item[], fresh: readonly Item[]): Compose
   const [items, others] = isAgain ? [again, fresh] : [fresh, again];
   if (urgency(items) === HELD) return null;
   const entries = entriesOf(items);
-  const shown = choose(entries, chosen => render(chosen, [...items, ...others], isAgain).length <= ROOM);
+  const all = [...items, ...others];
+  // Without their reports, so that no worker's news waits because another one wrote much.
+  const shown = choose(entries, chosen => render(chosen, all, isAgain).length <= ROOM);
+  const { told, missing } = chooseReports(shown, chosen => render(shown, all, isAgain, chosen).length <= ROOM);
+  const text = render(shown, all, isAgain, told);
   return {
-    text: render(shown, [...items, ...others], isAgain),
+    text: missing ? `${text}\n${leftOut(missing)}` : text,
     events: shown.flatMap(entry => entry.items.flatMap(({ events }) => events)),
     workers: shown.map(({ worker }) => worker),
   };
@@ -71,24 +75,48 @@ function choose(entries: readonly Entry[], fits: (shown: readonly Entry[]) => bo
   return shown;
 }
 
+type Reports = ReadonlySet<Item>;
+
+/** Each that still fits: first those of trouble, then the others, in the order of the lines. */
+function chooseReports(shown: readonly Entry[], fits: (told: Reports) => boolean): { told: Reports; missing: number } {
+  const all = shown.flatMap(({ items }) => items).filter(({ report }) => report);
+  const isUrgent = ({ report }: Item) => isTrouble(report);
+  let told: Reports = new Set();
+  for (const item of [...all.filter(isUrgent), ...all.filter(item => !isUrgent(item))]) {
+    const next = new Set(told).add(item);
+    if (fits(next)) told = next;
+  }
+  return { told, missing: all.length - told.size };
+}
+
 // ─── Words ───────────────────────────────────────────────────────────────────
 
 const plural = (count: number, one: string) => `${count} more ${one}${count === 1 ? "" : "s"}`;
 const KINDS: readonly Item["kind"][] = ["blocked", "failed", "stuck", "waiting", "silent", "completed"];
 const kindsOf = (items: readonly Item[]) => KINDS.filter(kind => items.some(item => item.kind === kind));
 
-const words = ({ kind, detail }: Item) => kind === "blocked" ? clip(detail, REASON) : detail;
+/** May go beyond ROOM. An agent can have had several, of which agents_get has one. */
+const leftOut = (count: number) => `Reports left out for length: ${count}. agents_get has the last one of each agent.`;
 
-function render(shown: readonly Entry[], all: readonly Item[], isAgain: boolean): string {
+const NONE: Reports = new Set();
+
+function words(item: Item, told: Reports): string {
+  const { kind, detail, report } = item;
+  const text = kind === "blocked" ? clip(detail, REASON) : detail;
+  return report && told.has(item) ? text + says(report) : text;
+}
+
+/** told: whose reports are shown. */
+function render(shown: readonly Entry[], all: readonly Item[], isAgain: boolean, told = NONE): string {
   const kinds = `[Supervision: ${kindsOf(shown.flatMap(({ items }) => items)).join(", ")}]`;
   const again = isAgain ? " (again)" : "";
   const rest = remainder(shown, all);
   const [only, second] = shown;
   if (only && !second) {
-    return [`${kinds} ${nameOf(only)}${again}`, ...only.items.map(words), ...rest].join("\n");
+    return [`${kinds} ${nameOf(only)}${again}`, ...only.items.map(item => words(item, told)), ...rest].join("\n");
   }
   const lines = shown.map(entry =>
-    `- ${kindsOf(entry.items)[0]} ${nameOf(entry)}: ${brief(entry.items).join("; ")}`);
+    `- ${kindsOf(entry.items)[0]} ${nameOf(entry)}: ${brief(entry.items, told).join("; ")}`);
   return [`${kinds} ${new Set(all.map(({ worker }) => worker)).size} agents${again}`, ...lines, ...rest].join("\n");
 }
 
@@ -111,12 +139,12 @@ function remainder(shown: readonly Entry[], all: readonly Item[]): readonly stri
 
 const nameOf = ({ worker, items }: Entry) => items.at(-1)?.name ?? worker;
 
-/** Completions next to each other share their words. Every turn keeps its number. */
-function brief(items: readonly Item[]): readonly string[] {
+/** Completions next to each other share their words, except one that shows its report. Every turn keeps its number. */
+function brief(items: readonly Item[], told: Reports): readonly string[] {
   const parts: { turns: string[]; requests: string[] | null; text: string }[] = [];
   for (const item of items) {
-    const text = words(item);
-    const [, turn, request] = item.plainTurn === null ? [] : /^turn (\S+) completed(?: for (.+))?$/s.exec(text) ?? [];
+    const text = words(item, told);
+    const [, turn, request] = item.plainTurn === null || told.has(item) ? [] : /^turn (\S+) completed(?: for (.+))?$/s.exec(text) ?? [];
     const last = parts.at(-1);
     if (turn !== undefined && last?.turns.length && (last.requests !== null) === (request !== undefined)) {
       last.turns.push(turn);

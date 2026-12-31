@@ -2083,6 +2083,29 @@ test completions_gather_for_two_readers_drive {
     args = ["completions_gather_for_two_readers"];
 }
 
+// RFD 0013: with a report of `done` on every plain completion, and one of trouble on a plain completion in the place of each question, the
+// signals of every wake and when it goes are the same.
+
+test completions_gather_with_reports_drive {
+    ..completions_gather_drive;
+    args = ["completions_gather_with_reports"];
+}
+
+test completions_gather_with_reports_and_no_room_drive {
+    ..completions_gather_without_room_drive;
+    args = ["completions_gather_with_reports_and_no_room"];
+}
+
+test completions_gather_with_reports_and_faults_drive {
+    ..completions_gather_despite_faults_drive;
+    args = ["completions_gather_with_reports_and_faults"];
+}
+
+test completions_gather_with_reports_for_two_drive {
+    ..completions_gather_for_two_readers_drive;
+    args = ["completions_gather_with_reports_for_two"];
+}
+
 // Each of these breaks one rule in the shipped code as it loads (packages/ono-otp/drive/mutations.mjs).
 
 test workers_are_told_one_by_one {

@@ -1,4 +1,4 @@
-import type { About, FailureCause, Lifecycle, Outcome, Run, Session, Signal, SignalKind, StuckCause } from "./contract";
+import type { About, FailureCause, Lifecycle, Outcome, Run, Said, Session, Signal, SignalKind, StuckCause } from "./contract";
 
 export const inline = (text: string) => text.replace(/\s+/g, " ").trim();
 
@@ -109,6 +109,21 @@ export function describe(
       return null;
   }
 }
+
+/**
+ * What the worker said of the turn that this is about (RFD 0013, section 4). Only one that completed or rests has it: of any
+ * other, what the harness saw is the news.
+ */
+export function reportOn(event: Lifecycle, { report }: Session): Said | undefined {
+  const isTold = event.type === "resting" || (event.type === "turn_ended" && event.outcome === "completed");
+  return isTold && report?.turn === event.turn ? { state: report.state, summary: report.summary } : undefined;
+}
+
+/** The turn has ended normally, and the worker says that it could not do the work. */
+export const isTrouble = (report: Said | undefined) => report !== undefined && report.state !== "done";
+
+/** Text from outside, for the prompt of an agent. It cannot end its quotes, begin a line, or open a block such as <ono-assignment>. */
+export const says = ({ state, summary }: Said) => `; worker says ${state}: ${JSON.stringify(summary).replaceAll("<", "\\u003c")}`;
 
 /** It says what is known: how long nothing was heard, and not why. */
 export const silent = (turn: string, worker: string, minutes: number, request?: string) =>

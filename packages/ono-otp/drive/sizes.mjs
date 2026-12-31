@@ -26,6 +26,11 @@ export const sizes = {
   completions_gather_beside_repeats: {
     ...gathering, workers: 1, events: 4, blocks: false, questions: false, repeats: true, clock: { horizon: 3, window: 2 },
   },
+  // The same models, but every turn has a report, and none asks a question: trouble has its place.
+  completions_gather_with_reports: { ...gathering, reports: true },
+  completions_gather_with_reports_and_no_room: { ...gathering, room: 1, reports: true },
+  completions_gather_with_reports_and_faults: { ...gathering, workers: 1, givingUp: true, deletes: true, reports: true },
+  completions_gather_with_reports_for_two: { ...gathering, events: 1, blocks: false, named: 1, handovers: true, reports: true },
   completions_gather_for_two_readers: { ...gathering, events: 1, blocks: false, named: 1, handovers: true },
 };
 

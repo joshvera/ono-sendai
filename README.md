@@ -389,7 +389,7 @@ The status is that of the code on `main`. The headers of RFDs 0001 to 0003 still
 | [0010](docs/rfds/RFD0010-restart.md) | Restarting orchestrators | **Built.** Tried with Claude Code and a stand-in model, not with the other harnesses or a deployed worker |
 | [0011](docs/rfds/RFD0011-heavy.md) | One queue for the large jobs of a machine | **Built.** Not yet installed anywhere |
 | [0012](docs/rfds/RFD0012-waiting-prompts.md) | The orchestrator hears of prompts that wait behind a long turn | **Built.** Not yet tried with a real long turn |
-| [0013](docs/rfds/RFD0013-report-status.md) | A worker says how its turn went | **Specified.** Nothing is built |
+| [0013](docs/rfds/RFD0013-report-status.md) | A worker says how its turn went | **Partly built.** `onod` takes reports and wakes tell them. No agent is given the tool yet |
 | [0014](docs/rfds/RFD0014-idle-parking.md) | The tab of a worker that is done is closed, and its next prompt opens a new one | **Accepted.** Lane 1 is built. Nothing is parked yet |
 
 Research worth reading first. The rest is in [`docs/research/`](docs/research):

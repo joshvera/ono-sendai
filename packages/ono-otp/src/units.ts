@@ -1,4 +1,4 @@
-import type { SignalLine, State } from "./contract";
+import type { Said, SignalLine, State } from "./contract";
 import { recipient, type Draft, type Queued } from "#otp/draft";
 import { repeated } from "#otp/signals";
 import { unread } from "#otp/waiting";
@@ -20,6 +20,8 @@ export type Unit = {
   detail: string;
   /** The turn of a completion that a receipt covers too, or null. */
   plainTurn: string | null;
+  /** What the worker said of the turn. A claim, and text from outside. */
+  report?: Said;
 };
 
 /** A signal from before there were lines has its words only in the text. */
@@ -36,7 +38,7 @@ export function unitsOf(mail: Queued): readonly Unit[] {
   if (run && run.repeats > 1) {
     return [{ mail, worker, kind, events: lines.map(({ eventId }) => eventId), detail: repeated(run), plainTurn: null }];
   }
-  return lines.map(({ eventId, detail, plainTurn }) => ({ mail, worker, kind, events: [eventId], detail, plainTurn }));
+  return lines.map(({ eventId, ...line }) => ({ mail, worker, kind, events: [eventId], ...line }));
 }
 
 /** Keep the first line, even if the worker was renamed or erased. Text stored in the old format loses its last line here. */

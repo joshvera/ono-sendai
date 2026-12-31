@@ -1,10 +1,10 @@
-import type { EndReason, Lifecycle, MonitorOptions, Run, Session, Signal, Supervision } from "./contract";
+import type { EndReason, Lifecycle, MonitorOptions, Run, Said, Session, Signal, Supervision } from "./contract";
 import { assignmentFor, customRoleOf } from "#otp/assignment";
 import { recipient, sameTarget, without, type Draft, type Mail, type Target } from "#otp/draft";
 import { dropOwnMail, forget, place, promptOf, releaseMisdirected } from "#otp/mailbox";
 import { finish } from "#otp/outcomes";
 import { endRuns } from "#otp/runs";
-import { aboutOf, format } from "#otp/signals";
+import { aboutOf, format, isTrouble } from "#otp/signals";
 import * as stuck from "#otp/stuck";
 
 // ─── The orchestrator is a role ───────────────────────────────────────────────
@@ -111,18 +111,20 @@ type Heard = {
   run: Run | null;
   /** Whether it uses up a supervision that was for one completion. */
   counts: boolean;
+  /** What the worker itself said of this turn. */
+  report?: Said;
 };
 
-/** Store one event's signal for everyone who asked for it. */
+/** Store one event's signal for everyone who asked for it. Nobody can ask not to hear of trouble. */
 export function signal(draft: Draft, worker: Session, heard: Heard): void {
   const { kind } = heard;
   store(draft, worker, heard, [...draft.next.supervisions.values()]
-    .filter(({ worker: id, on }) => id === worker.id && (on ?? [kind]).includes(kind)));
+    .filter(({ worker: id, on }) => id === worker.id && (isTrouble(heard.report) || (on ?? [kind]).includes(kind))));
 }
 
 /** Once per reader, for the role if there is a choice. */
 export function store(draft: Draft, worker: Session, heard: Heard, interested: readonly Supervision[]): void {
-  const { eventId, kind, detail, record, plainTurn, run, counts } = heard;
+  const { eventId, kind, detail, record, plainTurn, run, counts, report } = heard;
   const about = aboutOf(worker);
   const readers = new Set<string>();
   const roleFirst = [...interested].sort((a, b) => Number("session" in a.target) - Number("session" in b.target));
@@ -135,7 +137,7 @@ export function store(draft: Draft, worker: Session, heard: Heard, interested: r
       target,
       text: format(kind, about, worker.id, detail),
       createdAt: draft.now,
-      source: kind === "blocked" ? { ...base, kind, record } : kind === "silent" ? { ...base, kind } : { ...base, kind, supervision: id, lines: [{ eventId, detail, plainTurn }], ...(run && { run }) },
+      source: kind === "blocked" ? { ...base, kind, record } : kind === "silent" ? { ...base, kind } : { ...base, kind, supervision: id, lines: [{ eventId, detail, plainTurn, ...(report && { report }) }], ...(run && { run }) },
     };
     // One stored signal answers all of its reader's supervisions. One nobody got uses up none.
     if (!(reader !== null && readers.has(reader)) && !place(draft, mail, true)) continue;

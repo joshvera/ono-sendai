@@ -289,6 +289,32 @@ Object.assign(mutations, {
   a_report_wakes_the_supervisor: ["events", "at: draft.now } });", 'at: draft.now } });\n    signal(draft, session, { kind: "completed", detail: event.summary, eventId: id, record: null, plainTurn: null, run: null, counts: false });'],
 });
 
+Object.assign(mutations, {
+  // specs/report-status.spock
+  a_detail_has_the_report: ["roles", "lines: [{ eventId, detail, plainTurn, ...(report && { report }) }]", "lines: [{ eventId, detail: report ? `${detail}; worker says ${report.state}: ${JSON.stringify(report.summary)}` : detail, plainTurn }]"],
+  a_wake_reads_the_report_anew: ["wakes", "return mails.flatMap(unitsOf).filter(", "return mails.flatMap(unitsOf).map(unit => unit.report ? { ...unit, report: state.sessions.get(unit.worker)?.report ?? unit.report } : unit).filter("],
+  trouble_is_a_plain_completion: ["events", "&& !event.asked && !isTrouble(report);", "&& !event.asked;"],
+  done_is_no_plain_completion: ["events", "&& !isTrouble(report);", "&& !report;"],
+  a_quiet_turn_hides_trouble: ["events", "const heard = plain && origin?.quiet ?", "const heard = origin?.quiet && event.type === \"turn_ended\" && event.outcome === \"completed\" && event.subagents === 0 && !event.asked ?"],
+  a_supervision_mutes_trouble: ["roles", "(isTrouble(heard.report) || (on ?? [kind]).includes(kind))", "(on ?? [kind]).includes(kind)"],
+  done_passes_every_supervision: ["roles", "(isTrouble(heard.report) || (on", "(heard.report !== undefined || (on"],
+  a_report_is_told_with_its_subagents: ["signals", 'const isTold = event.type === "resting" ||', 'const isTold = event.type === "resting" || event.type === "subagents_ended" ||'],
+  a_report_is_told_with_a_failure: ["signals", '(event.type === "turn_ended" && event.outcome === "completed");\n  return isTold', 'event.type === "turn_ended";\n  return isTold'],
+  a_report_is_told_with_a_crash: ["signals", "  return isTold && report?.turn === event.turn ?", "  return report && (event.type === \"ended\" || (isTold && report.turn === event.turn)) ?"],
+  a_rest_is_told_without_its_report: ["signals", 'const isTold = event.type === "resting" || ', "const isTold = "],
+  a_later_turn_is_told_with_the_report: ["signals", "isTold && report?.turn === event.turn ?", "isTold && report ?"],
+  trouble_is_told_as_a_failure: ["events", "signal(draft, session, { ...heard,", "signal(draft, session, { ...heard, ...(isTrouble(report) && { kind: \"failed\" }),"],
+  a_report_can_open_a_block: ["signals", '.replaceAll("<", "\\\\u003c")', ""],
+  reports_take_the_room_of_signals: ["compose", "chosen => render(chosen, all, isAgain).length <= ROOM", "chosen => render(chosen, all, isAgain, new Set(chosen.flatMap(({ items: own }) => own))).length <= ROOM"],
+  reports_go_beyond_the_room: ["compose", "if (fits(next)) told = next;", "told = next;"],
+  a_missing_report_is_not_mentioned: ["compose", "text: missing ?", "text: false ?"],
+  missing_reports_are_always_mentioned: ["compose", "text: missing ?", "text: true ?"],
+  good_news_goes_before_trouble: ["compose", "[...all.filter(isUrgent), ...all.filter(item => !isUrgent(item))]", "[...all.filter(item => !isUrgent(item)), ...all.filter(isUrgent)]"],
+  later_reports_go_first: ["compose", "[...all.filter(isUrgent), ...all.filter(item => !isUrgent(item))]", "[...all.filter(isUrgent).reverse(), ...all.filter(item => !isUrgent(item)).reverse()]"],
+  trouble_has_the_place_of_a_failure: ["compose", "const rankOf = ({ kind, isHeld }: Item) => isHeld ?", "const rankOf = ({ kind, isHeld, report }: Item) => isTrouble(report) ? RANK.failed : isHeld ?"],
+  trouble_waits_with_young_completions: ["wakes", "const isYoung = (unit: Unit, now: number) =>", "const isYoung = (unit: Unit, now: number) => (unit.report !== undefined && unit.report.state !== \"done\" && unit.mail.createdAt + GATHER > now) ||"],
+});
+
 export function breakRule(name) {
   const mutation = mutations[name];
   if (!mutation) throw new Error(`unknown mutation ${name}`);

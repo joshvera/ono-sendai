@@ -44,6 +44,7 @@ export const drives = [
   "specs/pr-rate-limit.spock",
   "specs/pr-watch.spock",
   "specs/queued-reason.spock",
+  "specs/report-status.spock",
   "specs/rex-answers.spock",
   "specs/role-instructions.spock",
   "specs/role-timer.spock",

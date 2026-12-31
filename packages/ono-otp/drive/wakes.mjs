@@ -14,7 +14,7 @@ const START = 86_400_000;
  * onod and the agents belong to the driver: which wakes they have, which of those they took, and what they were told.
  * So does what the spec only has to state its properties. All else is read from ono-otp's state.
  */
-export function wakes({ workers: count, events, named, blocks, vacancies, handovers, givingUp, splits, repeats, deletes, questions, clock }) {
+export function wakes({ workers: count, events, named, blocks, vacancies, handovers, givingUp, splits, repeats, deletes, questions, clock, reports = false }) {
   const w = new World();
   // Time stands still. A window ends when the spec says so, and with a clock that is by its ticks.
   w.tick = 0;
@@ -158,9 +158,13 @@ export function wakes({ workers: count, events, named, blocks, vacancies, handov
     const prompt = prompts.get(name);
     const id = before(() => {
       if (prompt) w.must({ type: "reply", key: prompt, result: { type: "delivered" } });
-      return hears(name, { type: "working" });
+      const began = hears(name, { type: "working" });
+      // One that is done says nothing new. One in trouble stands for one that asks. Of a turn that fails, no report is told.
+      const state = asked ? ["blocked", "failed"][others % 2] : outcome === "completed" ? "done" : "blocked";
+      if (reports) hears(name, { type: "reported", turn: began, state, summary: "words" });
+      return began;
     });
-    signals(name, kind, { ...completed(id), outcome, asked });
+    signals(name, kind, { ...completed(id), outcome, asked: asked && !reports });
     prompts.delete(name);
     if (repeats) since[name] = kind === "Fail" ? lines.get(`${name}/${counts[name]}/Fail`).since : 0;
   };

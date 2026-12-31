@@ -58,7 +58,8 @@ export type ProjectSnapshot = ProjectMembers & { revision: number; timers: reado
 export type Requested = { model: string | null; effort: Effort | null };
 
 /** What a worker itself said of how a turn went (RFD 0013): a claim, and no evidence. at is when ono-worker heard of it. */
-export type Report = { turn: string; state: ReportState; summary: string; at: number };
+export type Report = Said & { turn: string; at: number };
+export type Said = { state: ReportState; summary: string };
 
 export type Session = {
   createdAt: number;
@@ -124,7 +125,8 @@ export type Supervision = MonitorOptions & {
 
 export type DeliveryMode = "turn" | "followUp" | "steer" | "interrupt";
 
-export type SignalLine = { eventId: string; detail: string; plainTurn: string | null };
+/** report is what the worker had said of this turn when the signal was stored. detail never has it: other code reads that text. */
+export type SignalLine = { eventId: string; detail: string; plainTurn: string | null; report?: Said };
 export type Origin = { key: Unresolved; quiet: boolean; requestId: string };
 
 /** The worker as it was called when its signal was stored. It can be renamed or erased before that is told. */

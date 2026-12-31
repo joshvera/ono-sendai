@@ -5,7 +5,7 @@ import { follow } from "#otp/runs";
 import { eraseEnded } from "#otp/host";
 import { replaceBlocks } from "#otp/mailbox";
 import { end, signal } from "#otp/roles";
-import { describe } from "#otp/signals";
+import { describe, isTrouble, reportOn } from "#otp/signals";
 import * as causes from "#otp/causes";
 import * as silence from "#otp/silence";
 
@@ -105,8 +105,10 @@ function apply(draft: Draft, session: Session, { id, sequence, event }: Event): 
   const turn = "turn" in event ? event.turn : session.activeTurn;
   const key = JSON.stringify([worker, turn]);
   const origin = draft.next.origins.get(key);
+  const report = reportOn(event, session);
+  // Trouble says more than that the turn is over, as a question does. All else follows from that.
   const plain = event.type === "turn_ended" && event.outcome === "completed"
-    && event.subagents === 0 && !event.asked;
+    && event.subagents === 0 && !event.asked && !isTrouble(report);
   // Also for a turn that nobody is told of.
   const run = event.type !== "turn_ended" ? null : follow(draft, worker, id, event, origin !== undefined,
     event.turn === session.activeTurn ? session.activeSince : undefined);
@@ -118,7 +120,7 @@ function apply(draft: Draft, session: Session, { id, sequence, event }: Event): 
     const counts = plain && (origin !== undefined || ![...draft.next.unplaced.values()]
       .some(o => o.key.session === worker && o.quiet));
     signal(draft, session, { ...heard, eventId: id, record: event.type === "blocked" ? event.record : null,
-      plainTurn: plain ? turn : null, run, counts });
+      plainTurn: plain ? turn : null, run, counts, ...(report && { report }) });
   }
   if (origin && (event.type === "subagents_ended" || (event.type === "turn_ended" && event.subagents === 0))) {
     draft.next.origins = without(draft.next.origins, key);

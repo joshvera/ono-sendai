@@ -7,7 +7,7 @@ import { address } from "#src/wire";
 
 const SIGNALS = ["completed", "blocked", "failed", "silent"] as const satisfies readonly Signal[];
 /** For the descriptions of the tools that take them. */
-export const SIGNALS_NOTE = '(default: ["completed", "blocked", "failed", "silent"]). silent: the worker is in a turn and nothing was heard of it for long, 30 minutes unless its project says otherwise, or it has been busy for 3 hours (or for that limit, if it is longer). That can be a long job, a hang or a loop.';
+export const SIGNALS_NOTE = '(default: ["completed", "blocked", "failed", "silent"]). silent: the worker is in a turn and nothing was heard of it for long, 30 minutes unless its project says otherwise, or it has been busy for 3 hours (or for that limit, if it is longer). That can be a long job, a hang or a loop. If a worker itself reports a turn as blocked or failed, its supervisor is told of it as completed, with those words, whatever this says.';
 export const signals = array(oneOf(SIGNALS), 1);
 export const signalDelivery = oneOf(["followUp", "steer"]);
 
