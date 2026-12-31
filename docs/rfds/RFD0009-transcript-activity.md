@@ -69,11 +69,11 @@ still busy after 180 minutes in turn 9a2e… (a long job or a loop)
 
 ## 3. What the orchestrator is told to do
 
-There is no second report, so an orchestrator that looks and leaves the job running has to come back by itself. The contract gets this instruction. Claude Code's limit leaves 17 characters, so other text makes room:
+There is no second report, so an orchestrator that leaves the job running has to arrange to check back. The instruction replaces the general advice about looking later in the same space, within Claude Code's limit.
 
-> "silent": a long job, a loop or a hang. Look once. "stuck": do not resend it. Tell the user, or cancel it if the host is offline. If you leave a silent job running, or to look later, use projects_timer_set. Its [Timer] note goes to whoever orchestrates by then.
+> "silent": long job, loop or hang. Look once. If you leave a silent job running, use projects_timer_set. Its [Timer] note follows the role.
 
-Everything that was in the old text is still there, except the words "no event for long in a turn", which the signal says itself.
+Whoever holds the role when the timer is delivered gets the note, even after a handover.
 
 ## 4. Versions and deploy order
 

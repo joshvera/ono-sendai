@@ -1951,6 +1951,14 @@ test activity_writes_drive {
     args = ["written_activity"];
 }
 
+test silent_follow_up_drive {
+    ..activity_drive;
+    model = silent_follow_up;
+    args = ["silent_follow_up"];
+    // This walk schedules the timer only after the notice. The real command is legal at any time.
+    disabled_every = 0;
+}
+
 test timers_drive {
     ..silence_drive;
     model = driven_timers;
@@ -2023,6 +2031,18 @@ test activity_counts_as_an_event {
     ..activity_writes_drive;
     seeds = 512;
     args = ["written_activity", "activity_counts_as_an_event"];
+    expect = diverges;
+}
+
+test a_write_repeats_the_notice {
+    ..silent_follow_up_drive;
+    args = ["silent_follow_up", "a_write_repeats_the_notice"];
+    expect = diverges;
+}
+
+test a_handover_loses_the_follow_up {
+    ..silent_follow_up_drive;
+    args = ["silent_follow_up", "a_handover_loses_the_follow_up"];
     expect = diverges;
 }
 

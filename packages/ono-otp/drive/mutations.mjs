@@ -119,6 +119,8 @@ export const mutations = {
   a_loop_is_never_reported: ["silence", "Math.min(lastSign(session.silence) + limit, since + Math.max(limit, LONGEST))", "lastSign(session.silence) + limit"],
   a_late_report_counts_from_its_arrival: ["silence", "draft.now - quietSeconds * 1000", "draft.now"],
   activity_counts_as_an_event: ["silence", "{ ...session.silence, written }", "{ ...session.silence, since: written }"],
+  a_write_repeats_the_notice: ["silence", "draft.session(id, { silence: { ...session.silence, written } });", "begin(draft, id);"],
+  a_handover_loses_the_follow_up: ["roles", "if (old !== null) {", "if (old !== null) {\n    draft.next.timers = new Map([...draft.next.timers].filter(([, timer]) => timer.projectId !== project));"],
   an_offline_worker_counts_as_silent: ["silence", "state.hosts.get(session.host)?.online !== true || ", ""],
   a_reconnect_does_not_wait_for_the_log: ["silence", "notBefore: draft.now + LOG_WAIT", "notBefore: draft.now"],
   a_reconnect_starts_the_clock_anew: ["silence", "{ ...silence, notBefore", "{ since: draft.now, notBefore"],
