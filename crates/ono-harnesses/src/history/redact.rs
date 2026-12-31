@@ -518,7 +518,7 @@ impl Counts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use std::time::Duration;
 
     /// Looks random and is always the same. No secret stands in this file as a whole, or
     /// a scan of the repository would find it.
@@ -826,15 +826,56 @@ mod tests {
         hides_what_it_always_did(&[assigned, secrets].concat().join("\n"));
     }
 
-    /// Four times the text may take about four times as long, and not sixteen. The best
-    /// of some tries counts, since anything else on the machine only makes one slower.
+    // Measure only this thread. Wall time charges pauses to whichever input was
+    // running, and process CPU time would include the other tests in this binary.
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    fn took(text: &str) -> Duration {
+        fn cpu_time() -> Duration {
+            #[repr(C)]
+            struct Timespec {
+                seconds: i64,
+                nanos: i64,
+            }
+            unsafe extern "C" {
+                fn clock_gettime(id: i32, time: *mut Timespec) -> i32;
+            }
+            #[cfg(target_os = "macos")]
+            const CLOCK_THREAD_CPUTIME_ID: i32 = 16;
+            #[cfg(target_os = "linux")]
+            const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+            let mut time = Timespec {
+                seconds: 0,
+                nanos: 0,
+            };
+            // SAFETY: time is a writable struct timespec on these two 64-bit targets.
+            let status = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut time) };
+            assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+            Duration::new(
+                time.seconds.try_into().unwrap(),
+                time.nanos.try_into().unwrap(),
+            )
+        }
+        let start = cpu_time();
+        std::hint::black_box(redact(text));
+        cpu_time() - start
+    }
+
+    #[cfg(not(all(
+        target_pointer_width = "64",
+        any(target_os = "linux", target_os = "macos")
+    )))]
+    fn took(text: &str) -> Duration {
+        let start = std::time::Instant::now();
+        std::hint::black_box(redact(text));
+        start.elapsed()
+    }
+
+    /// Quadrupling the text should stay well below the sixteenfold cost of a quadratic scan.
     #[test]
     fn no_text_takes_longer_than_its_length_says() {
-        let took = |text: &str| {
-            let start = Instant::now();
-            std::hint::black_box(redact(text));
-            start.elapsed()
-        };
         // Each value goes on to the same spaces, and none of them is taken out.
         let long = format!("password:{}", "a".repeat(130));
         let with_end = [("x ", long.as_str(), " ")];
