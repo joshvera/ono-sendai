@@ -1,8 +1,11 @@
-// One part at a time, as in history.spock. Physical turns 1, 2. A rewind
-// writes 3 in place of 2. Turn 4 has no usable branch evidence. Each
-// turn is a prompt and an answer. The first page holds one pair.
-// The drive uses Pi parents, Claude human prompts and agy step numbers.
-// Codex changes parts instead (covered by history::pages and onod).
+// One part, as in history.spock. Each node stands for a prompt and
+// answer. Node 0 is the part boundary (root or the first external
+// parent on adoption). No subsequent unknown parent counts as 0.
+// Pi includes non-message parents. Claude links only human prompts,
+// keeping sibling tool results and compaction records within a turn.
+// In agy the step depth determines which prefix survives. Codex switches
+// files. The host tests cover that, partial lines, tool lookahead,
+// over-budget parts, malformed IDs and splits within one JSON line.
 const FOLLOW: Bool;
 const PIN: Bool;
 const WARN: Bool;
@@ -10,100 +13,134 @@ const PRESERVE: Bool;
 const MARK: Bool;
 const BY_RECORD: Bool;
 
+type Place = 1..=4;
+type Link = 0..=4;
+
 struct Reading {
-    replaced: Bool,
-    damaged: Bool,
-    // 0 = idle, 1 = from start, 2 = from end
+    size: Place,
+    // 1 and 2 are written first, in order. Store the other two edges.
+    third: Link,
+    fourth: Link,
+    broken: Link,
+    // Independent oracle, updated in write order by suffix replacement.
+    active: Set<Place>,
+    // One pair per page. Cursor names the original end and last pair.
     direction: 0..=2,
-    saved_replaced: Bool,
-    saved_damaged: Bool,
-    // Pair numbers in file order, concatenated. 0 before the first read.
-    shown: 0..=234,
+    saved: Link,
+    at: Link,
+    left: Set<Place>,
+    shown: Link,
     partial: Bool,
     rewound: Bool,
-    expected: 0..=234,
-    uncertain: Bool,
-    omitted: Bool,
+    wrong: Bool,
+    lost_warning: Bool,
+    lost_marker: Bool,
 }
 
 impl Reading {
     action init() -> Reading {
         Reading {
-            replaced: false, damaged: false, direction: 0,
-            saved_replaced: false, saved_damaged: false,
+            size: 2, third: 0, fourth: 0, broken: 0, active: {1, 2},
+            direction: 0, saved: 0, at: 0, left: {},
             shown: 0, partial: false, rewound: false,
-            expected: 0, uncertain: false, omitted: false,
+            wrong: false, lost_warning: false, lost_marker: false,
         }
     }
 
+    fn write(self, parent: Link, damaged: Bool) -> Reading {
+        let n = self.size + 1;
+        Self {
+            ..self, size: n,
+            third: if n == 3 { parent } else { self.third },
+            fourth: if n == 4 { parent } else { self.fourth },
+            broken: if damaged { n } else { self.broken },
+            active: {i for i in self.active if i <= parent} | {n},
+        }
+    }
+    action append(self) -> Reading {
+        require self.size < 4;
+        self.write(self.size, false)
+    }
     action replace(self) -> Reading {
-        require !self.replaced && !self.damaged;
-        Self { ..self, replaced: true }
+        require self.size < 4 && 1 in self.active;
+        self.write(1, false)
     }
-
+    action root(self) -> Reading {
+        require self.size < 4;
+        self.write(0, false)
+    }
     action damage(self) -> Reading {
-        require !self.damaged;
-        Self { ..self, damaged: true }
+        require self.size < 4 && self.broken == 0;
+        self.write(self.size, true)
     }
 
-    fn read(self, from_start: Bool, more: Bool) -> Reading {
-        let old = if more { self.saved_replaced } else { self.replaced };
-        let lost = if more { self.saved_damaged } else { self.damaged };
-        let fork = if PIN { old } else { self.replaced };
-        let unknown = if PIN { lost } else { self.damaged };
-        let keep = unknown && PRESERVE || !FOLLOW;
+    fn parent(self, p: Link) -> Link {
+        if p == 4 { self.fourth }
+        else if p == 3 { self.third }
+        else if p == 2 { 1 }
+        else { 0 }
+    }
 
-        // The file after a rewind is 123, of which just 13 is active.
-        // A broken link makes it unsafe to suppress anything.
-        let page = if !more {
-            if from_start { 1 } else { if unknown { 4 } else { if fork { 3 } else { 2 } } }
-        } else {
-            if from_start {
-                if unknown {
-                    if fork { if keep { 234 } else { 34 } } else { 24 }
-                } else { if fork { if keep { 23 } else { 3 } } else { 2 } }
-            } else {
-                if unknown {
-                    if fork { if keep { 123 } else { 13 } } else { 12 }
-                } else { if fork && keep { 12 } else { 1 } }
-            }
-        };
-        // Oracle: split 12, 13, 124 or 1234 at the requested end.
-        let wanted = if lost {
-            if more {
-                if old { if from_start { 234 } else { 123 } }
-                else { if from_start { 24 } else { 12 } }
-            } else { if from_start { 1 } else { 4 } }
-        } else {
-            if from_start != more { 1 } else { if old { 3 } else { 2 } }
-        };
+    // Walk from the snapshot leaf, even when paging from the start.
+    // Strictly earlier parents, so three hops suffice for four nodes.
+    fn chain(self, leaf: Link) -> Set<Place> {
+        let a = self.parent(leaf);
+        let b = self.parent(a);
+        let c = self.parent(b);
+        {i for i: Place if i == leaf || i == a || i == b || i == c}
+    }
+
+    fn read(self, back: Bool, more: Bool) -> Reading {
+        let snap = if more { self.saved } else { self.size };
+        let leaf = if PIN { snap } else { self.size };
+        let lost = self.broken > 0 && self.broken <= leaf;
+        let unknown = self.broken > 0 && self.broken <= snap;
+        let raw = {i for i: Place if i <= leaf};
+        let selected = if !FOLLOW || (lost && PRESERVE) { raw } else { self.chain(leaf) };
+        let rest = {i for i in selected if !more || (if back { i < self.at } else { i > self.at })};
+        let next = if rest == {} { 0 } else if back { rest.max() } else { rest.min() };
+        let partial = lost && WARN;
+        let rewound = MARK && selected != raw;
+
+        // Compare to the writer's active set frozen on the first page.
+        // Missing branch evidence makes the entire snapshot uncertain.
+        let owed = if more { self.left } else if unknown { raw } else { self.active };
+        let wanted = if owed == {} { 0 } else if back { owed.max() } else { owed.min() };
+        let after = owed - {wanted};
+        let has_more = rest.len() > 1;
         Self {
             ..self,
-            direction: if more { 0 } else { if from_start { 1 } else { 2 } },
-            saved_replaced: old, saved_damaged: lost,
-            shown: page, partial: unknown && WARN, rewound: fork && !keep && MARK,
-            expected: wanted, uncertain: lost, omitted: old && !lost,
+            saved: snap, at: next, left: after,
+            direction: if !has_more { 0 } else if back { 2 } else { 1 },
+            shown: next, partial: partial, rewound: rewound,
+            wrong: next != wanted || has_more != (after != {}),
+            lost_warning: partial != unknown,
+            lost_marker: rewound != (!unknown && self.chain(snap).len() < snap),
         }
     }
 
-    action start(self) -> Reading { self.read(true, false) }
-    action end(self) -> Reading { self.read(false, false) }
+    action start(self) -> Reading { self.read(false, false) }
+    action end(self) -> Reading { self.read(true, false) }
     action more(self) -> Reading {
         require self.direction != 0;
-        self.read(self.direction == 1, true)
+        self.read(self.direction == 2, true)
     }
+    // Turn 2's hook still identifies its original position. A separate
+    // turn read leaves any open whole-session cursor undisturbed.
     action turn(self) -> Reading {
+        let found = BY_RECORD || 2 in self.active;
         Self {
-            ..self, shown: if BY_RECORD || !self.replaced { 2 } else { 0 },
-            partial: false, rewound: false, expected: 2, uncertain: false, omitted: false,
+            ..self, shown: if found { 2 } else { 0 },
+            partial: false, rewound: false, wrong: !found,
         }
     }
     action next(self) -> Reading {
-        any { self.replace(), self.damage(), self.start(), self.end(), self.more(), self.turn() }
+        any { self.append(), self.replace(), self.root(), self.damage(),
+              self.start(), self.end(), self.more(), self.turn() }
     }
-    fn right_page(self) -> Bool { self.shown == self.expected }
-    fn tells_of_gaps(self) -> Bool { self.partial == self.uncertain }
-    fn tells_of_branches(self) -> Bool { self.rewound == self.omitted }
+    fn right_page(self) -> Bool { !self.wrong }
+    fn tells_of_gaps(self) -> Bool { !self.lost_warning }
+    fn tells_of_branches(self) -> Bool { !self.lost_marker }
 }
 
 model history_branch {
