@@ -21,6 +21,273 @@ fn line(value: Value) -> String {
     lines(&[value.to_string()]).remove(0)
 }
 
+/// The rest of the field, its neighbours and the repeat must all be right.
+#[track_caller]
+fn hides_and_remembers(name: &str, before: &str, value: &str, after: &str, rule: &str) {
+    let named = |v| json!({name: format!("{before}{v}{after}"), "next": 3}).to_string();
+    let echo = |v| json!({"text": format!("earlier {v} here")}).to_string();
+    let label = format!("[REDACTED:{rule}]");
+    assert_eq!(
+        lines(&[echo(value), named(value)]),
+        [echo(&label), named(&label)],
+        "{name} {before}{value:?}{after}"
+    );
+}
+
+#[test]
+fn brackets_inside_a_credential_are_not_placeholders() {
+    for value in [
+        "Tr0ub4dor(1)",
+        "k9M2p4[x]Q8w1",
+        "p@ss{1}word99",
+        "a1B2c3[4]",
+        "a(12)b3c4",
+        "a1B2c3d[4",
+        "sword[fishes]Again",
+        "h!gh{value}Word",
+    ] {
+        hides_and_remembers("api_key", "", value, "", "named-secret");
+        hides_and_remembers("text", "postgres://u:", value, "@db.test/x", "url-password");
+        hides_and_remembers("text", "PASSWORD=\"", value, "\"", "named-secret");
+        hides_and_remembers("text", "PASSWORD=", value, "", "named-secret");
+    }
+    for value in [
+        "<your-password>",
+        "${DB_PASSWORD}",
+        "{{secret}}",
+        "[REDACTED:named-secret]",
+        "getPassword()",
+        "lookup(key)",
+        "getPassword(2)",
+        "env[DB_PASSWORD]",
+    ] {
+        let input = json!({"password": value, "text": format!("postgres://u:{value}@db.test")});
+        assert_eq!(line(input.clone()), input.to_string());
+    }
+}
+
+#[test]
+fn a_decoded_string_has_its_own_end() {
+    for value in [
+        "a1B2c3d4\"e5F6g7H8",
+        "a1B2c3d4e5\nf6G7h8J9k0",
+        "a1B2c3d4\\e5F6g7H8",
+        "a1B2c3d4\té5F6g7H8",
+        "a1B2c3d4'e5F6g7H8",
+        "AwBRrKmN\"eQRxYcUvLZmP",
+    ] {
+        for name in ["token", "key", "credential", "auth", "creds"] {
+            hides_and_remembers(name, "", value, "", "named-secret");
+        }
+    }
+    let raw = r#" {"to\u006ben":"a1B2c3d4\u0022e5F6g7H8", "n":1.0e0}"#;
+    assert_eq!(
+        Secrets::new().redact_line(raw),
+        r#" {"to\u006ben":"[REDACTED:named-secret]", "n":1.0e0}"#
+    );
+}
+
+#[test]
+fn authorization_keeps_its_scheme_and_hides_the_entire_credential() {
+    for value in [
+        "a1B2c3d4\"e5F6g7H8",
+        "a1B\n2c3d4e5",
+        "a1B2c3d4\txyz",
+        "a1B2c3d4\\tail",
+        "a1B2c3d4;tail",
+    ] {
+        for scheme in ["Bearer ", "basic\t", "Token  ", "ApiKey "] {
+            hides_and_remembers("Proxy-Authorization", scheme, value, "", "authorization");
+        }
+    }
+}
+
+#[test]
+fn hyphenated_names_are_as_specific_as_underscored_names() {
+    for name in [
+        "X-Auth-Token",
+        "access-token",
+        "x-access-key",
+        "private-key",
+    ] {
+        hides_and_remembers(name, "", "horse battery", "", "named-secret");
+        hides_and_remembers(name, "", "a1B2c3d4", "", "named-secret");
+        for before in [format!("{name}: "), format!("cli --{name} ")] {
+            hides_and_remembers("text", &before, "a1B2c3d4", "", "named-secret");
+        }
+    }
+}
+
+#[test]
+fn a_plural_names_the_strings_of_a_list() {
+    for name in ["passwords", "API_KEYS", "access-tokens", "passphrases"] {
+        assert_eq!(
+            line(json!({name: ["horse battery", ["horse battery"]]})),
+            json!({name: ["[REDACTED:named-secret]", ["[REDACTED:named-secret]"]]}).to_string()
+        );
+    }
+}
+
+#[test]
+fn the_value_of_a_cookie_has_the_same_limits_as_a_password() {
+    for (name, before, after) in [
+        ("text", "Cookie: sid=", "; Path=/"),
+        ("Set-Cookie", "id=", "; Secure"),
+        ("text", "curl --cookie 'id=", "'"),
+    ] {
+        hides_and_remembers(name, before, WORDS, after, "cookie");
+    }
+    let other = format!("a{WORDS}b swordfishes");
+    let mut secrets = Secrets::new();
+    secrets.gather_text(&format!("Cookie: id={WORDS}; next=swordfishes"));
+    assert_eq!(secrets.redact_text(&other), other);
+}
+
+#[test]
+fn a_description_keeps_what_follows_a_secret() {
+    for name in [
+        "password_hint",
+        "password_error",
+        "token_message",
+        "api_key_description",
+        "passwordHint",
+        "access-token-error",
+    ] {
+        hides_and_remembers(
+            name,
+            "",
+            "Ab12Cd34e5F6g7H8",
+            " failed validation on line 42",
+            "named-secret",
+        );
+    }
+}
+
+#[test]
+fn a_slash_in_a_url_password_is_not_a_length_or_port_limit() {
+    for value in [
+        format!("a1B2c3d4/{}", "z".repeat(128)),
+        "2026/MyS3cr3tP4ss".to_owned(),
+    ] {
+        hides_and_remembers(
+            "text",
+            "postgres://u:",
+            &value,
+            "@db.test/x",
+            "url-password",
+        );
+    }
+}
+
+#[test]
+fn a_redacted_username_keeps_its_label_and_does_not_hide_a_password_from_the_parser() {
+    let user = "[REDACTED:named-secret]";
+    for login in [user.to_owned(), format!("{user}:[REDACTED:url-password]")] {
+        let url = format!("postgres://{login}@db.test/x");
+        assert_eq!(Secrets::new().redact_text(&url), url);
+    }
+    for password in ["a1B2c3[4]", "a1B2/c3d4"] {
+        hides_and_remembers(
+            "text",
+            &format!("postgres://{user}:"),
+            password,
+            "@db.test/x",
+            "url-password",
+        );
+    }
+}
+
+#[test]
+fn a_port_followed_by_a_path_is_not_a_password() {
+    let text = "https://localhost:8080/path/@scope/package";
+    assert_eq!(Secrets::new().redact_text(text), text);
+}
+
+#[test]
+fn a_mark_after_an_ampersand_outside_a_url_is_still_part_of_the_value() {
+    for value in [
+        "Tr0ub4dor&!xyz",
+        "Tr0ub4dor&$xyz",
+        "Tr0ub4dor&_xyz",
+        "Tr0ub4dor&-xyz",
+    ] {
+        hides_and_remembers("text", "password: ", value, " after", "named-secret");
+    }
+}
+
+#[test]
+fn curl_can_take_a_cookie_right_after_its_flag() {
+    for quote in ["'", "\""] {
+        hides_and_remembers(
+            "text",
+            &format!("curl -b{quote}id="),
+            "a1B2c3d4e5F6g7H8",
+            quote,
+            "cookie",
+        );
+    }
+}
+
+#[test]
+fn a_partly_redacted_cookie_still_hides_the_remaining_prefix() {
+    let text = "curl -b 'id=swordfishes[REDACTED:named-secret]; theme=dark'";
+    assert_eq!(
+        Secrets::new().redact_text(text),
+        "curl -b 'id=[REDACTED:cookie]; theme=dark'"
+    );
+}
+
+#[test]
+fn a_continued_curl_command_needs_no_indentation() {
+    for flag in ["-b ", "--cookie ", "-b", "--cookie="] {
+        hides_and_remembers(
+            "text",
+            &format!("curl https://x.test/ \\\n{flag}'id="),
+            "a1B2c3d4e5F6g7H8",
+            "'",
+            "cookie",
+        );
+    }
+}
+
+#[test]
+fn private_key_labels_can_have_hyphens_and_lowercase() {
+    for label in ["BEGIN X-PRIVATE KEY", "begin rsa private key"] {
+        let key = format!(
+            "before\n-----{label}-----\nbody\n-----{}-----\nafter",
+            label.replace("BEGIN", "END").replace("begin", "end")
+        );
+        assert_eq!(
+            line(json!([key])),
+            json!(["before\n[REDACTED:private-key]\nafter"]).to_string()
+        );
+    }
+}
+
+#[test]
+fn deeply_nested_strings_keep_their_field_names_and_closing_quotes() {
+    let nest = |value: &str| format!("{}{}{}", "[".repeat(512), value, "]".repeat(512));
+    let input =
+        nest(r#"{"password":"horse battery","text":"-----BEGIN PRIVATE KEY-----\nbody","z":0}"#);
+    assert_eq!(
+        Secrets::new().redact_line(&input),
+        nest(r#"{"password":"[REDACTED:named-secret]","text":"[REDACTED:private-key]","z":0}"#)
+    );
+}
+
+#[test]
+fn shell_single_quotes_keep_backslashes_literal() {
+    for escape in ["n", "r", "t"] {
+        hides_and_remembers(
+            "text",
+            "password='",
+            &format!("a1B2c3d4\\{escape}ewpass99"),
+            "' next",
+            "named-secret",
+        );
+    }
+}
+
 /// Different, with a digit in the first letters.
 fn secret(nth: usize) -> String {
     format!("q{}Zt{:x}", nth + 1_000, (nth + 7) * 0x9e37_79b1)

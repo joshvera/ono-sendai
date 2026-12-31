@@ -24,7 +24,7 @@ use std::{
 
 /// The version of the rules. Each change of a rule raises it, so that it is known what was
 /// redacted by older ones.
-pub const RULES: u32 = 1;
+pub const RULES: u32 = 2;
 
 /// Letters and digits, and these as well.
 struct Token {
@@ -149,15 +149,19 @@ const SURE_NAMES: &[&str] = &[
     "passwd",
     "secret",
     "private_key",
+    "private-key",
     "privatekey",
     "api_key",
     "apikey",
     "api-key",
     "access_key",
+    "access-key",
     "accesskey",
     "access_token",
+    "access-token",
     "accesstoken",
     "auth_token",
+    "auth-token",
     "authtoken",
 ];
 /// After these it has to look like nothing else.
@@ -223,7 +227,7 @@ impl Secrets {
         // end is right, so both are looked for, and they are one secret.
         let mut whole = HashMap::new();
         for span in marked.more.iter().filter(|span| span.named) {
-            self.add(&text[span.from..span.to], span.rule);
+            self.add(&text[span.from..span.to], span.rule, false);
             let to = whole.entry(span.from).or_insert(span.to);
             *to = span.to.max(*to);
         }
@@ -231,24 +235,23 @@ impl Secrets {
             let secret = &text[span.from..span.to];
             match whole.get(&span.from).filter(|to| **to > span.to) {
                 Some(to) if self.known.has(&text[span.from..*to]) => {
-                    if is_for_all(secret) {
-                        self.known.add(secret, span.rule, more::has_digit(secret));
-                    }
+                    self.add(secret, span.rule, true);
                 }
-                _ => self.add(secret, span.rule),
+                _ => self.add(secret, span.rule, false),
             }
         }
     }
 
-    fn add(&mut self, secret: &str, rule: &'static str) {
+    fn add(&mut self, secret: &str, rule: &'static str, prefix: bool) {
         if !is_for_all(secret) || self.known.has(secret) {
             return;
         }
-        if self.count == MOST || self.bytes + secret.len() > MOST_BYTES {
+        // A second possible end needs bytes but not another slot.
+        if self.bytes + secret.len() > MOST_BYTES || (!prefix && self.count == MOST) {
             self.has_more = true;
             return;
         }
-        self.count += 1;
+        self.count += usize::from(!prefix);
         self.bytes += secret.len();
         self.known.add(secret, rule, more::has_digit(secret));
     }
@@ -386,7 +389,7 @@ fn marked(text: &str) -> Marked {
     let lower = text.to_ascii_lowercase();
     let mut old = vec![];
     if marks.has(Marks::PRIVATE_KEY) {
-        private_keys(text, &mut old);
+        private_keys(&lower, &mut old);
     }
     tokens(text, marks, &mut old);
     if marks.has(Marks::JWT) {
@@ -566,16 +569,19 @@ fn tokens(text: &str, marks: Marks, spans: &mut Vec<Span>) {
 }
 
 fn private_keys(text: &str, spans: &mut Vec<Span>) {
-    const BEGIN: &str = "-----BEGIN ";
-    const END: &str = "-----END ";
+    const BEGIN: &str = "-----begin ";
+    const END: &str = "-----end ";
     // Where the last end that was looked for begins, and where it is over.
     let mut last = None;
     for (from, _) in text.match_indices(BEGIN) {
         let label = from + BEGIN.len();
-        let to = run(text, label, |b| {
-            b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' '
-        });
-        if !text[label..to].contains("PRIVATE KEY") {
+        // A single hyphen can join words. A fence (possibly another BEGIN) ends the label.
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b' ';
+        let mut to = run(text, label, word);
+        while text[to..].starts_with('-') && !text[to..].starts_with("--") {
+            to = run(text, to + 1, word);
+        }
+        if !text[label..to].contains("private key") {
             continue;
         }
         // A key that was cut off is still one.
@@ -628,6 +634,21 @@ fn json_web_tokens(text: &str, spans: &mut Vec<Span>) {
     }
 }
 
+/// A prior pass can have replaced the user with a label. Its colon
+/// belongs to the user, even when a password follows it.
+fn after_user(text: &str, mut at: usize, is_user: impl Fn(u8) -> bool) -> Option<usize> {
+    loop {
+        at = run(text, at, |b| b != b':' && is_user(b));
+        if text.as_bytes().get(at) != Some(&b':') {
+            return None;
+        }
+        at += 1;
+        if !is_in_label(text, at) {
+            return Some(at);
+        }
+    }
+}
+
 /// `scheme://user:password@host`
 fn url_passwords(text: &str, spans: &mut Vec<Span>) {
     for (at, _) in text.match_indices("://") {
@@ -638,13 +659,14 @@ fn url_passwords(text: &str, spans: &mut Vec<Span>) {
         let Some((login, _)) = text[begin..end].rsplit_once('@') else {
             continue;
         };
-        let Some((user, password)) = login.split_once(':') else {
+        let Some(offset) = after_user(login, 0, |_| true) else {
             continue;
         };
-        if password.is_empty() || is_placeholder(password, &Counts::of(password)) {
+        let password = &login[offset..];
+        if password.is_empty() || more::is_template(password, true) {
             continue;
         }
-        let from = begin + user.len() + 1;
+        let from = begin + offset;
         spans.push(Span {
             from,
             to: from + password.len(),
@@ -1159,6 +1181,58 @@ mod tests {
             .map(|s| format!("key={s} secret: {s}"))
             .collect();
         hides_what_it_always_did(&[assigned, secrets].concat().join("\n"));
+    }
+
+    #[test]
+    fn both_ends_of_one_value_fit_the_byte_limit_or_report_more() {
+        let mut secrets = Secrets::new();
+        let prefix = "Ab12Cd34".repeat(10);
+        let line = format!("PASSWORD={prefix}&tail");
+        secrets.bytes = MOST_BYTES - prefix.len() - "&tail".len();
+        secrets.gather_text(&line);
+        assert_eq!(secrets.redact_text(&line[9..]), "[REDACTED:named-secret]");
+        assert!(secrets.has_more());
+        assert_eq!(secrets.redact_text(&prefix), prefix);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "says something only of a release build")]
+    fn shared_prefixes_do_not_make_a_long_text_slow() {
+        let mut secrets = Secrets::new();
+        let prefix = "a1".repeat(32);
+        for nth in 0..MOST {
+            secrets.gather_text(&format!("PASSWORD={prefix}Z{nth:04}"));
+        }
+        assert_eq!(secrets.count, MOST);
+        let text = prefix.repeat(1024 * 1024 / prefix.len());
+        let sentence = "The key of the session is a token. ";
+        let ordinary = sentence.repeat(20 * text.len() / sentence.len());
+        let took = |text: &str| {
+            let start = Instant::now();
+            assert!(matches!(secrets.redact_text(text), Cow::Borrowed(_)));
+            start.elapsed()
+        };
+        let limit = (0..3).map(|_| took(&ordinary)).min().unwrap();
+        let time = took(&text);
+        println!("1 MiB of shared prefixes: {time:?}, 20 MiB ordinary: {limit:?}");
+        assert!(time < limit, "{time:?} vs {limit:?}");
+        assert_eq!(
+            secrets.redact_text(&format!("{prefix}Z0999")),
+            "[REDACTED:named-secret]"
+        );
+
+        // Every fourth byte ends 1,000 possible phrases. None starts a word.
+        let mut phrases = Secrets::new();
+        for nth in 0..MOST {
+            phrases.gather_text(&format!("Cookie: id={}a-", "a-ab".repeat(nth + 3)));
+        }
+        assert_eq!(phrases.count, MOST);
+        let text = format!("x{}", "a-ab".repeat(256 * 1024));
+        let start = Instant::now();
+        assert_eq!(phrases.redact_text(&text), text);
+        let time = start.elapsed();
+        println!("1 MiB with nested phrases: {time:?}");
+        assert!(time < limit, "{time:?} vs {limit:?}");
     }
 
     /// Four times the text may take about as long as four times the text one after the other,

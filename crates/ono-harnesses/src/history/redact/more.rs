@@ -9,16 +9,17 @@
 //! - The same after `_PASS` and vague names (`token`, `key`), if it is not `is_jumbled`.
 //! - After a vague flag such as `--key `: words and numbers, as in `linux-node-20`.
 //! - In quotes: what comes after the first space, or after a backslash if the quotes
-//!   have one themselves, and a value with a pair of brackets.
-//! - Without quotes: what comes after a quote, a backslash, `<` or `>`, a value with a
-//!   bracket, and one that begins like a variable (`$name`) or with a separator.
+//!   have one themselves.
+//! - Without quotes: what comes after a quote, a backslash, `<` or `>`, a value that
+//!   looks like a call or placeholder, or one that begins like a variable (`$name`)
+//!   or with a separator.
 //! - In a URL: a password with a quote, a space, `<` or `>`.
 //! - A cookie after a space and not after a `;` or `,`, and what `curl` gets on another line,
 //!   if no backslash joins them.
 
 use super::{
-    Counts, LABEL, LastRun, Marks, SURE_NAMES, Span, VAGUE_NAMES, begins_word, is_in_label,
-    is_name, is_quote, is_word, names_no_secret, run,
+    Counts, LABEL, LastRun, Marks, SURE_NAMES, Span, VAGUE_NAMES, after_user, begins_word,
+    is_in_label, is_name, is_quote, is_word, names_no_secret, run,
 };
 
 const SESSIONS: &[&str] = &["session", "sessid", "sid"];
@@ -131,25 +132,67 @@ pub(super) fn spans(text: &str, lower: &str, found: &[Span], marks: Marks) -> Ve
 /// What a string is that has a whole field of JSON for itself, by the field's name. In
 /// `{"password": "horse battery"}` it can have spaces and quotes, which end a value in a
 /// text. `begins` says that the rules for a text have found its beginning.
-pub(super) fn is_field_secret(name: &str, marks: Marks, value: &str, begins: bool) -> bool {
-    let is_sure = || {
-        let lower = name.to_ascii_lowercase();
-        let names = SURE_NAMES.iter().chain(&["passphrase", "_pass"]);
-        names.filter(|known| marks.has(known)).any(|known| {
+pub(super) fn field(
+    name: &str,
+    marks: Marks,
+    in_list: bool,
+    value: &str,
+    begins: bool,
+) -> Option<Span> {
+    let special = |b: u8| !b.is_ascii_graphic() || is_quote(b) || b"(){}[]<>".contains(&b);
+    if value.len() < 8 || (!begins && !value.bytes().any(special)) || is_described(name) {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    let span = |from, rule| Span {
+        from,
+        to: value.len(),
+        rule,
+        named: true,
+    };
+    if lower.ends_with("authorization") {
+        let text = value.trim_start();
+        let (scheme, rest) = text.split_once([' ', '\t'])?;
+        let credential = rest.trim_start_matches([' ', '\t']);
+        return (SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s))
+            && is_authorization(credential))
+        .then(|| span(value.len() - credential.len(), "authorization"));
+    }
+    let has_name = |names: &[&str]| {
+        names.iter().filter(|known| marks.has(known)).any(|known| {
             lower.match_indices(known).any(|(at, _)| {
                 let end = at + known.len();
-                !goes_on(name, end) && !is_described(&name[end..]) && !is_in_label(name, at)
+                (!goes_on(name, end) || (in_list && &lower[end..] == "s"))
+                    && (*known != "key" || !names_no_secret(name, at))
+                    && !is_in_label(name, at)
             })
         })
     };
-    let is_plain = |c: char| c.is_ascii_graphic() && !is_quote(c as u8);
-    // One plain word is all that the other rules need to see, and it can be code.
-    begins
-        || (value.len() >= 8
-            && !value.chars().all(is_plain)
-            && is_sure()
-            && !is_usual(value.trim())
-            && !is_enclosed(value.trim()))
+    let sure = has_name(SURE_NAMES) || has_name(&["passphrase", "_pass"]);
+    let vague = !sure && has_name(VAGUE_NAMES);
+    if !sure && !vague {
+        return None;
+    }
+    // Use the decoded field for characters which can end a token in text.
+    // Keep the stronger test for names like "key".
+    if begins {
+        return Some(span(0, "named-secret"));
+    }
+    if is_usual(value.trim()) || is_enclosed(value.trim()) {
+        return None;
+    }
+    let secret = if sure {
+        !value.is_ascii() || value.contains(char::is_whitespace) || !is_template(value, true)
+    } else {
+        // Quotes and line breaks can also split random letters without a digit.
+        let letters = || {
+            let mut sample = beginning(value, 0, value.len()).to_owned();
+            sample.retain(|c| !c.is_ascii() || !special(c as u8));
+            is_jumbled(&sample)
+        };
+        value.len() >= 16 && !value.contains(' ') && (Counts::of(value).is_random(3.5) || letters())
+    };
+    secret.then(|| span(0, "named-secret"))
 }
 
 /// `<your password>`, `${{ secrets.PASSWORD }}` and what was taken out before.
@@ -238,6 +281,7 @@ fn quoted_end(text: &str, from: usize, at: usize, quote: char) -> usize {
     let mut chars = text[at..].char_indices();
     while let Some((length, c)) = chars.next() {
         let is_end = match c {
+            '\\' if quote == '\'' && !is_escaped => false,
             '\\' => {
                 let next = chars.next().map(|(_, c)| c);
                 is_escaped || next.is_none_or(|c| matches!(c, 'n' | 'r' | 't') || !is_part(c))
@@ -254,14 +298,29 @@ fn quoted_end(text: &str, from: usize, at: usize, quote: char) -> usize {
 /// A separator is a part of the value if more of it comes right after. In `a=b&c=d` that
 /// is the next field if it is in a URL, and in `Key<Name>` a type.
 fn bare_end(text: &str, at: usize, is_in_url: bool) -> usize {
+    let mut open = [0usize; 3];
     let is_end = |(length, c): &(usize, char)| {
         let rest = &text[at + length + c.len_utf8()..];
         match c {
             '"' | '\'' | '`' | '\\' | '<' | '>' => true,
+            '(' | '{' | '[' => {
+                if let Some(n) = "({[".find(*c) {
+                    open[n] += 1;
+                }
+                false
+            }
+            '&' if !is_in_url => rest.is_empty() || rest.starts_with(['&', ' ', '\t', '\n', '\r']),
+            // The next cookie can follow an indexed name, as in a=user[id]=...
+            ']' if is_in_url && rest.starts_with('=') => true,
             c if SEPARATORS.contains(c) => {
+                if let Some(n) = ")}]".find(*c)
+                    && open[n] > 0
+                {
+                    open[n] -= 1;
+                    return false;
+                }
                 !rest.starts_with(char::is_alphanumeric)
-                    || ((*c != '&' || is_in_url)
-                        && rest[run(rest, 0, is_name)..].starts_with(['=', ':']))
+                    || rest[run(rest, 0, is_name)..].starts_with(['=', ':'])
             }
             _ => !is_part(*c),
         }
@@ -292,26 +351,29 @@ fn rests(text: &str, urls: &Urls, found: &[Span], spans: &mut Vec<Span>) {
 
 /// `scheme://user:pass/word@host`. The `/` should be encoded there, and often is not.
 fn url_passwords(text: &str, spans: &mut Vec<Span>) {
+    let mut last = LastRun::default();
+    let mut done = 0;
     for (at, sign) in text.match_indices("://") {
-        let is_part = |b: u8| b.is_ascii_graphic() && !is_quote(b) && !matches!(b, b'<' | b'>');
-        let user = near(text, at + sign.len(), |b| {
-            is_part(b) && !matches!(b, b'/' | b':' | b'@')
-        });
-        if !text[user..].starts_with(':') {
+        if at < done {
             continue;
         }
-        let from = user + 1;
-        let to = near(text, from, |b| is_part(b) && b != b'@');
-        let password = &text[from..to];
-        let is_port = || {
-            let first = password.split('/').next().unwrap_or_default();
-            first.bytes().all(|b| b.is_ascii_digit())
+        let is_part = |b: u8| b.is_ascii_graphic() && !is_quote(b) && !matches!(b, b'<' | b'>');
+        let Some(from) = after_user(text, at + sign.len(), |b| {
+            is_part(b) && !matches!(b, b'/' | b'@')
+        }) else {
+            continue;
         };
-        if text[to..].starts_with('@')
-            && password.contains('/')
-            && !is_port()
-            && !is_template(password, false)
+        // Multiple schemes can precede the same @. Never rescan their common tail.
+        let to = last.end(from, |from| run(text, from, |b| is_part(b) && b != b'@'));
+        let password = &text[from..to];
+        let Some((first, after)) = password.split_once('/') else {
+            continue;
+        };
+        // A path segment starting with @ is common in package registries.
+        let is_port = (after.is_empty() || after.ends_with('/')) && first.parse::<u16>().is_ok();
+        if text[to..].starts_with('@') && !is_port && !is_template(beginning(text, from, to), true)
         {
+            done = to;
             spans.push(Span {
                 from,
                 to,
@@ -340,10 +402,7 @@ fn authorizations(text: &str, lower: &str, marks: Marks, urls: &Urls, spans: &mu
             let to = bare_end(text, from, urls.has(from));
             let value = beginning(text, from, to);
             let is_secret = if has_header {
-                value.len() >= 8
-                    && !is_usual(value)
-                    && !is_variable(value)
-                    && !is_template(value, false)
+                is_authorization(value)
             } else {
                 *scheme != "token" && is_jumbled(value)
             };
@@ -357,6 +416,10 @@ fn authorizations(text: &str, lower: &str, marks: Marks, urls: &Urls, spans: &mu
             }
         }
     }
+}
+
+fn is_authorization(value: &str) -> bool {
+    value.len() >= 8 && !is_usual(value) && !is_variable(value) && !is_template(value, false)
 }
 
 /// A value, and the name that it is assigned to.
@@ -607,8 +670,25 @@ fn curl_cookies(text: &str, spans: &mut Vec<Span>) {
             b';' | b'|' => is_curl = false,
             b'&' if text[at..].starts_with("&&") => is_curl = false,
             b'"' | b'\'' => is_curl = is_line,
-            b' ' if is_curl && ["-b", "--cookie"].iter().any(|f| text[..at].ends_with(f)) => {
-                let first = near(text, at, |b| is_quote(b) || b == b' ');
+            b'-' if is_curl => {
+                let rest = &text[at..];
+                // A separate argument also works after a joined line or other flags.
+                // For attached arguments require a word start, or "-b-b-b..." would
+                // scan the same word at every dash.
+                let word = text[..at].ends_with([' ', '\t', '\n']);
+                let start = if rest.starts_with("-b ")
+                    || rest.starts_with("-b\t")
+                    || (word && rest.starts_with("-b"))
+                {
+                    at + 2
+                } else if word && rest.starts_with("--cookie=") {
+                    at + "--cookie=".len()
+                } else if rest.starts_with("--cookie ") || rest.starts_with("--cookie\t") {
+                    at + "--cookie".len()
+                } else {
+                    continue;
+                };
+                let first = near(text, start, |b| is_quote(b) || matches!(b, b' ' | b'\t'));
                 // The cookie ends with its word, which can go on after quotes or with them, as
                 // in `'a='b` and `a='b'`. If it ended with the text, each flag would read that.
                 let part = match quote_before(text, first) {
@@ -673,14 +753,12 @@ fn cookie_header(text: &str, first: usize, spans: &mut Vec<Span>) -> usize {
                     && !is_usual(value)
                     && !is_variable(value)
                     && !is_template(value, true)
-                    // The bracket at its end is not in the value, so it is no template.
-                    && !value.starts_with(LABEL)
                 {
                     spans.push(Span {
                         from,
                         to,
                         rule: "cookie",
-                        named: Counts::of(value).is_random(3.0) || is_jumbled(value),
+                        named: true,
                     });
                 }
                 at = match quote {
@@ -713,7 +791,7 @@ fn beginning(text: &str, from: usize, to: usize) -> &str {
 
 /// `${NAME}`, `<password>` and `f(x)` say where the secret is. In quotes, a bracket
 /// without its other half is only a character.
-fn is_template(value: &str, is_quoted: bool) -> bool {
+pub(super) fn is_template(value: &str, is_quoted: bool) -> bool {
     match value.as_bytes() {
         // A hash has `$2a$` and a cookie `%7B`.
         [b'$', next, ..] if !next.is_ascii_digit() => return true,
@@ -723,23 +801,23 @@ fn is_template(value: &str, is_quoted: bool) -> bool {
         _ => {}
     }
     let value = value.trim_start_matches(['$', '%']);
-    if !is_quoted {
-        // `key: &Name`
-        return value.starts_with(SEPARATORS)
-            || value.starts_with(['$', '{', '<', '%', '[', '('])
-            || value.bytes().any(|b| matches!(b, b'(' | b'{' | b'['))
-            || value.bytes().all(|b| b"*xX.".contains(&b));
+    // Keep enclosing placeholders and calls like getPassword(). Brackets
+    // inside a generated credential are ordinary punctuation.
+    if is_enclosed(value) || value.starts_with(LABEL) {
+        return true;
     }
-    let pairs = [('(', ')'), ('{', '}'), ('[', ']'), ('<', '>')];
-    let has_pair = |(open, close)| {
-        value
-            .find(open)
-            .is_some_and(|at| value[at..].contains(close))
-    };
-    pairs.into_iter().any(has_pair)
-        || value
+    if !is_quoted && (value.starts_with(SEPARATORS) || value.starts_with(['$', '%'])) {
+        return true;
+    }
+    if let Some(at) = value.find(['(', '[', '{', '<']) {
+        let (head, tail) = value.split_at(at);
+        let is_code = head
             .bytes()
-            .all(|b| matches!(b, b'*' | b'x' | b'X' | b'.'))
+            .all(|b| b.is_ascii_alphabetic() || b"_.".contains(&b));
+        return (is_code && is_enclosed(tail) && !tail.starts_with(LABEL))
+            || (!is_quoted && head.is_empty() && !has_digit(value));
+    }
+    value.bytes().all(|b| b"*xX.".contains(&b))
 }
 
 pub(super) fn is_usual(value: &str) -> bool {

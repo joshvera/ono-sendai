@@ -1,7 +1,7 @@
 //! The strings in a line of JSON, each with the name of its field and with its place, so that
 //! only what has to go is written anew.
 
-use super::{Marked, Marks, SHORTEST, Span, marked, more};
+use super::{Marked, Marks, SHORTEST, marked, more};
 use serde::de::IgnoredAny;
 use std::borrow::Cow;
 
@@ -14,6 +14,7 @@ pub(super) struct Quoted<'a> {
     at: usize,
     /// The field that it is the value of, or that its list is the value of.
     name: Option<&'a str>,
+    in_list: bool,
 }
 
 /// What the next string is in.
@@ -55,6 +56,7 @@ pub(super) fn strings(line: &str) -> Option<impl Iterator<Item = Quoted<'_>>> {
                         raw,
                         at: from,
                         name,
+                        in_list: matches!(open.last(), Some(Open::List(_))),
                     };
                     if is_name {
                         name = Some(raw);
@@ -102,6 +104,8 @@ impl<'a> Quoted<'a> {
         if marks.is_empty() || text.len() < SHORTEST {
             return marked(text);
         }
+        // Keep the text rules for e.g. cookies and individual tokens in descriptions.
+        // Only the JSON parser knows where a field ends, including embedded quotes.
         let before = format!("\"{name}\": \"");
         let mut found = marked(&format!("{before}{text}\""));
         for spans in [&mut found.old, &mut found.more] {
@@ -111,22 +115,22 @@ impl<'a> Quoted<'a> {
                 span.from < span.to
             });
         }
-        // The name only adds to what the text shows by itself.
-        let alone = marked(text);
-        found.old.extend(alone.old);
-        found.more.extend(alone.more);
         let all = found.old.iter().chain(&found.more);
         let first = all.filter(|span| span.from == 0 && span.rule == "named-secret");
         let begins = first.map(|span| span.to).max();
-        if begins != Some(text.len()) && more::is_field_secret(&name, marks, text, begins.is_some())
+        if begins != Some(text.len())
+            && let Some(field) = more::field(&name, marks, self.in_list, text, begins.is_some())
         {
-            found.more.push(Span {
-                from: 0,
-                to: text.len(),
-                rule: "named-secret",
-                named: true,
-            });
+            // A partial token from the synthetic quotes must not use up a session
+            // slot ahead of the actual value.
+            found
+                .more
+                .retain(|s| s.from != field.from || s.rule != field.rule);
+            found.more.push(field);
         }
+        let alone = marked(text);
+        found.old.extend(alone.old);
+        found.more.extend(alone.more);
         found
     }
 

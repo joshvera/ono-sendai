@@ -1402,7 +1402,7 @@ const RESULTS_ARE_GATHERED: Bool;
 const SAYS_THAT_THERE_ARE_MORE: Bool;
 
 type Value =
-    // Two that look random. The first has a `&` and a `=` in it.
+    // Two that look random. One contains `&` and `=`, the other a pair of brackets.
     | Marked
     | Random
     // `correct-horse-battery-staple`
@@ -1417,12 +1417,12 @@ type Form =
     | Assigned
     // `postgres://u:…@db.test/x`
     | InUrl
-    // The same as `Assigned`, and once more behind it.
+    // A password or a cookie, and once more behind it.
     | Repeated
     // `cache key: …`
     | OpenKey
     | Bare
-    // These two are only in JSON: `{"password": "…"}`, and a field that has the value for its name.
+    // Only in JSON: a password, x-auth-token or credential, and a field named by the value.
     | Field
     | FieldName
 

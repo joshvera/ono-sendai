@@ -186,7 +186,12 @@ Each row is a test in `crates/ono-harnesses`.
 | `password: Tr0ub4dor&xyz=1` | `&xyz=1` was left over | a value without quotes ends at `&` only in a URL: after `://`, or after a `?` with a field. In a form such as `password=x&page=2` the fields behind it go too |
 | `cache key: build-a81b…`, `public key: …` | taken out, though it is no secret | `key` after `cache`, `object`, `partition`, `foreign`, `idempotency` or `public` is no secret's name, if the name ends there. `primary` is not among them, since Azure calls its access keys "Primary Key". After other names a UUID or 40 hex digits are still taken out, since tokens look like that too |
 | A secret from another line | kept where nothing marks it | looked for in the whole session (`Secrets`). One without a digit only if it has 12 characters or more and one of them is no letter, or a placeholder such as `password: something` would take that word out of the whole session |
-| More than 256 different secrets | the others were not looked for | 1,000 for a session, and 16 MiB of them. `Secrets::has_more` says if a session has more, for `status`. All are looked for in one go, by a table of their first 8 bytes |
+| More than 256 different secrets | the others were not looked for | 1,000 for a session, and 16 MiB of them. If a value has two possible ends, both count toward the bytes and together take one slot. `Secrets::has_more` says if a session has more, for `status` |
+| A cookie with a passphrase | hidden only in its header | remembered by the same rule as a password |
+| `x-auth-token`, `access-token`, `access-key`, `private-key` | a short value could stay | treated like the names with underscores |
+| Brackets inside a password | mistaken for a placeholder | taken out with the rest of the password, including in URLs |
+| A quote or line break in a JSON token | the token or its end could stay | the decoded string gives the end, including after an authorization scheme |
+| A message in `password_hint` that begins with a token | taken out to the end | the token goes and the message stays |
 | A label from before | `[REDACTED:named-secret]: x` took out `x` | a label names no secret, so `recalld redact` does not take out what stands behind one |
 
 ### It must not take quadratic time
@@ -205,9 +210,13 @@ A release build, 4 MB of the same text, on a busy machine:
 | `xoxb-` | 26 ms | 0.5 |
 | the slowest of all rules (`apikey=`) | 633 ms | 12 |
 
-**The test:** 4 MB of each rule's beginning take at most 20 times as long as ordinary text of the same length, in a release build. So does 1 MB of each in a line of JSON: as one string, as many, and as fields (at most 14 times here). Ordinary text has words such as "key" and "session", or hardly any rule would look at it.
+**The test:** 4 MB of each rule's beginning take at most 20 times as long as ordinary text of the same length, in a release build. So does 1 MB of each in a line of JSON, as one string, as many, and as fields. Ordinary text has words such as "key" and "session", or hardly any rule would look at it.
 
-1,000 secrets add about 13 ms to 4 MB. If somebody makes 1,000 long ones that begin alike, and a text that repeats this beginning, 4 MB take 4.6 s. That is still linear.
+One more test loads 1,000 secrets that begin with the same 64 bytes, then repeats those bytes for 1 MiB. It also tries 1,000 phrases that end together inside a word. Each search has to finish within the time for 20 times as much ordinary text.
+
+Aho-Corasick looks for the secrets in one pass, including overlapping matches. The session builds the search table on first use and reuses it until it learns another secret. If the longest match fails a word boundary check, the table gives at most two alternatives, the longest suffix that starts a word and the longest that needs no word boundaries.
+
+A secret of 1 MiB or more would take too much space in that table. Each of those gets its own linear search in strings long enough to hold it. At most 16 fit in a session. If there are multiple matches, a temporary Knuth-Morris-Pratt table finds the overlaps.
 
 ## 4. The index, and catching up
 

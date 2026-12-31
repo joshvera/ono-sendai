@@ -34,7 +34,7 @@ impl Value {
     fn text(self) -> &'static str {
         match self {
             Self::Marked => "Tr0ub4dor&xyz=1a2B3c4D",
-            Self::Random => "wQ7zR2mK9pL4xV8n",
+            Self::Random => "wQ7zR2mK[9p]L4xV8n",
             Self::Phrase => "correct-horse-battery-staple",
             Self::Word => "swordfishes",
             Self::Placeholder => "your-password-here",
@@ -71,10 +71,20 @@ impl Piece {
         let text = match self.form {
             Form::Assigned => format!("$ export DB_PASSWORD={value} run\n\"é\""),
             Form::InUrl => format!("see\npostgres://u:{value}@db.test/x"),
+            Form::Repeated if self.value == Value::Phrase => {
+                format!("Cookie: sid={value}; Path=/\nso it is {value}.")
+            }
             Form::Repeated => format!("PASSWORD={value} run\nso it is {value}."),
             Form::OpenKey => format!("cache key: {value}"),
             Form::Bare => format!("It said\n{value} here."),
-            Form::Field => return json!({ "n": 1.50, "password": value, "z": "\n" }).to_string(),
+            Form::Field => {
+                let name = match self.value {
+                    Value::Word | Value::Phrase => "x-auth-token",
+                    Value::Random => "credential",
+                    _ => "password",
+                };
+                return json!({ "n": 1.50, name: value, "z": "\n" }).to_string();
+            }
             Form::FieldName => return json!({ "a": [{ value: "\\" }] }).to_string(),
         };
         match self.kind {
@@ -99,7 +109,8 @@ impl Piece {
             Kind::InResult => secrets.redact_text(&written),
         };
         let is_json = self.kind == Kind::InResult || serde_json::from_str::<Json>(&out).is_ok();
-        let labels = ["named-secret", "url-password"].map(|rule| format!("[REDACTED:{rule}]"));
+        let labels =
+            ["named-secret", "url-password", "cookie"].map(|rule| format!("[REDACTED:{rule}]"));
         if !is_json {
             Seen::InPart
         } else if out == written {
