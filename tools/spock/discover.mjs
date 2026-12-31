@@ -30,6 +30,7 @@ const slowSpecDrives = [
   "specs/pr-bundles.spock",
   "specs/pr-watch.spock",
   "specs/recalld.spock",
+  "specs/receipt-replay.spock",
   "specs/report-tool.spock",
   "specs/rex-answers.spock",
   "specs/run-watch.spock",

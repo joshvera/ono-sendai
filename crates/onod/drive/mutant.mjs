@@ -67,6 +67,8 @@ const files = {
 };
 // [module, unique expression, replacement]
 const rules = {
+  a_paste_never_repeats_ready: ["mod", "s.gate && !s.held_for_restart", "!r.typed && s.gate"],
+  a_held_tab_repeats_ready: ["mod", "s.gate && !s.held_for_restart", "true"],
   keeps_the_abandoned_assignment: ["parts", "s.forget_injected();", "() ;"],
   agy_trusts_abandoned_steps: ["agy", "step.step_index >= index", "false"],
   // RFD 0017, host side of the role inbox.
@@ -705,6 +707,8 @@ if (isOfOno) {
   copy("crates/onod/examples/inbox_link.rs", "crates/onod/examples/" + example + ".rs");
 } else if (model === "handoff_callers") {
   copy("crates/onod/examples/handoff_callers.rs", "crates/onod/examples/" + example + ".rs");
+} else if (model === "receipt_replay") {
+  copy("crates/onod/examples/receipt_replay.rs", "crates/onod/examples/" + example + ".rs");
 } else if (model === "assignment_rewind" || model === "agy") {
   copy("crates/onod/examples/assignment_rewind.rs", "crates/onod/examples/" + example + ".rs");
 } else if (model === "handoff_line") {
