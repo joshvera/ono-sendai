@@ -3547,7 +3547,18 @@ mod tests {
             if let TabRead::NotFound { seq } = driver.program_status_records(&tab).unwrap() {
                 break seq;
             }
-            assert!(Instant::now() < deadline, "the agent never exited");
+            // Rex can keep a tab whose program failed soon after launch.
+            // Close it only once Rex has recorded the crash. The engine still
+            // has to learn the reason from the held events.
+            if let Some(kept) = link::list(&driver).unwrap().remove(tab.block())
+                && let Some((_, exit)) = kept.exit
+            {
+                assert_eq!(exit.exit_code, 7);
+                if let Err(e) = driver.close(&kept.tab) {
+                    assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+                }
+            }
+            assert!(Instant::now() < deadline, "the tab never closed");
         };
         let left =
             |(at, change): &(TabId, Change)| *at == tab && matches!(change, Change::BlockClosed);
