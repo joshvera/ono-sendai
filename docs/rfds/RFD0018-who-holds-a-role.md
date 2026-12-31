@@ -1,11 +1,11 @@
 # RFD 0018: who holds a role
 
-- Status: Reviewed on 2026-12-31, apart from what the user decided on that day: option C in section 4, and that roles compose (section 2). Both are for review. Nothing is built
+- Status: Reviewed on 2026-12-31, apart from what the user decided on that day: option C in section 4, and that roles compose (section 2). Both were reviewed once, and changed after that: what a session is told now fits on every path (sections 2 and 3), and archiving the project follows the rule for the last holder (section 4). That is for review. Nothing is built
 - Date: 2026-12-30
 - Two parts that can be reviewed, built and landed apart:
   - **A1, sections 1 to 3: what "holds the role" means.** It needs to know nothing of who calls, and comes first
   - **A2, section 4: who may change a role.** The user chose option C. It only refuses steps that A1 allows, and changes nothing in A1
-- Model: the sections A1 (`role_holder`) and A2 (`who_may_change`) of [`specs/custom-worker-roles.spock`](../../specs/custom-worker-roles.spock). What is above them there is still the shipped code
+- Model: the sections A1 (`role_holder`, and `role_texts` for the lengths) and A2 (`who_may_change`) of [`specs/custom-worker-roles.spock`](../../specs/custom-worker-roles.spock). What is above them there is still the shipped code
 - Checked against `main` at `c95ed6c`, and again at `90e6899`. "Tried" means a script that drove the real `ono-otp`, with `onod` and the clock made up
 
 ## Summary
@@ -47,10 +47,13 @@ So for clients **a vacant custom role has to stay an absent key, never `null`**.
 - **Roles compose, and everything goes role by role.** To give, take away, lose, suspend or restart one role leaves the others of that session where they are. So whoever hands over the orchestrator's role keeps `eng`, if it had that, until that is given away too. Today `promote` takes the custom role away, and `assignRole` refuses the orchestrator and a session with another custom role. All three go.
 - **A session is told of all its roles**: the shared text, then that for the orchestrator or for workers, then that of each custom role, by name in alphabetical order. The assignment goes on saying `orchestrator` or `worker`, so `onod` needs no change. The orchestrator is not told what is for workers.
 - **What a session is told has to fit.** Today every role's text is checked alone, and that is not enough for two. All texts of a project together would be too strict, since most are never on one session. So:
-  - To give a role is refused if the session's texts would not fit together any more, and the answer says so.
-  - To change a text is refused if somebody who has several roles, also suspended ones, could not be told any more. The check of each role alone stays.
-  - A restart gives back what fits, the orchestrator's role first, then the others by name. What does not fit stays with its last holder, and the answer names it.
-- **No tool hands over several roles in one step.** Two calls do, and each state in between is a valid one. The custom roles go first: after the orchestrator's role is given away, its former holder can give nothing any more, and the new one has to do the rest.
+  - To give a role is refused if the session's texts would not fit together any more, and the answer says so. That holds for `projects_orchestrate`, `projects_role` and an adoption with the role.
+  - **To hand over the orchestrator's role is also refused if the former orchestrator could not be told any more.** It becomes a worker, so it is told the text for workers in place of its own, beside its custom roles, and that can be longer. The answer names the session and its custom roles: one of them has to go first, or a text has to become shorter. If the former one does not answer any more, to end its session does it too, since it is told nothing then.
+  - To change a text, or the project's name, is refused if somebody who has several roles, also suspended ones, could not be told any more. The check of each role alone stays, so a session without a custom role can always be given the orchestrator's, and hand it over.
+  - A restart gives back what fits beside what the new session has already, the orchestrator's role first, then the others by name. What does not fit stays with its last holder, and the answer names it.
+  - To take a role away, to suspend it, or to move a session makes nothing longer that was not checked alone. A role that comes back after it was suspended was counted all the time.
+  - An upgrade after a rollback has nobody to refuse. It keeps what fits, in the same order (section 3, point 6).
+- **No tool hands over several roles in one step.** Two calls do, and each state in between is a valid one. The custom roles go first: after the orchestrator's role is given away, its former holder can give nothing any more, and the new one has to do the rest. In this order the length of the former one's texts is in nobody's way either.
 - **Lost**: the session ends, is moved out or erased, or somebody else is given the role. The role is vacant. Only an end leaves a last holder. All of these also work on a role that is suspended.
 - **Suspended**: the session is being deleted, or the project is archived. Nobody holds the role, and the session is told so. If the deletion fails or the project comes back, and nobody else was given the role, it has it again. No role can be given in an archived project. `projects_get` shows a suspended role as vacant, so whatever is refused because of it has to say why.
 - **Restart** opens the conversation again in any case. The new session gets each role of which the old one is still the last holder, if the project is not archived and the texts fit. If it gets none, it is a worker. Asked again later, it can still get it. **If the new session's tab never opens**, that session is forgotten, and the old one is the last holder again of every role that the new one had. Otherwise one failed restart would lose them for good. With the code of today an orchestrator can be restored again after that.
@@ -58,7 +61,9 @@ So for clients **a vacant custom role has to stay an absent key, never `null`**.
 - **Deleting a custom role** is refused while it is held or suspended. A last holder is no reason to refuse any more.
 - **Deleting the orchestrator's session** is refused, also in an archived project, as today.
 
-The model checks for both roles alike: a holder runs, in a project that does; everybody names the same one; each session is told all that it has, and it fits; at most one believes that it has a role; to give one role moves no other; a restart gives back what was lost, takes nothing from a holder and makes nothing up; a removal lasts; and nobody stays stored who could not have the role again. Three sessions, one project and two roles, the orchestrator's and a custom one, are checked in full (12,672 states, 9,152 from a state that today's code has stored, and 9,152 from one that an older `ono-worker` has changed after a rollback). Each rule has a control that breaks without it. Two custom roles on one session are not in the model.
+The model checks for both roles alike: a holder runs, in a project that does; everybody names the same one; each session is told all that it has, and it fits; at most one believes that it has a role; to give one role moves no other; a restart gives back what was lost, takes nothing from a holder and makes nothing up; a removal lasts; and nobody stays stored who could not have the role again. Three sessions, one project and two roles, the orchestrator's and a custom one, are checked in full (12,672 states, 9,152 from a state that today's code has stored, and 9,152 from one that an older `ono-worker` has changed after a rollback). Each rule has a control that breaks without it.
+
+The length has a model of its own, `role_texts`, with two custom roles, a real length for each text, and the same three sessions. It goes through every step above, and once back to today's code and forward again. Always: what everybody is told fits, or will once the role is not suspended any more; each role alone fits; nobody is stored who has ended or moved; and neither a restart nor the upgrade leaves out what would fit. Each of the checks has a control: the one of the new holder, of the former orchestrator, of a changed text, of a changed text while a role is suspended, of the restart, and of the upgrade. The lengths go from 0 to 2, with a limit of 2 (4,407,888 states, checked in full).
 
 ## 3. A1: what the code change will be
 
@@ -71,7 +76,7 @@ Not before this is reviewed, and after the branch that is changing `roles.ts` no
    | `recipient` (`draft.ts`), and through it the mailbox, wakes, silence, stuck and waiting prompts | who gets the role's mail |
    | `prompt` (`agents.ts`) | whether a prompt to this session is the role's |
    | `update` (`projects.ts`), where it tells the members again | what each is told |
-   | `assignmentFor`, `customRoleOf` (`assignment.ts`) | which roles, now a list. `customRoleOf` gives the first one only |
+   | `assignmentFor`, `customRoleOf` (`assignment.ts`) | which roles. Today `customRoleOf` returns the first one that it finds. Both have to go by all of them |
    | `orchestrate`, `assignRole` (`projects.ts`), `checkRole` and `agrees` (`adoption.ts`) | whether somebody has it, and `expectedSession` |
    | `restartable`, `restored` (`restart.ts`) | where the role is |
    | `projects_get`, `projects_list`, `view.ts` | what is shown |
@@ -79,7 +84,7 @@ Not before this is reviewed, and after the branch that is changing `roles.ts` no
    | Goes by what is stored | If it asked `holderOf` |
    |---|---|
    | `end` (`roles.ts`) | a session that ends while it is deleted, or in an archived project, would stay stored and not become the last holder |
-   | `refile` (`projects.ts`), for `projects_move` and `projects_create` with `sessions` | it would keep the role of the project that it left, and have it again when it comes back |
+   | `refile` (`projects.ts`), for `projects_move` and `projects_create` with `sessions` | it would keep the role of the project that it left, and have it again when it comes back. It has to clear all custom roles, and today it clears the first one |
    | `assignRole` with `session: null` | the role would come back after it was taken away. It clears the last holder too, so a vacant role is no reason to return early |
    | `applyRolePatch` (`projects.ts`), when a role is deleted | a suspended role could be deleted |
    | `remove` (`agents.ts`), for an orchestrator | the orchestrator of an archived project could be deleted. `isOrchestrator` is asked here today, and by `end` and `refile`, so it cannot simply become `holderOf` |
@@ -91,8 +96,10 @@ Not before this is reviewed, and after the branch that is changing `roles.ts` no
 3. `projects_get` and `projects_list` answer with the holders already worked out, because `wireProject` cannot see the whole state. `view.ts` takes `lastHolders` out.
 4. Archiving a project and bringing it back, and deleting a session and failing to, tell its holders again. **The mail of the role waits while the project is archived.** Today the orchestrator goes on getting it. Bringing the project back has to send what waited, except what is about the holder itself: with nobody to compare it to, that is stored while the project is archived, and `dropOwnMail` runs only in `promote` today. And `update` tells a session only if its name or text has changed. It has to compare the role too, or an orchestrator without a text of its own is never told that its role is suspended.
 5. `restart` follows section 2, role by role. `RestartAnswer` says for each role whether the new session has it. `restored` needs another sentence for "vacant, but somebody had it since".
-6. `upgrade.ts` moves a stored custom role of an ended session to `lastHolders`. An orchestrator that ended before the upgrade has no last holder, so a restart that is under way during the deploy has to be finished by hand. If `ono-worker` is rolled back, the older one does not know `lastHolders` and keeps it as it was. It can be out of date after rolling forward again. So the upgrade keeps an entry only if its session is still there, has ended and belongs to the project, the role is still defined, and nobody is stored for it. It cannot see that the role was taken away, or that somebody had it and lost it, in between: the rollback note says to check those. **An older one also tells an orchestrator nothing of its custom roles**, so the upgrade puts every assignment together anew and tells whoever has another one.
-7. The first model of the spec changes with it (`end`, `erase`, `wake`, `restart`), and `role_holder` gets a drive, with at least these mutants of the code: an ended session still holds a custom role, the last holder is taken for the current one, a restart takes the role from a new holder, one for each row of the second table above, and those for roles that compose: `promote` takes the custom role away, only one role is told, a restart gives back only one, and each of the three checks of the length is left out. The shipped part of the spec says that a session has one custom role and an orchestrator none, so `ONE_ROLE_PER_WORKER` and `PROMOTE_VACATES_CUSTOM_ROLE` go there, with their controls. `specs/handoff-recovery.spock` and its drive say that a custom role goes on naming an ended session, so they change too.
+6. `upgrade.ts` moves a stored custom role of an ended session to `lastHolders`. An orchestrator that ended before the upgrade has no last holder, so a restart that is under way during the deploy has to be finished by hand. If `ono-worker` is rolled back, the older one does not know `lastHolders` and keeps it as it was. It can be out of date after rolling forward again. So the upgrade keeps an entry only if its session is still there, has ended and belongs to the project, the role is still defined, and nobody is stored for it. It cannot see that the role was taken away, or that somebody had it and lost it, in between: the rollback note says to check those. **An older one also tells an orchestrator nothing of its custom roles**, so the upgrade puts every assignment together anew and tells whoever has another one. Two more things can be left by an older one, and the upgrade puts them right first:
+   - **A custom role that names a session of another project, or none.** It clears one custom role of a session that moves, and leaves a second one. The upgrade drops it.
+   - **More roles than fit.** It checks each role alone when a text changes. And when it makes a worker with two custom roles the orchestrator, it takes only one of them away. The upgrade goes through what is stored, suspended or not: each session keeps the orchestrator's role, then the custom ones by name, each if it still fits. Any other is vacant, without a last holder, since its session has not ended. Its session is told so with the new assignment, `projects_get` shows the role as vacant, and the rollback note says to look for such roles and to give them anew.
+7. The first model of the spec changes with it (`end`, `erase`, `wake`, `restart`), and `role_holder` gets a drive, with at least these mutants of the code: an ended session still holds a custom role, the last holder is taken for the current one, a restart takes the role from a new holder, one for each row of the second table above, and those for roles that compose: `promote` takes the custom role away, only one role is told, a restart gives back only one, the upgrade leaves a role with a session that has moved, and each of the checks of the length is left out: the new holder, the former orchestrator, a changed text, also for a suspended role, the restart and the upgrade. The shipped part of the spec says that a session has one custom role and an orchestrator none, so `ONE_ROLE_PER_WORKER` and `PROMOTE_VACATES_CUSTOM_ROLE` go there, with their controls. `specs/handoff-recovery.spock` and its drive say that a custom role goes on naming an ended session, so they change too.
 
 ## 4. A2: who may change a role
 
@@ -125,7 +132,7 @@ A session that a call merely names is never believed. In the model that is a mut
 | An agent can give itself a role | yes | yes, a vacant one | only the orchestrator, a custom one | no |
 | An agent can take a role from its holder | yes | no | no | no |
 | An agent can take a suspended role | yes | no, only the orchestrator a custom one | no, only the orchestrator a custom one | no |
-| An agent can make `ono restart` find the role gone | yes | **yes**, it fills or clears the vacancy | no, only the orchestrator for a custom one | no |
+| An agent can make `ono restart` find the role gone for good | yes | **yes**, it fills or clears the vacancy | no, only the orchestrator for a custom one | no |
 | **A call with only the token** | may do anything | refused, or may only fill a vacancy | refused | refused |
 | Goes on while the user is away | yes | yes | yes, until the orchestrator is gone. Then `ono restart` or the user | no. Each handover waits |
 | Has to be built first | nothing | verified sessions | verified sessions | only the viewer's role passed on to commands, and a control for custom roles in the viewer |
@@ -136,7 +143,8 @@ A session that a call merely names is never believed. In the model that is a mut
 - **D needs no verified session**, because no agent may do it, whichever it is. So it could come before the rest, also as a step on the way to C. Its price: an orchestrator can no longer archive its project, or delete or move a worker that has a custom role.
 - **What is protected is what is stored**: who was given the role, also while it is suspended, and who had it last. `holderOf` says nobody for a suspended role. A rule that asked it would let anybody move the session of an archived project's orchestrator out, even with D.
 - A suspended holder has no say, since it does not hold the role. In an archived project only the user can take a role away. An agent that is being deleted can still call until its tab is closed.
-- `ono restart` asks for none of this. An administrator approves it, and it gives a role back only to its last holder. **With C and D no agent can spoil that**, apart from the orchestrator for a custom role. With B a vacancy is anybody's, also in the seconds of a restart, as today.
+- `ono restart` asks for none of this. An administrator approves it, and it gives a role back only to its last holder. **With C and D no agent can take the role from its last holder**, apart from the orchestrator a custom one. With B a vacancy is anybody's, also in the seconds of a restart, as today.
+- **An agent can still make a restart give nothing back for now**, also with C and D: it wakes the ended conversation first (`agents_wake`) and moves the new session out of the project or deletes it, or it makes a text longer. The last holder stays stored. So the restart is asked for again once that session has ended or the text is shorter, and its answer says what is in the way. That robs nobody, so there is no rule against it.
 
 ### The remote endpoint
 
@@ -154,7 +162,7 @@ These take a role away as well, so they follow the same rule, each for a held an
 
 - moving the session out of the project: `projects_move`, and **`projects_create` with `sessions`**, which moves them out of their old project. Both go through `refile`, so the check belongs there
 - deleting it (`agents_delete`)
-- archiving the project (`projects_update`).
+- archiving the project (`projects_update`). **This also counts who had a role last**: a restart gives nothing back in an archived project, so otherwise anybody could archive it between the end of the tab and the restart. The price: once the orchestrator's session has ended, only the user can archive the project until somebody has the role again.
 
 To make the holder of a custom role the orchestrator was one too. It is none any more, since that takes no role away.
 

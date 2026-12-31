@@ -851,6 +851,12 @@ model custom_worker_roles {
     const GIVING_CHECKS_THE_TEXT = true;
     const EDITING_CHECKS_THE_TEXT = true;
     const RESTART_CHECKS_THE_TEXT = true;
+    const UPGRADE_CHECKS_THE_TEXT = true;
+    // Of `role_texts`.
+    const LIMIT = 2;
+    const HANDOVER_CHECKS_THE_FORMER = true;
+    const EDITING_SEES_SUSPENDED = true;
+    const UPGRADE_DROPS_STRANGERS = true;
     // Of A2.
     const WHO_MAY = Anyone;
     const SIDE_DOORS_COUNT = true;
@@ -1119,7 +1125,8 @@ test custom_self_reassign_emits {
 //   role or change a text is refused if a holder could not be told. A restart gives back what fits, the orchestrator's role first,
 //   and leaves the rest to its last holder.
 // - Three sessions: two to begin with, and `Third`, which a wake or restart of one of them opens. One project, two roles.
-// - Not here: what the texts say, `onod` offline, two custom roles on one session (as one beside the orchestrator's), supervision. They are above or in other models.
+// - Not here: what the texts say, `onod` offline and supervision, which are above or in other models. How long the texts are, and two
+//   custom roles on one session, are in `role_texts` below.
 // - Nothing here knows who calls, and nothing here needs it. Who may change a role is A2, at the end of the file, which can go without a
 //   change to this part.
 
@@ -1160,6 +1167,7 @@ const UPGRADE_TELLS_AGAIN: Bool;
 const GIVING_CHECKS_THE_TEXT: Bool;
 const EDITING_CHECKS_THE_TEXT: Bool;
 const RESTART_CHECKS_THE_TEXT: Bool;
+const UPGRADE_CHECKS_THE_TEXT: Bool;
 
 type Session =
     | One
@@ -1237,26 +1245,29 @@ impl Roles {
     }
 
     // An older ono-worker ran for a while and left `lastHolders` as it was: One, which it may have erased or moved out since. It may
-    // have deleted the role, or given it to Two. If Two is the orchestrator as well, the older one tells it of that alone.
+    // have deleted the role, or given it to Two. If Two is the orchestrator as well, the older one tells it of that alone, and has let the
+    // texts grow until they are too long together. Then Two keeps the orchestrator's role.
     action init_after_a_rollback() -> Roles {
-        any erased: Bool, moved: Bool, defined: Bool, given: Bool, both: Bool {
+        any erased: Bool, moved: Bool, defined: Bool, given: Bool, both: Bool, fits: Bool {
             require (given ==> defined) && (both ==> given);
             let fresh = Roles::init();
             let one = {r -> if r == Custom { Some(One) } else { None } for r: Role};
             let is_good = !erased && !moved && defined && !given;
+            let keeps_custom = given && !(both && !fits && UPGRADE_CHECKS_THE_TEXT);
             Roles {
                 ..fresh,
                 status: {s -> if s == One { if erased { Erased } else { Ended } } else { fresh.status[s] } for s: Session},
                 members: if moved || erased { {Two} } else { {One, Two} },
                 defined: defined,
-                held: {r -> if (r == Custom && given) || both { Some(Two) } else { None } for r: Role},
+                fits: fits,
+                held: {r -> if (r == Custom && keeps_custom) || (r == Orchestrator && both) { Some(Two) } else { None } for r: Role},
                 last: if is_good || !STALE_LAST_IS_DROPPED { one } else { fresh.last },
                 owed: if is_good { one } else { fresh.owed },
                 told: {
                     s -> if s != Two || !given {
                         {}
                     } else {
-                        if !both { {Custom} } else { if UPGRADE_TELLS_AGAIN { {Orchestrator, Custom} } else { {Orchestrator} } }
+                        if !both { {Custom} } else { if UPGRADE_TELLS_AGAIN && keeps_custom { {Orchestrator, Custom} } else { {Orchestrator} } }
                     } for s: Session
                 },
             }
@@ -1887,6 +1898,13 @@ model failed_restart_gives_only_one_back {
     expect = invariant(Roles::a_restart_gives_the_role_back);
 }
 
+model upgrade_leaves_more_than_fits {
+    ..role_holder_after_a_rollback;
+    const UPGRADE_CHECKS_THE_TEXT = false;
+    invariants = [Roles::what_it_is_told_fits];
+    expect = invariant(Roles::what_it_is_told_fits);
+}
+
 model given_a_role_that_does_not_fit {
     ..role_holder;
     const GIVING_CHECKS_THE_TEXT = false;
@@ -1970,6 +1988,491 @@ model one_of_two_roles_moved_on {
     expect = invariant(Roles::never_one_of_two_moved_on);
 }
 
+// ═══ A1, how long it is: what a session is told always fits ══════════════════
+//
+// WANTED and not built, like A1. `role_holder` has one custom role, and says of two texts only whether they fit. Here are two custom
+// roles and real lengths, since a handover also changes what the FORMER orchestrator is told: the text for workers in place of its own.
+//
+// - A session is told the text for the orchestrator or that for workers, and that of each of its custom roles. The name, the shared text
+//   and the headings are left out: they count in each sum alike, so `LIMIT` is what is left for the rest.
+// - Every step that changes what somebody is told checks that: to give a role, to hand over the orchestrator's (both sessions), to
+//   change a text (whoever is stored, also if it is suspended), and a restart, which gives back what fits.
+// - An older `ono-worker` after a rollback checks each role alone (`old_*`, as in `projects.ts`, `roles.ts`, `restart.ts` and `host.ts`
+//   on main at 90e6899). It takes only the first custom role away where it takes any. The upgrade puts that right in one step, and
+//   has nobody to refuse: each session keeps the orchestrator's role, then the custom ones by name, as far as they fit.
+// - What is stored is what counts, so a role that is suspended is counted, and coming back needs no check.
+
+const LIMIT: Int;
+const HANDOVER_CHECKS_THE_FORMER: Bool;
+const EDITING_SEES_SUSPENDED: Bool;
+// A custom role that is stored for a session of another project, or for one that is gone.
+const UPGRADE_DROPS_STRANGERS: Bool;
+
+type Job =
+    | Lead
+    | Alpha
+    | Beta
+
+type Piece =
+    | OfLead
+    | OfWorkers
+    | OfAlpha
+    | OfBeta
+
+struct Lengths {
+    text: Map<Piece, Int>,
+    status: Map<Session, Status>,
+    members: Set<Session>,
+    archived: Bool,
+    held: Map<Job, Option<Session>>,
+    last: Map<Job, Option<Session>>,
+    resumes: Option<Session>,
+    // An older ono-worker runs. It is rolled back once at most.
+    is_old: Bool,
+    was_old: Bool,
+    // Of the last step.
+    upgrade_dropped: Bool,
+    kept_back: Bool,
+    took_too_much: Bool,
+}
+
+impl Lengths {
+    action init() -> Lengths {
+        let text = one_of({
+            {t -> match t { OfLead => o, OfWorkers => w, OfAlpha => a, OfBeta => b } for t: Piece}
+            for o in 0..=LIMIT, w in 0..=LIMIT, a in 0..=LIMIT, b in 0..=LIMIT if w + a <= LIMIT && w + b <= LIMIT
+        });
+        Lengths {
+            text,
+            status: {s -> if s == Third { Unborn } else { Running } for s: Session},
+            members: {One, Two},
+            archived: false,
+            held: {j -> None for j: Job},
+            last: {j -> None for j: Job},
+            resumes: None,
+            is_old: false,
+            was_old: false,
+            upgrade_dropped: false,
+            kept_back: false,
+            took_too_much: false,
+        }
+    }
+
+    // ─── How long ────────────────────────────────────────────────────────────
+
+    fn long(text: Map<Piece, Int>, jobs: Set<Job>) -> Int {
+        (if Lead in jobs { text[OfLead] } else { text[OfWorkers] })
+            + (if Alpha in jobs { text[OfAlpha] } else { 0 })
+            + (if Beta in jobs { text[OfBeta] } else { 0 })
+    }
+
+    fn fits(text: Map<Piece, Int>, jobs: Set<Job>) -> Bool {
+        Lengths::long(text, jobs) <= LIMIT
+    }
+
+    // `checkText` of today.
+    fn each_fits_alone(text: Map<Piece, Int>) -> Bool {
+        all j: Job { Lengths::fits(text, {j}) }
+    }
+
+    // Also what is suspended.
+    fn jobs_of(self, s: Session) -> Set<Job> {
+        {j for j: Job if self.held[j] == Some(s)}
+    }
+
+    fn is_alive(self, s: Session) -> Bool {
+        self.status[s] == Running || self.status[s] == Closing
+    }
+
+    fn is_suspended(self, s: Session) -> Bool {
+        self.archived || self.status[s] != Running
+    }
+
+    // The orchestrator's first, then by name, as long as it fits beside what the session has.
+    fn as_fits(text: Map<Piece, Int>, has: Set<Job>, wants: Set<Job>, checks: Bool) -> Set<Job> {
+        let one = if Lead in wants && (!checks || Lengths::fits(text, has | {Lead})) { has | {Lead} } else { has };
+        let two = if Alpha in wants && (!checks || Lengths::fits(text, one | {Alpha})) { one | {Alpha} } else { one };
+        if Beta in wants && (!checks || Lengths::fits(text, two | {Beta})) { two | {Beta} } else { two }
+    }
+
+    fn begin(self) -> Lengths {
+        Lengths { ..self, upgrade_dropped: false, kept_back: false, took_too_much: false }
+    }
+
+    fn with_status(self, s: Session, status: Status) -> Lengths {
+        Lengths { ..self.begin(), status: self.status.update(s, status) }
+    }
+
+    // The custom role that today's `customRoleOf` finds.
+    fn first_custom(self, s: Session) -> Set<Job> {
+        if self.held[Alpha] == Some(s) { {Alpha} } else { self.jobs_of(s) & {Beta} }
+    }
+
+    fn without(self, s: Session, jobs: Set<Job>) -> Map<Job, Option<Session>> {
+        {j -> if j in jobs && self.held[j] == Some(s) { None } else { self.held[j] } for j: Job}
+    }
+
+    // ─── Steps of the new one ────────────────────────────────────────────────
+
+    action give(self, j: Job, s: Session) -> Lengths {
+        require !self.is_old && !self.archived && self.status[s] == Running && s in self.members && self.held[j] != Some(s);
+        require !GIVING_CHECKS_THE_TEXT || Lengths::fits(self.text, self.jobs_of(s) | {j});
+        require !HANDOVER_CHECKS_THE_FORMER || match self.held[j] {
+            Some(former) => Lengths::fits(self.text, self.jobs_of(former) - {j}),
+            None => true,
+        };
+        Lengths { ..self.begin(), held: self.held.update(j, Some(s)), last: self.last.update(j, None) }
+    }
+
+    action change_text(self, t: Piece, long: Int) -> Lengths {
+        let text = self.text.update(t, long);
+        require text != self.text && Lengths::each_fits_alone(text);
+        require self.is_old || !EDITING_CHECKS_THE_TEXT || all s: Session {
+            self.is_alive(s) && (EDITING_SEES_SUSPENDED || !self.is_suspended(s)) ==> Lengths::fits(text, self.jobs_of(s))
+        };
+        Lengths { ..self.begin(), text }
+    }
+
+    action take_away(self, j: Job) -> Lengths {
+        require j != Lead && !self.archived && (self.held[j] != None || (!self.is_old && self.last[j] != None));
+        Lengths {
+            ..self.begin(),
+            held: self.held.update(j, None),
+            last: if self.is_old { self.last } else { self.last.update(j, None) },
+        }
+    }
+
+    action end(self, s: Session) -> Lengths {
+        require self.is_alive(s);
+        let its = self.jobs_of(s);
+        Lengths {
+            ..self.with_status(s, Ended),
+            // The older one makes only the orchestrator's role vacant.
+            held: self.without(s, if self.is_old { {Lead} } else { its }),
+            last: {j -> if j in its && !self.is_old { Some(s) } else { self.last[j] } for j: Job},
+        }
+    }
+
+    action delete(self, s: Session) -> Lengths {
+        require self.status[s] == Running && self.held[Lead] != Some(s);
+        self.with_status(s, Closing)
+    }
+
+    action deletion_fails(self, s: Session) -> Lengths {
+        require self.status[s] == Closing;
+        self.with_status(s, Running)
+    }
+
+    action erase(self, s: Session) -> Lengths {
+        require self.status[s] == Ended;
+        Lengths {
+            ..self.with_status(s, Erased),
+            held: self.without(s, self.jobs_of(s)),
+            last: {j -> if self.last[j] == Some(s) && !self.is_old { None } else { self.last[j] } for j: Job},
+        }
+    }
+
+    action move_out(self, s: Session) -> Lengths {
+        require s in self.members && self.status[s] in {Running, Closing, Ended};
+        let its = self.jobs_of(s);
+        Lengths {
+            ..self.begin(),
+            members: self.members - {s},
+            held: self.without(s, if self.is_old { its & {Lead} | self.first_custom(s) } else { its }),
+            last: {j -> if self.last[j] == Some(s) && !self.is_old { None } else { self.last[j] } for j: Job},
+        }
+    }
+
+    action move_in(self, s: Session) -> Lengths {
+        require !self.archived && !(s in self.members) && self.is_alive(s);
+        Lengths { ..self.begin(), members: self.members | {s} }
+    }
+
+    action archive_or_bring_back(self) -> Lengths {
+        Lengths { ..self.begin(), archived: !self.archived }
+    }
+
+    fn opened(self, s: Session) -> Lengths {
+        if self.status[Third] == Unborn {
+            Lengths {
+                ..self.with_status(Third, Running),
+                members: if s in self.members { self.members | {Third} } else { self.members },
+                resumes: Some(s),
+            }
+        } else {
+            self.begin()
+        }
+    }
+
+    fn can_go_on(self, s: Session) -> Bool {
+        s != Third && self.status[s] == Ended
+            && (self.status[Third] == Unborn || (self.resumes == Some(s) && self.status[Third] == Running))
+    }
+
+    action wake(self, s: Session) -> Lengths {
+        require self.can_go_on(s) && self.status[Third] == Unborn;
+        self.opened(s)
+    }
+
+    action restart(self, s: Session) -> Lengths {
+        require !self.is_old && self.can_go_on(s);
+        let there = self.opened(s);
+        let able = Third in there.members && !there.archived;
+        let wants = if able { {j for j: Job if there.last[j] == Some(s) && there.held[j] == None} } else { {} };
+        let has = Lengths::as_fits(there.text, there.jobs_of(Third), wants, RESTART_CHECKS_THE_TEXT);
+        Lengths {
+            ..there,
+            held: {j -> if j in has { Some(Third) } else { there.held[j] } for j: Job},
+            last: {j -> if j in has { None } else { there.last[j] } for j: Job},
+            kept_back: !(wants <= has),
+            took_too_much: exists j in wants - has { Lengths::fits(there.text, has | {j}) },
+        }
+    }
+
+    action never_opened(self) -> Lengths {
+        require self.is_alive(Third);
+        let its = self.jobs_of(Third);
+        let back = match self.resumes {
+            Some(s) => if self.status[s] == Ended && s in self.members { Some(s) } else { None },
+            None => None,
+        };
+        Lengths {
+            ..self.with_status(Third, Unborn),
+            members: self.members - {Third},
+            resumes: None,
+            held: self.without(Third, its),
+            last: {j -> if j in its && !self.is_old { back } else { self.last[j] } for j: Job},
+        }
+    }
+
+    // ─── Of the older one ────────────────────────────────────────────────────
+
+    // `promote`: the first custom role of the new orchestrator goes. The former one keeps its own.
+    fn promoted(self, s: Session) -> Map<Job, Option<Session>> {
+        self.without(s, self.first_custom(s)).update(Lead, Some(s))
+    }
+
+    action old_give(self, j: Job, s: Session) -> Lengths {
+        require self.is_old && !self.archived && self.status[s] == Running && s in self.members && self.held[j] != Some(s);
+        require j == Lead || self.jobs_of(s) == {};
+        Lengths { ..self.begin(), held: if j == Lead { self.promoted(s) } else { self.held.update(j, Some(s)) } }
+    }
+
+    // It goes by what the ended session was, which is not stored here: any that has ended can have been the orchestrator.
+    action old_restart(self, s: Session, was_lead: Bool) -> Lengths {
+        require self.is_old && self.can_go_on(s);
+        let there = self.opened(s);
+        let able = Third in there.members && !there.archived;
+        let first = there.first_custom(s);
+        require was_lead || first != {};
+        Lengths {
+            ..there,
+            held: if !able {
+                there.held
+            } else if was_lead {
+                if there.held[Lead] == None { there.promoted(Third) } else { there.held }
+            } else if there.jobs_of(Third) == {} {
+                {j -> if j in first { Some(Third) } else { there.held[j] } for j: Job}
+            } else {
+                there.held
+            },
+        }
+    }
+
+    action rolls_back(self) -> Lengths {
+        require !self.was_old;
+        Lengths { ..self.begin(), is_old: true, was_old: true }
+    }
+
+    // `upgrade.ts`, when the stored state is read.
+    action rolls_forward(self) -> Lengths {
+        require self.is_old;
+        let is_here = fn(s: Session) { s in self.members && self.is_alive(s) };
+        let has_ended = fn(s: Session) { s in self.members && self.status[s] == Ended };
+        let kept = {
+            s -> Lengths::as_fits(self.text, {}, if is_here(s) { self.jobs_of(s) } else { {} }, UPGRADE_CHECKS_THE_TEXT) for s: Session
+        };
+        let stands = {
+            j -> match self.held[j] {
+                Some(s) => if j in kept[s] || (!UPGRADE_DROPS_STRANGERS && !has_ended(s) && !is_here(s)) { Some(s) } else { None },
+                None => None,
+            } for j: Job
+        };
+        let ended = {
+            j -> match self.held[j] {
+                Some(s) => if has_ended(s) { Some(s) } else { None },
+                None => match self.last[j] {
+                    Some(s) => if has_ended(s) { Some(s) } else { None },
+                    None => None,
+                },
+            } for j: Job
+        };
+        let dropped = {j for j: Job if match self.held[j] { Some(s) => is_here(s) && !(j in kept[s]), None => false }};
+        Lengths {
+            ..self.begin(),
+            is_old: false,
+            held: stands,
+            last: ended,
+            upgrade_dropped: dropped != {},
+            took_too_much: exists j in dropped {
+                match self.held[j] { Some(s) => Lengths::fits(self.text, kept[s] | {j}), None => false }
+            },
+        }
+    }
+
+    action next(self) -> Lengths {
+        any {
+            any j: Job, s: Session { self.give(j, s) },
+            any j: Job, s: Session { self.old_give(j, s) },
+            any t: Piece, long in 0..=LIMIT { self.change_text(t, long) },
+            any j: Job { self.take_away(j) },
+            any s: Session { self.end(s) },
+            any s: Session { self.delete(s) },
+            any s: Session { self.deletion_fails(s) },
+            any s: Session { self.erase(s) },
+            any s: Session { self.move_out(s) },
+            any s: Session { self.move_in(s) },
+            self.archive_or_bring_back(),
+            any s: Session { self.wake(s) },
+            any s: Session { self.restart(s) },
+            any s: Session, was_lead: Bool { self.old_restart(s, was_lead) },
+            self.never_opened(),
+            self.rolls_back(),
+            self.rolls_forward(),
+        }
+    }
+
+    // ─── Always ──────────────────────────────────────────────────────────────
+
+    // Now, or once it is not suspended any more. The older one tells one role only, and each fits alone.
+    fn what_everybody_is_told_fits(self) -> Bool {
+        self.is_old || all s: Session { self.is_alive(s) ==> Lengths::fits(self.text, self.jobs_of(s)) }
+    }
+
+    // So whoever has no custom role can always hand over or be given the orchestrator's, and anybody without a role any custom one.
+    fn each_role_alone_fits(self) -> Bool {
+        Lengths::each_fits_alone(self.text)
+    }
+
+    fn only_who_is_here_is_stored(self) -> Bool {
+        self.is_old || all j: Job {
+            (match self.held[j] { Some(s) => s in self.members && self.is_alive(s) && self.last[j] == None, None => true })
+                && (match self.last[j] { Some(s) => s in self.members && self.status[s] == Ended, None => true })
+        }
+    }
+
+    // By a restart or the upgrade.
+    fn nothing_that_fits_is_left_out(self) -> Bool {
+        !self.took_too_much
+    }
+
+    // ─── Reachable ───────────────────────────────────────────────────────────
+
+    // It is told all of its roles, and without the orchestrator's they would be too long.
+    fn never_too_long_to_hand_over(self) -> Bool {
+        self.is_old || self.was_old || !(exists s: Session {
+            Lead in self.jobs_of(s) && !Lengths::fits(self.text, self.jobs_of(s) - {Lead})
+        })
+    }
+
+    fn never_all_three(self) -> Bool {
+        self.is_old || !(exists s: Session { self.jobs_of(s) == {Lead, Alpha, Beta} && self.text[OfAlpha] > 0 && self.text[OfBeta] > 0 })
+    }
+
+    fn never_dropped_by_the_upgrade(self) -> Bool { !self.upgrade_dropped }
+    fn never_kept_back_by_a_restart(self) -> Bool { !self.kept_back }
+}
+
+model role_texts {
+    ..custom_worker_roles;
+    init = Lengths::init;
+    next = Lengths::next;
+    invariants = [
+        Lengths::what_everybody_is_told_fits,
+        Lengths::each_role_alone_fits,
+        Lengths::only_who_is_here_is_stored,
+        Lengths::nothing_that_fits_is_left_out,
+    ];
+    deadlock = false;
+}
+
+// Drop one check, and somebody is told more than fits.
+
+model texts_given_beside_another_role {
+    ..role_texts;
+    const GIVING_CHECKS_THE_TEXT = false;
+    invariants = [Lengths::what_everybody_is_told_fits];
+    expect = invariant(Lengths::what_everybody_is_told_fits);
+}
+
+model texts_of_the_former_orchestrator {
+    ..role_texts;
+    const HANDOVER_CHECKS_THE_FORMER = false;
+    invariants = [Lengths::what_everybody_is_told_fits];
+    expect = invariant(Lengths::what_everybody_is_told_fits);
+}
+
+model texts_that_grow {
+    ..role_texts;
+    const EDITING_CHECKS_THE_TEXT = false;
+    invariants = [Lengths::what_everybody_is_told_fits];
+    expect = invariant(Lengths::what_everybody_is_told_fits);
+}
+
+model texts_that_grow_while_a_role_is_suspended {
+    ..role_texts;
+    const EDITING_SEES_SUSPENDED = false;
+    invariants = [Lengths::what_everybody_is_told_fits];
+    expect = invariant(Lengths::what_everybody_is_told_fits);
+}
+
+model texts_after_a_restart {
+    ..role_texts;
+    const RESTART_CHECKS_THE_TEXT = false;
+    invariants = [Lengths::what_everybody_is_told_fits];
+    expect = invariant(Lengths::what_everybody_is_told_fits);
+}
+
+model texts_after_a_rollback {
+    ..role_texts;
+    const UPGRADE_CHECKS_THE_TEXT = false;
+    invariants = [Lengths::what_everybody_is_told_fits];
+    expect = invariant(Lengths::what_everybody_is_told_fits);
+}
+
+model a_stranger_is_stored_after_a_rollback {
+    ..role_texts;
+    const UPGRADE_DROPS_STRANGERS = false;
+    invariants = [Lengths::only_who_is_here_is_stored];
+    expect = invariant(Lengths::only_who_is_here_is_stored);
+}
+
+// Reachable.
+
+model a_handover_can_be_refused_for_the_former {
+    ..role_texts;
+    invariants = [Lengths::never_too_long_to_hand_over];
+    expect = invariant(Lengths::never_too_long_to_hand_over);
+}
+
+model one_session_can_have_all_three {
+    ..role_texts;
+    invariants = [Lengths::never_all_three];
+    expect = invariant(Lengths::never_all_three);
+}
+
+model the_upgrade_can_drop_a_role {
+    ..role_texts;
+    invariants = [Lengths::never_dropped_by_the_upgrade];
+    expect = invariant(Lengths::never_dropped_by_the_upgrade);
+}
+
+model a_restart_can_keep_one_of_three_back {
+    ..role_texts;
+    invariants = [Lengths::never_kept_back_by_a_restart];
+    expect = invariant(Lengths::never_kept_back_by_a_restart);
+}
+
 // ═══ A2. Who may change a role: `FromAbove` is decided ══════════════════════
 //
 // RFD 0018, section 4. The user chose `FromAbove` on 2026-12-31. The other policies stay as what it was compared with. It comes after A1, once ono can verify which session calls. It only refuses steps of A1, and adds none.
@@ -1985,11 +2488,14 @@ model one_of_two_roles_moved_on {
 // - An `Agent` can call for as long as its tab is open, so also while it is being deleted. The token is the account's, so a call with
 //   it can come from what a session has left running after its end.
 // - A restart is approved by an administrator and gives a role back to its last holder only, so it has no caller here.
+// - An agent can still make a restart give nothing back for now. It wakes the ended conversation first and moves the new session away
+//   or deletes it, or it makes a text longer. The last holder stays stored, so the restart can be asked for again.
 //
 //                                         Anyone  Vacancies  FromAbove  UserOnly
 //   nobody_gives_itself_a_role              no       no         yes        yes      apart from the orchestrator, a custom one
 //   nobody_is_robbed                        no       yes        yes        yes
 //   no_last_holder_is_wiped                 no       no         yes        yes
+//   no_archiving_holds_up_a_restart         no       no         yes        yes
 //   an agent fills a custom role            yes      yes        yes        no
 //   an agent fills the orchestrator's       yes      yes        no         no
 //
@@ -2032,6 +2538,8 @@ struct Guarded {
     // What had become of the session that took a role from somebody, when it did.
     robbed_by: Option<Status>,
     wiped: Bool,
+    // The project was archived while a role waits for its last holder, and a restart gives nothing back in an archived one.
+    held_up: Bool,
     filled_by_agent: Option<Role>,
 }
 
@@ -2046,7 +2554,7 @@ fn who_it_really_is(by: Caller) -> Option<Session> {
 impl Guarded {
     action init() -> Guarded {
         let fresh = Roles::init();
-        Guarded { roles: fresh, gave_itself: false, orchestrator_gave_itself: false, robbed_by: None, wiped: false, filled_by_agent: None }
+        Guarded { roles: fresh, gave_itself: false, orchestrator_gave_itself: false, robbed_by: None, wiped: false, held_up: false, filled_by_agent: None }
     }
 
     // Whose word counts for a role: its holder's, and the orchestrator's for a custom role. To judge by, whatever the rules below do.
@@ -2126,13 +2634,14 @@ impl Guarded {
 
     fn after(self, now: Roles, by: Caller) -> Guarded {
         match who_it_really_is(by) {
-            None => Guarded { roles: now, gave_itself: false, orchestrator_gave_itself: false, robbed_by: None, wiped: false, filled_by_agent: None },
+            None => Guarded { roles: now, gave_itself: false, orchestrator_gave_itself: false, robbed_by: None, wiped: false, held_up: false, filled_by_agent: None },
             Some(a) => Guarded {
                 roles: now,
                 gave_itself: false,
                 orchestrator_gave_itself: false,
                 robbed_by: if self.is_robbed(now, a) { Some(self.roles.status[a]) } else { None },
                 wiped: self.is_wiped(now, a),
+                held_up: now.archived && !self.roles.archived && exists r: Role { self.roles.last[r] != None && !self.has_a_say(a, r) },
                 filled_by_agent: None,
             },
         }
@@ -2171,7 +2680,10 @@ impl Guarded {
 
     action archive_project(self, by: Caller) -> Guarded {
         require self.is_there(by);
-        require all r: Role { self.roles.kept_by(r, SIDE_DOORS_SEE_SUSPENDED) != None ==> self.may_take_away(by, r) };
+        require all r: Role {
+            (self.roles.kept_by(r, SIDE_DOORS_SEE_SUSPENDED) != None || (SIDE_DOORS_SEE_THE_LAST && self.roles.last[r] != None))
+                ==> self.may_take_away(by, r)
+        };
         let now = self.roles.archive_project();
         self.after(now, by)
     }
@@ -2263,6 +2775,7 @@ impl Guarded {
     fn no_session_robs_after_its_end(self) -> Bool { self.robbed_by != Some(Ended) }
     fn no_session_robs_while_it_is_deleted(self) -> Bool { self.robbed_by != Some(Closing) }
     fn no_last_holder_is_wiped(self) -> Bool { !self.wiped }
+    fn no_archiving_holds_up_a_restart(self) -> Bool { !self.held_up }
     fn no_agent_fills_the_custom_role(self) -> Bool { self.filled_by_agent != Some(Custom) }
     fn no_agent_fills_the_orchestrators_role(self) -> Bool { self.filled_by_agent != Some(Orchestrator) }
 }
@@ -2330,6 +2843,7 @@ model from_above {
         Guarded::nobody_gives_itself_a_role,
         Guarded::nobody_is_robbed,
         Guarded::no_last_holder_is_wiped,
+        Guarded::no_archiving_holds_up_a_restart,
         Guarded::no_agent_fills_the_orchestrators_role,
     ];
     expect = ok;
@@ -2358,6 +2872,7 @@ model user_only {
         Guarded::no_orchestrator_gives_itself_a_role,
         Guarded::nobody_is_robbed,
         Guarded::no_last_holder_is_wiped,
+        Guarded::no_archiving_holds_up_a_restart,
         Guarded::no_agent_fills_the_custom_role,
         Guarded::no_agent_fills_the_orchestrators_role,
     ];
@@ -2523,6 +3038,22 @@ model user_only_last_holder_is_wiped {
     const SIDE_DOORS_SEE_THE_LAST = false;
     invariants = [Guarded::no_last_holder_is_wiped];
     expect = invariant(Guarded::no_last_holder_is_wiped);
+}
+
+model from_above_archived_before_a_restart {
+    ..who_may_change;
+    const WHO_MAY = FromAbove;
+    const SIDE_DOORS_SEE_THE_LAST = false;
+    invariants = [Guarded::no_archiving_holds_up_a_restart];
+    expect = invariant(Guarded::no_archiving_holds_up_a_restart);
+}
+
+model user_only_archived_before_a_restart {
+    ..who_may_change;
+    const WHO_MAY = UserOnly;
+    const SIDE_DOORS_SEE_THE_LAST = false;
+    invariants = [Guarded::no_archiving_holds_up_a_restart];
+    expect = invariant(Guarded::no_archiving_holds_up_a_restart);
 }
 
 // With `UserOnly` no agent may change a role, so to claim to be one gains nothing: it needs no proof of which agent calls.
