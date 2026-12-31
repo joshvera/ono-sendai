@@ -83,15 +83,18 @@ pub(super) fn read<T>(
     if !wait_for_hello(shared, || Instant::now() < until && !gone(stream))? {
         return Ok(Err(Refused::TooEarly.into()));
     }
-    let reader = match shared.engine()?.reader(caller) {
-        Ok(reader) => reader,
-        Err(refused) => return Ok(Err(refused.into())),
+    let (reader, verifies) = {
+        let mut engine = shared.engine()?;
+        match engine.reader(caller) {
+            Ok(reader) => (reader, engine.records_available()),
+            Err(refused) => return Ok(Err(refused.into())),
+        }
     };
     let mut worker = Worker {
         shared,
         stream,
         reader: &reader,
-        verifies: shared.engine()?.records_available(),
+        verifies,
         until,
     };
     let Reader {

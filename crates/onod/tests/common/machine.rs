@@ -89,11 +89,14 @@ impl Machine {
         fs::set_permissions(file, Permissions::from_mode(0o644)).unwrap();
     }
     pub fn start(&mut self) {
+        self.start_with_reporter(None);
+    }
+    pub fn start_with_reporter(&mut self, reporter: Option<PathBuf>) {
         let settings = Settings {
             state: self.state(),
             rex: self.rex.clone(),
             placeholder: vec!["unused".into()],
-            reporter: None,
+            reporter,
             approvals: Approvals::at(
                 self.dir.0.join("approval.json"),
                 fs::metadata(&self.dir.0).unwrap().uid(),

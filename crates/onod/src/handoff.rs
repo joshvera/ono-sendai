@@ -241,10 +241,10 @@ fn status_with_entries(
     // Only now: what was asked for before the record was read proves nothing. The project comes first, so that a slow worker takes
     // nothing of its time. And ono is asked for the end of a session only if the project has proof of the start.
     let mut said = AboutTask::ask(&whole.latest, adapter, ono);
+    adapter.end();
     if let Some(git) = entries {
         said.offers(&whole, git, ono)?;
     }
-    adapter.end();
     let (facts, unanswered) = ask(&whole.latest, &said, ono)?;
     let found = assess(&whole.latest, &facts, &said);
     Ok(Status::of(&whole, &found, unanswered, &said, adapter.by()))

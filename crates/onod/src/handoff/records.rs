@@ -135,6 +135,28 @@ fn recover(
     finish(store, &request).map(|_| ())
 }
 
+// Damage belongs to one task. A refusal belongs to the whole call, even
+// when it arrives on the last lookup of the last task of a pending list.
+enum CompareError {
+    Access(Refused),
+    Task(Trouble),
+}
+
+impl From<Trouble> for CompareError {
+    fn from(why: Trouble) -> Self {
+        Self::Task(why)
+    }
+}
+
+impl From<Untold> for CompareError {
+    fn from(error: Untold) -> Self {
+        match error {
+            Untold::Refused(why) => Self::Access(why),
+            other => Self::Task(Trouble::Unavailable(other.to_string())),
+        }
+    }
+}
+
 // A later account look can disprove a local lead. Only an earlier one
 // can prove a loss. A concurrent writer can keep us busy but cannot be
 // grounds to hold the task.
@@ -143,7 +165,7 @@ fn compare(
     task: &Task,
     found: &mut Heads,
     ask: &mut Ask,
-) -> Result<History, Trouble> {
+) -> Result<History, CompareError> {
     let name = &task.scope;
     for _ in 0..3 {
         let head = found.tasks.get(name);
@@ -157,10 +179,9 @@ fn compare(
         }
         let local = history.tip().map_or(0, |(tip, _)| tip.revision.get());
         if local > head.map_or(0, |h| h.revision) {
-            let mut later =
-                heads(ask, Some(name)).map_err(|e| Trouble::Unavailable(e.to_string()))?;
+            let mut later = heads(ask, Some(name))?;
             if later.session != found.session {
-                return Err(Trouble::Unavailable("session changed".into()));
+                return Err(CompareError::Access(Refused::Moved));
             }
             if let Some(new) = later.tasks.remove(name) {
                 found.tasks.insert(name.clone(), new);
@@ -180,13 +201,11 @@ fn compare(
         }
         let revision = Revision::new(local).unwrap_or(Revision::FIRST);
         if local > found.tasks.get(name).map_or(0, |head| head.revision) {
-            return Err(Trouble::NotCommitted(revision));
+            return Err(Trouble::NotCommitted(revision).into());
         }
-        return Err(Trouble::Diverged(revision));
+        return Err(Trouble::Diverged(revision).into());
     }
-    Err(Trouble::Unavailable(
-        "not verified while other writers are publishing".into(),
-    ))
+    Err(Trouble::Unavailable("not verified while other writers are publishing".into()).into())
 }
 
 fn receipt(receipt: Receipt, next: &Contents) -> Published {
@@ -233,8 +252,13 @@ pub fn publish(
             }
             found = again;
         }
-        let history = compare(store, &request.task, &mut found, &mut ask)
-            .map_err(|why| format!("Cannot verify record: {why}"))?;
+        let history =
+            compare(store, &request.task, &mut found, &mut ask).map_err(
+                |problem| match problem {
+                    CompareError::Access(why) => why.to_string(),
+                    CompareError::Task(why) => format!("Cannot verify record: {why}"),
+                },
+            )?;
         let record = match history.verdict(&request) {
             Verdict::Published(done) => return Ok(receipt(done, &request.next)),
             Verdict::Refused(why) => return Err(why.to_string()),
@@ -292,6 +316,16 @@ struct Snapshot {
     histories: BTreeMap<Task, Result<History, Trouble>>,
 }
 
+fn for_snapshot(
+    result: Result<History, CompareError>,
+) -> Result<Result<History, Trouble>, Refused> {
+    match result {
+        Ok(history) => Ok(Ok(history)),
+        Err(CompareError::Task(why)) => Ok(Err(why)),
+        Err(CompareError::Access(why)) => Err(why),
+    }
+}
+
 impl Store for Snapshot {
     fn publish(&self, _: &Request) -> Result<Receipt, PublishError> {
         Err(PublishError::NotPublished("read only".into()))
@@ -342,7 +376,7 @@ pub fn pending(
             && task.project == *project
             && !histories.contains_key(task)
         {
-            let result = compare(store, task, &mut found, &mut ask);
+            let result = for_snapshot(compare(store, task, &mut found, &mut ask))?;
             if let Err(Trouble::Unavailable(why)) = &result {
                 unseen.insert(task.scope.clone(), why.clone());
             }
@@ -369,7 +403,7 @@ pub fn status(
     };
     let mut ask = |query| ono.records(query);
     let mut found = heads(&mut ask, Some(scope))?;
-    let history = compare(store, &task, &mut found, &mut ask);
+    let history = for_snapshot(compare(store, &task, &mut found, &mut ask))?;
     let snapshot = Snapshot {
         listed: vec![],
         histories: BTreeMap::from([(task, history)]),

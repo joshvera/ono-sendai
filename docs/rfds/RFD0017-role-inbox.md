@@ -225,6 +225,8 @@ What is "seen" here is in [the probe](../research/2026-12-30-codex-caller.md). N
 
 **Claude Code.** The call alone does not tell: the main agent and a subagent call through the same process, with the same keys. A `PreToolUse` hook does. Its input has an `agent_id` only for a subagent, and its `tool_use_id` is the call's `claudecode/toolUseId`. That was so in the terminal UI for the main agent, also after `/compact`, after a resume and in a turn that a background agent had opened, and for foreground, background and forked subagents, a workflow agent and a teammate in the same process.
 
+The launcher pre-allows only `mcp__ono_report__report_status`. The operator's Claude Code permissions apply to every `ono_handoff` call, including reads. Interactive sessions may prompt. The hook identifies the caller and grants no permission to use a tool.
+
 **So `onod` accepts a write only if the hook has vouched for it:**
 
 1. The hook runs for the writing tools of `ono_handoff` and no others. It tells `onod` the `tool_use_id`, the tool, the conversation (`session_id`), and whether there was an `agent_id`. A word without a conversation counts for nothing. It runs to its end before the call reaches the server.
