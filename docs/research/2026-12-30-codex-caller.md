@@ -252,3 +252,34 @@ from the real hook and server. The design should say that reports rest on the ag
 
 **Not run:** the `exec` commands from a subagent's Bash tool (nothing suggests a difference), a background Bash
 command, other shells, Linux, and a real `onod` taking the forged report.
+
+## Is a Codex call's `thread_id` the conversation that `onod` knows?
+
+A fifth round, the same day: one Codex 0.180.0 TUI with `--no-daemon`, in a private Rex server. The hooks were the
+installed `ono hook` entries, with `ONO_SOCKET` pointed at a throwaway listener in place of `onod`; the user's other
+hooks were turned off for this run with `-c hooks.state`. A tee in front of `ono mcp` logged a hash of each id in a
+call's `_meta`. "The hook's id" below is `session_id`, the only conversation id in what these hooks were given. The
+calls' `threadId` and `x-codex-turn-metadata.thread_id` were equal every time.
+
+| Step | Hooks before the next prompt | Hooks with the prompt | Hook's id = call's `thread_id`? |
+|---|---|---|---|
+| first prompt, main agent | (none at launch) | `SessionStart` (`startup`), `UserPromptSubmit` | **yes** |
+| its subagent | | `SubagentStart`, `UserPromptSubmit`, `SubagentStop`, all with `agent_id` | **no**: the main agent's id; the call has its own |
+| `/fork` | none | `SessionStart` (`fork`), `UserPromptSubmit`, a new id | **yes** |
+| `/new` | none | `SessionStart` (`startup`), `UserPromptSubmit`, a new id | **yes** |
+| back to the first thread with `/resume` | none | `UserPromptSubmit` only, the first id | **yes** |
+
+- **`session_id` is not always the thread.** A subagent's hooks and calls carry the main agent's `session_id` and a
+  `thread_id` of its own. So the rule has to compare the call's **`thread_id`** with the hook's id. Comparing the
+  call's `session_id` would let every subagent pass.
+- **Changing threads is silent.** `/fork`, `/new` and `/resume` sent no hook by themselves. `onod` hears of the new
+  conversation with its first prompt, which came before the call each time. So "the conversation that `onod` knows"
+  has to follow `UserPromptSubmit`, not only `SessionStart`: after `/resume` there was no `SessionStart`.
+- **A hook of a subagent has to be left out** when `onod` notes the conversation. It has the same `session_id`, and
+  `agent_id` marks it.
+- `/new` says `startup` as its source, not `clear`.
+
+**Not run:** `/clear`, `codex resume` from the command line, switching to a thread that is still working, moving
+among agent threads with the agent command center, a side chat, a turn that no prompt opens, and a real `onod`. A
+thread that goes on working after the TUI has left it would call with an id that is no longer the latest, and be
+refused (inferred).
