@@ -4,9 +4,10 @@ What [RFD 0017](../rfds/RFD0017-role-inbox.md) says of a role's inbox, as a mode
 
 - Date: 2026-12-30
 - [`specs/handoff-inbox.spock`](../../specs/handoff-inbox.spock). Its head has the first state, the steps, what a caller sees, the bounds and what is taken for granted
-- Follows sections 2, 4 and 5 of the RFD at `6b3513b`. Compared with the code on `main` at `c95ed6c`, which is the same at `6b3513b`
+- Follows sections 2, 4 and 5 of the RFD at `eca5e45`, which is not in this branch. Compared with the code on `main` at `c95ed6c`, which is the same at `6b3513b`
+- An earlier version followed the RFD at `6b3513b`. What it found is in the RFD now: damaged entries are put right, a digest is of all that was passed, there is an `answer`, and a role with open tasks is kept
 
-**The rules hold within the bounds, with one exception: (c) is not true as it is worded.** Five more points of the RFD are open or have a price that it does not name. They are under "What the RFD has to say".
+**The rules hold within the bounds.** Two sentences of the RFD do not quite say what the rules do, and one refusal has to say more. They are under "What the RFD has to say".
 
 ## Where each rule is
 
@@ -14,67 +15,73 @@ What [RFD 0017](../rfds/RFD0017-role-inbox.md) says of a role's inbox, as a mode
 
 | | Invariant | Control |
 |---|---|---|
-| a | `nobody_writes_for_a_role_that_they_do_not_hold` | `believes_who_calls`, `believes_the_role_that_is_stated`, `takes_an_ended_session_for_a_holder`, `takes_an_archived_session_for_a_holder`, `writes_in_an_archived_project`, `checks_first_and_commits_later` |
+| a | `nobody_writes_for_a_role_that_they_do_not_hold` | `believes_who_calls`, `believes_the_role_that_is_stated`, `writes_in_another_project`, `takes_an_ended_session_for_a_holder`, `takes_an_archived_session_for_a_holder`, `writes_in_an_archived_project`, `checks_first_and_commits_later` |
 | a | `a_task_is_offered_to_a_role_that_there_is` | `offers_to_a_made_up_role` |
-| b | `an_operation_has_one_effect` | `a_repeat_has_a_second_effect` |
-| b | `a_repeat_gets_its_receipt` | `a_repeat_is_refused` |
-| c | `what_counts_had_its_text` | `commits_before_the_text_is_there`, `takes_a_damaged_text_for_stored` |
+| Rule 4 | `a_task_has_two_roles` | `offers_a_task_to_itself` |
+| Rule 3 | `an_ended_session_gets_nothing` | `serves_an_ended_session` |
+| b | `an_operation_has_one_effect` | `a_repeat_has_a_second_effect`, `each_kind_has_its_own_ids` |
+| b | `a_repeat_gets_its_receipt` | `a_repeat_is_refused`, `a_repeat_is_refused_because_of_damage`, `a_repeat_is_refused_in_another_project`, `the_order_of_a_list_counts` |
+| Rule 3 | `an_id_from_elsewhere_is_in_nobodys_way` | `a_record_uses_up_an_id`, `another_task_uses_up_an_id` |
+| Rule 1 | `no_two_entries_have_one_digest` | `two_entries_share_a_digest` |
+| c | `what_counts_was_stored` | `commits_before_the_entry_is_there`, `takes_a_damaged_entry_for_a_stored_one` |
 | c | `what_is_damaged_shows` | `hides_what_is_damaged` |
-| d | `a_connected_read_shows_what_waits` | `lists_only_what_had_a_hint` |
-| e | `nothing_holds_a_task` | `a_text_alone_holds_the_task`, the first draft's admission |
-| e | `one_damage_concerns_one_task` | `one_damaged_text_fails_the_list`, `two_tasks_share_a_text` |
-| f | `a_late_write_changes_nothing` | `ignores_the_head`, `a_head_is_known_by_its_words` |
+| d | `an_inbox_shows_what_waits` | `lists_only_what_had_a_hint` |
+| d | `an_inbox_shows_what_a_role_asked_for` | `hides_what_a_role_offered`, `hides_the_answers` |
+| Rule 4 | `an_inbox_shows_what_was_closed_last` | `hides_what_was_closed` |
+| Rule 4 | `a_newer_version_shows` | `a_result_hides_a_newer_version` |
+| e | `nothing_holds_a_task` | `an_entry_alone_holds_the_task` |
+| e | `one_damage_concerns_one_task` | `one_damaged_entry_fails_the_list`, `two_tasks_share_an_entry` |
+| e | `no_hint_waits_for_a_person` | `a_lost_hint_waits_for_a_person` |
+| Rule 4 | `every_role_concerned_gets_a_hint` | `hints_only_to_whose_turn_it_is` |
+| f | `a_late_write_changes_nothing` | `ignores_the_head` |
 | g | `nothing_open_is_only_said_if_it_is_so` | `says_nothing_is_open_without_a_connection` |
-| h | `a_challenge_moves_no_head` | `a_challenge_is_the_new_head` |
+| h | `a_challenge_or_an_answer_moves_no_head` | `a_challenge_is_the_new_head` |
+| h | `a_challenge_or_an_answer_takes_up_nothing` | `an_answer_takes_up_a_newer_version` |
 | h | `a_challenge_is_in_nobodys_way` | `a_challenge_makes_others_late` |
-| i | `a_receipt_is_for_what_was_asked` | `any_text_gets_the_receipt`, `a_successor_gets_the_receipt`, `the_same_words_get_the_receipt` |
+| i | `a_receipt_is_for_what_was_asked` | `any_text_gets_the_receipt`, `a_successor_gets_the_receipt`, `the_same_words_get_the_receipt`, `another_tool_gets_the_receipt`, `another_head_gets_the_receipt`, `another_target_gets_the_receipt`, `another_answer_gets_the_receipt`, `another_home_gets_the_receipt`, `takes_writes_without_a_connection` |
 | j | `only_its_answer_ends_a_challenge` | `a_new_head_ends_every_challenge`, `anybody_answers_a_challenge`, `a_close_passes_over_a_challenge` |
+| Rule 4 | `only_open_challenges_are_named` | `answers_what_is_no_challenge`, `answers_a_challenge_again` |
+| Rule 4 | `no_challenge_is_named_twice` | `takes_a_challenge_twice` |
+| Rule 4 | `no_challenge_and_no_answer_is_questioned` | `questions_a_challenge` |
 | k | `what_is_accepted_ends_by_a_result` | `a_close_takes_what_is_accepted`, `a_decline_takes_what_is_accepted` |
-| k | `the_status_is_what_the_entries_say` | `an_amendment_undoes_the_accept` |
-| k | `an_open_task_is_on_one_list` | `what_came_back_is_on_no_list` |
-| Rule 6 | `no_hint_waits_for_a_person` | `a_lost_hint_waits_for_a_person` |
+| h, k | `the_status_is_what_the_entries_say` | `an_amendment_undoes_the_accept` |
+| k | `an_open_task_waits_for_one_role` | `what_came_back_waits_for_nobody` |
+| k | `an_open_task_has_its_roles` | `deletes_the_role_that_a_task_is_for`, `deletes_the_role_that_offered`, `deletes_a_role_that_asks` |
+| l | `a_result_is_for_the_accepted_offer` | `a_result_is_for_any_offer` |
+| Rule 5 | `an_entry_is_read_if_it_is_committed` | `reads_what_only_the_store_has` |
+| Rule 5 | `a_history_is_what_was_committed` | `forgets_a_closed_task` |
+| Rule 5 | `nothing_is_certain_without_a_connection` | `is_certain_without_a_connection` |
+| Rule 5 | `another_project_is_not_shown` | `shows_another_project` |
 
 What the RFD wants to be reachable, and its scenarios:
 
 | | Witness |
 |---|---|
 | 1 · Cold inbox | `an_inbox_can_be_cold` |
-| 2 · Former holder, A → B → A | `a_former_holder_can_be_refused`, `a_refusal_is_only_for_now`, `a_new_holder_can_find_what_was_just_accepted`, `a_decline_can_cross_an_accept` |
+| 2 · Former holder, A → B → A | `a_former_research_can_be_refused`, `a_former_eng_can_be_refused`, `a_refusal_is_only_for_now`, `a_new_holder_can_find_what_was_just_accepted`, `a_decline_can_cross_an_accept` |
 | 3 · False name | Only the controls under (a): nothing false is ever committed |
-| 4 · Crash and lost reply | `a_first_receipt_can_come_after_the_role_moved`, `a_successor_can_be_refused`, `a_text_can_be_left_over` |
-| 5 · Amendment | `a_result_can_be_written_again`, `a_challenge_can_cross_an_amendment`, `an_amendment_can_cross_a_challenge`, `a_result_can_name_an_older_offer` |
-| 6 · Vacant role, no connection | `an_offer_can_wait_for_a_first_holder`, `a_read_can_be_unverified` |
-| 7 · Damaged text | `a_damaged_task_can_be_beside_a_sound_one` |
+| 4 · Crash and lost reply | `a_first_receipt_can_come_after_the_role_moved`, `a_first_receipt_can_come_after_the_project_changed`, `a_new_research_can_be_refused`, `a_new_eng_can_be_refused`, `a_changed_repeat_can_be_refused`, `an_ended_session_can_be_refused_its_receipt`, `an_entry_can_be_left_over` |
+| 5 · Amendment | `a_result_can_be_written_again`, `a_challenge_can_cross_an_amendment`, `an_amendment_can_cross_a_challenge`, `a_result_can_leave_a_newer_offer_waiting` |
+| 6 · Vacant role, no connection | `an_offer_can_wait_for_a_first_holder`, `a_read_can_be_unverified`, `what_was_refused_offline_can_count` |
+| 7 · Damaged entry | `a_damaged_task_can_be_beside_a_sound_one`, `a_repeat_can_put_an_entry_right`, `an_entry_can_be_lost_on_the_way` |
 | 8 · Accepted | `a_task_can_go_from_hand_to_hand`, `a_close_can_be_held_up_by_a_challenge` |
+| Challenges and answers | `an_answer_can_leave_a_newer_offer_waiting`, `an_entry_can_answer_two_roles`, `an_answer_can_be_found_after_a_close`, `a_close_can_be_held_up_by_an_answer` |
+| Closed tasks | `a_closed_task_can_be_off_the_list` |
 
 ## What the RFD has to say
 
-Each has a history in the model. Where the RFD is silent, the model has the choice that is named here, and **none of these is decided**.
+Each has a history in the model. None of these is decided here.
 
-1. **(c) cannot hold as it is worded.** `onod` stores the text, it is damaged, and `ono-otp` commits, since it knows nothing of texts (`a_text_can_be_lost_on_the_way`). What does hold is that the text was whole when `onod` asked for the commit. The invariant says that.
-2. **A text that is there can be damaged, and rule 2 says that creating it again succeeds.** The text is stored, the call is cut, the text is damaged, the same call is made again. If `onod` takes "it is there" for "it is stored", an entry counts that never had a text (`takes_a_damaged_text_for_stored`). So the model has it look, and refuse. That has two prices:
-   - An entry was committed, the reply was lost, and the text is damaged. The repeat is refused and gets no first receipt, against rule 3 (`damage_can_hide_a_receipt`).
-   - A write that nobody has can not be sent again as it is (`a_damaged_text_can_be_in_the_way`).
+1. **An answer can hold up a close too.** Eng declines, Research asks why, and then writes a close that names its own challenge. Before the close counts, Eng answers. The close names a challenge that is no longer open, and is refused, although the head is the same (`a_close_can_be_held_up_by_an_answer`). (h) says "except a close after a challenge", and rule 4 calls a challenge the only thing that can hold up a write. The refusal itself is right: Research should see the answer first. Only the two sentences are too narrow.
+2. **"No connection" says nothing about an earlier attempt.** The write was committed, the reply was lost, the connection broke, and the repeat is refused. The entry counts (`what_was_refused_offline_can_count`). The refusal has to say that this is not known, or an agent writes the same again under a new ID. For a challenge that is a second one.
+3. **The operation ID has to stay in the digest.** Two challenges with the same words to the same entry are otherwise one entry in the store, with one name, and an answer to one is an answer to both (`two_entries_share_a_digest`). The RFD has it so. It is easy to leave out, since the ID is looked up on its own.
 
-   If storing the same text again put a damaged one right, neither would happen, and the task would be whole again (`repairs`). The RFD says that a text is only ever created.
-3. **"Digest" has to be of the whole write**: task, kind, head, the entries that it names, and the words. If it is of the words alone,
-   - an amendment under a used ID gets the receipt of the first offer (`the_same_words_get_the_receipt`)
-   - one damaged text concerns two tasks (`two_tasks_share_a_text`)
-   - and if a head is known by its digest, a write against the first of two offers with the same words counts after the second (`a_head_is_known_by_its_words`). With a digest of the whole write that is safe (`heads_by_digest`), and so is a place in the order.
-4. **Rule 1 lists too little for `ono-otp` to keep.** The checks also need the two roles of the task, the entry that a challenge questions, the challenges that an entry answers, and the offer that a result names. The model has them all in the entry.
-5. **A role can not answer a challenge without doing something else.**
-   - Eng accepts, Research amends, and then asks why Eng accepted. Eng can answer only with an accept, which takes up the newer version, or with a result (`an_answer_can_take_up_a_newer_version`).
-   - The result has come, and Eng questions the offer. Research can answer only with a new offer, which opens the task again, or close (`an_answer_can_open_the_task_again`).
-   - The role that asked gets no hint of the answer, and nothing is on its list (`an_answer_can_go_unheard`). It is the same with an accept.
-6. **An accepted task can be nobody's.** Eng accepts, the role becomes vacant, and somebody deletes it from the project, which `applyRolePatch` allows. The task is on the list of a role that nobody can be given, and Research cannot close it (`an_accepted_task_can_be_nobodys`). It goes on once a role of that name is defined again.
+Where the RFD is silent, the model has the choice that seemed to be meant:
 
-Smaller ones, where the model has a choice that seemed to be meant:
-
-- An entry that names a challenge which is addressed to another role is refused, and not taken without that answer.
-- A result can name a version that nobody accepted (`a_result_can_name_what_nobody_accepted`).
-- A new offer to a role that the project does not define is refused. Rule 2 speaks only of the writer's role.
-- "You do not have the role" is only for now. The very same call counts once the session has the role again and the head is the same (`a_refusal_is_only_for_now`).
-- A damaged text does not stop anybody from writing on that task. In `ono-handoff`, damage does.
+- The check of the project comes before that of the role, and both after the operation ID. If the session has left the project it has no role there either (`refile` in `projects.ts`), so the order of these two only changes what the refusal says.
+- A write that names a challenge which is addressed to another role is refused as a whole.
+- Ended sessions are refused by `onod`. If the end comes while `ono-otp` is asked, the operation ID is still looked up first, and what was not committed is refused for the role.
+- "The ten tasks closed last" are counted for each role, among those in which it had a part.
 
 ## What was compared with the code
 
@@ -86,34 +93,35 @@ Smaller ones, where the model has a choice that seemed to be meant:
 | A session has one role at most in a project | `promote` in `roles.ts`, `assignRole` in `projects.ts` |
 | After the end of its session, the orchestrator's role is vacant and a custom role still names it | `end` in `roles.ts` |
 | A session that is being deleted is archived first, also with a custom role, and is live again if that fails | `remove` in `agents.ts`, `hostResult` in `host.ts` |
+| A session that goes to another project loses its role in the same step, a custom one as well | `refile` in `projects.ts` |
 | Archiving a project leaves its roles as they are | `update` in `projects.ts` |
 
-Three things that the implementation should know:
+Two things that the implementation should know:
 
-- **A hint must not be an ordinary wake.** `giveUp` in `wakes.ts` puts a wake that was given up on twice into `unresolved`. That is the control `a_lost_hint_waits_for_a_person`.
-- `whose` in `report.rs` refuses a caller whose session has ended. With that rule a session never gets its receipt after its end, though rule 3 allows it. The model allows it too.
-- `ono-handoff` answers for no task if Git's list of packed refs is damaged. For the inbox that would be damage to every text at once. The order still comes from `ono-otp`, so each task is listed, as damaged. The model has one damaged text at a time.
+- `applyRolePatch` refuses to delete a role only if it is bound. That it is kept for open tasks is new, and has to be looked at in the same step as the deletion.
+- `ono-handoff` answers for no task if Git's list of packed refs is damaged. For the inbox that would be damage to every entry at once. The order still comes from `ono-otp`, so each task is listed, as damaged. The model has one damaged entry at a time.
 
 ## What the model leaves out
 
-- Everything beyond its bounds. It is finite, and proves nothing of more sessions, tasks or entries.
-- How `onod` tells processes apart, and all of the RFD's section 3. A caller is the agent itself or it is not.
-- Git, the bytes of a text, and that what is stored survives a failure of power.
-- The handoff record of RFD 0016, and whether work was started. `Accepted` says who took up which version, and nothing more. So `a_task_can_go_from_hand_to_hand` shows scenario 8 only as far as the inbox knows of it. That the new holder asks first, and holds the task if a question stays open, is not checked here.
-- `handoff_read`, which gives one entry to any session of the project.
+- Everything beyond its bounds. It is finite, and proves nothing of more sessions, roles, tasks or entries. `inbox` shows one or two closed tasks there, and not ten.
+- How `onod` tells agents and processes apart, and all of the RFD's section 3. A caller is the main agent itself or it is not.
+- Git, the bytes of an entry, and that what is stored survives a failure of power. That a damaged object has to be replaced, and not only written again, is for the store's own tests.
+- Requests with a field too many or too few.
+- The handoff record of RFD 0016, except its operation IDs, and whether work was started. `Accepted` says who took up which version, and nothing more. So `a_task_can_go_from_hand_to_hand` shows scenario 8 only as far as the inbox knows of it.
 - A second slow call. `ono-otp` takes one input after the other, so a slow call can only notice what was committed before it.
-- The same task name in two projects. A call has to name the project. If `ono-otp` took the project from the session, a repeat after the session was moved would be a new offer in the other one.
+- Roles in the other project. It has one offer, which was simply made.
 - How many entries are kept, and that anything ever happens.
 
 ## What a drive will need
 
-- **The real `ono-otp`** (`transition`), with a new input for a commit that has its answer in the same step, and a query for the order. The driver plays the roles with the real commands: `projects_role`, `projects_orchestrate`, `projects_update`, `agents_delete` and the end of a session.
-- **The real store**, on a repository for each walk. The driver removes or changes one object or ref.
-- **The real `onod`**, or the part of it that identifies, stores and asks. It has to be held at three places: before the text is stored, after that, and between the commit and the reply. A real process as the caller, below a tab's root process and beside it, for `TheCaller`.
+- **The real `ono-otp`** (`transition`), with a new input for a commit that has its answer in the same step, and a query for the order. The driver plays the rest with the real commands: `projects_role`, `projects_orchestrate`, `projects_move`, `projects_update` (also to delete a role), `agents_delete` and the end of a session.
+- **The real store**, on a repository for each walk. The driver changes or removes one object or ref, and a repeat has to put it right.
+- **The real `onod`**, or the part of it that identifies, stores and asks. It has to be held at three places: before the entry is stored, after that, and between the commit and the reply. A real process as the caller, and one beside it, for `TheCaller`.
 - The connection cut and made again through the real `account.ts`, so that a replaced socket is in it.
-- To compare after each step: `Told` with the answer of the tool, `read` with that of `handoff_open`, and the order in `ono-otp` with `entries`. An operation's number stands for a string, and a place for whatever names an entry.
+- To compare after each step: `Told` with the answer of the tool, `inbox`, `read_entry` and `read_task` with those of `inbox` and `read`, the hints, and the order in `ono-otp` with `entries`. A place in the model stands for a digest, and an operation's number for a string.
+- Three roles, a second project on the same machine, and a list of challenges in another order and with one twice.
 - Narrower walks. Most walks through everything are over before anything is refused.
-- Mutants for (a), (b), (c) and (j) at least. The one for (b) shows only with a challenge: for all other kinds the head already refuses the second effect.
+- Mutants for (a), (b), (c), (i) and (j) at least. For (i) one for each field. The second effect of (b) shows only with a challenge or an answer: for all other tools the head already refuses it.
 
 ## The Spock that checked it
 
@@ -132,19 +140,27 @@ heavy run --memory 16 --cores 2 -- node tools/spock/check.mjs specs/handoff-inbo
 
 | | States | Depth |
 |---|---|---|
-| `agreement` | 6,415 | 7 |
-| `crossing` | 171,723 | 15 |
-| `operations` | 204,892 | 12 |
-| `either_offers` | 22,308 | 12 |
-| `holders` | 67,732 | 15 |
-| `archives` | 34,584 | 14 |
-| `roles_that_go` | 29,975 | 17 |
-| `damage` | 156,240 | 19 |
-| `repairs` | 141,180 | 18 |
-| `left_overs` | 4,834 | 14 |
-| `reading` | 12,656 | 10 |
-| `heads_by_digest` | 11,043 | 12 |
+| `agreement` | 7,656 | 7 |
+| `three_roles` | 16,093 | 8 |
+| `crossing` | 11,614 | 11 |
+| `operations` | 28,300 | 12 |
+| `repeats` | 41,016 | 12 |
+| `lists` | 29,896 | 14 |
+| `wrong_names` | 7,341 | 11 |
+| `families` | 30,690 | 15 |
+| `either_offers` | 23,690 | 11 |
+| `holders` | 75,900 | 15 |
+| `archives` | 34,920 | 14 |
+| `projects` | 32,079 | 16 |
+| `roles_that_go` | 16,053 | 13 |
+| `roles_that_go_meanwhile` | 33,225 | 16 |
+| `damage` | 52,068 | 18 |
+| `left_overs` | 5,122 | 14 |
+| `reading` | 13,922 | 10 |
+| `closing` | 178 | 7 |
+| `offline` | 27,997 | 13 |
+| `two_projects` | 6,685 | 11 |
 
-These 12 were checked in full, with nothing left unchecked. The other 57 models, 32 controls and 25 witnesses, gave the counterexample that each expects, and each of these histories was read. v0.18.0, which the repository pins, gave the same results and the same numbers, so CI needs no newer one. The whole file takes about 15 seconds and less than 1 GB.
+These 20 were checked in full. The other 95 models, 65 controls and 30 witnesses, gave the counterexample that each expects. v0.18.0, which the repository pins, gave the same results and the same numbers, so CI needs no newer one. The whole file takes about a minute with two cores, and less than 1 GB.
 
-`crossing` had one challenge at first. Then `a_repeat_has_a_second_effect` held, since a challenge is the only write that the head does not stop from counting twice, and there was no room for a second one.
+What a witness shows was read in its history, and not only in its name. Five first showed something else: for example, the "former holder" had never had the role that the refused write needed. They ask for more now.
