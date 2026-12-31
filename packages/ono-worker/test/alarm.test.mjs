@@ -125,11 +125,22 @@ test("a prompt to a worker that is in a turn is never reported as stuck", async 
   const { worker: cloud, boss, crew: [worker], works, prompt } = await team(t, 1, { speed: 0 });
   await works(worker);
   await prompt(worker, "next");
-  assert.equal((await cloud.advance(15 * 60_000)).status, 200);
-  assert.equal((await cloud.stored("stuck")).length, 1);
-  assert.deepEqual([await alerts(cloud), boss.texts], [[], []]);
+  // Three real alarm checks, without drifting into the waiting notice at 20 minutes.
+  const [{ since }] = await cloud.stored("stuck");
+  const interval = 5 * 60_000;
+  for (let check = 1; check <= 3; check++) {
+    assert.equal((await cloud.advance(interval)).status, 200);
+    await eventually(async () => {
+      const entries = await cloud.stored("stuck");
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0].cause, null);
+      assert.deepEqual(entries[0].told, []);
+      return entries[0].since === since + check * interval;
+    }, "the alarm to check the waiting prompt");
+    assert.deepEqual([await alerts(cloud), boss.texts], [[], []]);
+  }
   // The same prompt does earn a waiting notice at twenty minutes.
-  assert.equal((await cloud.advance(5 * 60_000)).status, 200);
+  assert.equal((await cloud.advance(interval)).status, 200);
   await got(boss, "waiting");
   assert.deepEqual(await alerts(cloud), []);
 });
