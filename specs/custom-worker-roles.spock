@@ -843,7 +843,14 @@ model custom_worker_roles {
     const DELETING_A_SESSION_SEES_SUSPENDED = true;
     const ERASING_FORGETS_THE_LAST = true;
     const NEVER_OPENED_GIVES_IT_BACK = true;
-    const NOBODY_IS_THE_LAST_OF_TWO = true;
+    const GIVING_LEAVES_THE_OTHERS = true;
+    const TOLD_ALL_OF_THEM = true;
+    const RESTART_GOES_ROLE_BY_ROLE = true;
+    const SEVERAL_CAN_COME_BACK = true;
+    const UPGRADE_TELLS_AGAIN = true;
+    const GIVING_CHECKS_THE_TEXT = true;
+    const EDITING_CHECKS_THE_TEXT = true;
+    const RESTART_CHECKS_THE_TEXT = true;
     // Of A2.
     const WHO_MAY = Anyone;
     const SIDE_DOORS_COUNT = true;
@@ -1106,8 +1113,13 @@ test custom_self_reassign_emits {
 //   deleted or its project is archived: nobody holds it then, and it comes back if the deletion fails or the project does.
 // - `restart` gives a role to the successor of `last` and to nobody else. `last` is forgotten once anybody is given the role,
 //   once it is taken away, and with its session or the role itself.
+// - ROLES COMPOSE: a session can have any of its project's roles at once, and each role has one holder. Everything goes role by role:
+//   to give, take away or restart one leaves the others where they are. A session is told all that it has.
+// - What a session is told has a limit, and several texts together can be too long for it. `fits` says whether both are not. To give a
+//   role or change a text is refused if a holder could not be told. A restart gives back what fits, the orchestrator's role first,
+//   and leaves the rest to its last holder.
 // - Three sessions: two to begin with, and `Third`, which a wake or restart of one of them opens. One project, two roles.
-// - Not here: texts, `onod` offline, several custom roles, supervision. They are above or in other models.
+// - Not here: what the texts say, `onod` offline, two custom roles on one session (as one beside the orchestrator's), supervision. They are above or in other models.
 // - Nothing here knows who calls, and nothing here needs it. Who may change a role is A2, at the end of the file, which can go without a
 //   change to this part.
 
@@ -1139,7 +1151,15 @@ const DELETING_A_SESSION_SEES_SUSPENDED: Bool;
 // `erase` in host.ts, and `neverThere`, which is `end` and `erase` of a session whose tab never opened.
 const ERASING_FORGETS_THE_LAST: Bool;
 const NEVER_OPENED_GIVES_IT_BACK: Bool;
-const NOBODY_IS_THE_LAST_OF_TWO: Bool;
+// Roles compose.
+const GIVING_LEAVES_THE_OTHERS: Bool;
+const TOLD_ALL_OF_THEM: Bool;
+const RESTART_GOES_ROLE_BY_ROLE: Bool;
+const SEVERAL_CAN_COME_BACK: Bool;
+const UPGRADE_TELLS_AGAIN: Bool;
+const GIVING_CHECKS_THE_TEXT: Bool;
+const EDITING_CHECKS_THE_TEXT: Bool;
+const RESTART_CHECKS_THE_TEXT: Bool;
 
 type Session =
     | One
@@ -1164,7 +1184,9 @@ struct Roles {
     defined: Bool,
     held: Map<Role, Option<Session>>,
     last: Map<Role, Option<Session>>,
-    told: Map<Session, Option<Role>>,
+    told: Map<Session, Set<Role>>,
+    // Whether the texts of both roles fit into what one session is told.
+    fits: Bool,
     resumes: Option<Session>,
     // Only to judge by: whose successor is owed the role, whatever the rules above did.
     owed: Map<Role, Option<Session>>,
@@ -1173,6 +1195,9 @@ struct Roles {
     restart_took: Bool,
     restart_made_up: Bool,
     removal_undone: Bool,
+    gave_more: Bool,
+    gave_back_two: Bool,
+    kept_back: Bool,
 }
 
 impl Roles {
@@ -1184,13 +1209,17 @@ impl Roles {
             defined: true,
             held: {r -> None for r: Role},
             last: {r -> None for r: Role},
-            told: {s -> None for s: Session},
+            told: {s -> {} for s: Session},
+            fits: true,
             resumes: None,
             owed: {r -> None for r: Role},
             restart_lost: false,
             restart_took: false,
             restart_made_up: false,
             removal_undone: false,
+            gave_more: false,
+            gave_back_two: false,
+            kept_back: false,
         }
     }
 
@@ -1208,10 +1237,10 @@ impl Roles {
     }
 
     // An older ono-worker ran for a while and left `lastHolders` as it was: One, which it may have erased or moved out since. It may
-    // have deleted the role, or given it to Two.
+    // have deleted the role, or given it to Two. If Two is the orchestrator as well, the older one tells it of that alone.
     action init_after_a_rollback() -> Roles {
-        any erased: Bool, moved: Bool, defined: Bool, given: Bool {
-            require given ==> defined;
+        any erased: Bool, moved: Bool, defined: Bool, given: Bool, both: Bool {
+            require (given ==> defined) && (both ==> given);
             let fresh = Roles::init();
             let one = {r -> if r == Custom { Some(One) } else { None } for r: Role};
             let is_good = !erased && !moved && defined && !given;
@@ -1220,10 +1249,16 @@ impl Roles {
                 status: {s -> if s == One { if erased { Erased } else { Ended } } else { fresh.status[s] } for s: Session},
                 members: if moved || erased { {Two} } else { {One, Two} },
                 defined: defined,
-                held: {r -> if r == Custom && given { Some(Two) } else { None } for r: Role},
+                held: {r -> if (r == Custom && given) || both { Some(Two) } else { None } for r: Role},
                 last: if is_good || !STALE_LAST_IS_DROPPED { one } else { fresh.last },
                 owed: if is_good { one } else { fresh.owed },
-                told: {s -> if s == Two && given { Some(Custom) } else { None } for s: Session},
+                told: {
+                    s -> if s != Two || !given {
+                        {}
+                    } else {
+                        if !both { {Custom} } else { if UPGRADE_TELLS_AGAIN { {Orchestrator, Custom} } else { {Orchestrator} } }
+                    } for s: Session
+                },
             }
         }
     }
@@ -1261,27 +1296,20 @@ impl Roles {
         self.status[s] == Running || self.status[s] == Closing
     }
 
-    fn role_of(self, s: Session) -> Option<Role> {
-        if self.holder(Orchestrator) == Some(s) {
-            Some(Orchestrator)
-        } else {
-            if self.holder(Custom) == Some(s) { Some(Custom) } else { None }
-        }
+    fn roles_of(self, s: Session) -> Set<Role> {
+        {r for r: Role if self.holder(r) == Some(s)}
     }
 
-    fn to_tell(self, s: Session) -> Option<Role> {
+    fn has_both(self, s: Session) -> Bool {
+        all r: Role { self.held[r] == Some(s) }
+    }
+
+    fn to_tell(self, s: Session) -> Set<Role> {
         if !self.is_alive(s) {
-            None
+            {}
         } else {
-            if TELLING_ASKS {
-                self.role_of(s)
-            } else {
-                if self.held[Orchestrator] == Some(s) {
-                    Some(Orchestrator)
-                } else {
-                    if self.held[Custom] == Some(s) { Some(Custom) } else { None }
-                }
-            }
+            let its = if TELLING_ASKS { self.roles_of(s) } else { {r for r: Role if self.held[r] == Some(s)} };
+            if !TOLD_ALL_OF_THEM && Orchestrator in its { {Orchestrator} } else { its }
         }
     }
 
@@ -1294,6 +1322,9 @@ impl Roles {
             restart_took: false,
             restart_made_up: false,
             removal_undone: false,
+            gave_more: false,
+            gave_back_two: false,
+            kept_back: false,
         }
     }
 
@@ -1305,7 +1336,7 @@ impl Roles {
         if all_of_them {
             self.tell_all()
         } else {
-            Roles { ..self, told: {s -> if self.is_alive(s) { self.told[s] } else { None } for s: Session} }
+            Roles { ..self, told: {s -> if self.is_alive(s) { self.told[s] } else { {} } for s: Session} }
         }
     }
 
@@ -1331,19 +1362,32 @@ impl Roles {
         require !self.archived && (r == Custom ==> self.defined);
         require self.status[s] == Running && s in self.members;
         require self.holder(r) != Some(s);
-        require !(r == Custom && self.holder(Orchestrator) == Some(s));
+        let has_another = exists o: Role { o != r && self.held[o] == Some(s) };
+        require !(GIVING_CHECKS_THE_TEXT && has_another && !self.fits);
         let given = Roles {
             ..self.begin(),
-            // A new orchestrator gives up its custom role.
-            held: {o -> if o == r { Some(s) } else { if self.held[o] == Some(s) { None } else { self.held[o] } } for o: Role},
+            held: {
+                o -> if o == r {
+                    Some(s)
+                } else {
+                    if self.held[o] == Some(s) && !GIVING_LEAVES_THE_OTHERS { None } else { self.held[o] }
+                } for o: Role
+            },
             last: {o -> if o == r && GIVING_FORGETS_THE_LAST { None } else { self.last[o] } for o: Role},
             owed: {o -> if o == r { None } else { self.owed[o] } for o: Role},
         };
+        let now = Roles { ..given, gave_more: exists o: Role { o != r && given.held[o] != self.held[o] } };
         if OLD_HOLDER_IS_TOLD {
-            given.tell_all()
+            now.tell_all()
         } else {
-            Roles { ..given, told: {o -> if o == s { Some(r) } else { given.told[o] } for o: Session} }
+            Roles { ..now, told: {o -> if o == s { now.to_tell(s) } else { now.told[o] } for o: Session} }
         }
+    }
+
+    // projects_update of any text. It becomes too long for both roles together, or short enough again.
+    action change_texts(self) -> Roles {
+        require !(EDITING_CHECKS_THE_TEXT && self.fits && exists s: Session { self.has_both(s) });
+        Roles { ..self.begin(), fits: !self.fits }
     }
 
     // projects_role with `session: null`. Of a vacant role it says that nobody is to get it back.
@@ -1447,40 +1491,48 @@ impl Roles {
         require self.status[s] == Ended;
         require self.status[Third] == Unborn || (self.resumes == Some(s) && self.status[Third] == Running);
         let there = if self.status[Third] == Unborn { self.opened(s) } else { self.begin() };
-        let can = Third in there.members && !there.archived && all r: Role { there.held[r] != Some(Third) };
+        let able = Third in there.members && !there.archived;
+        let can = able && (RESTART_GOES_ROLE_BY_ROLE || all r: Role { there.held[r] != Some(Third) });
+        let is_short = there.fits || !RESTART_CHECKS_THE_TEXT;
+        let first = can && there.last[Orchestrator] == Some(s) && (is_short || there.held[Custom] != Some(Third));
+        let second = can && there.last[Custom] == Some(s) && (is_short || !(first || there.held[Orchestrator] == Some(Third)));
+        let back = {r -> if r == Orchestrator { first } else { second } for r: Role};
         let now = Roles {
             ..there,
-            held: {r -> if can && there.last[r] == Some(s) { Some(Third) } else { there.held[r] } for r: Role},
-            last: {r -> if can && there.last[r] == Some(s) { None } else { there.last[r] } for r: Role},
-            owed: {r -> if can && there.owed[r] == Some(s) { None } else { there.owed[r] } for r: Role},
+            held: {r -> if back[r] { Some(Third) } else { there.held[r] } for r: Role},
+            last: {r -> if back[r] { None } else { there.last[r] } for r: Role},
+            owed: {r -> if back[r] { None } else { there.owed[r] } for r: Role},
         };
+        // Only for want of room beside another role, and then it can still be had.
+        let waits = {r -> !there.fits && now.last[r] == Some(s) && exists o: Role { o != r && now.holder(o) == Some(Third) } for r: Role};
         Roles {
             ..now.tell_all(),
-            restart_lost: can && exists r: Role { self.owed[r] == Some(s) && now.holder(r) != Some(Third) },
+            restart_lost: able && exists r: Role { self.owed[r] == Some(s) && now.holder(r) != Some(Third) && !waits[r] },
             restart_took: exists r: Role { self.holder(r) != None && now.holder(r) != self.holder(r) },
             restart_made_up: exists r: Role { now.holder(r) == Some(Third) && self.holder(r) != Some(Third) && self.owed[r] != Some(s) },
+            gave_back_two: first && second,
+            kept_back: able && exists r: Role { waits[r] },
         }
     }
 
     // `neverThere`: onod could not open the tab of Third, and the session is forgotten. If it had been given a role, the one whose
     // conversation it was to resume is the last holder again, so that the same restart can be asked for again.
-    // Unless that one is the last holder of the other role already: nobody has two.
+    // It can be that of another role already.
     action never_opened(self) -> Roles {
         require self.is_alive(Third);
         let back = match self.resumes {
-            Some(s) => {
-                let is_last = exists r: Role { self.last[r] == Some(s) };
-                if self.status[s] == Ended && s in self.members && !(is_last && NOBODY_IS_THE_LAST_OF_TWO) { Some(s) } else { None }
-            },
+            Some(s) => if self.status[s] == Ended && s in self.members { Some(s) } else { None },
             None => None,
         };
+        let is_last = back != None && exists r: Role { self.last[r] == back };
+        let kept = if is_last && !SEVERAL_CAN_COME_BACK { None } else { back };
         let now = Roles {
             ..self.begin(),
             status: {o -> if o == Third { Unborn } else { self.status[o] } for o: Session},
             members: self.members - {Third},
             resumes: None,
             held: {r -> if self.held[r] == Some(Third) { None } else { self.held[r] } for r: Role},
-            last: {r -> if self.held[r] == Some(Third) && NEVER_OPENED_GIVES_IT_BACK { back } else { self.last[r] } for r: Role},
+            last: {r -> if self.held[r] == Some(Third) && NEVER_OPENED_GIVES_IT_BACK { kept } else { self.last[r] } for r: Role},
             owed: {r -> if self.held[r] == Some(Third) { back } else { self.owed[r] } for r: Role},
         };
         now.tell_all()
@@ -1490,6 +1542,7 @@ impl Roles {
         any {
             any r: Role, s: Session { self.give(r, s) },
             self.take_away(),
+            self.change_texts(),
             any s: Session { self.end(s) },
             any s: Session { self.delete(s) },
             any s: Session { self.deletion_fails(s) },
@@ -1524,15 +1577,17 @@ impl Roles {
     }
 
     fn everybody_is_told_its_role(self) -> Bool {
-        all s: Session { self.is_alive(s) ==> self.told[s] == self.role_of(s) }
+        all s: Session { self.is_alive(s) ==> self.told[s] == self.roles_of(s) }
     }
 
     fn at_most_one_believes_it(self) -> Bool {
-        all r: Role, a: Session, b: Session { (self.told[a] == Some(r) && self.told[b] == Some(r)) ==> a == b }
+        all r: Role, a: Session, b: Session { (r in self.told[a] && r in self.told[b]) ==> a == b }
     }
 
-    fn nobody_holds_two(self) -> Bool {
-        all s: Session { !(self.holder(Orchestrator) == Some(s) && self.holder(Custom) == Some(s)) }
+    fn a_giving_moves_one_role(self) -> Bool { !self.gave_more }
+
+    fn what_it_is_told_fits(self) -> Bool {
+        all s: Session { self.told[s] == {Orchestrator, Custom} ==> self.fits }
     }
 
     fn a_last_holder_has_ended(self) -> Bool {
@@ -1567,11 +1622,11 @@ impl Roles {
     }
 
     fn never_suspended(self) -> Bool {
-        !(self.status[One] == Closing && self.held[Custom] == Some(One) && self.told[One] == None)
+        !(self.status[One] == Closing && self.held[Custom] == Some(One) && self.told[One] == {})
     }
 
     fn never_suspended_by_the_project(self) -> Bool {
-        !(self.archived && self.held[Orchestrator] == Some(One) && self.told[One] == None && self.status[One] == Running)
+        !(self.archived && self.held[Orchestrator] == Some(One) && self.told[One] == {} && self.status[One] == Running)
     }
 
     fn never_restarted_orchestrator(self) -> Bool {
@@ -1579,11 +1634,19 @@ impl Roles {
     }
 
     fn never_restarted_custom(self) -> Bool {
-        !(self.holder(Custom) == Some(Third) && self.told[Third] == Some(Custom))
+        !(self.holder(Custom) == Some(Third) && Custom in self.told[Third])
     }
 
     fn never_restarted_beside_a_new_holder(self) -> Bool {
-        !(self.holder(Custom) == Some(Two) && self.status[Third] == Running && self.resumes == Some(One) && self.told[Third] == None)
+        !(self.holder(Custom) == Some(Two) && self.status[Third] == Running && self.resumes == Some(One) && self.told[Third] == {})
+    }
+
+    fn never_both_roles(self) -> Bool { all s: Session { self.told[s] != {Orchestrator, Custom} } }
+    fn never_both_given_back(self) -> Bool { !self.gave_back_two }
+    fn never_kept_back_for_its_length(self) -> Bool { !self.kept_back }
+
+    fn never_one_of_two_moved_on(self) -> Bool {
+        !(self.told[One] == {Custom} && self.told[Two] == {Orchestrator} && self.last[Orchestrator] == None && !self.fits)
     }
 }
 
@@ -1596,7 +1659,8 @@ model role_holder {
         Roles::everybody_names_the_same_holder,
         Roles::everybody_is_told_its_role,
         Roles::at_most_one_believes_it,
-        Roles::nobody_holds_two,
+        Roles::a_giving_moves_one_role,
+        Roles::what_it_is_told_fits,
         Roles::a_last_holder_has_ended,
         Roles::who_is_stored_can_have_it,
         Roles::a_removal_lasts,
@@ -1786,11 +1850,62 @@ model failed_restart_loses_the_role {
     expect = invariant(Roles::a_restart_gives_the_role_back);
 }
 
-model restart_gives_both_roles_to_one {
+// Roles compose. The first four are what today's code does, or an older one leaves behind.
+
+model giving_takes_another_role_away {
     ..role_holder;
-    const NOBODY_IS_THE_LAST_OF_TWO = false;
-    invariants = [Roles::nobody_holds_two];
-    expect = invariant(Roles::nobody_holds_two);
+    const GIVING_LEAVES_THE_OTHERS = false;
+    invariants = [Roles::a_giving_moves_one_role];
+    expect = invariant(Roles::a_giving_moves_one_role);
+}
+
+model told_only_of_the_orchestrators {
+    ..role_holder;
+    const TOLD_ALL_OF_THEM = false;
+    invariants = [Roles::everybody_is_told_its_role];
+    expect = invariant(Roles::everybody_is_told_its_role);
+}
+
+model restart_needs_a_session_without_a_role {
+    ..role_holder;
+    const RESTART_GOES_ROLE_BY_ROLE = false;
+    invariants = [Roles::a_restart_gives_the_role_back];
+    expect = invariant(Roles::a_restart_gives_the_role_back);
+}
+
+model upgrade_tells_nobody_again {
+    ..role_holder_after_a_rollback;
+    const UPGRADE_TELLS_AGAIN = false;
+    invariants = [Roles::everybody_is_told_its_role];
+    expect = invariant(Roles::everybody_is_told_its_role);
+}
+
+model failed_restart_gives_only_one_back {
+    ..role_holder;
+    const SEVERAL_CAN_COME_BACK = false;
+    invariants = [Roles::a_restart_gives_the_role_back];
+    expect = invariant(Roles::a_restart_gives_the_role_back);
+}
+
+model given_a_role_that_does_not_fit {
+    ..role_holder;
+    const GIVING_CHECKS_THE_TEXT = false;
+    invariants = [Roles::what_it_is_told_fits];
+    expect = invariant(Roles::what_it_is_told_fits);
+}
+
+model text_grows_under_a_holder {
+    ..role_holder;
+    const EDITING_CHECKS_THE_TEXT = false;
+    invariants = [Roles::what_it_is_told_fits];
+    expect = invariant(Roles::what_it_is_told_fits);
+}
+
+model restart_gives_more_than_fits {
+    ..role_holder;
+    const RESTART_CHECKS_THE_TEXT = false;
+    invariants = [Roles::what_it_is_told_fits];
+    expect = invariant(Roles::what_it_is_told_fits);
 }
 
 // ─── Reachable ───────────────────────────────────────────────────────────────
@@ -1831,9 +1946,33 @@ model restarted_beside_a_new_holder {
     expect = invariant(Roles::never_restarted_beside_a_new_holder);
 }
 
-// ═══ A2. Who may change a role: options, not a decision ══════════════════════
+model one_session_with_both_roles {
+    ..role_holder;
+    invariants = [Roles::never_both_roles];
+    expect = invariant(Roles::never_both_roles);
+}
+
+model restarted_with_both_roles {
+    ..role_holder;
+    invariants = [Roles::never_both_given_back];
+    expect = invariant(Roles::never_both_given_back);
+}
+
+model restarted_with_one_that_fits {
+    ..role_holder;
+    invariants = [Roles::never_kept_back_for_its_length];
+    expect = invariant(Roles::never_kept_back_for_its_length);
+}
+
+model one_of_two_roles_moved_on {
+    ..role_holder;
+    invariants = [Roles::never_one_of_two_moved_on];
+    expect = invariant(Roles::never_one_of_two_moved_on);
+}
+
+// ═══ A2. Who may change a role: `FromAbove` is decided ══════════════════════
 //
-// RFD 0018, section 4. It comes after A1, once ono can verify which session calls. It only refuses steps of A1, and adds none.
+// RFD 0018, section 4. The user chose `FromAbove` on 2026-12-31. The other policies stay as what it was compared with. It comes after A1, once ono can verify which session calls. It only refuses steps of A1, and adds none.
 //
 // - The caller is a verified fact, or not known. `Agent(s)`: onod found the session from the calling process. `User`: ono-worker
 //   authenticated the person. `TokenOnly(s)`: a call over the remote endpoint with the account's token. That s sent it is only for the
@@ -1848,7 +1987,7 @@ model restarted_beside_a_new_holder {
 // - A restart is approved by an administrator and gives a role back to its last holder only, so it has no caller here.
 //
 //                                         Anyone  Vacancies  FromAbove  UserOnly
-//   nobody_gives_itself_a_role              no       no         yes        yes
+//   nobody_gives_itself_a_role              no       no         yes        yes      apart from the orchestrator, a custom one
 //   nobody_is_robbed                        no       yes        yes        yes
 //   no_last_holder_is_wiped                 no       no         yes        yes
 //   an agent fills a custom role            yes      yes        yes        no
@@ -1857,7 +1996,7 @@ model restarted_beside_a_new_holder {
 // With `Vacancies`, an agent that has made itself the orchestrator has a say in the custom roles from then on.
 
 const WHO_MAY: Policy;
-// To move or delete a holder, make it the orchestrator, or archive the project takes a role away as well.
+// To move or delete a holder, or archive the project, takes a role away as well.
 // The same for what wipes the last holder: to move out or erase it, or to delete the role.
 const SIDE_DOORS_COUNT: Bool;
 const SIDE_DOORS_SEE_SUSPENDED: Bool;
@@ -1887,7 +2026,9 @@ type Caller =
 struct Guarded {
     roles: Roles,
     // Of the last step.
+    // A custom role that the orchestrator gives itself is told apart: it has a say in all of them.
     gave_itself: Bool,
+    orchestrator_gave_itself: Bool,
     // What had become of the session that took a role from somebody, when it did.
     robbed_by: Option<Status>,
     wiped: Bool,
@@ -1905,7 +2046,7 @@ fn who_it_really_is(by: Caller) -> Option<Session> {
 impl Guarded {
     action init() -> Guarded {
         let fresh = Roles::init();
-        Guarded { roles: fresh, gave_itself: false, robbed_by: None, wiped: false, filled_by_agent: None }
+        Guarded { roles: fresh, gave_itself: false, orchestrator_gave_itself: false, robbed_by: None, wiped: false, filled_by_agent: None }
     }
 
     // Whose word counts for a role: its holder's, and the orchestrator's for a custom role. To judge by, whatever the rules below do.
@@ -1985,10 +2126,11 @@ impl Guarded {
 
     fn after(self, now: Roles, by: Caller) -> Guarded {
         match who_it_really_is(by) {
-            None => Guarded { roles: now, gave_itself: false, robbed_by: None, wiped: false, filled_by_agent: None },
+            None => Guarded { roles: now, gave_itself: false, orchestrator_gave_itself: false, robbed_by: None, wiped: false, filled_by_agent: None },
             Some(a) => Guarded {
                 roles: now,
                 gave_itself: false,
+                orchestrator_gave_itself: false,
                 robbed_by: if self.is_robbed(now, a) { Some(self.roles.status[a]) } else { None },
                 wiped: self.is_wiped(now, a),
                 filled_by_agent: None,
@@ -1998,12 +2140,13 @@ impl Guarded {
 
     action give(self, by: Caller, r: Role, s: Session) -> Guarded {
         require self.is_there(by) && self.may(by, r, Some(s));
-        // To make somebody the orchestrator takes its custom role away.
-        require all o: Role { (o != r && self.roles.held[o] == Some(s)) ==> self.may_take_away(by, o) };
         let now = self.roles.give(r, s);
+        let is_itself = who_it_really_is(by) == Some(s);
+        let from_above = r == Custom && self.roles.holder(Orchestrator) == Some(s);
         Guarded {
             ..self.after(now, by),
-            gave_itself: who_it_really_is(by) == Some(s),
+            gave_itself: is_itself && !from_above,
+            orchestrator_gave_itself: is_itself && from_above,
             filled_by_agent: if self.roles.holder(r) == None && by != User { Some(r) } else { None },
         }
     }
@@ -2068,6 +2211,11 @@ impl Guarded {
         self.after(now, User)
     }
 
+    action change_texts(self) -> Guarded {
+        let now = self.roles.change_texts();
+        self.after(now, User)
+    }
+
     action define_role(self) -> Guarded {
         let now = self.roles.define_role();
         self.after(now, User)
@@ -2102,6 +2250,7 @@ impl Guarded {
             any s: Session { self.move_in(s) },
             self.bring_project_back(),
             self.define_role(),
+            self.change_texts(),
             any s: Session { self.wake(s) },
             any s: Session { self.restart(s) },
             self.never_opened(),
@@ -2109,6 +2258,7 @@ impl Guarded {
     }
 
     fn nobody_gives_itself_a_role(self) -> Bool { !self.gave_itself }
+    fn no_orchestrator_gives_itself_a_role(self) -> Bool { !self.orchestrator_gave_itself }
     fn nobody_is_robbed(self) -> Bool { self.robbed_by == None }
     fn no_session_robs_after_its_end(self) -> Bool { self.robbed_by != Some(Ended) }
     fn no_session_robs_while_it_is_deleted(self) -> Bool { self.robbed_by != Some(Closing) }
@@ -2192,11 +2342,20 @@ model from_above_orchestrator_fills_a_custom_role {
     expect = invariant(Guarded::no_agent_fills_the_custom_role);
 }
 
+// Whoever runs in the orchestrator's tab can have every custom role of the project as well.
+model from_above_orchestrator_gives_itself_a_custom_role {
+    ..who_may_change;
+    const WHO_MAY = FromAbove;
+    invariants = [Guarded::no_orchestrator_gives_itself_a_role];
+    expect = invariant(Guarded::no_orchestrator_gives_itself_a_role);
+}
+
 model user_only {
     ..who_may_change;
     const WHO_MAY = UserOnly;
     invariants = [
         Guarded::nobody_gives_itself_a_role,
+        Guarded::no_orchestrator_gives_itself_a_role,
         Guarded::nobody_is_robbed,
         Guarded::no_last_holder_is_wiped,
         Guarded::no_agent_fills_the_custom_role,
