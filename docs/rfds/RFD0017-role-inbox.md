@@ -250,7 +250,7 @@ Then the real `ono-otp`, `onod` and store are driven with the steps that the mod
 
 ## 9. Amendment: a worker hands in what it did
 
-- Status: Proposed on 2026-12-30. An independent critic of another model found it needed, and asked for changes twice. The three of the first round are closed. The one of the second, that `answer` must not mix two things, is made here as it proposed, and it has not read that again. There is no model and no code. The inbox can be built without it
+- Status: Proposed on 2026-12-30. An independent critic of another model found it needed, and asked for changes twice. The three of the first round are closed. The one of the second, that `answer` must not mix two things, is made here as it proposed, and it has not read that again. After that the section was fitted to the reviewed wording of rules 2 to 6. There is no model and no code. The inbox can be built without it
 
 ### The problem
 
@@ -270,12 +270,12 @@ One more tool, whose name is a proposal, and one more use of `answer`:
 - **One call of `answer` is either for challenges or for deliveries, never for both and never for neither.** The two have different rules: challenges are answered by the role that they are addressed to, and deliveries only by the home role, with a verdict for each. If one call could name both, the check for one would let the other pass, and a correction by a worker would refuse Eng's reply to a question. Each call is about one task, like every write.
 - **Neither moves the head.** So they never make another's write stale, and several workers can deliver at once.
 - **A delivery stands alone.** It names the offer that the worker was given, by its digest, and says what was done, the exact commits, what was checked with which outcome, and what is open. ono checks that the offer is one of this task, and nothing else of it.
-- **It is written like every entry**: text first, then one transition in `ono-otp`, which checks the conditions of the table. The caller rules of section 3 and the repeats of rule 3 count unchanged. The digest covers these fields too: the offer, the earlier delivery that it corrects, and which deliveries are taken, sent back or left open.
+- **It is written like every entry**: stored first, then one transition in `ono-otp`, which checks the conditions of the table. The caller rules of section 3 and the repeats of rule 3 count unchanged. The fields, which the digest covers: `deliver` passes the offer and, for a correction, the earlier delivery. `answer` passes the challenges, or the deliveries with a verdict for each. `result` and `close` also pass the open deliveries that they leave open or end. `deliver` and `answer` pass no head.
 - **A correction is a new delivery that names the earlier one.** Only the same session can do that, and only while the earlier one is open. The earlier one then leaves the list and stays in the history. A successor after `ono restart` is another session: it delivers anew, and both are on the list.
 - **A session can deliver ten times for one task, corrections included.** The number is a proposal. Without a limit on all of them, a worker that goes on correcting could make every answer, result and close come too late, and fill `ono-otp`.
 - **`taken` means that Eng goes on with it.** It does not say that the work is right, reviewed or landed. `sent back` starts nothing either. If the worker is to go on, Eng prompts it, and that is a start of its own.
 
-**No delivery is lost unseen.** It ends only by an `answer` of the home role that names it, by a correction of the same session, or by a `close` that names it. A `result` and a `close` are refused as long as a delivery is open that they do not name, and show it. A result that names one says that it was left open, and it stays on Eng's list. A close ends it for good. A delivery ID that is unknown, named twice or no longer open is refused, after rule 3.
+**No delivery is lost unseen.** It ends only by an `answer` of the home role that names it, by a correction of the same session, or by a `close` that names it. A `result` and a `close` are refused as long as a delivery is open that they do not name, and show it. A result that names one says that it was left open, and it stays on Eng's list. A close ends it for good. `onod` refuses a request that names a delivery twice before it stores anything, as with challenges. One that is unknown or no longer open is refused after rule 3.
 
 ### Who delivered
 
@@ -286,7 +286,7 @@ The first draft had `onod` work that out and show it. It can be wrong in both di
 ### What follows
 
 - `report_status` stays as it is. It wakes Eng, and the delivery is what Eng then reads. A worker delivers first and reports after that.
-- Eng's hint covers deliveries (rule 6). An answer to a delivery gives nobody a hint. The worker holds no role, and nothing waits for Research.
+- A delivery gives the home role a hint, in addition to the list in rule 4. An answer to a delivery gives nobody one. The worker holds no role, and nothing waits for Research.
 - **A worker whose harness cannot be checked by section 3 cannot deliver.** For `agy`, RFD 0013 refuses a call with a `parent_conversation_id`. That has to be shown for these tools too. Pi stays out. What such a worker did goes through Eng, as today.
 - A session of the project that has nothing to do with the task can deliver. It is shown by whom, and the limit above holds for it.
 
