@@ -51,15 +51,21 @@ const rules = {
   any_word_is_for_all: ["known", "    has_digit(secret)\n        ||", "    !secret.is_empty()\n        ||"],
   a_placeholder_is_for_all: ["known", "(!is_usual(secret)\n            && ", "("],
   a_cache_key_is_skipped: ["redact", "if marks.is_empty() || text.len() < SHORTEST {", 'if marks.is_empty() || text.len() < SHORTEST || text.starts_with("cache key:") {'],
-  a_port_is_not_a_password: ["more", "if text[to..].starts_with('@')", "if !password.split('/').next().is_some_and(|s| s.parse::<u16>().is_ok()) && text[to..].starts_with('@')"],
-  the_first_at_ends_a_password: ["more", ".rsplit_once('@')", ".split_once('@')"],
+  a_port_is_not_a_password: ["more", "let run = &text[from..end];", "let run = &text[from..end]; if run.split('/').next().is_some_and(|s| s.parse::<u16>().is_ok()) { return; }"],
+  the_first_at_ends_a_password: ["more", "rest.rsplit_once('@')", "rest.rsplit_once('@').filter(|_| false)"],
+  a_later_login_is_skipped: ["more", "rest.rsplit_once('@')", "rest.rsplit_once('@').filter(|_| !text[..begin - 3].contains(\"://\"))"],
+  a_port_swallows_the_next_login: ["more", "if from < end {", "if from < end && (first || text[..at].contains('@')) {"],
+  ignores_the_header_field: ["more", "|| header.is_some_and", "|| false && header.is_some_and"],
+  echoes_over_the_tag: ["redact", "|| is_assignment_marker(secret) ||", "||"],
+  hides_the_block: ["line", "if kind == more::Field::Vague", "if false && kind == more::Field::Vague"],
+  shares_the_last_slot: ["redact", "let budget = if vague {", 'let budget = if vague || rule == "named-secret" && self.vague.count == MOST {'],
   a_call_is_not_a_credential: ["line", "if marks.is_empty() || text.len() < SHORTEST {", "if marks.is_empty() || text.len() < SHORTEST || text.ends_with(')') {"],
   fields_have_no_name: ["line", "let Some(name) = self.name.map(end_of_name) else {", "let Some(name) = self.name.map(end_of_name).filter(|_| false) else {"],
   names_are_not_read: ["line", "                    if is_name {\n                        name = Some(raw);\n                    }", "                    if is_name {\n                        name = Some(raw);\n                        continue;\n                    }"],
   results_are_not_gathered: ["redact", "        self.gather(text, &marked(text));", "        let _ = text;"],
   an_ampersand_ends_a_value: ["more", "'&' if !is_in_url =>", "'&' if false =>"],
-  one_less_is_kept: ["redact", "!prefix && self.count == MOST)", "!prefix && self.count == MOST - 1)"],
-  one_more_is_kept: ["redact", "!prefix && self.count == MOST)", "!prefix && self.count == MOST + 1)"],
+  one_less_is_kept: ["redact", "!prefix && budget.count == MOST)", "!prefix && budget.count == MOST - 1)"],
+  one_more_is_kept: ["redact", "!prefix && budget.count == MOST)", "!prefix && budget.count == MOST + 1)"],
   nobody_hears_of_more: ["redact", "            self.has_more = true;\n", ""],
   one_value_counts_twice: ["redact", "Some(to) if self.known.has(&text[span.from..*to]) => {", "Some(to) if self.known.has(&text[span.from..*to]) && false => {"],
   any_system_message_counts: ["agy", "added_by_hook(content).and_then(behind_block).is_some()", "content.contains(\"<ono-assignment\")"],
@@ -72,7 +78,7 @@ const [moduleName, before, after] = rules[fault];
 // Cargo tells workspace members apart by their relative paths, so each copy needs a name of its own.
 const root = resolve("target/ono-harnesses-drive/isolated", fault);
 const name = "harnesses-" + fault;
-const adapter = examples[moduleName] ?? "assignment_block";
+const adapter = process.argv[3] === "secret_echoes" ? "secret_echoes" : examples[moduleName] ?? "assignment_block";
 const example = "block_" + fault;
 const crate = "crates/ono-harnesses";
 const read = path => readFileSync(path, "utf8");

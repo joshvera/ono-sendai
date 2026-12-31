@@ -533,6 +533,12 @@ model store {
     const FIELDS_NAME_THEIR_STRINGS = true;
     const RESULTS_ARE_GATHERED = true;
     const SAYS_THAT_THERE_ARE_MORE = true;
+    const READS_EACH_LOGIN = true;
+    const LOOKS_PAST_PORTS = true;
+    const READS_HEADER_FIELDS = true;
+    const KEEPS_THE_TAG_NAME = true;
+    const RECOGNIZES_BLOCKS = true;
+    const RESERVES_ROOM = true;
     const TOMBSTONE_FOR_EACH_SUBAGENT = true;
     const LOOKS_AT_THE_PARENTS_TOMBSTONE = true;
     const READS_THE_PARENT_FIRST = true;
@@ -1835,6 +1841,232 @@ test shipped_nobody_hears_of_more {
     entry = "crates/ono-harnesses/drive/mutant.mjs";
     args = ["nobody_hears_of_more"];
     expect = diverges;
+}
+
+// Ambiguities of Session. A run names values in any order, also after a whole
+// table of different build keys. The adapter observes bare copies through Secrets,
+// and both forms of an assignment through the same JSON writer as the record.
+const READS_EACH_LOGIN: Bool;
+const LOOKS_PAST_PORTS: Bool;
+const READS_HEADER_FIELDS: Bool;
+const KEEPS_THE_TAG_NAME: Bool;
+const RECOGNIZES_BLOCKS: Bool;
+const RESERVES_ROOM: Bool;
+
+type Example =
+    | AnotherLogin
+    | AfterPort
+    | HeaderValue
+    | TagName
+    | BlockField
+    | SureValue
+
+struct Echoes {
+    named: Set<Example>,
+    hidden: Set<Example>,
+    full: Bool,
+    tags: Bool,
+    block: Bool,
+}
+
+impl Echoes {
+    action init() -> Echoes {
+        Echoes::empty()
+    }
+
+    fn empty() -> Echoes {
+        Echoes { named: {}, hidden: {}, full: false, tags: true, block: true }
+    }
+
+    action fill(self) -> Echoes {
+        require !self.full;
+        Self { ..self, full: true }
+    }
+
+    action name(self, e: Example) -> Echoes {
+        require !(e in self.named);
+        let remembers = match e {
+            AnotherLogin => READS_EACH_LOGIN,
+            AfterPort => LOOKS_PAST_PORTS,
+            HeaderValue => READS_HEADER_FIELDS,
+            SureValue => !self.full || RESERVES_ROOM,
+            TagName => false,
+            BlockField => false,
+        };
+        Self {
+            ..self,
+            named: self.named | {e},
+            hidden: if remembers { self.hidden | {e} } else { self.hidden },
+            tags: self.tags && (e != TagName || KEEPS_THE_TAG_NAME),
+            block: self.block && (e != BlockField || RECOGNIZES_BLOCKS),
+        }
+    }
+
+    action next(self) -> Echoes {
+        any {
+            self.fill(),
+            any e: Example { self.name(e), },
+            self.again(),
+        }
+    }
+
+    action again(self) -> Echoes {
+        Echoes::empty()
+    }
+
+    fn each_login_names_its_password(self) -> Bool {
+        AnotherLogin in self.named ==> AnotherLogin in self.hidden
+    }
+
+    fn a_port_cannot_hide_a_login(self) -> Bool {
+        AfterPort in self.named ==> AfterPort in self.hidden
+    }
+
+    fn the_decoded_header_names_its_value(self) -> Bool {
+        HeaderValue in self.named ==> HeaderValue in self.hidden
+    }
+
+    fn tags_survive_echoes(self) -> Bool {
+        TagName in self.named ==> self.tags
+    }
+
+    fn the_assignment_is_readable(self) -> Bool {
+        BlockField in self.named ==> self.block
+    }
+
+    fn a_password_always_has_its_room(self) -> Bool {
+        SureValue in self.named ==> SureValue in self.hidden
+    }
+}
+
+model echoes {
+    ..store;
+    init = Echoes::init;
+    next = Echoes::next;
+    invariants = [
+        Echoes::each_login_names_its_password,
+        Echoes::a_port_cannot_hide_a_login,
+        Echoes::the_decoded_header_names_its_value,
+        Echoes::tags_survive_echoes,
+        Echoes::the_assignment_is_readable,
+        Echoes::a_password_always_has_its_room,
+    ];
+    step_properties = [];
+}
+
+test echoes_drive {
+    model = echoes;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "ono-harnesses", "--example", "secret_echoes"];
+    seeds = 32;
+    steps = 12;
+    coverage = strict;
+    disabled_every = 0;
+    expect = ok;
+}
+
+model a_later_login_is_skipped {
+    ..echoes;
+    const READS_EACH_LOGIN = false;
+    invariants = [Echoes::each_login_names_its_password];
+    expect = invariant(Echoes::each_login_names_its_password);
+}
+
+test shipped_a_later_login_is_skipped {
+    ..echoes_drive;
+    model = a_later_login_is_skipped;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["a_later_login_is_skipped", "secret_echoes"];
+    coverage = partial;
+    expect = invariant(Echoes::each_login_names_its_password);
+}
+
+model a_port_swallows_the_next_login {
+    ..echoes;
+    const LOOKS_PAST_PORTS = false;
+    invariants = [Echoes::a_port_cannot_hide_a_login];
+    expect = invariant(Echoes::a_port_cannot_hide_a_login);
+}
+
+test shipped_a_port_swallows_the_next_login {
+    ..echoes_drive;
+    model = a_port_swallows_the_next_login;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["a_port_swallows_the_next_login", "secret_echoes"];
+    coverage = partial;
+    expect = invariant(Echoes::a_port_cannot_hide_a_login);
+}
+
+model ignores_the_header_field {
+    ..echoes;
+    const READS_HEADER_FIELDS = false;
+    invariants = [Echoes::the_decoded_header_names_its_value];
+    expect = invariant(Echoes::the_decoded_header_names_its_value);
+}
+
+test shipped_ignores_the_header_field {
+    ..echoes_drive;
+    model = ignores_the_header_field;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["ignores_the_header_field", "secret_echoes"];
+    coverage = partial;
+    expect = invariant(Echoes::the_decoded_header_names_its_value);
+}
+
+model echoes_over_the_tag {
+    ..echoes;
+    const KEEPS_THE_TAG_NAME = false;
+    invariants = [Echoes::tags_survive_echoes];
+    expect = invariant(Echoes::tags_survive_echoes);
+}
+
+test shipped_echoes_over_the_tag {
+    ..echoes_drive;
+    model = echoes_over_the_tag;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["echoes_over_the_tag", "secret_echoes"];
+    coverage = partial;
+    expect = invariant(Echoes::tags_survive_echoes);
+}
+
+model hides_the_block {
+    ..echoes;
+    const RECOGNIZES_BLOCKS = false;
+    invariants = [Echoes::the_assignment_is_readable];
+    expect = invariant(Echoes::the_assignment_is_readable);
+}
+
+test shipped_hides_the_block {
+    ..echoes_drive;
+    model = hides_the_block;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["hides_the_block", "secret_echoes"];
+    coverage = partial;
+    expect = invariant(Echoes::the_assignment_is_readable);
+}
+
+model shares_the_last_slot {
+    ..echoes;
+    const RESERVES_ROOM = false;
+    invariants = [Echoes::a_password_always_has_its_room];
+    expect = invariant(Echoes::a_password_always_has_its_room);
+}
+
+test shipped_shares_the_last_slot {
+    ..echoes_drive;
+    model = shares_the_last_slot;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["shares_the_last_slot", "secret_echoes"];
+    coverage = partial;
+    expect = invariant(Echoes::a_password_always_has_its_room);
 }
 
 // ─── A session and its subagents ─────────────────────────────────────────────

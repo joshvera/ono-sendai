@@ -186,14 +186,15 @@ Each row is a test in `crates/ono-harnesses`.
 | `password: Tr0ub4dor&xyz=1` | `&xyz=1` was left over | a value without quotes ends at `&` only in a URL: after `://`, or after a `?` with a field. In a form such as `password=x&page=2` the fields behind it go too |
 | A key qualified by `cache`, `public` or `primary` | some prefixes made the value exempt | the same rules as for `key`, even if the name suggests a public value |
 | A secret from another line | kept where nothing marks it | looked for in the whole session (`Secrets`). One without a digit only if it has 12 characters or more and one of them is no letter, or a placeholder such as `password: something` would take that word out of the whole session |
-| More than 256 different secrets | the others were not looked for | 1,000 for a session, and 16 MiB of them. If a value has several possible ends, the alternatives count toward the bytes and together take one slot. `Secrets::has_more` says if a session has more, for `status` |
+| More than 256 different secrets | the others were not looked for | 1,000 per session up to 16 MiB, plus a separate 1,000 and 16 MiB for ordinary values in vague JSON fields such as `cache_key`. These cannot crowd out passwords, headers, URLs or random tokens. Alternative ends count toward the bytes and share one slot. `Secrets::has_more` reports either limit |
 | A cookie with a passphrase | hidden only in its header | remembered by the same rule as a password |
 | `x-auth-token`, `access-token`, `access-key`, `private-key` | a short value could stay | treated like the names with underscores |
 | Brackets inside a password | mistaken for a placeholder | taken out with the rest of the password, including in URLs |
-| A quote or line break in a JSON token | the token or its end could stay | the decoded string gives the end, including in `Authorization` with or without a scheme |
+| A quote or line break in a JSON token | the token or its end could stay | the decoded string gives the end, including in `Authorization` and `auth_header` with or without a scheme |
 | A JSON credential shaped like a lookup or a template | a value such as `k[9M2p4Q8w1](x2)` could stay | the decoded field supplies the bounds, even for `key` or `token` |
 | A URL password beginning with digits | a guess about the host could expose it | a dotted username and a number followed by `/`, `?` or `#` still allow a password |
-| A URL password with both `/` and `@` | the first `@` could leave the end visible | hide through the last possible separator and also look for repeats of the shorter reading |
+| A URL password with both `/` and `@` | the first `@` could leave the end visible | hide through the last possible separator and also look for repeats of the shorter reading, for each login even when several URLs touch |
+| An assignment named by a JSON field | repeats could destroy the boundaries | preserve paired tags and the Pi entry type. Inside a complete onod block in a vague field, still remove the secrets in its instructions |
 | A message in `password_hint` that begins with a token | taken out to the end | the token goes and the message stays |
 | A label from before | a label could exempt other bytes | an exact replacement label stands for a value already removed. A URL username like `[REDACTED:named-secret]` does not teach other lines the suffix `named-secret]`. The bytes beside it can still be a secret |
 
@@ -233,7 +234,7 @@ If a rule already covers the whole string, the writer skips looking for repeats 
 
 Aho-Corasick looks for the secrets in one pass, including overlapping matches. The session builds the search table on first use and reuses it until it learns another secret. If the longest match fails a word boundary check, the table gives at most two alternatives, the longest suffix that starts a word and the longest that needs no word boundaries.
 
-A secret of 1 MiB or more would take too much space in that table. Each of those gets its own linear search in strings long enough to hold it. At most 16 fit in a session. If there are multiple matches, a temporary Knuth-Morris-Pratt table finds the overlaps.
+A secret of 1 MiB or more would take too much space in that table. Each of those gets its own linear search in strings long enough to hold it. At most 16 fit in each budget. If there are multiple matches, a temporary Knuth-Morris-Pratt table finds the overlaps.
 
 ## 4. The index, and catching up
 
@@ -473,7 +474,7 @@ Each of these was in an earlier draft. Without it there is less to build, and le
 
 ## 10. What the model checks
 
-[`specs/recalld.spock`](../../specs/recalld.spock) has seven parts. All of its 59 models end as expected.
+[`specs/recalld.spock`](../../specs/recalld.spock) has 66 expectations. Spock checks 10 models in full and finds 56 expected counterexamples.
 
 | Model | States | Checks |
 |---|--:|---|
@@ -481,6 +482,7 @@ Each of these was in an earlier draft. Without it there is less to build, and le
 | `files` | 197,128 | A session in up to three files that are all there, after rewinds as in Codex. One of them can be written anew. They are copied and indexed in any order |
 | `cleans` | 784 | A secret that one line names and another repeats: new rules, `redact`, `forget`, a new index, restarts, a search that is still running or lets go between two wordings, and what a deletion leaves in the logs |
 | `session` | 2,816,296 | Step 1: what a session has named as secret, in up to three lines and long results, with restarts and a limit. A drive replays it against `Secrets`, and against 15 copies with one fault each |
+| `echoes` | 128 | Repeats after adjacent logins, ports, escaped headers and a full set of build keys. Assignment boundaries survive. A drive reads back the redacted strings and catches six faults |
 | `family` | 178 | A session, its subagent and the subagent's own. Files come and go, and the first is forgotten |
 | `reads` | 85,931 | Two searches while files grow, in their scope and beyond it |
 | `two_readers` | 1,753,018 | Two daemons at once, which the lock prevents |
@@ -513,7 +515,7 @@ Each rule was left out once, and the model then fails:
 
 Seven more rules are about `roles` (section 12). Ten models show that the interesting cases happen, such as a session that is forgotten while its index is half full. `store` was also checked once with 4 lines (18,261 states) and once with 2 rewrites (27,703).
 
-**Not modeled:** the redactor's rules but for those of `session`, parsing, ranking, a full disk, copies in other sessions, and the bytes that SQLite leaves behind. These need tests. The models take a job's transactions for whole, and allow the losses that section 2 names. The models of vectors in the last draft (`ed60157`) are gone with them. Step 6 needs them again.
+**Not modeled:** the redactor's rules but for those of `session` and `echoes`, parsing, ranking, a full disk, copies in other sessions, and the bytes that SQLite leaves behind. These need tests. The models take a job's transactions for whole, and allow the losses that section 2 names. The models of vectors in the last draft (`ed60157`) are gone with them. Step 6 needs them again.
 
 ## 11. Order of work
 

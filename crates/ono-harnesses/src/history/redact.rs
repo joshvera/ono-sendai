@@ -28,7 +28,7 @@ use std::{
 
 /// The version of the rules. Each change of a rule raises it, so that it is known what was
 /// redacted by older ones.
-pub const RULES: u32 = 5;
+pub const RULES: u32 = 6;
 
 /// Letters and digits, and these as well.
 struct Token {
@@ -199,9 +199,17 @@ const MOST_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Default)]
 pub struct Secrets {
     known: Known,
+    credentials: Budget,
+    vague: Budget,
+    has_more: bool,
+}
+
+// A vague field gets the same protection but cannot spend the room
+// reserved for passwords, URLs, headers, cookies or random values.
+#[derive(Default)]
+struct Budget {
     count: usize,
     bytes: usize,
-    has_more: bool,
 }
 
 impl Secrets {
@@ -245,6 +253,8 @@ impl Secrets {
             .filter(|s| {
                 !text[..s.from].ends_with(LABEL) || !is_label(&text[s.from - LABEL.len()..s.to])
             });
+        let vague =
+            |span: &Span| marked.vague_field && span.from == 0 && span.rule == "named-secret";
         let mut whole = HashMap::new();
         for span in named.clone() {
             let to = whole.entry(span.from).or_insert(span.to);
@@ -253,30 +263,35 @@ impl Secrets {
         // A decoded field can also extend a match in more. Give the
         // longest interpretation priority and charge each prefix once.
         for span in named.clone().filter(|s| whole.get(&s.from) == Some(&s.to)) {
-            self.add(&text[span.from..span.to], span.rule, false);
+            self.add(&text[span.from..span.to], span.rule, false, vague(span));
         }
         for span in named.filter(|s| whole.get(&s.from) != Some(&s.to)) {
             let secret = &text[span.from..span.to];
             match whole.get(&span.from) {
                 Some(to) if self.known.has(&text[span.from..*to]) => {
-                    self.add(secret, span.rule, true);
+                    self.add(secret, span.rule, true, vague(span));
                 }
-                _ => self.add(secret, span.rule, false),
+                _ => self.add(secret, span.rule, false, vague(span)),
             }
         }
     }
 
-    fn add(&mut self, secret: &str, rule: &'static str, prefix: bool) {
-        if !is_for_all(secret) || self.known.has(secret) {
+    fn add(&mut self, secret: &str, rule: &'static str, prefix: bool, vague: bool) {
+        if !is_for_all(secret) || is_assignment_marker(secret) || self.known.has(secret) {
             return;
         }
         // A second possible end needs bytes but not another slot.
-        if self.bytes + secret.len() > MOST_BYTES || (!prefix && self.count == MOST) {
+        let budget = if vague {
+            &mut self.vague
+        } else {
+            &mut self.credentials
+        };
+        if budget.bytes + secret.len() > MOST_BYTES || (!prefix && budget.count == MOST) {
             self.has_more = true;
             return;
         }
-        self.count += usize::from(!prefix);
-        self.bytes += secret.len();
+        budget.count += usize::from(!prefix);
+        budget.bytes += secret.len();
         self.known.add(secret, rule, more::has_digit(secret));
     }
 
@@ -287,11 +302,23 @@ impl Secrets {
         };
         let mut out = String::new();
         let mut done = 0;
+        // A list of similar objects often repeats both the field name
+        // and the value. Only the writer can reuse spans: during gathering
+        // the set of known secrets can change at every string.
+        let mut recent = [None, None];
         for string in strings {
-            let text = string.text();
-            let spans = self.spans(&text, string.marked(&text));
+            let key = string.context();
+            let last = &mut recent[usize::from(key.1.is_some())];
+            let spans = match last {
+                Some((previous, spans)) if *previous == key => spans,
+                _ => {
+                    let text = string.text();
+                    let spans = self.spans(&text, string.marked(&text));
+                    &mut last.insert((key, spans)).1
+                }
+            };
             let mut places = string.places();
-            for (from, to, rule) in merged(&spans) {
+            for (from, to, rule) in merged(spans) {
                 out.push_str(&line[done..places.of(from)]);
                 push_label(&mut out, rule);
                 done = places.of(to);
@@ -407,6 +434,7 @@ struct Marked {
     /// By the rules of this file, and by those of `more`.
     old: Vec<Span>,
     more: Vec<Span>,
+    vague_field: bool,
 }
 
 /// All that has to go, in order.
@@ -434,10 +462,24 @@ fn marked(text: &str) -> Marked {
     authorizations(text, &lower, marks, &mut old);
     named_values(text, &lower, marks, &mut old);
     let more = more::spans(text, &lower, &old, marks);
-    Marked { old, more }
+    Marked {
+        old,
+        more,
+        vague_field: false,
+    }
 }
 
-fn with_echoes(text: &str, Marked { old, more }: Marked) -> Vec<Span> {
+// These names are also the boundaries of blocks and Pi's entry type.
+// The field itself still goes. A credential with other bytes still echoes.
+fn is_assignment_marker(value: &str) -> bool {
+    let name = value.strip_suffix('>').unwrap_or(value);
+    matches!(
+        name,
+        "ono-assignment" | "<ono-assignment" | "</ono-assignment" | "/ono-assignment"
+    )
+}
+
+fn with_echoes(text: &str, Marked { old, more, .. }: Marked) -> Vec<Span> {
     if old.is_empty() && more.is_empty() {
         return vec![];
     }
@@ -454,7 +496,7 @@ fn with_echoes(text: &str, Marked { old, more }: Marked) -> Vec<Span> {
         for span in different.take(MOST) {
             let secret = &text[span.from..span.to];
             // Letters alone can also be a part of other words.
-            if is_old || !more::is_usual(secret) {
+            if !is_assignment_marker(secret) && (is_old || !more::is_usual(secret)) {
                 known.add(secret, span.rule, is_old || more::has_digit(secret));
             }
         }
@@ -1188,7 +1230,7 @@ mod tests {
         let mut secrets = Secrets::new();
         let prefix = "Ab12Cd34".repeat(10);
         let line = format!("PASSWORD={prefix}&tail");
-        secrets.bytes = MOST_BYTES - prefix.len() - "&tail".len();
+        secrets.credentials.bytes = MOST_BYTES - prefix.len() - "&tail".len();
         secrets.gather_text(&line);
         assert_eq!(secrets.redact_text(&line[9..]), "[REDACTED:named-secret]");
         assert!(secrets.has_more());
@@ -1203,7 +1245,7 @@ mod tests {
         for nth in 0..MOST {
             secrets.gather_text(&format!("PASSWORD={prefix}Z{nth:04}"));
         }
-        assert_eq!(secrets.count, MOST);
+        assert_eq!(secrets.credentials.count, MOST);
         let text = prefix.repeat(1024 * 1024 / prefix.len());
         let sentence = "The key of the session is a token. ";
         let ordinary = sentence.repeat(20 * text.len() / sentence.len());
@@ -1226,7 +1268,7 @@ mod tests {
         for nth in 0..MOST {
             phrases.gather_text(&format!("Cookie: id={}a-", "a-ab".repeat(nth + 3)));
         }
-        assert_eq!(phrases.count, MOST);
+        assert_eq!(phrases.credentials.count, MOST);
         let text = format!("x{}", "a-ab".repeat(256 * 1024));
         let start = Instant::now();
         assert_eq!(phrases.redact_text(&text), text);

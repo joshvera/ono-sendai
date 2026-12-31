@@ -153,14 +153,67 @@ pub(super) fn spans(text: &str, lower: &str, found: &[Span], marks: Marks) -> Ve
     spans
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Field {
+    Other,
+    Authorization,
+    Sure,
+    Vague,
+}
+
+pub(super) fn field_kind(name: &str, marks: Marks, in_list: bool) -> Field {
+    let lower = name.to_ascii_lowercase();
+    let singular = if in_list {
+        lower.strip_suffix('s').unwrap_or(&lower)
+    } else {
+        &lower
+    };
+    let header = singular
+        .strip_suffix("header")
+        .map(|s| s.trim_end_matches(['-', '_']));
+    if singular.ends_with("authorization")
+        || header.is_some_and(|s| s.ends_with("auth") || s.ends_with("authorization"))
+    {
+        return Field::Authorization;
+    }
+    if is_described(name) {
+        return Field::Other;
+    }
+    let matches = |known: &&str| {
+        marks.has(known)
+            && lower.match_indices(known).any(|(at, _)| {
+                let end = at + known.len();
+                !goes_on(name, end) || (in_list && &lower[end..] == "s")
+            })
+    };
+    if SURE_NAMES
+        .iter()
+        .chain(&["_pass", "passphrase"])
+        .any(matches)
+    {
+        Field::Sure
+    } else if VAGUE_NAMES.iter().any(matches) {
+        Field::Vague
+    } else {
+        Field::Other
+    }
+}
+
+// Keep the general budget for credentials that would stand out even
+// without a JSON field. A sequence of build numbers is ordinary here.
+pub(super) fn strong_value(value: &str) -> bool {
+    let sample = beginning(value, 0, value.len());
+    sample.len() >= 16
+        && (is_jumbled(sample) || (!is_words(sample) && Counts::of(sample).is_random(3.5)))
+}
+
 /// JSON already gives us both boundaries, even for a quoted, escaped
 /// or multiline value. Punctuation and apparent source code cannot disprove
 /// what a credential field says about its contents.
-pub(super) fn field(name: &str, marks: Marks, in_list: bool, value: &str, spans: &mut Vec<Span>) {
-    if value.len() < 8 || is_label(value) || is_described(name) {
+pub(super) fn field(kind: Field, value: &str, spans: &mut Vec<Span>) {
+    if kind == Field::Other || value.len() < 8 || is_label(value) {
         return;
     }
-    let lower = name.to_ascii_lowercase();
     let mut add = |from, rule| {
         // Keep shorter interpretations too. They can occur on their own
         // even when the decoded field has a later closing quote.
@@ -171,33 +224,23 @@ pub(super) fn field(name: &str, marks: Marks, in_list: bool, value: &str, spans:
             named: true,
         });
     };
-    if lower.ends_with("authorization") || (in_list && lower.ends_with("authorizations")) {
-        if let Some((scheme, rest)) = value.trim_start().split_once([' ', '\t']) {
-            let credential = rest.trim_start_matches([' ', '\t']);
-            let known = SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s));
-            if credential.len() >= 8 && scheme.bytes().all(is_name) {
-                if !is_label(credential) {
-                    add(value.len() - credential.len(), "authorization");
-                }
-                // A tab can be the middle of a raw credential. Keep both
-                // readings for an unfamiliar scheme, including both echoes.
-                if known || value.trim_start()[scheme.len()..].starts_with(' ') {
-                    return;
-                }
+    if kind == Field::Authorization
+        && let Some((scheme, rest)) = value.trim_start().split_once([' ', '\t'])
+    {
+        let credential = rest.trim_start_matches([' ', '\t']);
+        let known = SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s));
+        if credential.len() >= 8 && scheme.bytes().all(is_name) {
+            if !is_label(credential) {
+                add(value.len() - credential.len(), "authorization");
+            }
+            // A tab can be the middle of a raw credential. Keep both
+            // readings for an unfamiliar scheme, including both echoes.
+            if known || value.trim_start()[scheme.len()..].starts_with(' ') {
+                return;
             }
         }
-        add(0, "named-secret");
-        return;
     }
-    let names = SURE_NAMES.iter().chain(VAGUE_NAMES).chain(&["_pass"]);
-    if names.filter(|known| marks.has(known)).any(|known| {
-        lower.match_indices(known).any(|(at, _)| {
-            let end = at + known.len();
-            !goes_on(name, end) || (in_list && &lower[end..] == "s")
-        })
-    }) {
-        add(0, "named-secret");
-    }
+    add(0, "named-secret");
 }
 
 /// Where the addresses in a text have their fields. Only there does a `&` end a value.
@@ -347,44 +390,60 @@ fn rests(text: &str, urls: &Urls, found: &[Span], spans: &mut Vec<Span>) {
 
 /// `scheme://user:pass/word@host`. The `/` should be encoded there, and often is not.
 fn url_passwords(text: &str, spans: &mut Vec<Span>) {
-    let mut last = LastRun::default();
-    let mut done = 0;
+    let is_part = |b: u8| b.is_ascii_graphic() && !is_quote(b) && !matches!(b, b'<' | b'>');
     let mut examined = 0;
-    for (at, sign) in text.match_indices("://") {
-        if at < done {
-            continue;
+    // A bare :// inside the password does not begin another login.
+    let mut logins = text
+        .match_indices("://")
+        .filter_map(|(at, sign)| {
+            let begin = at + sign.len();
+            let colon = run(text, begin, |b| {
+                is_part(b) && !matches!(b, b'/' | b'@' | b':')
+            });
+            text[colon..]
+                .starts_with(':')
+                .then_some((at, begin, colon + 1))
+        })
+        .peekable();
+    while let Some((at, begin, from)) = logins.next() {
+        // A scheme can itself be inside a password. Keep the reading
+        // across the whole run once, including its first and last @.
+        // Repeating it at each scheme would give gathering and the echo
+        // table quadratically many bytes, even with a cached last @.
+        let first = at >= examined;
+        if first {
+            examined = run(text, from, is_part);
         }
-        let is_part = |b: u8| b.is_ascii_graphic() && !is_quote(b) && !matches!(b, b'<' | b'>');
-        let begin = at + sign.len();
-        let colon = run(text, begin, |b| {
-            is_part(b) && !matches!(b, b'/' | b'@' | b':')
-        });
-        if !text[colon..].starts_with(':') {
-            continue;
+        let end = logins
+            .peek()
+            .map_or(examined, |&(next, _, _)| next.min(examined));
+        if first && end < examined {
+            url_readings(text, begin, from, examined, spans);
         }
-        let from = colon + 1;
-        // Multiple schemes can precede the same @. Never rescan their common tail.
-        let to = last.end(from, |from| run(text, from, |b| is_part(b) && b != b'@'));
-        let password = &text[from..to];
-        if text[to..].starts_with('@') {
-            // The first @ can be in the password. Keep the shorter reading
-            // for repeats, including a second login in this same run.
-            if password.contains('/') && !is_label(password) {
-                done = to;
-                url_login(&text[begin..to], begin, spans);
-            }
-            // Look back from the end just once per run. Otherwise a chain
-            // of adjacent URLs would search the same suffix at every @.
-            if to >= examined {
-                examined = run(text, to, is_part);
-                if let Some((longer, _)) = text[from..examined].rsplit_once('@')
-                    && longer.len() > password.len()
-                    && longer.contains('/')
-                {
-                    url_login(&text[begin..from + longer.len()], begin, spans);
-                }
-            }
+        // Each individual login must also teach its own password. These
+        // slices are disjoint, even if a port has no @ before the next URL.
+        if from < end {
+            url_readings(text, begin, from, end, spans);
         }
+    }
+}
+
+fn url_readings(text: &str, begin: usize, from: usize, end: usize, spans: &mut Vec<Span>) {
+    let run = &text[from..end];
+    let Some((password, rest)) = run.split_once('@') else {
+        return;
+    };
+    if password.contains('/') && !is_label(password) {
+        url_login(&text[begin..from + password.len()], begin, spans);
+    }
+    if let Some((tail, _)) = rest.rsplit_once('@')
+        && (password.contains('/') || tail.contains('/'))
+    {
+        url_login(
+            &text[begin..from + password.len() + 1 + tail.len()],
+            begin,
+            spans,
+        );
     }
 }
 

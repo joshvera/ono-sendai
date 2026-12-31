@@ -95,6 +95,12 @@ impl<'a> Quoted<'a> {
         unescaped(self.raw)
     }
 
+    /// All inputs to the rules, except the byte offset in the original line.
+    /// Compare only the part of a name we inspect, even in a very long list.
+    pub(super) fn context(&self) -> (&'a str, Option<&'a str>, bool) {
+        (self.raw, self.name.map(suffix), self.in_list)
+    }
+
     /// What is secret in it, by itself and by the name of its field.
     pub(super) fn marked(&self, text: &str) -> Marked {
         let Some(name) = self.name.map(end_of_name) else {
@@ -102,6 +108,18 @@ impl<'a> Quoted<'a> {
         };
         let marks = Marks::of(&name);
         if marks.is_empty() || text.len() < SHORTEST {
+            return marked(text);
+        }
+        let kind = more::field_kind(&name, marks, self.in_list);
+        // Only a complete onod block has its own structure. Neither a
+        // tag inside a credential nor a suffix after the close qualifies.
+        if kind == more::Field::Vague
+            && text.starts_with("<ono-assignment ")
+            && text.split_once('\n').is_some_and(|(_, body)| {
+                body.starts_with("Your current assignment in ono. It replaces any earlier one.\n")
+            })
+            && crate::context::behind_block(text) == Some("")
+        {
             return marked(text);
         }
         // Keep the text rules for e.g. cookies and individual tokens in descriptions.
@@ -115,7 +133,8 @@ impl<'a> Quoted<'a> {
                 span.from < span.to
             });
         }
-        more::field(&name, marks, self.in_list, text, &mut found.more);
+        more::field(kind, text, &mut found.more);
+        found.vague_field = kind == more::Field::Vague && !more::strong_value(text);
         let alone = marked(text);
         found.old.extend(alone.old);
         found.more.extend(alone.more);
@@ -132,9 +151,12 @@ impl<'a> Quoted<'a> {
     }
 }
 
+fn suffix(raw: &str) -> &str {
+    &raw[raw.ceil_char_boundary(raw.len().saturating_sub(NAME))..]
+}
+
 fn end_of_name(raw: &str) -> Cow<'_, str> {
-    let from = raw.ceil_char_boundary(raw.len().saturating_sub(NAME));
-    unescaped(&raw[from..])
+    unescaped(suffix(raw))
 }
 
 /// Finds the places of a text in the line that it was read from. They have to be asked for in

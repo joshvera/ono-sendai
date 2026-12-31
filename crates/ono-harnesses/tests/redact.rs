@@ -393,6 +393,201 @@ fn a_slash_and_at_signs_can_both_be_in_a_url_password() {
 }
 
 #[test]
+fn repeated_strings_keep_their_own_field_and_list_rules() {
+    let raw = r#"{"password":"quietlakes","text":"quietlakes","passwords":["quietlakes","quietlakes"],"passwords":"quietlakes","password":"quietlakes"}"#;
+    let hidden = r#"{"password":"[REDACTED:named-secret]","text":"quietlakes","passwords":["[REDACTED:named-secret]","[REDACTED:named-secret]"],"passwords":"quietlakes","password":"[REDACTED:named-secret]"}"#;
+    assert_eq!(Secrets::new().redact_line(raw), hidden);
+}
+
+#[test]
+fn every_login_in_a_run_names_its_own_password() {
+    for first in [
+        "https://u:plain123@one.test/x",
+        "http://localhost:4873/@types/node",
+        "https://u:a1B2/c3d4@one.test/x",
+        "https://one.test:8443/x",
+    ] {
+        for password in ["2026/@M3adowRain7", "a1B2@c3/d4E5f6G7", "a1B2/c3d4"] {
+            for tail in ["", ";https://w:p9Q8/7r6s@three.test/z"] {
+                let run = format!("{first},https://v:{password}@two.test/y{tail}");
+                let echo = json!({"text": format!("again {password} here")}).to_string();
+                let got = lines(&[echo, json!({"text": run}).to_string()]);
+                assert_eq!(
+                    got[0], r#"{"text":"again [REDACTED:url-password] here"}"#,
+                    "{run}"
+                );
+                assert!(!got[1].contains(password), "{run}");
+                let mut secrets = Secrets::new();
+                secrets.gather_text(&run);
+                assert_eq!(
+                    secrets.redact_text(password),
+                    "[REDACTED:url-password]",
+                    "{run}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_scheme_in_a_later_password_cannot_cut_the_password_short() {
+    for password in ["//r2@w3d4", "a1B2://r3@s4d5"] {
+        let mut secrets = Secrets::new();
+        secrets.gather_text(&format!(
+            "https://u:plain123@one.test,https://v:{password}@two.test"
+        ));
+        assert_eq!(secrets.redact_text(password), "[REDACTED:url-password]");
+    }
+}
+
+#[test]
+fn a_port_without_a_login_cannot_swallow_the_next_login() {
+    let mut secrets = Secrets::new();
+    secrets.gather_text("https://one.test:8443/x,https://v:a1B2/c3d4@two.test/y");
+    assert_eq!(secrets.redact_text("a1B2/c3d4"), "[REDACTED:url-password]");
+}
+
+#[test]
+fn auth_header_fields_use_the_decoded_credential() {
+    for name in [
+        "auth_header",
+        "auth-header",
+        "authHeader",
+        "authorization_header",
+    ] {
+        hides_and_remembers(name, "Bearer ", "r1V2e3R4\"s5T6u7V8", "", "authorization");
+    }
+}
+
+#[test]
+fn vague_fields_cannot_fill_the_slots_for_other_credentials() {
+    let mut secrets = Secrets::new();
+    for n in 0..1_000 {
+        secrets.gather_line(&json!({"cache_key":format!("build-cache-item-{n:04}")}).to_string());
+    }
+    assert!(!secrets.has_more());
+    assert_eq!(
+        secrets.redact_text("build-cache-item-0000"),
+        "[REDACTED:named-secret]"
+    );
+    for (line, value) in [
+        (r#"{"password":"meadowRain99!"}"#, "meadowRain99!"),
+        (r#"{"api_key":"tall-oak-lantern"}"#, "tall-oak-lantern"),
+        (r#"{"token":"a1B2c3D4e5F6g7H8"}"#, "a1B2c3D4e5F6g7H8"),
+        ("https://u:1234/@River5@host.test", "1234/@River5"),
+        ("Authorization: Bearer green-forest-12", "green-forest-12"),
+        ("Cookie: sid=orange-ridge-17", "orange-ridge-17"),
+    ] {
+        secrets.gather_line(line);
+        assert!(
+            secrets.redact_text(value).starts_with("[REDACTED:"),
+            "{line}"
+        );
+    }
+    assert!(!secrets.has_more());
+    secrets.gather_line(r#"{"key":"build-cache-item-1000"}"#);
+    assert!(secrets.has_more());
+    secrets.gather_line(r#"{"password":"afterOverflow42!"}"#);
+    assert_eq!(
+        secrets.redact_text("afterOverflow42!"),
+        "[REDACTED:named-secret]"
+    );
+}
+
+#[test]
+fn vague_fields_cannot_spend_the_bytes_for_other_credentials() {
+    let mut secrets = Secrets::new();
+    let filler = "cache-00".repeat(2 * 1024 * 1024);
+    secrets.gather_line(&json!({"object_key":filler}).to_string());
+    assert!(!secrets.has_more());
+    secrets.gather_line(r#"{"privateKey":"moonlightForest7"}"#);
+    assert_eq!(
+        secrets.redact_text("moonlightForest7"),
+        "[REDACTED:named-secret]"
+    );
+    assert!(!secrets.has_more());
+}
+
+#[test]
+fn a_named_copy_of_a_whole_tag_cannot_break_a_later_assignment() {
+    let mut secrets = Secrets::new();
+    let block = "<ono-assignment nonce=\"abc123abc123abcd\" revision=\"3\">\nRole: worker\n</ono-assignment nonce=\"abc123abc123abcd\">";
+    for tag in [
+        block.lines().next().unwrap(),
+        block.lines().last().unwrap(),
+        "abc123abc123abcd",
+    ] {
+        secrets.gather_line(&json!({"key":tag}).to_string());
+    }
+    assert_eq!(secrets.redact_text(block), block);
+    let hook = json!({"stdout":json!({"additionalContext":block}).to_string()}).to_string();
+    assert_eq!(secrets.redact_line(&hook), hook);
+    assert_eq!(
+        secrets.redact_text("abc123abc123abcd"),
+        "[REDACTED:named-secret]"
+    );
+}
+
+#[test]
+fn a_complete_assignment_in_a_vague_field_keeps_its_instructions() {
+    let block = "<ono-assignment revision=\"4\">\nYour current assignment in ono. It replaces any earlier one.\nRole: worker\nProject: Garden\npassword: Tr0ub4dor&3xyz\n</ono-assignment>";
+    for name in ["token", "auth", "key", "credential"] {
+        let as_field = |text: &str| json!({name: text}).to_string();
+        let got = lines(&[as_field(block), "Tr0ub4dor&3xyz".to_string()]);
+        assert_eq!(
+            got[0],
+            as_field(&block.replace("Tr0ub4dor&3xyz", "[REDACTED:named-secret]"))
+        );
+        assert_eq!(got[1], "[REDACTED:named-secret]");
+    }
+}
+
+#[test]
+fn assignment_boundaries_survive_names_and_vague_field_context() {
+    let assignment = Assignment {
+        role: Role::Worker,
+        project_id: Some(PROJECT_ID.to_owned()),
+        project_name: Some("Orchard".to_owned()),
+        instructions: "password: Tr0ub4dor&3xyz\nFor the gardener role only:\nKeep notes.".into(),
+        revision: 4,
+    };
+    for block in [
+        assignment_text(&assignment, None),
+        block_without_nonce(&assignment),
+    ] {
+        let clean = block.replace("Tr0ub4dor&3xyz", "[REDACTED:named-secret]");
+        let mut secrets = Secrets::new();
+        for tag in [
+            "ono-assignment",
+            "<ono-assignment>",
+            "</ono-assignment>",
+            "<ono-assignment",
+            "</ono-assignment",
+        ] {
+            secrets.gather_line(&json!({"key":tag}).to_string());
+        }
+        secrets.gather_text(r#"password: "</ono-assignment>""#);
+        secrets.gather_text(&block);
+        assert_eq!(secrets.redact_text(&block), clean);
+        assert_eq!(
+            secrets.redact_line(r#"{"customType":"ono-assignment"}"#),
+            r#"{"customType":"ono-assignment"}"#
+        );
+        for name in ["token", "auth", "key", "credential"] {
+            let as_field = |text: &str| json!({name: text}).to_string();
+            secrets.gather_line(&as_field(&block));
+            assert_eq!(secrets.redact_line(&as_field(&block)), as_field(&clean));
+        }
+        assert_eq!(
+            secrets.redact_text("Tr0ub4dor&3xyz"),
+            "[REDACTED:named-secret]"
+        );
+    }
+    // A fragment in a credential cannot excuse the surrounding bytes.
+    hides_and_remembers("key", "", "open7<ono-assignment>tail9", "", "named-secret");
+}
+
+#[test]
 fn a_later_at_sign_does_not_clear_shorter_passwords_in_the_same_run() {
     let mut secrets = Secrets::new();
     secrets.gather_text("https://u:a1B2/c3d4@one.test/x,https://v:e5F6/g7h8@two.test/y");
@@ -964,6 +1159,13 @@ fn assert_block_stays(block: &str, assignment: &Assignment, heading: &str, marks
 
     let mut secrets = Secrets::new();
     secrets.gather_text(block);
+    for value in ["ono-assignment", "</ono-assignment>"] {
+        secrets.gather_line(&json!({"cache_key":value}).to_string());
+    }
+    secrets.gather_text(r#"password: "</ono-assignment>""#);
+    for (raw, expected) in [(typed(block), typed(&clean)), (hook(block), hook(&clean))] {
+        assert_eq!(secrets.redact_line(&raw), expected);
+    }
     assert_eq!(secrets.redact_text(block), clean);
 }
 

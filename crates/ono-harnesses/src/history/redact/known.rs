@@ -13,7 +13,7 @@ use std::{
 /// A shorter one is never looked for: its letters come up by chance.
 const LEAST: usize = 8;
 /// A value can span a whole line. Do not keep a trie node per byte for such
-/// values. The session's byte limit permits at most 16 of these.
+/// values. Each byte budget permits at most 16 of these.
 const LARGE: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -71,8 +71,44 @@ impl Known {
                 spans.extend(find_large(text, word, secret));
             }
         }
+        if !spans.is_empty() && text.contains("<ono-assignment ") {
+            keep_tags(text, &mut spans);
+        }
         spans
     }
+}
+
+// A credential can coincide with a nonce, a revision or even a whole tag.
+// Only a match wholly inside a pair of real tags is structural. Direct
+// redactions and copies of the credential outside the tags still apply.
+fn keep_tags(text: &str, spans: &mut Vec<Span>) {
+    let mut tags = Vec::new();
+    let mut opening = None;
+    let mut end = 0;
+    for piece in text.split_inclusive('>') {
+        end += piece.len();
+        let Some(at) = piece.rfind('<') else { continue };
+        let tag = &piece[at..];
+        let start = end - tag.len();
+        if tag.starts_with("<ono-assignment ") {
+            opening = Some(start..end);
+        } else if tag.starts_with("</ono-assignment")
+            && let Some(open) = opening.take()
+        {
+            // Hook output is itself JSON inside a JSON string.
+            let pair = format!("{}\n{tag}", &text[open.clone()]).replace("\\\"", "\"");
+            if crate::context::behind_block(&pair) == Some("") {
+                tags.push(open);
+                tags.push(start..end);
+            }
+        }
+    }
+    spans.retain(|span| {
+        let i = tags.partition_point(|tag| tag.end <= span.from);
+        !tags
+            .get(i)
+            .is_some_and(|tag| tag.start <= span.from && span.to <= tag.end)
+    });
 }
 
 /// Most very large values occur only once. If there are more, use the
