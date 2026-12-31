@@ -65,3 +65,20 @@ export const parkingRules = {
   holds_name_the_worker: ["tabs", "holds: all(input.holds, keyed)", "holds: input.holds"],
   replay_opens_another_tab: ["host", "understands(host, command.command)) draft.effects.push(command);", 'understands(host, command.command)) draft.effects.push({ ...command, session: _worker ?? command.session });'],
 };
+
+const reopensLast = [
+  ["transition", "parking.resume(draft);", ""],
+  ["transition", "parking.check(draft);\n  if (input.type", "parking.resume(draft);\n  parking.check(draft);\n  if (input.type"],
+];
+const keepsTheComposer = ["parking", "forgetComposer(draft, id);", ""];
+
+/** Of specs/idle-parking-upkeep.spock. One rule can take more than one change. */
+export const upkeepRules = {
+  a_turn_during_a_park_has_no_clock: [["silence", "tabStatus({ ...session, archived: false })", "(session.compute ?? tabStatus({ ...session, archived: false }))"]],
+  a_park_hides_a_turn: [["queries", 'const status = tabStatus(worker);\n  return status === "input_required"', 'const status = sessionStatus(worker);\n  return status === "input_required"']],
+  a_failed_resume_waits_for_the_next_input: reopensLast,
+  a_failed_prompt_is_still_stuck: reopensLast,
+  a_closed_tab_leaves_its_composer: [keepsTheComposer],
+  a_late_report_shuts_a_tab_that_is_gone: [["host", "refused === draft.next.refusals.has(id) || !session || !hasTab(session)", "refused === draft.next.refusals.has(id) || !session || session.ended"]],
+  a_new_tab_is_stuck_at_the_old_composer: [...reopensLast, keepsTheComposer],
+};
