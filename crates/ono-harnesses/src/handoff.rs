@@ -35,13 +35,13 @@ pub struct Call {
     pub meta: Option<BTreeMap<String, Value>>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Write {
     pub tool: Tool,
     pub sign: Sign,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Sign {
     Claude { tool_use_id: String },
     Codex { thread_id: String },

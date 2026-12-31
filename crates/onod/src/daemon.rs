@@ -25,6 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod inbox;
 mod park;
 mod reading;
 mod restart;
@@ -338,6 +339,8 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             };
             ipc::send(stream, &response)
         }
+        Request::Inbox { read } => inbox::read(shared, stream, &caller, read),
+        Request::InboxWrite { sign, entry } => inbox::write(shared, stream, &caller, sign, *entry),
         Request::HandoffStatus { task, wakes } => {
             let found = reading::read(shared, stream, &caller, |store, project, ono, adapter| {
                 handoff::status(store, project, &task, wakes, ono, adapter)
@@ -409,7 +412,9 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             let told = ask_worker(shared, stream, Question::Prompts { session }, None)?;
             let response = match told {
                 Ok(Told::Prompts(prompts)) => Response::Undecided { prompts },
-                Ok(Told::Settled | Told::Restart(_) | Told::Found(_)) => Response::Done,
+                Ok(Told::Settled | Told::Restart(_) | Told::Found(_) | Told::Inbox(_)) => {
+                    Response::Done
+                }
                 Err(message) => Response::Error { message },
             };
             ipc::send(stream, &response)
@@ -551,7 +556,7 @@ fn ask_worker(
         return Ok(Err("the time for this call was over".into()));
     }
     let late = match question {
-        Question::LookUp { .. } => "the worker did not answer in time",
+        Question::Inbox { .. } | Question::LookUp { .. } => "the worker did not answer in time",
         Question::Prompts { .. } | Question::Restart { .. } => {
             "the worker did not answer in time: run this again"
         }

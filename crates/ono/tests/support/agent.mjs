@@ -11,6 +11,7 @@
 //   RUN     the agent runs the rest of the prompt in a shell
 //   REPORT  the agent itself starts the rest of the prompt as an MCP server, and reports through it
 //   READ    the same with a tool of its choice: `READ <tool> <arguments without a space> <command>`
+//   WRITE   like READ, with Claude Code's PreToolUse hook and the same ID on the call
 // Its transcript is as Claude Code writes it, the prompt after its hook and the answer before `done`.
 // `/compact` and `/clear` start the conversation again, the second one with a new ID.
 import { spawn, spawnSync } from "node:child_process";
@@ -62,9 +63,17 @@ const report = command => call(command, {
   _meta: { "claudecode/toolUseId": "toolu_1" },
 }, "reports.jsonl");
 
-function read(rest) {
+let toolUses = 0;
+function read(rest, writing = false) {
   const [name, args, ...command] = rest.split(" ");
-  return call(command.join(" "), { name, arguments: JSON.parse(args) }, "reads.jsonl");
+  const params = { name, arguments: JSON.parse(args) };
+  if (writing) {
+    const id = "example-" + ++toolUses;
+    const payload = { hook_event_name: "PreToolUse", session_id: session, tool_use_id: id, tool_name: "mcp__ono_handoff__" + name };
+    spawnSync(command[0], ["hook", "--harness", "claude", "--event", "PreToolUse"], { input: JSON.stringify(payload) });
+    params._meta = { "claudecode/toolUseId": id };
+  }
+  return call(command.join(" "), params, "reads.jsonl");
 }
 
 async function turn(prompt) {
@@ -92,6 +101,8 @@ async function turn(prompt) {
   const [, reading] = prompt.split("READ ");
   // ono ends its prompts with a line of its own.
   if (reading) await read(reading.split("\n")[0].trim());
+  const [, writing] = prompt.split("WRITE ");
+  if (writing) await read(writing.split("\n")[0].trim(), true);
   if (prompt.includes("APPROVE")) {
     state("blocked:kind=approval");
     while (!existsSync("finish")) await sleep(20);

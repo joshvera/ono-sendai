@@ -1029,6 +1029,59 @@ fn codex_with_only_an_effort_uses_the_model_that_a_plain_resume_would() {
     assert_eq!(thinking, plain);
 }
 
+/// Only Claude Code is scripted. The sign, socket, store and host
+/// connection are the ones used by a launched agent.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn the_role_inbox_round_trips_from_a_vouched_call_to_another_tab() {
+    let team = Team::new();
+    let boss = team.orchestrator();
+    let worker = team.open("reader");
+    let state = team.rig.settings().state;
+    let mut config = Config::load(&state).unwrap();
+    let project = ProjectId::try_from(team.project.as_str()).unwrap();
+    let repository = Repository::new(&team.rig.file("inbox.git"));
+    config
+        .handoffs
+        .insert(project, repository.path().to_owned());
+    config.save(&state).unwrap();
+    team.cloud.tool(
+        "projects_update",
+        &json!({"projectId":team.project,"workerRoles":{"eng":"Build"}}),
+    );
+
+    let ask = |agent: &str, n: usize, tool: &str, args: Value| {
+        let request = format!("call-{n}");
+        team.prompt(agent, &request, &format!("{tool} {args} {ONO} mcp handoff"));
+        let answer: Value = until("the inbox reply", PATIENCE, || {
+            let lines = fs::read_to_string(team.rig.file("reads.jsonl")).ok()?;
+            serde_json::from_str(lines.lines().nth(n)?).ok()
+        });
+        team.until_state(agent, &request, "completed");
+        team.until_status(agent, "idle");
+        let result = &answer["result"];
+        assert_eq!(result["isError"], false, "{answer}");
+        serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let offer = json!({"project":team.project, "task":"rain", "operation":"send-rain",
+        "as":"orchestrator", "home":"eng", "text":"Build."});
+    let receipt = ask(&boss, 0, "WRITE offer", offer.clone());
+    assert_eq!(receipt["position"], 1);
+    assert_eq!(ask(&boss, 1, "WRITE offer", offer), receipt);
+    let view = ask(&worker, 2, "READ inbox", json!({"role":"eng"}));
+    assert_eq!(view["verified"], true);
+    let task = &view["tasks"][0];
+    assert_eq!(task["waiting_for"], "eng");
+    let entries = task["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["text"], "Build.");
+    assert_eq!(entries[0]["digest"], receipt["digest"]);
+    assert_eq!(
+        ask(&worker, 3, "READ read", json!({"digest":receipt["digest"]})),
+        view
+    );
+}
+
 /// From the record in the repository, through onod and the worker, to the agent.
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]

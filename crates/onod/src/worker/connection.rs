@@ -59,7 +59,7 @@ const REPLACED: u16 = 4409;
 
 /// What this onod knows that an older one would ignore without a word. It is in the
 /// handshake, since the worker repeats its commands before onod has said anything.
-const FEATURES: (&str, &str) = ("ono-features", "effort,names,recovery,adopt,park");
+const FEATURES: (&str, &str) = ("ono-features", "effort,names,recovery,adopt,park,inbox");
 
 type Tls = MaybeTlsStream<TcpStream>;
 pub(super) struct Socket {
@@ -266,6 +266,7 @@ impl Connection {
                 engine.worker_takes_decisions(features.iter().any(|f| f == "settle"));
                 engine.worker_takes_restarts(features.iter().any(|f| f == "restart"));
                 engine.worker_takes_reports(features.iter().any(|f| f == "reports"));
+                engine.worker_takes_inbox(&features);
                 engine.worker_takes_lookups(features.iter().any(|f| f == "lookups"));
                 self.outgoing().greeted(engine, &features);
                 Ok(())
@@ -286,6 +287,10 @@ impl Connection {
             }),
             WorkerMessage::DecideResult { request, error } => change(&self.shared, |engine| {
                 engine.tell(&request, error.map_or(Ok(Told::Settled), Err));
+                Ok(())
+            }),
+            WorkerMessage::InboxResult { request, answer } => change(&self.shared, |engine| {
+                engine.tell(&request, Ok(Told::Inbox(answer)));
                 Ok(())
             }),
             WorkerMessage::LookUpResult { request, answers } => change(&self.shared, |engine| {

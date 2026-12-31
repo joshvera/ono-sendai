@@ -1,10 +1,12 @@
 //! `ono mcp <job>`, the stdio MCP servers for agents: `ono_report` with the one tool
-//! `report_status` (RFD 0013), and `ono_handoff` with `status` and `pending`, which only read
+//! `report_status` (RFD 0013), and `ono_handoff` for reading records and using the role inbox
 //! (RFD 0016 and 0017). A harness starts one beside its agent, and it lives as long as that.
 //!
 //! It decides nothing: onod finds out who calls, of which turn and in which project. Each call has a connection
 //! of its own, whose end tells onod that nobody waits for it any more. So a call that was
 //! abandoned never counts for the turn after it, and nothing is sent a second time from here.
+mod inbox;
+
 use crate::{Outcome, args::Args, config::State};
 use ono_handoff::names::Scope;
 use ono_harnesses::{event::ReportState, handoff::Call, report};
@@ -39,7 +41,7 @@ const HANDOFF_USAGE: &str = "\
 usage: ono mcp handoff
 
 The MCP server ono_handoff, through which an agent reads the records of its project's
-tasks: status and pending. It changes nothing. A harness starts it for its agent and
+tasks and reads and writes the role inbox. A harness starts it for its agent and
 talks to it over standard input and output. It is not for people: onod answers only
 what the agent of a tab has started itself, and only about that agent's project.
 
@@ -118,6 +120,7 @@ impl Tools {
             (Self::Report, Response::Done) => {
                 return Ok("Reported. Your turn goes on until you end it.".into());
             }
+            (Self::Handoff, Response::Inbox { answer }) => serde_json::to_string(&answer),
             (Self::Handoff, Response::HandoffStatus { status }) => serde_json::to_string(&status),
             (Self::Handoff, Response::HandoffPending { pending }) => {
                 serde_json::to_string(&pending)
@@ -191,29 +194,33 @@ impl Tools {
                     "additionalProperties": false,
                 },
             }]),
-            Self::Handoff => json!([
-                {
-                    "name": STATUS,
-                    "description": STATUS_DESCRIPTION,
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {"task": task(), "wakes": wakes(json!({}))},
-                        "required": ["task"],
-                        "additionalProperties": false,
-                    },
-                    "annotations": {"readOnlyHint": true},
-                },
-                {
-                    "name": PENDING,
-                    "description": PENDING_DESCRIPTION,
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {"wakes": wakes(json!({"task": task()}))},
-                        "additionalProperties": false,
-                    },
-                    "annotations": {"readOnlyHint": true},
-                },
-            ]),
+            Self::Handoff => {
+                let mut tools = vec![
+                    json!({
+                        "name": STATUS,
+                        "description": STATUS_DESCRIPTION,
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"task": task(), "wakes": wakes(json!({}))},
+                            "required": ["task"],
+                            "additionalProperties": false,
+                        },
+                        "annotations": {"readOnlyHint": true},
+                    }),
+                    json!({
+                        "name": PENDING,
+                        "description": PENDING_DESCRIPTION,
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"wakes": wakes(json!({"task": task()}))},
+                            "additionalProperties": false,
+                        },
+                        "annotations": {"readOnlyHint": true},
+                    }),
+                ];
+                tools.extend(inbox::tools());
+                Value::Array(tools)
+            }
         }
     }
 }
@@ -519,10 +526,16 @@ impl Server {
                 return self.say(Some(&id), Said::error(INVALID_PARAMS, error.to_string()));
             }
         };
+        let writing = inbox::WRITES.contains(&call.name.as_str());
         let request = match (self.tools, call.name.as_str()) {
             (Tools::Report, TOOL) => reported(call),
             (Tools::Handoff, STATUS) => status(call.arguments),
             (Tools::Handoff, PENDING) => pending(call.arguments),
+            (Tools::Handoff, name)
+                if matches!(name, "inbox" | "read") || inbox::WRITES.contains(&name) =>
+            {
+                inbox::request(call)
+            }
             (_, unknown) => {
                 let unknown = format!("there is no tool {unknown}");
                 return self.say(Some(&id), Said::error(INVALID_PARAMS, unknown));
@@ -531,6 +544,10 @@ impl Server {
         match request {
             Ok(request) => self.pass_on(id, request),
             // onod was not asked. The model can call again.
+            Err(why) if writing => self.say(
+                Some(&id),
+                Said::tool(Err(format!("Nothing was written. {why}"))),
+            ),
             Err(why) => self.say(Some(&id), Said::tool(Err(self.tools.failed(why)))),
         }
     }
@@ -551,8 +568,12 @@ impl Server {
     fn ask(&self, number: u64, request: &Request) -> Result<String, String> {
         let timeout = self.tools.timeout();
         let deadline = Instant::now() + timeout;
+        let writing = matches!(request, Request::InboxWrite { .. });
         let unreachable = |e: io::Error| {
             let socket = self.socket.display();
+            if writing {
+                return format!("Nothing was written. Cannot reach onod at {socket} ({e}).");
+            }
             let why = self
                 .tools
                 .failed(format!("onod does not answer at {socket} ({e})"));
@@ -561,6 +582,24 @@ impl Server {
                 Tools::Handoff => why,
             }
         };
+        if writing || matches!(request, Request::Inbox { .. }) {
+            // Older daemons recognize Status and ignore new response fields.
+            // Probe each time: the server can outlive a daemon restart.
+            let probe = UnixStream::connect(&self.socket).map_err(unreachable)?;
+            probe
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .map_err(unreachable)?;
+            probe
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .map_err(unreachable)?;
+            ipc::send(&probe, &Request::Status).map_err(unreachable)?;
+            let answer = Receiver::new(&probe)
+                .receive::<Response>()
+                .map_err(unreachable)?;
+            if !answer.as_ref().is_some_and(handoff::inbox::daemon_supports) {
+                return Err("This onod does not support the role inbox. Nothing was sent.".into());
+            }
+        }
         let stream = UnixStream::connect(&self.socket).map_err(unreachable)?;
         let held = stream.try_clone().map_err(unreachable)?;
         if !self.calls().connected(number, held) {
@@ -578,7 +617,9 @@ impl Server {
         // Nobody waits for onod any more, though the harness may have to wait for this.
         let _ = stream.shutdown(Shutdown::Both);
         match answer {
+            Ok(Some(Response::Error { message })) if writing => Err(message),
             Ok(Some(Response::Error { message })) => Err(self.tools.failed(message)),
+            Ok(None) | Err(_) if writing => Err(handoff::inbox::UNCERTAIN.into()),
             Ok(Some(answer)) => self.tools.told(answer),
             Err(e)
                 if matches!(

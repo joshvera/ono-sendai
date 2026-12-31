@@ -6,6 +6,8 @@ import type {
 } from "ono-otp/contract";
 import { atMost, count, flag, integer, isRecord, json, list, Malformed, nullable, object, oneOf, optional, record, text } from "#worker/parse";
 import type { Parse } from "#worker/parse";
+import { query, type InboxMessage } from "#worker/inbox";
+import type { InboxAnswer } from "ono-otp/contract";
 import type { UnresolvedView } from "#worker/view";
 
 export type Answer = Commands["elicitation_create"]["value"];
@@ -27,6 +29,7 @@ export const MOST_LOOK_UPS = 100;
 
 /** From onod. */
 export type HostMessage =
+  | InboxMessage
   | HostReport
   | { type: "event"; event: Event }
   | { type: "reply"; key: Unresolved; result: DeliveryResult }
@@ -44,6 +47,7 @@ export type HostMessage =
 
 /** To onod. */
 export type WorkerMessage =
+  | { type: "inbox_result"; request: string; answer: InboxAnswer }
   | Exclude<Effect, { type: "alarm" | "elicit" }>
   | Extract<Effect, { type: "elicit" }> & { request: string }
   // Answered elsewhere or timed out. The question can be taken down.
@@ -78,7 +82,7 @@ export const SILENCE_MS = 90_000;
 
 /** The header of the handshake in which onod lists what it knows, by comma. Without it, nothing. */
 export const FEATURES_HEADER = "ono-features";
-const FEATURES: readonly HostFeature[] = ["effort", "names", "recovery", "adopt", "park"];
+const FEATURES: readonly HostFeature[] = ["effort", "names", "recovery", "adopt", "park", "inbox"];
 
 /** Names from a newer onod are ignored. */
 export function featuresOf(header: string | null): readonly HostFeature[] {
@@ -275,6 +279,7 @@ export function parseHostMessage(source: string): HostMessage {
     case "ask_unresolved": return { type: from.type, ...object({ request: text, session: text })(value, at) };
     case "decide": return { type: from.type, ...object({ request: text, decision })(value, at) };
     case "restart": return { type: from.type, ...object({ request: text, session: text, apply: flag })(value, at) };
+    case "inbox": return { type: from.type, ...object({ request: text, session: text, project: text, query })(value, at) };
     case "look_up": return { type: from.type, ...object({
       request: text, session: text, project: text, wanted: atMost(MOST_LOOK_UPS, wanted),
     })(value, at) };
@@ -303,6 +308,7 @@ export function sessionsOf(message: HostMessage): readonly string[] {
     case "ask_unresolved":
     case "decide":
     case "restart":
+    case "inbox":
     case "look_up":
     case "elicit_result": return [];
     default: return [message.key.session];

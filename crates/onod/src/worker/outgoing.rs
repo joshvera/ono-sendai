@@ -157,6 +157,16 @@ impl Outgoing {
                     session,
                     apply,
                 },
+                Question::Inbox {
+                    session,
+                    project,
+                    query,
+                } => Own::Inbox {
+                    request,
+                    session,
+                    project,
+                    query,
+                },
                 Question::LookUp {
                     session,
                     project,

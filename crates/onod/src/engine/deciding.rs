@@ -22,6 +22,11 @@ pub(crate) enum Question {
         session: String,
         apply: bool,
     },
+    Inbox {
+        session: String,
+        project: ProjectId,
+        query: Box<ono_harnesses::inbox::InboxQuery>,
+    },
     /// For the agent of this session, which is in this project as far as onod knows.
     LookUp {
         session: String,
@@ -36,6 +41,7 @@ pub(crate) enum Told {
     Restart(Restarted),
     /// None if the session is not in that project any more.
     Found(Option<Vec<Value>>),
+    Inbox(ono_harnesses::inbox::InboxAnswer),
 }
 
 /// What the worker says of a restart.
@@ -68,6 +74,7 @@ pub(super) struct Questions {
     pub(super) takes_reports: bool,
     /// The same for what an agent asks of a task.
     pub(super) takes_lookups: bool,
+    takes_inbox: bool,
     posed: BTreeMap<String, Posed>,
 }
 
@@ -79,6 +86,14 @@ impl Engine {
 
     pub(crate) fn worker_takes_restarts(&mut self, does: bool) {
         self.questions.takes_restarts = does;
+    }
+
+    pub(crate) fn worker_takes_inbox(&mut self, features: &[String]) {
+        self.questions.takes_inbox = crate::handoff::inbox::supports(features);
+    }
+
+    pub(crate) fn inbox_available(&self) -> bool {
+        self.has_connection() && self.questions.takes_inbox
     }
 
     /// The only way to a `Question::Decide`. None if no administrator has approved it.
@@ -97,6 +112,10 @@ impl Engine {
             Question::Restart { .. } => (
                 self.questions.takes_restarts,
                 "the worker is too old to restart a session",
+            ),
+            Question::Inbox { .. } => (
+                self.questions.takes_inbox,
+                "the worker is too old for the role inbox",
             ),
             Question::LookUp { .. } => (
                 self.questions.takes_lookups,
@@ -155,11 +174,13 @@ impl Engine {
         self.questions.takes_restarts = false;
         self.questions.takes_reports = false;
         self.questions.takes_lookups = false;
+        self.questions.takes_inbox = false;
         for posed in self.questions.posed.values_mut() {
             posed.told.get_or_insert_with(|| {
                 Err(match posed.question {
                     Question::Prompts { .. }
                     | Question::Restart { .. }
+                    | Question::Inbox { .. }
                     | Question::LookUp { .. } => {
                         "the connection to the worker broke"
                     }
@@ -190,6 +211,42 @@ mod tests {
         engine.worker_gone();
         assert_eq!(engine.drain_questions(), []);
         assert!(matches!(engine.told(&request), Some(Err(_))));
+        drop(engine);
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn a_reconnection_neither_inherits_inbox_support_nor_replays_an_unanswered_write() {
+        use ono_harnesses::inbox::{InboxQuery, InboxWrite};
+        let state = std::env::temp_dir().join(format!("onod-inbox-{}", std::process::id()));
+        std::fs::create_dir(&state).unwrap();
+        let mut engine = Engine::open(settings(&state, &state.join("no-rex.sock"))).unwrap();
+        let write = Question::Inbox {
+            session: "tab".into(),
+            project: "forecast".try_into().unwrap(),
+            query: Box::new(InboxQuery::Commit {
+                task: "rain".into(),
+                operation: "call-rain".into(),
+                digest: "a".repeat(64),
+                first: "tab".into(),
+                conversation: "cloud".into(),
+                write: InboxWrite::Offer {
+                    r#as: "research".into(),
+                    home: "eng".into(),
+                },
+            }),
+        };
+        engine.worker_begins();
+        engine.worker_takes_inbox(&["inbox".into()]);
+        let lost = engine.pose(write.clone()).unwrap().unwrap();
+        engine.worker_gone();
+        engine.worker_begins();
+        assert!(!engine.inbox_available());
+        assert!(engine.pose(write.clone()).unwrap().is_err());
+        engine.worker_takes_inbox(&["lookups".into()]);
+        assert!(engine.pose(write).unwrap().is_err());
+        assert!(engine.drain_questions().is_empty());
+        assert!(matches!(engine.told(&lost), Some(Err(_))));
         drop(engine);
         std::fs::remove_dir_all(state).unwrap();
     }

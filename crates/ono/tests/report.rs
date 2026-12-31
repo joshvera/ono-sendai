@@ -550,8 +550,91 @@ fn reads(id: u32, tool: &str, arguments: Value) -> Value {
     }})
 }
 
+fn status_probe(mcp: &Mcp) -> UnixStream {
+    let socket = mcp.accept();
+    let request: Request = Receiver::new(&socket).receive().unwrap().unwrap();
+    assert!(matches!(request, Request::Status), "{request:?}");
+    socket
+}
+
 #[test]
-fn the_server_for_handoffs_has_two_tools_that_only_read() {
+fn a_daemon_without_the_inbox_is_only_asked_for_status() {
+    let mut mcp = Mcp::serving("handoff");
+    mcp.say(&reads(1, "inbox", json!({"role": "eng"})));
+    // The response sent by an older release, before the capability field.
+    let mut socket = status_probe(&mcp);
+    writeln!(
+        socket,
+        "{}",
+        json!({"type":"status","status":{
+            "version":"0.1.0","pid":7,"rex":"example.sock","rex_error":null,"sessions":1
+        }})
+    )
+    .unwrap();
+    let (failed, why) = mcp.told(1);
+    assert!(failed && why.contains("does not support"), "{why}");
+    mcp.nobody_asks_onod();
+}
+
+#[test]
+fn an_unsigned_or_mixed_answer_never_reaches_onod_and_a_lost_write_is_uncertain() {
+    use ono_harnesses::handoff::{Sign, Tool};
+    let mut mcp = Mcp::serving("handoff");
+    let digest = "a".repeat(64);
+    let args = json!({"project":"forecast", "task":"rain", "operation":"check-work",
+        "text":"Ran tests.", "offer":digest});
+    mcp.say(&reads(1, "deliver", args.clone()));
+    assert!(mcp.told(1).0);
+    let meta = json!({"claudecode/toolUseId": "call-A"});
+    let mut mixed = reads(
+        2,
+        "answer",
+        json!({"project":"forecast", "task":"rain", "operation":"check-work",
+        "text":"Thanks.", "challenges":[digest], "deliveries":[{"delivery":digest,"verdict":"taken"}]}),
+    );
+    mixed["params"]["_meta"] = meta.clone();
+    mcp.say(&mixed);
+    assert!(mcp.told(2).0);
+    mcp.nobody_asks_onod();
+
+    let mut call = reads(3, "deliver", args);
+    call["params"]["_meta"] = meta;
+    mcp.say(&call);
+    ipc::send(
+        &status_probe(&mcp),
+        &Response::Status {
+            status: ipc::DaemonStatus {
+                inbox: true,
+                version: "0.1.0".into(),
+                pid: 7,
+                rex: "example.sock".into(),
+                rex_error: None,
+                sessions: 1,
+                worker: Default::default(),
+            },
+        },
+    )
+    .unwrap();
+    let request = Receiver::new(&mcp.accept()).receive().unwrap().unwrap();
+    let Request::InboxWrite { sign, entry } = request else {
+        panic!("{request:?}")
+    };
+    assert_eq!(sign.tool, Tool::Deliver);
+    assert_eq!(
+        sign.sign,
+        Sign::Claude {
+            tool_use_id: "call-A".into()
+        }
+    );
+    assert_eq!(entry.request().operation.as_str(), "check-work");
+    assert_eq!(entry.request().text, "Ran tests.");
+    let (failed, why) = mcp.told(3);
+    assert!(failed && why.contains("same operation ID"), "{why}");
+    mcp.nobody_asks_onod();
+}
+
+#[test]
+fn the_server_for_handoffs_separates_reads_from_writes() {
     let mut mcp = Mcp::serving("handoff");
     let params = json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {}});
     let result = &mcp.ask(1, "initialize", params)["result"];
@@ -559,8 +642,36 @@ fn the_server_for_handoffs_has_two_tools_that_only_read() {
     let tools = mcp.ask(2, "tools/list", json!({}))["result"]["tools"].clone();
     let tools = tools.as_array().unwrap();
     let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
-    assert_eq!(names, ["status", "pending"]);
-    for tool in tools {
+    assert_eq!(
+        names,
+        [
+            "status",
+            "pending",
+            "inbox",
+            "read",
+            "offer",
+            "accept",
+            "decline",
+            "result",
+            "close",
+            "challenge",
+            "answer",
+            "deliver"
+        ]
+    );
+    for tool in &tools[4..] {
+        assert_eq!(tool["annotations"]["readOnlyHint"], false);
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        for field in ["project", "operation", "task", "text"] {
+            assert!(
+                tool["inputSchema"]["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(field))
+            );
+        }
+    }
+    for tool in &tools[..4] {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         let schema = &tool["inputSchema"];
         assert_eq!(schema["additionalProperties"], false);
@@ -569,7 +680,7 @@ fn the_server_for_handoffs_has_two_tools_that_only_read() {
         assert!(
             properties
                 .into_iter()
-                .all(|name| ["task", "wakes"].contains(&&**name))
+                .all(|name| ["task", "wakes", "role", "digest"].contains(&&**name))
         );
     }
     // Neither server has the tools of the other.

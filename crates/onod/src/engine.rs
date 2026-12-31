@@ -1843,6 +1843,10 @@ impl Engine {
         }
     }
 
+    pub(crate) fn inbox_state(&self) -> PathBuf {
+        self.settings.state.clone()
+    }
+
     /// Resolve and consume the sign while the caller's tab is still current.
     pub fn writer(
         &mut self,
@@ -2238,6 +2242,7 @@ impl Engine {
 
     pub fn status(&self) -> DaemonStatus {
         DaemonStatus {
+            inbox: true,
             version: env!("CARGO_PKG_VERSION").into(),
             pid: std::process::id(),
             rex: self.settings.rex.clone(),

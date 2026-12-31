@@ -98,6 +98,13 @@ pub enum Request {
     HandoffPending {
         wakes: Vec<KnownOf>,
     },
+    Inbox {
+        read: handoff::inbox::Read,
+    },
+    InboxWrite {
+        sign: ono_harnesses::handoff::Write,
+        entry: Box<ono_handoff::inbox::Entry>,
+    },
     /// Which sessions `ono restart` means, and why any of them cannot be restarted.
     RestartPlan {
         targets: Targets,
@@ -198,6 +205,9 @@ pub enum Response {
         result: HostResult,
     },
     Done,
+    Inbox {
+        answer: serde_json::Value,
+    },
     HandoffStatus {
         status: Box<handoff::Status>,
     },
@@ -294,6 +304,9 @@ pub struct StrayTab {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
+    /// A new request is safe only after this daemon has said so.
+    #[serde(default)]
+    pub inbox: bool,
     pub version: String,
     pub pid: u32,
     pub rex: PathBuf,

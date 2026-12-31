@@ -14,7 +14,7 @@ export const inboxMutations = {
   result_ends_deliveries: ["inbox", 'this.status = "returned";', 'this.status = "returned"; this.deliveries.clear();'],
   close_moves_head: ["inbox", 'this.status = "closed";', 'this.status = "closed"; this.head = digest;'],
   waits_for_other_role: ["inbox", 'case "returned": return task.offering;', 'case "returned": return task.home;'],
-  another_project: ["inbox", " || session.assignment.projectId !== project", ""],
+  another_project: ["inbox", "!owner || session.assignment.projectId !== project", "!owner"],
   a_former_holder: ["inbox", 'if (write.kind !== "deliver" && !held)', 'if (write.kind === "offer" && !held)'],
   another_host: ["inbox", " || session.host !== call.host", ""],
   old_tab_can_write: ["inbox", "workerOf(state, call.tab)", "state.sessions.get(call.tab)"],

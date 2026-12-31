@@ -61,6 +61,12 @@ pub(super) enum Own {
     },
     /// What ono knows of a task, for the agent of this tab, which has asked `ono_handoff`. The
     /// worker answers only if that agent is in this project.
+    Inbox {
+        request: String,
+        session: String,
+        project: ProjectId,
+        query: Box<ono_harnesses::inbox::InboxQuery>,
+    },
     LookUp {
         request: String,
         session: String,
@@ -107,6 +113,10 @@ pub(super) enum WorkerMessage {
     DecideResult {
         request: String,
         error: Option<String>,
+    },
+    InboxResult {
+        request: String,
+        answer: ono_harnesses::inbox::InboxAnswer,
     },
     LookUpResult {
         request: String,

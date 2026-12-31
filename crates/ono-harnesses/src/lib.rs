@@ -9,6 +9,7 @@ pub mod failure;
 pub mod handoff;
 pub mod history;
 mod hook;
+pub mod inbox;
 pub mod install;
 mod launch;
 pub mod mcp;

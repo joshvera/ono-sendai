@@ -46,6 +46,7 @@ const files = {
   parking: "crates/onod/src/engine/parking.rs",
   // What an agent reads of its project's tasks.
   handoff: "crates/onod/src/handoff.rs",
+  inbox: "crates/onod/src/handoff/inbox.rs",
   writer: "crates/onod/src/handoff/writer.rs",
   signs: "crates/ono-harnesses/src/handoff.rs",
   handoffView: "crates/onod/src/handoff/view.rs",
@@ -64,6 +65,25 @@ const files = {
 };
 // [module, unique expression, replacement]
 const rules = {
+  // RFD 0017, host side of the role inbox.
+  one_bad_task_loses_the_list: ["inbox", "entries.iter().any(|e| e[\"damaged\"] == true)", "true"],
+  forgets_newer_offer: ["inbox", "InboxStatus::Accepted | InboxStatus::Returned", "InboxStatus::Accepted"],
+  closed_task_waits: ["inbox", "active && task.accepted", "task.accepted"],
+  store_failure_hides_tasks: ["inbox", "let available = store.as_ref().ok().copied();", "let available = Some(store.clone()?);"],
+  trusts_another_receipt: ["inbox", "found == digest.as_str() && position > 0", "position > 0"],
+  trusts_local_entries: ["inbox", "\"verified\": false", "\"verified\": true"],
+  reads_local_orphan: ["inbox", "Some(InboxAnswer::Snapshot { tasks }) => {", "Some(InboxAnswer::Snapshot { tasks }) => { if tasks.is_empty() {return local(store?,project,read);}"],
+  hides_damage: ["inbox", "value[\"damaged\"] = json!(true);", "value[\"damaged\"] = json!(false);"],
+  reads_foreign_refs: ["inbox", "None => local(store?, project, read),", "None => local(store?, &ProjectId::try_from(\"forecast\").unwrap(), read),"],
+  falls_back_on_refusal: ["inbox", "Some(InboxAnswer::Refused { reason }) => Err(reason),", "Some(InboxAnswer::Refused { .. }) => local(store?, project, read),"],
+  skips_intact_entry: ["inbox", "value[\"text\"] = json!(entry.request().text);", "value[\"text\"] = Value::Null;"],
+  asks_before_storing: ["inbox", "let digest = store.store_entry(entry).map_err(|why| why.to_string())?;", "let digest = entry.digest().unwrap();"],
+  commits_without_storage: ["inbox", "let digest = store.store_entry(entry).map_err(|why| why.to_string())?;", "let digest = store.store_entry(entry).unwrap_or_else(|_| entry.digest().unwrap());"],
+  skips_repair: ["inbox", "let digest = store.store_entry(entry).map_err(|why| why.to_string())?;", "let digest = entry.digest().unwrap(); if matches!(store.entry(&request.project,&digest),Err(ono_handoff::store::Trouble::Nothing)) {store.store_entry(entry).map_err(|e|e.to_string())?;}"],
+  forgets_vouched_tool: ["inbox", "if tool != writer.tool {", "if false {"],
+  sends_to_old_worker: ["inbox", "features.iter().any(|name| name == \"inbox\")", "!features.is_empty()"],
+  sends_to_old_daemon: ["inbox", "if status.inbox", "if true"],
+  forwards_entry_text: ["inbox", "first: writer.first,", "first: request.text.clone(),"],
   // The writing caller of specs/handoff-callers.spock.
   takes_the_mark_from_arguments: ["signs", "let meta = self.meta.as_ref()?;", "let supplied: BTreeMap<String, Value> = serde_json::from_value(self.arguments.clone()).unwrap_or_default(); let meta = self.meta.as_ref().unwrap_or(&supplied);"],
   assumes_user_without_source: ["signs", "turn.get(\"thread_source\")?.as_str()? == \"user\"", "turn.get(\"thread_source\").is_none_or(|source| source == \"user\")"],
@@ -676,6 +696,8 @@ if (isOfOno) {
   copy("crates/onod/examples/handoff_adapter/asking.rs");
   copy("crates/onod/examples/handoff_adapter/runs.rs");
   copy("crates/onod/tests/common/adapters.rs");
+} else if (model === "inbox_link") {
+  copy("crates/onod/examples/inbox_link.rs", "crates/onod/examples/" + example + ".rs");
 } else if (model === "handoff_callers") {
   copy("crates/onod/examples/handoff_callers.rs", "crates/onod/examples/" + example + ".rs");
 } else if (model === "handoff_line") {

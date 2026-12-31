@@ -79,7 +79,7 @@ impl Machine {
             // Without it the worker refuses to open an agent with an effort.
             assert_eq!(
                 request.headers()["ono-features"],
-                "effort,names,recovery,adopt,park"
+                "effort,names,recovery,adopt,park,inbox"
             );
             Ok(response)
         };

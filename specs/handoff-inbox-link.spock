@@ -1,0 +1,967 @@
+// RFD 0017 §§2,9. Boundary cases of handoff-inbox.spock. Each input
+// runs a complete short history. The host uses a real Git repository,
+// the account uses the worker's parser, query and ono-otp transition.
+// The larger task interleavings are in handoff-commits.spock.
+type Observation = | Quiet | Advertised | Refusal | History | Empty | Single
+    | Open | Ten | Written | Hint | Many | Leaked
+    | Released | Held | Free | Unverified | Verified | DamagedEntry
+    | Denied | Stored | Missing | NoCommit | Repaired | Metadata
+    | Isolated | Waiting
+type ACase = | ALegacy | AModern | AMember | AForeign | AOldTab | AEnded
+    | AArchived | AOtherProject | AMissing | AOne | AAll | AAddress
+    | AAsked | AWaiting | ALate | AReturned | ARecent | ABystander
+    | AWithoutHints | AMulti | ABadWrite | ACorrection | AVouched | APending
+    | AUnaware | AVacant | AMoved | AMerge | APrivate | AAbandon
+    | ARepeat | ADropped | ASuspended | AArrival | AOverlap
+const ABUG: Set<ACase>;
+type HCase = | HLocal | HOrphan | HDamaged | HWrongProject | HMoved | HWhole
+    | HLost | HUnavailable | HReplay | HWrongTool | HOldWorker | HOldDaemon
+    | HNoText | HNeighbor | HNewer | HClosed | HStore | HReceipt
+const HBUG: Set<HCase>;
+
+struct Account { seen: Observation, #wanted: Observation }
+impl Account {
+    action init() -> Account { Account { seen: Quiet, #wanted: Quiet } }
+    action check(self, case: ACase) -> Account {
+        let wanted = match case {
+            ALegacy => Quiet,
+            AModern => Advertised,
+            AMember => Refusal,
+            AForeign => Refusal,
+            AOldTab => Refusal,
+            AEnded => Refusal,
+            AArchived => Refusal,
+            AOtherProject => Empty,
+            AMissing => Empty,
+            AOne => Single,
+            AAll => History,
+            AAddress => Open,
+            AAsked => Open,
+            AWaiting => Open,
+            ALate => Open,
+            AReturned => Open,
+            ARecent => Ten,
+            ABystander => Empty,
+            AWithoutHints => Open,
+            AMulti => Open,
+            ABadWrite => Refusal,
+            ACorrection => Written,
+            AVouched => Written,
+            APending => Quiet,
+            AUnaware => Quiet,
+            AVacant => Quiet,
+            AMoved => Hint,
+            AMerge => Hint,
+            APrivate => Hint,
+            AAbandon => Released,
+            ARepeat => Quiet,
+            ADropped => Free,
+            ASuspended => Quiet,
+            AArrival => Hint,
+            AOverlap => Quiet,
+        };
+        let seen = if case in ABUG {
+            match case {
+                ALegacy => Advertised,
+                AModern => Quiet,
+                AMember => History,
+                AForeign => History,
+                AOldTab => History,
+                AEnded => History,
+                AArchived => History,
+                AOtherProject => History,
+                AMissing => History,
+                AOne => History,
+                AAll => Single,
+                AAddress => Empty,
+                AAsked => Empty,
+                AWaiting => Empty,
+                ALate => Empty,
+                AReturned => Empty,
+                ARecent => History,
+                ABystander => Open,
+                AWithoutHints => Empty,
+                AMulti => Empty,
+                ABadWrite => Written,
+                ACorrection => Refusal,
+                AVouched => Refusal,
+                APending => Hint,
+                AUnaware => Hint,
+                AVacant => Hint,
+                AMoved => Quiet,
+                AMerge => Many,
+                APrivate => Leaked,
+                AAbandon => Held,
+                ARepeat => Hint,
+                ADropped => Held,
+                ASuspended => Hint,
+                AArrival => Quiet,
+                AOverlap => Hint,
+            }
+        } else { wanted };
+        Self { seen: seen, #wanted: wanted }
+    }
+    action next(self) -> Account { any c: ACase { self.check(c) } }
+    fn exact(self) -> Bool { self.seen == self.#wanted }
+}
+
+model account {
+    const FAULT = {};
+    const ABUG = {};
+    const HBUG = {};
+    init = Account::init;
+    next = Account::next;
+    invariants = [Account::exact];
+}
+
+model greets_legacy {
+    ..account;
+    const ABUG = {ALegacy};
+    expect = invariant(Account::exact);
+}
+
+model no_inbox_handshake {
+    ..account;
+    const ABUG = {AModern};
+    expect = invariant(Account::exact);
+}
+
+model reads_after_move {
+    ..account;
+    const ABUG = {AMember};
+    expect = invariant(Account::exact);
+}
+
+model reads_other_host {
+    ..account;
+    const ABUG = {AForeign};
+    expect = invariant(Account::exact);
+}
+
+model reads_old_tab {
+    ..account;
+    const ABUG = {AOldTab};
+    expect = invariant(Account::exact);
+}
+
+model reads_after_end {
+    ..account;
+    const ABUG = {AEnded};
+    expect = invariant(Account::exact);
+}
+
+model reads_archived {
+    ..account;
+    const ABUG = {AArchived};
+    expect = invariant(Account::exact);
+}
+
+model reads_neighbor {
+    ..account;
+    const ABUG = {AOtherProject};
+    expect = invariant(Account::exact);
+}
+
+model reads_uncommitted {
+    ..account;
+    const ABUG = {AMissing};
+    expect = invariant(Account::exact);
+}
+
+model digest_reads_whole_task {
+    ..account;
+    const ABUG = {AOne};
+    expect = invariant(Account::exact);
+}
+
+model drops_entry {
+    ..account;
+    const ABUG = {AAll};
+    expect = invariant(Account::exact);
+}
+
+model omits_addressed {
+    ..account;
+    const ABUG = {AAddress};
+    expect = invariant(Account::exact);
+}
+
+model forgets_answer {
+    ..account;
+    const ABUG = {AAsked};
+    expect = invariant(Account::exact);
+}
+
+model omits_offering {
+    ..account;
+    const ABUG = {AWaiting};
+    expect = invariant(Account::exact);
+}
+
+model omits_delivery {
+    ..account;
+    const ABUG = {ALate};
+    expect = invariant(Account::exact);
+}
+
+model omits_return {
+    ..account;
+    const ABUG = {AReturned};
+    expect = invariant(Account::exact);
+}
+
+model oldest_closed {
+    ..account;
+    const ABUG = {ARecent};
+    expect = invariant(Account::exact);
+}
+
+model all_roles_see_closed {
+    ..account;
+    const ABUG = {ABystander};
+    expect = invariant(Account::exact);
+}
+
+model only_with_hint {
+    ..account;
+    const ABUG = {AWithoutHints};
+    expect = invariant(Account::exact);
+}
+
+model loses_second_role {
+    ..account;
+    const ABUG = {AMulti};
+    expect = invariant(Account::exact);
+}
+
+model mixed_wire_answer {
+    ..account;
+    const ABUG = {ABadWrite};
+    expect = invariant(Account::exact);
+}
+
+model loses_previous {
+    ..account;
+    const ABUG = {ACorrection};
+    expect = invariant(Account::exact);
+}
+
+model loses_conversation {
+    ..account;
+    const ABUG = {AVouched};
+    expect = invariant(Account::exact);
+}
+
+model hints_when_busy {
+    ..account;
+    const ABUG = {APending};
+    expect = invariant(Account::exact);
+}
+
+model hint_to_old_host {
+    ..account;
+    const ABUG = {AUnaware};
+    expect = invariant(Account::exact);
+}
+
+model hints_to_last_holder {
+    ..account;
+    const ABUG = {AVacant};
+    expect = invariant(Account::exact);
+}
+
+model hint_to_old_holder {
+    ..account;
+    const ABUG = {AMoved};
+    expect = invariant(Account::exact);
+}
+
+model one_hint_per_entry {
+    ..account;
+    const ABUG = {AMerge};
+    expect = invariant(Account::exact);
+}
+
+model hint_leaks_digest {
+    ..account;
+    const ABUG = {APrivate};
+    expect = invariant(Account::exact);
+}
+
+model settles_hint_by_hand {
+    ..account;
+    const ABUG = {AAbandon};
+    expect = invariant(Account::exact);
+}
+
+model retry_wakes {
+    ..account;
+    const ABUG = {ARepeat};
+    expect = invariant(Account::exact);
+}
+
+model hint_holds_mail {
+    ..account;
+    const ABUG = {ADropped};
+    expect = invariant(Account::exact);
+}
+
+model hints_suspended {
+    ..account;
+    const ABUG = {ASuspended};
+    expect = invariant(Account::exact);
+}
+
+model no_immediate_hint {
+    ..account;
+    const ABUG = {AArrival};
+    expect = invariant(Account::exact);
+}
+
+model overtakes_mail {
+    ..account;
+    const ABUG = {AOverlap};
+    expect = invariant(Account::exact);
+}
+
+test account_drive {
+    model = account;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-worker/drive/inbox.mjs";
+    args = [];
+    coverage = strict;
+    seeds = 12;
+    steps = 42;
+    shrink = false;
+    expect = ok;
+}
+
+test greets_legacy {
+    ..account_drive;
+    args = ["greets_legacy"];
+    expect = diverges;
+}
+
+test no_inbox_handshake {
+    ..account_drive;
+    args = ["no_inbox_handshake"];
+    expect = diverges;
+}
+
+test reads_after_move {
+    ..account_drive;
+    args = ["reads_after_move"];
+    expect = diverges;
+}
+
+test reads_other_host {
+    ..account_drive;
+    args = ["reads_other_host"];
+    expect = diverges;
+}
+
+test reads_old_tab {
+    ..account_drive;
+    args = ["reads_old_tab"];
+    expect = diverges;
+}
+
+test reads_after_end {
+    ..account_drive;
+    args = ["reads_after_end"];
+    expect = diverges;
+}
+
+test reads_archived {
+    ..account_drive;
+    args = ["reads_archived"];
+    expect = diverges;
+}
+
+test reads_neighbor {
+    ..account_drive;
+    args = ["reads_neighbor"];
+    expect = diverges;
+}
+
+test reads_uncommitted {
+    ..account_drive;
+    args = ["reads_uncommitted"];
+    expect = diverges;
+}
+
+test digest_reads_whole_task {
+    ..account_drive;
+    args = ["digest_reads_whole_task"];
+    expect = diverges;
+}
+
+test drops_entry {
+    ..account_drive;
+    args = ["drops_entry"];
+    expect = diverges;
+}
+
+test omits_addressed {
+    ..account_drive;
+    args = ["omits_addressed"];
+    expect = diverges;
+}
+
+test forgets_answer {
+    ..account_drive;
+    args = ["forgets_answer"];
+    expect = diverges;
+}
+
+test omits_offering {
+    ..account_drive;
+    args = ["omits_offering"];
+    expect = diverges;
+}
+
+test omits_delivery {
+    ..account_drive;
+    args = ["omits_delivery"];
+    expect = diverges;
+}
+
+test omits_return {
+    ..account_drive;
+    args = ["omits_return"];
+    expect = diverges;
+}
+
+test oldest_closed {
+    ..account_drive;
+    args = ["oldest_closed"];
+    expect = diverges;
+}
+
+test all_roles_see_closed {
+    ..account_drive;
+    args = ["all_roles_see_closed"];
+    expect = diverges;
+}
+
+test only_with_hint {
+    ..account_drive;
+    args = ["only_with_hint"];
+    expect = diverges;
+}
+
+test loses_second_role {
+    ..account_drive;
+    args = ["loses_second_role"];
+    expect = diverges;
+}
+
+test mixed_wire_answer {
+    ..account_drive;
+    args = ["mixed_wire_answer"];
+    expect = diverges;
+}
+
+test loses_previous {
+    ..account_drive;
+    args = ["loses_previous"];
+    expect = diverges;
+}
+
+test loses_conversation {
+    ..account_drive;
+    args = ["loses_conversation"];
+    expect = diverges;
+}
+
+test hints_when_busy {
+    ..account_drive;
+    args = ["hints_when_busy"];
+    expect = diverges;
+}
+
+test hint_to_old_host {
+    ..account_drive;
+    args = ["hint_to_old_host"];
+    expect = diverges;
+}
+
+test hints_to_last_holder {
+    ..account_drive;
+    args = ["hints_to_last_holder"];
+    expect = diverges;
+}
+
+test hint_to_old_holder {
+    ..account_drive;
+    args = ["hint_to_old_holder"];
+    expect = diverges;
+}
+
+test one_hint_per_entry {
+    ..account_drive;
+    args = ["one_hint_per_entry"];
+    expect = diverges;
+}
+
+test hint_leaks_digest {
+    ..account_drive;
+    args = ["hint_leaks_digest"];
+    expect = diverges;
+}
+
+test settles_hint_by_hand {
+    ..account_drive;
+    args = ["settles_hint_by_hand"];
+    expect = diverges;
+}
+
+test retry_wakes {
+    ..account_drive;
+    args = ["retry_wakes"];
+    expect = diverges;
+}
+
+test hint_holds_mail {
+    ..account_drive;
+    args = ["hint_holds_mail"];
+    expect = diverges;
+}
+
+test hints_suspended {
+    ..account_drive;
+    args = ["hints_suspended"];
+    expect = diverges;
+}
+
+test no_immediate_hint {
+    ..account_drive;
+    args = ["no_immediate_hint"];
+    expect = diverges;
+}
+
+test overtakes_mail {
+    ..account_drive;
+    args = ["overtakes_mail"];
+    expect = diverges;
+}
+
+struct Host { seen: Observation, #wanted: Observation }
+impl Host {
+    action init() -> Host { Host { seen: Quiet, #wanted: Quiet } }
+    action check(self, case: HCase) -> Host {
+        let wanted = match case {
+            HLocal => Unverified,
+            HOrphan => Empty,
+            HDamaged => DamagedEntry,
+            HWrongProject => Empty,
+            HMoved => Denied,
+            HWhole => Verified,
+            HLost => Stored,
+            HUnavailable => NoCommit,
+            HReplay => Repaired,
+            HWrongTool => Denied,
+            HOldWorker => Denied,
+            HOldDaemon => Denied,
+            HNoText => Metadata,
+            HNeighbor => Isolated,
+            HNewer => Waiting,
+            HClosed => Quiet,
+            HStore => DamagedEntry,
+            HReceipt => Denied,
+        };
+        let seen = if case in HBUG {
+            match case {
+                HLocal => Verified,
+                HOrphan => Verified,
+                HDamaged => Empty,
+                HWrongProject => Unverified,
+                HMoved => Unverified,
+                HWhole => Empty,
+                HLost => Missing,
+                HUnavailable => Stored,
+                HReplay => DamagedEntry,
+                HWrongTool => Stored,
+                HOldWorker => Stored,
+                HOldDaemon => Stored,
+                HNoText => Leaked,
+                HNeighbor => Missing,
+                HNewer => Quiet,
+                HClosed => Waiting,
+                HStore => Denied,
+                HReceipt => Stored,
+            }
+        } else { wanted };
+        Self { seen: seen, #wanted: wanted }
+    }
+    action next(self) -> Host { any c: HCase { self.check(c) } }
+    fn exact(self) -> Bool { self.seen == self.#wanted }
+}
+
+model host {
+    const FAULT = {};
+    const ABUG = {};
+    const HBUG = {};
+    init = Host::init;
+    next = Host::next;
+    invariants = [Host::exact];
+}
+
+model trusts_local_entries {
+    ..host;
+    const HBUG = {HLocal};
+    expect = invariant(Host::exact);
+}
+
+model reads_local_orphan {
+    ..host;
+    const HBUG = {HOrphan};
+    expect = invariant(Host::exact);
+}
+
+model hides_damage {
+    ..host;
+    const HBUG = {HDamaged};
+    expect = invariant(Host::exact);
+}
+
+model reads_foreign_refs {
+    ..host;
+    const HBUG = {HWrongProject};
+    expect = invariant(Host::exact);
+}
+
+model falls_back_on_refusal {
+    ..host;
+    const HBUG = {HMoved};
+    expect = invariant(Host::exact);
+}
+
+model skips_intact_entry {
+    ..host;
+    const HBUG = {HWhole};
+    expect = invariant(Host::exact);
+}
+
+model asks_before_storing {
+    ..host;
+    const HBUG = {HLost};
+    expect = invariant(Host::exact);
+}
+
+model commits_without_storage {
+    ..host;
+    const HBUG = {HUnavailable};
+    expect = invariant(Host::exact);
+}
+
+model skips_repair {
+    ..host;
+    const HBUG = {HReplay};
+    expect = invariant(Host::exact);
+}
+
+model forgets_vouched_tool {
+    ..host;
+    const HBUG = {HWrongTool};
+    expect = invariant(Host::exact);
+}
+
+model sends_to_old_worker {
+    ..host;
+    const HBUG = {HOldWorker};
+    expect = invariant(Host::exact);
+}
+
+model sends_to_old_daemon {
+    ..host;
+    const HBUG = {HOldDaemon};
+    expect = invariant(Host::exact);
+}
+
+model forwards_entry_text {
+    ..host;
+    const HBUG = {HNoText};
+    expect = invariant(Host::exact);
+}
+
+model one_bad_task_loses_the_list {
+    ..host;
+    const HBUG = {HNeighbor};
+    expect = invariant(Host::exact);
+}
+
+model forgets_newer_offer {
+    ..host;
+    const HBUG = {HNewer};
+    expect = invariant(Host::exact);
+}
+
+model closed_task_waits {
+    ..host;
+    const HBUG = {HClosed};
+    expect = invariant(Host::exact);
+}
+
+model store_failure_hides_tasks {
+    ..host;
+    const HBUG = {HStore};
+    expect = invariant(Host::exact);
+}
+
+model trusts_another_receipt {
+    ..host;
+    const HBUG = {HReceipt};
+    expect = invariant(Host::exact);
+}
+
+test host_drive {
+    model = host;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "inbox_link"];
+    coverage = strict;
+    seeds = 4;
+    steps = 24;
+    shrink = false;
+    expect = ok;
+}
+
+test trusts_local_entries {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "trusts_local_entries"];
+    expect = diverges;
+}
+
+test reads_local_orphan {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "reads_local_orphan"];
+    expect = diverges;
+}
+
+test hides_damage {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "hides_damage"];
+    expect = diverges;
+}
+
+test reads_foreign_refs {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "reads_foreign_refs"];
+    expect = diverges;
+}
+
+test falls_back_on_refusal {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "falls_back_on_refusal"];
+    expect = diverges;
+}
+
+test skips_intact_entry {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "skips_intact_entry"];
+    expect = diverges;
+}
+
+test asks_before_storing {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "asks_before_storing"];
+    expect = diverges;
+}
+
+test commits_without_storage {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "commits_without_storage"];
+    expect = diverges;
+}
+
+test skips_repair {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "skips_repair"];
+    expect = diverges;
+}
+
+test forgets_vouched_tool {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "forgets_vouched_tool"];
+    expect = diverges;
+}
+
+test sends_to_old_worker {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "sends_to_old_worker"];
+    expect = diverges;
+}
+
+test sends_to_old_daemon {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "sends_to_old_daemon"];
+    expect = diverges;
+}
+
+test forwards_entry_text {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "forwards_entry_text"];
+    expect = diverges;
+}
+
+test one_bad_task_loses_the_list {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "one_bad_task_loses_the_list"];
+    expect = diverges;
+}
+
+test forgets_newer_offer {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "forgets_newer_offer"];
+    expect = diverges;
+}
+
+test closed_task_waits {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "closed_task_waits"];
+    expect = diverges;
+}
+
+test store_failure_hides_tasks {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "store_failure_hides_tasks"];
+    expect = diverges;
+}
+
+test trusts_another_receipt {
+    ..host_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["inbox_link", "trusts_another_receipt"];
+    expect = diverges;
+}
+
+// A real history over one open task. The note is for the role, not the
+// current connection or current tab. Every delivery here is lost. The
+// note may wait through any number of transfers and downgrades, but once
+// sent it must stay gone until another amendment.
+type Reader = | NoReader | FirstTab | SecondTab
+type Event = | ReadyOne | ReadyTwo | Transfer | Upgrade | Downgrade | Edit | Retry
+type Flaw = | LoseNote | Rearm | FirstOnly
+const FAULT: Set<Flaw>;
+
+struct Hints {
+    pending: Bool, sent: Reader,
+    first: Bool, second: Bool, owner: Reader, modern: Bool, #right: Bool,
+}
+impl Hints {
+    action init() -> Hints {
+        Hints { pending: true, sent: NoReader, first: false, second: false,
+            owner: FirstTab, modern: false, #right: true }
+    }
+
+    action event(self, e: Event) -> Hints {
+        let first = self.first || e == ReadyOne;
+        let second = self.second || e == ReadyTwo;
+        let owner = if e != Transfer { self.owner }
+            else if self.owner == FirstTab { SecondTab } else { FirstTab };
+        let modern = if e == Upgrade { true } else if e == Downgrade { false } else { self.modern };
+        let due = self.pending || e == Edit;
+        let ready = if owner == FirstTab { first } else { second };
+        let tell = due && modern && ready && e != Retry;
+        let sent = if !tell { NoReader } else if FirstOnly in FAULT { FirstTab } else { owner };
+        let left = due && !tell && !(LoseNote in FAULT && !modern)
+            || Rearm in FAULT && e == Retry;
+        Self {
+            pending: left, sent: sent,
+            first: first, second: second, owner: owner, modern: modern,
+            #right: (sent == NoReader || sent == owner) && (left == (due && !tell)),
+        }
+    }
+    action next(self) -> Hints { any e: Event { self.event(e) } }
+    fn belongs_to_the_role(self) -> Bool { self.#right }
+}
+
+model hints {
+    const FAULT = {};
+    const ABUG = {};
+    const HBUG = {};
+    init = Hints::init;
+    next = Hints::next;
+    invariants = [Hints::belongs_to_the_role];
+}
+model drops_note_on_downgrade {
+    ..hints;
+    const FAULT = {LoseNote};
+    expect = invariant(Hints::belongs_to_the_role);
+}
+model retry_rearms_hint {
+    ..hints;
+    const FAULT = {Rearm};
+    expect = invariant(Hints::belongs_to_the_role);
+}
+model transfer_keeps_original_address {
+    ..hints;
+    const FAULT = {FirstOnly};
+    expect = invariant(Hints::belongs_to_the_role);
+}
+
+test sequence_drive {
+    model = hints;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-worker/drive/inbox.mjs";
+    args = ["sequence"];
+    coverage = strict;
+    seeds = 80;
+    steps = 20;
+    shrink = false;
+    expect = ok;
+}
+test sequence_loses_note {
+    ..sequence_drive;
+    args = ["sequence", "drops_note_on_downgrade"];
+    expect = diverges;
+}
+test sequence_rearms_hint {
+    ..sequence_drive;
+    args = ["sequence", "retry_rearms_hint"];
+    expect = diverges;
+}
+test sequence_misses_transfer {
+    ..sequence_drive;
+    args = ["sequence", "transfer_keeps_original_address"];
+    expect = diverges;
+}

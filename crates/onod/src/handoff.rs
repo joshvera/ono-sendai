@@ -4,6 +4,7 @@
 //! What only a project knows says its [`adapter`] (section 10). Without one that is unknown. Every task is held then, and none leaves
 //! the list. There are no heads to compare with (section 9), so no answer is called verified.
 pub mod adapter;
+pub mod inbox;
 pub mod project;
 mod view;
 pub mod writer;

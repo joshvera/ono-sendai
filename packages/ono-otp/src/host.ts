@@ -396,11 +396,11 @@ export function connect(draft: Draft, host: Host): Refusal {
   if (!host.online) return undefined;
   failUnanswerable(draft, host);
   const here = (session: string) => draft.next.sessions.get(session)?.host === host.id;
-  if (host.features?.some(feature => KNOWN.includes(feature))) {
+  if (host.features?.some(feature => feature === "inbox" || KNOWN.includes(feature))) {
     const adopted = [...draft.next.sessions.values()]
       .filter(({ id, adoption, ended }) => here(id) && adoption !== null && !ended)
       .map(({ id, adoption }) => ({ session: id, pending: adoption === "pending" }));
-    draft.effects.push({ type: "hello", host: host.id, features: KNOWN, adopted });
+    draft.effects.push({ type: "hello", host: host.id, features: host.features.includes("inbox") ? [...KNOWN, "inbox"] : KNOWN, adopted });
   }
   stuck.reconnect(draft, host.id);
   waiting.reconnect(draft, host.id);

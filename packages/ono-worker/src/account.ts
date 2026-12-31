@@ -16,6 +16,7 @@ import type { Applied } from "#worker/machine";
 import { handleMcp } from "#worker/mcp";
 import { AccountOtp } from "#worker/otp";
 import { json, Malformed } from "#worker/parse";
+import { answerInbox } from "#worker/inbox";
 import { answer, clear, CLOSE, decision, FEATURES_HEADER, featuresOf, parseHostMessage, sessionsOf, SILENCE_MS } from "#worker/protocol";
 import type { Adopt, Answer, Decision, HostMessage, LookUp, WorkerMessage } from "#worker/protocol";
 import { Questions } from "#worker/questions";
@@ -274,6 +275,11 @@ export class Account extends DurableObject {
     if (message.type === "restart") {
       const answer = this.#restart(host, message.session, message.apply);
       send(socket, { type: "restart_result", request: message.request, ...answer });
+      return;
+    }
+    if (message.type === "inbox") {
+      const answer = answerInbox(this.#machine.state, host, message, input => this.#apply(input));
+      send(socket, { type: "inbox_result", request: message.request, answer });
       return;
     }
     if (message.type === "look_up") {

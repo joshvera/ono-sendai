@@ -1,4 +1,4 @@
-use ono_harnesses::{event::*, history::*};
+use ono_harnesses::{event::*, history::*, inbox::*};
 use ts_rs::{Config, TS};
 
 fn main() {
@@ -46,6 +46,15 @@ fn main() {
         HistoryItem::decl(&cfg),
         HistoryContent::decl(&cfg),
         ToolStatus::decl(&cfg),
+        InboxQuery::decl(&cfg),
+        InboxWrite::decl(&cfg),
+        InboxDecision::decl(&cfg),
+        InboxVerdict::decl(&cfg),
+        InboxAnswer::decl(&cfg),
+        InboxStatus::decl(&cfg),
+        InboxTask::decl(&cfg),
+        InboxQuestion::decl(&cfg),
+        InboxItem::decl(&cfg),
     ] {
         println!("export {declaration}");
     }

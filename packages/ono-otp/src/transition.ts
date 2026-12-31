@@ -4,7 +4,7 @@ import * as agents from "#otp/agents";
 import { schedule, wake } from "#otp/alarm";
 import { Draft, notFound, submissionKey, type Refusal } from "#otp/draft";
 import { ingest } from "#otp/events";
-import { commit } from "#otp/inbox";
+import { commit, hint } from "#otp/inbox";
 import * as host from "#otp/host";
 import { dispatch } from "#otp/mailbox";
 import { pruneTurns } from "#otp/outcomes";
@@ -28,7 +28,15 @@ export const empty: State = {
 
 /** Pure: the caller persists the state, then carries out the effects in order. */
 export const transition: Transition = (state, input, context) => {
-  if (input.type === "inbox") return commit(state, input.call);
+  if (input.type === "inbox") {
+    const written = commit(state, input.call);
+    if (!written.ok || written.value.state === state) return written;
+    const fresh = new Draft(written.value.state, context);
+    hint(fresh);
+    return { ok: true, value: {
+      state: fresh.next, effects: fresh.effects.map(effect => toHost(fresh, effect)), response: written.value.response,
+    } };
+  }
   const draft = new Draft(state, context);
   const heard = fromHost(state, input);
   const error = heard ? apply(draft, heard) : undefined;
@@ -36,6 +44,7 @@ export const transition: Transition = (state, input, context) => {
   // Before anything is sent, so that no alert is sent that is over. dispatch then gives up on attempts that are too old.
   stuck.sync(draft);
   dispatch(draft);
+  hint(draft);
   stuck.sync(draft);
   waiting.tidy(draft);
   pruneTurns(draft);

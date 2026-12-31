@@ -69,3 +69,12 @@ turn: string | null,
 message: string | null, } & ({ "kind": "user", text: string, truncated: boolean, } | { "kind": "assistant", text: string, truncated: boolean, } | { "kind": "tool", name: string, status: ToolStatus, });
 export type HistoryContent = { "kind": "user", text: string, truncated: boolean, } | { "kind": "assistant", text: string, truncated: boolean, } | { "kind": "tool", name: string, status: ToolStatus, };
 export type ToolStatus = "ok" | "error" | "unknown";
+export type InboxQuery = { "kind": "list", role: string, } | { "kind": "task", task: string, } | { "kind": "entry", digest: string, } | { "kind": "commit", first: string, conversation: string, task: string, operation: string, digest: string, write: InboxWrite, };
+export type InboxWrite = { "kind": "offer", as: string, home: string, } | { "kind": "amend", head: string, challenges: Array<string>, } | { "kind": "accept", head: string, challenges: Array<string>, } | { "kind": "decline", head: string, challenges: Array<string>, } | { "kind": "result", head: string, offer: string, challenges: Array<string>, deliveries: Array<string>, } | { "kind": "close", head: string, challenges: Array<string>, deliveries: Array<string>, } | { "kind": "challenge", as: string, target: string, } | { "kind": "answer", challenges: Array<string>, } | { "kind": "deliver", offer: string, previous?: string, } | { "kind": "decide", deliveries: Array<InboxDecision>, };
+export type InboxDecision = { delivery: string, verdict: InboxVerdict, };
+export type InboxVerdict = "taken" | "sent_back";
+export type InboxAnswer = { "kind": "refused", reason: string, } | { "kind": "written", digest: string, position: number, } | { "kind": "snapshot", tasks: Array<InboxTask>, };
+export type InboxStatus = "offered" | "accepted" | "declined" | "returned" | "closed";
+export type InboxTask = { task: string, home: string, offering: string, status: InboxStatus, waiting_for: string | null, head: string, offer: string, accepted: string | null, questions: Array<InboxQuestion>, deliveries: Array<string>, entries: Array<InboxItem>, };
+export type InboxQuestion = { digest: string, from: string, to: string, };
+export type InboxItem = { position: number, operation: string, digest: string, session: string, name: string, resumed_from: string | null, role: string, write: InboxWrite, };

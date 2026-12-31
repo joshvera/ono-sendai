@@ -2,21 +2,11 @@
 // entry and checked the caller. Only the digest and the references come here.
 // These are internal operations, not a host protocol or an MCP schema.
 import type { ContractError, Result, Session, State } from "./contract";
-import { invalid, type Refusal } from "#otp/draft";
+import { invalid, type Draft, type Refusal } from "#otp/draft";
 import { holderOf, isDefined, rolesOf } from "#otp/holders";
 import { workerOf } from "#otp/tabs";
 
-type Against = { head: string; challenges: readonly string[] };
-type Verdict = { delivery: string; verdict: "taken" | "sent_back" };
-type Write =
-  | { kind: "offer"; as: string; home: string }
-  | ({ kind: "amend" | "accept" | "decline" } & Against)
-  | ({ kind: "result"; offer: string; deliveries: readonly string[] } & Against)
-  | ({ kind: "close"; deliveries: readonly string[] } & Against)
-  | { kind: "challenge"; as: string; target: string }
-  | { kind: "answer"; challenges: readonly string[] }
-  | { kind: "deliver"; offer: string; previous?: string }
-  | { kind: "decide"; deliveries: readonly Verdict[] };
+import type { InboxAnswer, InboxTask, InboxQuery, InboxWrite as Write, InboxStatus } from "./generated/event";
 
 type Address = { project: string; task: string; operation: string; digest: string };
 export type Commit = Address & {
@@ -33,7 +23,7 @@ export type Entry = Receipt & {
 };
 export type Hint = { project: string; role: string; digest: string };
 
-type Status = "offered" | "accepted" | "declined" | "returned" | "closed";
+type Status = InboxStatus;
 type Question = { from: string; to: string };
 export type Task = {
   offering: string; home: string; status: Status;
@@ -302,4 +292,86 @@ export function commit(state: State, call: Commit): Committed {
     inboxHints.set(JSON.stringify([project, target]), { project, role: target, digest });
   }
   return receipt({ ...state, inbox, inboxHints }, entry);
+}
+
+// Reads use the same snapshot for membership, order and outstanding work.
+type Reading = Exclude<InboxQuery, { kind: "commit" }>;
+
+function visible(book: Task, role: string): boolean {
+  if (book.status === "closed") {
+    return book.home === role || [...book.entries.values()].some(e => e.role === role);
+  }
+  if (waitsFor(book) === role || book.offering === role) return true;
+  if (book.home === role && book.deliveries.size > 0) return true;
+  // Include what this role asked, even after it was answered.
+  return [...book.questions.values()].some(q => q.to === role)
+    || [...book.entries.values()].some(e => e.write.kind === "challenge" && e.role === role);
+}
+
+function view(task: string, book: Task, only?: string): InboxTask {
+  const { home, offering, status, head, accepted } = book;
+  return {
+    task, home, offering, status, head, accepted, waiting_for: waitsFor(book), offer: book.offer.digest,
+    questions: [...book.questions].map(([digest, q]) => ({ digest, ...q })),
+    deliveries: [...book.deliveries.keys()],
+    entries: [...book.entries.values()].filter(e => only === undefined || e.digest === only)
+      .map(({ digest, position, operation, session, name, resumedFrom, role, write }) =>
+        ({ digest, position, operation, session, name, resumed_from: resumedFrom, role, write })),
+  };
+}
+
+export function read(state: State, host: string, tab: string, project: string, query: Reading): InboxAnswer {
+  const session = workerOf(state, tab);
+  if (!session || session.host !== host || session.ended || session.archived || session.adoption === "pending"
+      || session.assignment.projectId !== project || !state.projects.has(project)) {
+    return { kind: "refused", reason: "This tab is no longer in this project." };
+  }
+  const books = tasks(state, project, query.kind === "task" ? query.task : undefined);
+  const found: InboxTask[] = [];
+  if (query.kind === "list") {
+    for (const [name, book] of books) {
+      if (book.status !== "closed" && visible(book, query.role)) found.push(view(name, book));
+    }
+    // Creation order and even the task's head say nothing about when it closed.
+    const closed = [...state.inbox.values()].filter(e => e.project === project && e.write.kind === "close");
+    let left = 10;
+    for (const e of closed.reverse()) {
+      const book = books.get(e.task);
+      if (book && visible(book, query.role)) {
+        found.push(view(e.task, book));
+        if (--left === 0) break;
+      }
+    }
+  } else {
+    for (const [name, book] of books) {
+      if (query.kind === "task") found.push(view(name, book));
+      else if (book.entries.has(query.digest)) found.push(view(name, book, query.digest));
+    }
+  }
+  return { kind: "snapshot", tasks: found };
+}
+
+/**
+ * Give each available reader one nudge, after ordinary mail. No reservation
+ * and no in-flight letter: even a lost send can't block that reader. The
+ * regular late-attempt paths confirm a taken paste or release an abandoned
+ * one without asking a person. A later read never consults these notes.
+ */
+export function hint(draft: Draft): void {
+  if (!draft.next.inboxHints.size) return;
+  const sent = new Set<string>();
+  const notes = new Map(draft.next.inboxHints);
+  for (const [key, note] of notes) {
+    const id = holderOf(draft.next, note.project, note.role);
+    if (!id || !draft.online(id) || !draft.knows(id, "inbox")) continue;
+    if (!draft.next.sessions.get(id)?.ready || draft.next.inFlight.some(p => p.key.session === id)) continue;
+    notes.delete(key);
+    if (sent.has(id)) continue;
+    sent.add(id);
+    draft.send(id, { type: "deliver", delivery: {
+      message: draft.id("wake"), session: id, attempt: draft.id("attempt"),
+      text: "Your inbox changed. Read ono_handoff.inbox for each role you hold.",
+    } });
+  }
+  if (sent.size) draft.next.inboxHints = notes;
 }
