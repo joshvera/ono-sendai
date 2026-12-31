@@ -1246,6 +1246,12 @@ test runs_drive {
     steps = 24;
 }
 
+test runs_of_which_two_hang_drive {
+    ..runs_drive;
+    model = driven_runs_of_which_two_hang;
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "handoff_adapter", "--", "driven_runs_of_which_two_hang"];
+}
+
 // These have one fault each. Most of them show as a step that `onod` should have taken and has not.
 test runs_a_project_twice_at_once_drive {
     ..runs_drive;
@@ -1304,8 +1310,7 @@ test a_busy_project_holds_up_the_line_drive {
 }
 
 test two_places_for_the_machine_drive {
-    ..runs_drive;
-    model = driven_runs_of_which_two_hang;
+    ..runs_of_which_two_hang_drive;
     runtime = node;
     entry = "crates/onod/drive/mutant.mjs";
     args = ["driven_runs_of_which_two_hang", "two_places_for_the_machine"];

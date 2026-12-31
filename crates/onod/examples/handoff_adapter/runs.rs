@@ -87,8 +87,9 @@ impl Machine {
             rest /= count;
             one
         };
-        // By chance alone, two calls for a project that hangs are rare, and so are calls for three projects.
-        let kind = next(3);
+        // By chance alone, two calls for a project that hangs are rare, and so are calls for three projects. Where two hang, only
+        // the third can show that they are in nobody's way.
+        let kind = if how_many_hang == 2 { 1 } else { next(3) };
         let first = next(3);
         let calls = CALLS.map(|name| {
             let of = match (kind, name) {
@@ -128,20 +129,20 @@ impl Machine {
         self.setup.root.join(format!("{what}-{}", name.scope()))
     }
 
-    /// It learns from the question which call it is. One that does not hang waits for a word of the driver.
+    /// It learns from the question which call it is. One that does not hang waits for a word of the driver, as long as there is one.
     fn script(&self, project: Project) -> String {
         let root = self.setup.root.display();
         let child = match self.leaves_a_child == Some(project) {
             // It has both outputs, and is in no group that onod ends.
             true => {
-                "perl -MPOSIX -e 'setsid; open F, \">\", $ARGV[0]; print F \"$$\\n\"; close F; sleep 60' \"$root/child-$call\" &\nwhile [ ! -s \"$root/child-$call\" ]; do sleep 0.01; done"
+                "perl -MPOSIX -e 'setsid; open F, \">\", $ARGV[0]; print F \"$$\\n\"; close F; sleep 60' \"$root/child-$call\" &\nwhile [ -d \"$root\" ] && [ ! -s \"$root/child-$call\" ]; do sleep 0.01; done"
             }
             false => "",
         };
         let answers = match self.hanging.contains(&project) {
             true => "exec sleep 60",
             false => {
-                "while [ ! -e \"$root/go-$call\" ]; do sleep 0.01; done\nprintf '{\"id\":\"%s\",\"answer\":\"matches\"}\\n' \"$id\""
+                "while [ -d \"$root\" ] && [ ! -e \"$root/go-$call\" ]; do sleep 0.01; done\nprintf '{\"id\":\"%s\",\"answer\":\"matches\"}\\n' \"$id\""
             }
         };
         format!(
@@ -282,6 +283,16 @@ cat > /dev/null"#
         Ok(true)
     }
 
+    /// Until the first call is out of time. What starts only then has waited for that one.
+    fn time_left(&self) -> Duration {
+        let calls = self.calls.values();
+        let live = calls.filter(|call| matches!(call.phase, Phase::Waits | Phase::Asks));
+        let left = live
+            .filter(|call| call.age < LIMIT)
+            .filter_map(|call| Some((STEP * LIMIT).saturating_sub(call.came?.elapsed())));
+        left.min().unwrap_or(SOON)
+    }
+
     /// Otherwise a call would really be out of time before the model says so.
     fn is_in_time(&self) -> Done<()> {
         for call in self.calls.values() {
@@ -329,7 +340,11 @@ impl Driven for Machine {
                 if self.before(name).any(|other| self.can_start(other)) {
                     return Ok(false);
                 }
-                let wait = if self.can_start(name) { SOON } else { A_MOMENT };
+                let wait = if self.can_start(name) {
+                    self.time_left()
+                } else {
+                    A_MOMENT
+                };
                 if !self.sees(wait, |all| all.has_started(name))? {
                     return Ok(false);
                 }
