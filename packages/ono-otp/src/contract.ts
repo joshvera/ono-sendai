@@ -21,7 +21,8 @@ export type HostFeature = "effort" | "names" | "recovery" | "adopt" | "park";
 // settle: a person's decisions about unresolved prompts, which it takes from onod too.
 // activity: when the agents last wrote to their transcripts.
 // continued: `continued`, which takes back the `ready` of an agent that rested beside its background jobs.
-export type OwnFeature = HostFeature | "causes" | "settle" | "activity" | "restart" | "continued";
+// reports: `reported`, what an agent says of its turn, which is told to whoever supervises it.
+export type OwnFeature = HostFeature | "causes" | "settle" | "activity" | "restart" | "continued" | "reports";
 export type Host = { id: string; online: boolean; features?: readonly HostFeature[] };
 export type Project = {
   id: string;

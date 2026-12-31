@@ -401,8 +401,8 @@ test("a report is in agents_get also after a restart, and a bad one is acknowled
   await eventually(async () => (await reports()).turnId === next, "the next report");
   assert.ok(!onod.heard.some(({ type }) => type === "refused"));
   assert.deepEqual(boss.pasted, []);
-  // Until reports are told (lane 5 of RFD 0013), no onod may send any.
-  for (const { features } of onod.heard.filter(({ type }) => type === "hello")) assert.ok(!features.includes("reports"));
+  // Without this onod would keep them back.
+  for (const { features } of onod.heard.filter(({ type }) => type === "hello")) assert.ok(features.includes("reports"));
 });
 
 test("messages are read strictly, and fields from a newer onod are ignored", () => {
