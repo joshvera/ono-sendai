@@ -65,7 +65,7 @@ pub fn run(mut args: Args) -> Outcome {
     Ok(ExitCode::SUCCESS)
 }
 
-fn store(
+pub(crate) fn store(
     state: &State,
     link: Link,
     no_sudo: bool,

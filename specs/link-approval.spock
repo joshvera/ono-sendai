@@ -1,0 +1,72 @@
+// A fresh state directory per invocation. Neither printing the command for
+// later nor finding a matching approval establishes that sudo asks a person.
+const CHECKS_PASSWORD: Bool;
+
+struct Link {
+    asks: Bool,
+    earlier: Bool,
+    refused: Bool,
+    printed: Bool,
+    stored: Bool,
+    configured: Bool,
+}
+
+impl Link {
+    action init() -> Link {
+        Link { asks: false, earlier: false, refused: false, printed: false, stored: false, configured: false, }
+    }
+
+    fn attempt(self, asks: Bool, earlier: Bool) -> Link {
+        let allowed = asks || !CHECKS_PASSWORD;
+        Link { asks: asks, earlier: earlier, refused: !allowed, printed: allowed && !earlier,
+               stored: allowed, configured: allowed, }
+    }
+
+    action print(self) -> Link { self.attempt(true, false) }
+    action reuse(self) -> Link { self.attempt(true, true) }
+    action passwordless_print(self) -> Link { self.attempt(false, false) }
+    action passwordless_reuse(self) -> Link { self.attempt(false, true) }
+
+    action next(self) -> Link {
+        any { self.print(), self.reuse(), self.passwordless_print(), self.passwordless_reuse(), }
+    }
+
+    fn no_link_without_a_password(self) -> Bool {
+        self.asks || (!self.printed && !self.stored && !self.configured)
+    }
+
+    fn approval_is_needed_only_once(self) -> Bool {
+        !self.asks || (!self.refused && self.stored && self.configured && self.printed != self.earlier)
+    }
+}
+
+model link_approval {
+    const CHECKS_PASSWORD = true;
+    init = Link::init;
+    next = Link::next;
+    invariants = [Link::no_link_without_a_password, Link::approval_is_needed_only_once];
+}
+
+model link_skips_the_password_check {
+    ..link_approval;
+    const CHECKS_PASSWORD = false;
+    expect = invariant(Link::no_link_without_a_password);
+}
+
+test link_with_and_without_a_password {
+    model = link_approval;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "ono", "--example", "link_approval"];
+    seeds = 4;
+    steps = 8;
+    coverage = strict;
+    expect = ok;
+}
+
+test link_treats_every_machine_as_protected {
+    ..link_with_and_without_a_password;
+    args = ["run", "-q", "--locked", "-p", "ono", "--example", "link_approval", "--", "--always-asks"];
+    expect = diverges;
+}
