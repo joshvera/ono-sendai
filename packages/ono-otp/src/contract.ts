@@ -82,7 +82,8 @@ export type Session = {
   compute?: "parking" | "parked" | "resuming" | undefined;
   // A create with a prompt, then the ID of its first turn.
   opening?: true | string | undefined;
-  done?: { turn: string; prompted: boolean; read: boolean; quiet?: true } | undefined;
+  // sequence is that of the turn's end.
+  done?: { turn: string; prompted: boolean; read: boolean; quiet?: true; sequence: number } | undefined;
   parkAt?: number | undefined;
   host: string;
   name: string;

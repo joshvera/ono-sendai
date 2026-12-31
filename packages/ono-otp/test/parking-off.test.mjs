@@ -17,8 +17,8 @@ test("a stored setting alone cannot enable parking", () => {
   const a = Account.team();
   a.online("h", ["park"]);
   const project = { ...a.state.projects.get(a.projectId), parkWhenDone: true };
-  const done = { turn: "t", prompted: true, read: true };
-  const worker = { ...a.state.sessions.get(a.worker), ready: true, done, report: { turn: "t", state: "done", summary: "done", at: 1 } };
+  const done = { turn: "t", prompted: true, read: true, sequence: 0 };
+  const worker = { ...a.state.sessions.get(a.worker), ready: true, lastTurn: 0, done, report: { turn: "t", state: "done", summary: "done", at: 1 } };
   a.state = { ...a.state, projects: new Map([[project.id, project]]), sessions: new Map(a.state.sessions).set(a.worker, worker) };
   a.must({ type: "alarm" });
   assert.equal(a.state.sessions.get(a.worker).parkAt, undefined);

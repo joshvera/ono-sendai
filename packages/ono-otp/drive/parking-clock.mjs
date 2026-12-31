@@ -8,7 +8,7 @@ export function make(seed) {
   const refusal = ids.map((_, i) => ["Never", "ForNow", "Always"][Math.floor(seed / 3 ** i) % 3]);
   for (const id of ids) change(a, {
     ready: true, report: { turn: id, state: "done", summary: "result", at: a.clock },
-    done: { turn: id, read: true, prompted: true },
+    lastTurn: 0, done: { turn: id, read: true, prompted: true, sequence: 0 },
   }, id);
   alarm(a);
   let scheduled = true;

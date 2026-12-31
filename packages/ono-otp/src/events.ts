@@ -35,7 +35,9 @@ function apply(draft: Draft, session: Session, { id, sequence, event }: Event): 
   const worker = session.id;
   parking.life(draft, session, event);
   if (event.type === "working" || event.type === "gap") {
-    draft.session(worker, { done: undefined, opening: event.type === "working" && session.opening === true ? id : undefined });
+    // An older ono-worker leaves `opening` as it is, but counts the turn.
+    const isFirst = event.type === "working" && session.opening === true && session.lastTurn === undefined;
+    draft.session(worker, { done: undefined, opening: isFirst ? id : undefined });
   } else if (event.type === "continued" || event.type === "blocked" || event.type === "resting" || event.type === "subagents_ended") {
     draft.session(worker, { done: undefined });
   }
@@ -116,7 +118,7 @@ function apply(draft: Draft, session: Session, { id, sequence, event }: Event): 
   if (event.type === "turn_ended") {
     const prompted = session.opening === event.turn || origin !== undefined;
     const done: Session["done"] = event.outcome === "completed" && event.subagents === 0 && !event.asked
-      ? { turn: event.turn, prompted, read: false, ...(origin?.quiet && { quiet: true }) } : undefined;
+      ? { turn: event.turn, prompted, read: false, sequence, ...(origin?.quiet && { quiet: true }) } : undefined;
     draft.session(worker, { opening: undefined, done });
   }
   const report = reportOn(event, session);

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { patch } from "../drive/mutations.mjs";
 patch("before rollout", ["parking", "const AVAILABLE = false;", "const AVAILABLE = true;"]);
-const { answer, change, end, features, minute, parked, parking, pending, ready, say, worker } =
+const { answer, change, end, features, finish, finished, minute, parked, parking, pending, read, ready, say, worker } =
   await import("../drive/parking-world.mjs");
 const { isInTurn } = await import("#otp/queries");
 const { waitsOn } = await import("#otp/queued");
@@ -135,4 +135,32 @@ test("a new tab does not answer for the composer of the old one", () => {
   assert.equal(worker(a).compute, "resuming");
   assert.equal(stuck(a, "job").cause, null);
   assert.deepEqual(waitsOn(a.state, a.worker, "job"), { reason: "resuming" });
+});
+
+// ─── State that an older ono-worker has had in between ───────────────────────
+
+test("a done from before a rollback does not count for a turn that an older version saw", () => {
+  const a = finished();
+  const { done } = worker(a);
+  assert.notEqual(worker(a).parkAt, undefined);
+  finish(a, { prompt: false, report: null });
+  read(a);
+  // An older version takes the turn down, and leaves alone what it does not know.
+  change(a, { done });
+  a.pass(70);
+  assert.equal(worker(a).parkAt, undefined);
+  assert.equal(worker(a).compute, undefined);
+});
+
+test("a turn that an older version saw uses up the prompt that opened the worker", () => {
+  const a = finished();
+  a.command({ name: "agents_create", args: {
+    idempotencyKey: "new", harness: "claude", projectId: a.projectId, workspace: "file://h/w", prompt: "check",
+  } });
+  a.worker = a.response.session.id;
+  answer(a, pending(a, "agents_create"));
+  finish(a, { prompt: false });
+  change(a, { opening: true, done: undefined });
+  finish(a, { prompt: false });
+  assert.equal(worker(a).done.prompted, false);
 });

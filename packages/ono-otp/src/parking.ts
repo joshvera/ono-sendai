@@ -19,9 +19,12 @@ export function needsTab(session: Session | undefined): Refusal {
   if (session?.compute) return { code: "unavailable", reason: "This worker has no available tab. Wake it first." };
 }
 
-/** A report alone does not mean that the worker's turn ended, or that it was ono's. */
-function finished({ done, report }: Session): boolean {
-  return !!done && done.prompted && report?.state === "done" && report.turn === done.turn;
+/**
+ * A report alone does not mean that the worker's turn ended, or that it was ono's. An older ono-worker that ran in between has
+ * counted later turns in lastTurn, but has left `done` alone.
+ */
+function finished({ done, report, lastTurn }: Session): boolean {
+  return !!done && done.prompted && done.sequence === lastTurn && report?.state === "done" && report.turn === done.turn;
 }
 
 function hasBusiness(state: State, id: string): boolean {
