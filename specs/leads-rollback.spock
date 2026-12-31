@@ -1003,8 +1003,8 @@ const THE_MARK_FOLLOWS_THE_ROLE: Bool;
 const AN_ATTEMPT_STAYS_WHERE_IT_IS: Bool;
 const PROMPTS_FOR_VACANT_LEADS_GO_TO_THE_SHELF: Bool;
 const THE_LATEST_ATTEMPT_COUNTS: Bool;
-// Section 8 reads the other way: a prompt for the orchestrator's lead becomes the orchestrator's, also if it is on its way. If an older one has made
-// somebody else the orchestrator meanwhile, that one would get it, although the former one may have read it.
+// Section 8: a prompt for the orchestrator's lead becomes the orchestrator's, but not one that is still on its way to a former one. If an older one
+// has made somebody else the orchestrator meanwhile, that one would get it, although the former one may have read it.
 const A_MARKED_ATTEMPT_STAYS_WITH_A_FORMER_ORCHESTRATOR: Bool;
 
 // What becomes of a prompt that carries a session and has no attempt there.
@@ -1428,8 +1428,12 @@ impl Attempts {
                         Shelved => OfTheOrchestrator,
                     },
                 };
-                // The older one had made somebody else the orchestrator.
-                Attempts { ..next, decided: self.decided || self.step != Unsent && next.whose() != self.whose() }.released()
+                // The older one had made somebody else the orchestrator. That decides, but not about what is at the former one (section 8).
+                let is_at_a_former_one = exists s: Session {
+                    self.orchestrator != Some(s) && (self.step == Undecided(s) || self.step == Waits && self.says == Some(s) && self.is_out(s))
+                };
+                let is_decided = self.step != Unsent && !is_at_a_former_one && self.orchestrator != self.whose();
+                Attempts { ..next, decided: self.decided || is_decided }.released()
             } else {
                 match (if AN_ATTEMPT_STAYS_WHERE_IT_IS { self.on_its_way_to() } else { None }) {
                     Some(s) => Attempts { ..gone, goal: OfSession(s) },
@@ -1508,7 +1512,11 @@ impl Attempts {
     }
 
     fn a_start_alone_asks_nobody(self) -> Bool {
-        self.code == Newer ==> self.with_its_attempt() == self
+        self.code == Newer && self.step == Waits && self.is_a_leads() ==>
+            match self.says {
+                None => true,
+                Some(s) => self.is_out(s),
+            }
     }
 
     // Section 8: of what an older one has let go, and of what was read while it ran, a person decides, and not a handover by the older one.
@@ -1634,7 +1642,7 @@ model the_upgrade_takes_an_earlier_attempt {
     expect = step_property(Attempts::a_removal_leaves_it_at_the_latest_attempt);
 }
 
-// As section 8 says it. The former orchestrator has read the prompt while the older one ran.
+// As if a prompt for the orchestrator's lead always became the orchestrator's. The former one has read it while the older one ran.
 model the_next_orchestrator_gets_what_was_read {
     ..attempts;
     const A_MARKED_ATTEMPT_STAYS_WITH_A_FORMER_ORCHESTRATOR = false;
