@@ -1596,7 +1596,8 @@ test swaps_the_two_waiters_drive {
     entry = "crates/onod/drive/mutant.mjs";
     args = ["two_waiters", "swaps_the_two_waiters"];
     shrink = false;
-    expect = diverges;
+    // The later waiter starts, so the driver refuses the head's enabled start.
+    expect = refused_enabled;
 }
 
 test runs_of_which_two_hang_drive {
