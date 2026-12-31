@@ -31,6 +31,11 @@ pub fn run(mut args: Args) -> Outcome {
     let action = args.next_word();
     let state = State::from(&mut args)?;
     let (mut config, revision) = state.edit()?;
+    let record = |config: &Config| {
+        revision.save(config).map_err(|e| {
+            format!("{e}. The hooks changed. To update config.json, run the same command again.")
+        })
+    };
     match action.as_deref() {
         Some("install") => {
             let harness = required(&mut args)?;
@@ -54,7 +59,7 @@ pub fn run(mut args: Args) -> Outcome {
             config
                 .harnesses
                 .insert(names::name(harness).to_owned(), entry);
-            revision.save(&config)?;
+            record(&config)?;
         }
         Some("remove") => {
             let harness = required(&mut args)?;
@@ -72,7 +77,7 @@ pub fn run(mut args: Args) -> Outcome {
                 .map_err(|e| e.to_string())?;
             println!("removed ono's hooks from {}", hooks.display());
             config.harnesses.remove(name);
-            revision.save(&config)?;
+            record(&config)?;
         }
         Some("status") => {
             args.done()?;

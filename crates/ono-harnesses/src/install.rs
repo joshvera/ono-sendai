@@ -518,7 +518,7 @@ pub(crate) fn parse(path: &Path, text: Option<&str>) -> Result<Map<String, Value
 }
 
 /// Follows every link in the part of the path that exists.
-pub(crate) fn resolve(path: &Path) -> Result<PathBuf, InstallError> {
+pub fn resolve(path: &Path) -> Result<PathBuf, InstallError> {
     let error = |source| InstallError::Io {
         path: path.to_owned(),
         source,

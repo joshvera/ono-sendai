@@ -1,11 +1,16 @@
 // A command reads config.json, then a person can turn transcript sharing off
-// before the command publishes its own change. An edit before the read is kept too.
+// before the command publishes its own change. A second command can be
+// holding the lock, or have finished saving the path since the first read.
 const CHECKS_BEFORE_WRITING: Bool;
+const WAITS_FOR_LOCK: Bool;
 
 struct Config {
     pending: Bool,
     edited: Bool,
     saw_edit: Bool,
+    locked: Bool,
+    linked: Bool,
+    saw_link: Bool,
     off: Bool,
     trusted: Bool,
     conflict: Bool,
@@ -13,12 +18,13 @@ struct Config {
 
 impl Config {
     action init() -> Config {
-        Config { pending: false, edited: false, saw_edit: false, off: false, trusted: false, conflict: false, }
+        Config { pending: false, edited: false, saw_edit: false, locked: false, linked: false,
+                 saw_link: false, off: false, trusted: false, conflict: false, }
     }
 
     action begin(self) -> Config {
         require !self.pending && !self.trusted;
-        Self { ..self, pending: true, saw_edit: self.edited, conflict: false, }
+        Self { ..self, pending: true, saw_edit: self.edited, saw_link: self.linked, conflict: false, }
     }
 
     action opt_out(self) -> Config {
@@ -26,34 +32,58 @@ impl Config {
         Self { ..self, edited: true, off: true, }
     }
 
+    action lock(self) -> Config {
+        require !self.locked && !self.linked && !self.trusted;
+        Self { ..self, locked: true, }
+    }
+
+    action link(self) -> Config {
+        require self.locked;
+        Self { ..self, locked: false, linked: true, }
+    }
+
+    // If the other writer holds the lock for the entire wait, we time out.
     action save(self) -> Config {
         require self.pending;
-        let refuse = CHECKS_BEFORE_WRITING && self.edited != self.saw_edit;
+        let stale = self.edited != self.saw_edit || self.linked != self.saw_link;
+        let refuse = (WAITS_FOR_LOCK && self.locked) || (CHECKS_BEFORE_WRITING && stale);
         Self { ..self, pending: false, conflict: refuse, trusted: !refuse,
                off: if refuse { self.off } else { self.saw_edit }, }
     }
 
     action next(self) -> Config {
-        any { self.begin(), self.opt_out(), self.save(), }
+        any { self.begin(), self.opt_out(), self.lock(), self.link(), self.save(), }
     }
 
     fn a_command_keeps_the_persons_choice(self) -> Bool {
         !self.edited || self.off
     }
+
+    fn a_command_does_not_write_over_another(self) -> Bool {
+        !self.trusted || (!self.locked && self.linked == self.saw_link)
+    }
 }
 
 model config_write {
     const CHECKS_BEFORE_WRITING = true;
+    const WAITS_FOR_LOCK = true;
     init = Config::init;
     next = Config::next;
-    invariants = [Config::a_command_keeps_the_persons_choice];
+    invariants = [Config::a_command_keeps_the_persons_choice, Config::a_command_does_not_write_over_another];
     deadlock = false;
 }
 
 model a_stale_copy_wins {
     ..config_write;
     const CHECKS_BEFORE_WRITING = false;
+    invariants = [Config::a_command_keeps_the_persons_choice];
     expect = invariant(Config::a_command_keeps_the_persons_choice);
+}
+
+model two_writers_at_once {
+    ..config_write;
+    const WAITS_FOR_LOCK = false;
+    expect = invariant(Config::a_command_does_not_write_over_another);
 }
 
 test save_the_same_config {

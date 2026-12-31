@@ -4,6 +4,7 @@ use crate::{
     args::{Args, absolute},
     config::State,
 };
+use onod::config::Config;
 use std::{fs, path::PathBuf, process::ExitCode};
 
 const USAGE: &str = "\
@@ -25,19 +26,24 @@ pub fn run(mut args: Args) -> Outcome {
     }
     let action = args.next_word();
     let state = State::from(&mut args)?;
-    let (mut config, revision) = state.edit()?;
-    let roots = &mut config.trusted_roots;
     match action.as_deref() {
         Some("add") => {
-            for root in paths(args)?.iter().map(directory) {
-                roots.push(root?);
-            }
+            let add = paths(args)?
+                .iter()
+                .map(directory)
+                .collect::<Result<Vec<_>, _>>()?;
+            let (mut config, revision) = Config::edit_locked(&state.0)?;
+            let roots = &mut config.trusted_roots;
+            roots.extend(add);
             roots.sort();
             roots.dedup();
             revision.save(&config)?;
         }
         Some("remove") => {
-            for path in paths(args)? {
+            let remove = paths(args)?;
+            let (mut config, revision) = Config::edit_locked(&state.0)?;
+            let roots = &mut config.trusted_roots;
+            for path in remove {
                 // A folder that is gone has no real path any more.
                 let root = fs::canonicalize(&path).or_else(|_| absolute(&path))?;
                 let before = roots.len();
@@ -50,7 +56,7 @@ pub fn run(mut args: Args) -> Outcome {
         }
         Some("list") => {
             args.done()?;
-            for root in roots {
+            for root in state.load()?.trusted_roots {
                 println!("{}", root.display());
             }
         }

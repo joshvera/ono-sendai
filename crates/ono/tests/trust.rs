@@ -86,6 +86,31 @@ fn roots_are_real_paths_in_order_and_only_once() {
 }
 
 #[test]
+fn simultaneous_adds_keep_both_roots() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let fixture = Fixture::new();
+    let lock = fs::File::create(fixture.path("state/config.json.lock")).unwrap();
+    lock.lock().unwrap();
+    // Start both commands while a writer is still finishing.
+    let (send, done) = mpsc::channel();
+    thread::scope(|scope| {
+        for root in ["a", "b"] {
+            let (fixture, send) = (&fixture, send.clone());
+            scope.spawn(move || send.send(fixture.trust(&["add", root])).unwrap());
+        }
+        drop(send);
+        let early = done.recv_timeout(Duration::from_millis(50));
+        lock.unlock().unwrap();
+        assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+        for result in done {
+            assert!(result.status.success(), "{result:?}");
+        }
+    });
+    assert_eq!(fixture.roots(), [fixture.path("a"), fixture.path("b")]);
+}
+
+#[test]
 fn a_root_that_is_gone_can_still_be_removed() {
     let fixture = Fixture::new();
     fixture.ok(&["add", "a", "b"]);
