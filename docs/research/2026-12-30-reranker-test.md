@@ -4,7 +4,7 @@ The test planned in [vectors or a reranker](2026-12-30-vectors-or-a-reranker.md)
 
 ## In short
 
-- **Verdict: fail. Not worth building as specified.** A search with `bge-reranker-v2-m3` on the agent's sentence (R1) takes **3.3 s in the median** (95th percentile 6.3 s), against a limit of 500 ms. All 100 timed searches were over 500 ms.
+- **Verdict: fail. Not worth building as specified.** A search with `bge-reranker-v2-m3` on the agent's sentence (R1) takes **3.3 s in the median** (95th percentile 6.3 s), against a limit of 500 ms. All 100 timed searches were over 500 ms, and 95 were over 2 s.
 - **The accuracy parts of the rule are met.** On the 340 English questions R1 finds the answer in the first 8 for 215, and K for 170: **+13.2 per 100** (97.5% interval +7.6 to +18.8).
 - **A later decision, at about 2 s, made after the results were known:** `gte-reranker-modernbert-base` clears the gain bar (+15.6, +10.0 to +21.2) with a median of 1.7 s. The frozen rule does not name this model. See below.
 
@@ -26,6 +26,8 @@ Sorting fewer hits, all exploratory. A choice of any of these needs a fresh run.
 | `bge`, first 10 | 0.7 s / 1.2 s | +2.6 (+0.6 to +5.0) |
 | `gte`, first 20 | 0.8 s / 1.2 s | +7.9 (+3.5 to +12.4) |
 | `gte`, first 10 | 0.4 s / 0.7 s | +2.4 (+0.3 to +4.7) |
+
+These times are from the two runs that count, 19:49 (`bge`) and 20:01 (`gte`), each after the 100 searches with all 50 sorted. The load after each was between 17 and 54, and the thermal level reached 2. They vary much: in the `gte` runs that do not count, the first 10 took 0.7 s / 1.6 s and 0.7 s / 4.8 s, and the first 20 took 1.2 s / 1.8 s and 1.2 s / 3.2 s.
 
 ## Frozen before the first run
 
@@ -103,7 +105,7 @@ The 340 English questions, no session limit. Intervals are 97.5%, per 100 questi
 - **K's first 50 hold an answer for 255 of 340** (75 per 100): 180 of 240 and 75 of 100. That is the most a reranker could reach.
 - **By set, first 8:** `funes-memory` 123 to 148 (+10.4, +3.8 to +17.1), `pi` 47 to 67 (+20.0, +11.0 to +30.0). With `gte`: 123 to 158 (+14.6, +7.9 to +21.2) and 47 to 65 (+18.0, +8.0 to +28.0).
 - **`bge` and `gte` were not tested against each other.** Their figures against K do not show that either is better.
-- **The wordings as FTS5 queries did better than as section 6 takes them**, 189 against 170. So part of what R1 gains may also be had without a model, by keeping `AND` and phrases. The writers were asked for FTS5 queries, which real calls need not be. R1 over those candidates was not run.
+- **The wordings as FTS5 queries did better than as section 6 of the RFD took them at the time of the test** (as words, joined by OR), 189 against 170. So part of what R1 gains may also be had without a model, by keeping `AND` and phrases. The writers were asked for FTS5 queries, which real calls need not be. R1 over those candidates was not run.
 - **44.5% of R1's pairs were over 512 tokens** and had the end of the passage cut off. A longer limit was not tried.
 
 **Second view, at most two hits of one session:**
@@ -114,7 +116,23 @@ The 340 English questions, no session limit. Intervals are 97.5%, per 100 questi
 | R1, `bge` | 184 | +18.5 (+12.1 to +25.0) | 175 | +17.9 (+11.2 to +24.7) |
 | R1, `gte` | 179 | +17.1 (+10.9 to +23.5) | 174 | +17.6 (+11.2 to +24.1) |
 
-**This limit costs K much:** 170 falls to 121. For 51 of the 170 questions with an answer in K's first 8, the limit drops every passage that answers, because two others of the session stand before it. The 50 candidates come from 16 sessions on average. Section 6 of the RFD has this limit, and it is worth another look.
+**This limit costs K much:** 170 falls to 121. For 51 of the 170 questions with an answer in K's first 8, the limit drops every passage that answers, because two others of the session stand before it. The 50 candidates come from 16 sessions on average. Section 6 of the RFD had this limit at the time of the test. What came of it is in the next section.
+
+## Afterwards: other limits, without a model
+
+Counted after the results were known, on the same 340 questions and the same index, to choose what section 6 of the RFD does now. Exploratory: the questions that suggested the change also measure it. How many have in the first 8 a passage that answers, or at least any passage of a session that has one:
+
+| Wordings | Most hits of a session | The answer | Its session |
+|---|--:|--:|--:|
+| As words, joined by OR | 2 | 121 | 313 |
+| | no limit | 170 | 306 |
+| As FTS5 queries, else as words | 2 | 143 | 311 |
+| | 3 | 163 | 308 |
+| | 4 | 173 | 306 |
+| | 5 | 177 | 305 |
+| | no limit | 185 | 305 |
+
+"Else as words" means that a wording with a syntax error, or one that finds nothing, is run as words. Of the 1,360 wordings, 131 found nothing and none had a syntax error. 1,100 had an operator, a parenthesis, a quotation mark or a `*`. Without the second run the FTS5 queries have 189, as in the table under "Accuracy".
 
 ## Time
 
