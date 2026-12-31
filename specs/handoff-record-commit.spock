@@ -1,5 +1,6 @@
 // When a record of a handoff counts: section 9 of RFD 0016. ono-otp says which record counts, and the store follows. What
-// `Store::publish` answers was probed again: docs/research/2026-12-30-record-commit-model.md, which also has every counterexample.
+// `Store::publish` answers was probed again: docs/research/2026-12-30-record-commit-model.md, which also has every counterexample and
+// says which text of the section this follows.
 //
 // **Nothing here is held to any code, since there is none.** `tools/spock/check.mjs` finds each file in specs/ and checks its models.
 // It runs a drive only for the files that `tools/spock/discover.mjs` names under `drives`, does not miss one for this file, and says
@@ -31,10 +32,9 @@
 // - What is synced stays. If a power failure takes a request or a revision back, that is a loss here.
 // - The caller's tab is known. How onod finds it is in RFD 0017.
 //
-// **PROPOSED, and in review when this was written: step 5 also checks the offer.** That is rule (l). What belongs to it says PROPOSED,
-// and so do its models. A record brings no new ordinary start, or one that names an offer, or one that names none. The inbox of a task
-// changes at any time by steps of its own: a first offer, a newer version, one that is accepted, the end. If ono-otp goes back, the
-// inbox goes back with the head. And step 5 sends a call back to step 2 only once. Only these models have an inbox.
+// The offers, rule (l), are only in the models that say so. There a record brings no new ordinary start, or one that names an offer, or
+// one that names none. The inbox of a task changes at any time by steps of its own: a first offer, a newer version, one that is
+// accepted, the end. If ono-otp goes back, the inbox goes back with the head.
 //
 // Not here: late starts, a start that is started twice under two operations, damage that Git can see (it holds the task before any of
 // this), whether work is over, a project that is archived (for a commit the same as a session that has ended), and an attempt that a
@@ -61,14 +61,13 @@ const TEXTS: Set<Text>;
 const GOES_OFFLINE: Bool;
 const HAS_LOCKS: Bool;
 const SESSIONS_END: Bool;
-// Only for `a_refused_request_can_still_come`.
+// Only for the models about a refusal that is not the end.
 const NOTES_REFUSALS: Bool;
-// PROPOSED, from here to the next remark: see the head of this file.
+// (d) leaves out what ono-otp forgot before it was in the store. Off only in `a_read_misses_what_ono_forgot`.
+const LEAVES_OUT_WHAT_ONO_FORGOT: Bool;
+// The versions that an offer can have.
 const OFFERS: Int;
 const HAS_AN_INBOX: Bool;
-const LOOKS_AT_THE_INBOX_IN_THE_COMMIT: Bool;
-const TAKES_ONLY_THE_PRESENT_OFFER: Bool;
-// The approved rules go on.
 // Each is a rule. A control turns one off.
 const CHECKS_THE_ROLE_IN_THE_COMMIT: Bool;
 const AN_ENDED_SESSION_HOLDS_NOTHING: Bool;
@@ -90,6 +89,8 @@ const ASKS_FOR_THE_HEAD_AGAIN: Bool;
 const KEEPS_EVERY_REQUEST: Bool;
 const NEVER_MOVES_A_REF_BACK: Bool;
 const A_LOCK_HOLDS_NOTHING: Bool;
+const LOOKS_AT_THE_INBOX_IN_THE_COMMIT: Bool;
+const TAKES_ONLY_THE_PRESENT_OFFER: Bool;
 
 type Task =
     | One
@@ -103,12 +104,12 @@ type Text =
     | This
     | That
 
-// PROPOSED. What the record brings: no new ordinary start, or one that names this offer, or none.
+// What the record brings: no new ordinary start, or one that names this offer, or none.
 type Brings =
     | NoStart
     | AStart(Option<1..=OFFERS>)
 
-// PROPOSED. What the inbox says of a task. A later version of the offer has a greater number.
+// What the inbox says of a task. A later version of the offer has a greater number.
 type Inbox =
     | NotThere
     // The latest version, and the one that is accepted.
@@ -188,6 +189,11 @@ type No =
     | Reused
     | Stale
 
+struct Refusal {
+    request: Request,
+    why: No,
+}
+
 type Told =
     | Silence
     // For a reader. An empty one says that there is nothing.
@@ -206,6 +212,7 @@ type Told =
 // What the caller of this answer had seen.
 struct Basis {
     saw: Option<History>,
+    has_read: Option<History>,
     owed: Set<History>,
     tab: 1..=TABS,
     had_the_offer: Bool,
@@ -247,6 +254,8 @@ struct World {
     written_past: 0..=WRITTEN_PAST,
     // The head that a call has seen last, or has left in its commit.
     saw: Map<Caller, Option<History>>,
+    // What a call has read in the store, or has put there, since it was last on its way to read it.
+    has_read: Map<Caller, Option<History>>,
     // What was committed when it began.
     owed: Map<Caller, Set<History>>,
     // Step 5 has sent it back to step 2.
@@ -260,12 +269,13 @@ struct World {
     gone: Set<Request>,
     // Where something was lost, damaged or written past the tools, or ono-otp went back.
     harmed: Set<Task>,
-    // Those where the store itself has lost something.
-    robbed: Set<Task>,
+    // Of these, where somebody wrote past the tools, and where ono-otp went back.
+    written_into: Set<Task>,
+    set_back: Set<Task>,
     // Those whose session has gone on in another tab since the commit.
     from_an_older_tab: Set<Request>,
-    // Those that step 5 has refused, and whose caller was told so, or never heard of it.
-    refused: Set<Request>,
+    // What step 5 has refused: whose caller was told so, and why, and whose caller never heard of it.
+    refused: Set<Refusal>,
     refused_unheard: Set<Request>,
 }
 
@@ -293,6 +303,7 @@ impl World {
             requests_lost: 0,
             written_past: 0,
             saw: {c -> None for c: Caller},
+            has_read: {c -> None for c: Caller},
             owed: {c -> {} for c: Caller},
             sent_back: {},
             had_the_offer: {},
@@ -300,7 +311,8 @@ impl World {
             due: {i -> {} for i in TASKS},
             gone: {},
             harmed: {},
-            robbed: {},
+            written_into: {},
+            set_back: {},
             from_an_older_tab: {},
             refused: {},
             refused_unheard: {},
@@ -383,6 +395,15 @@ impl World {
         }
     }
 
+    // For (e). What it has read before is forgotten once it has to read anew.
+    fn reads_later(self, c: Caller, stage: Stage) -> Map<Caller, Option<History>> {
+        match stage {
+            Begins => self.has_read.update(c, None),
+            HasHead(_) => self.has_read.update(c, None),
+            _ => self.has_read,
+        }
+    }
+
     fn goes_on(self, c: Caller, stage: Stage) -> World {
         World {
             ..self.quiet(),
@@ -394,6 +415,7 @@ impl World {
                         stage,
                     }
                 ),
+            has_read: self.reads_later(c, stage),
         }
     }
 
@@ -409,6 +431,7 @@ impl World {
                     }
                 ),
             saw: self.saw.update(c, Some(saw)),
+            has_read: self.reads_later(c, stage),
         }
     }
 
@@ -421,11 +444,13 @@ impl World {
             basis:
                 Some(Basis {
                     saw: self.saw[c],
+                    has_read: self.has_read[c],
                     owed: self.owed[c],
                     tab: call.tab,
                     had_the_offer: c in self.had_the_offer,
                 }),
             saw: self.saw.update(c, None),
+            has_read: self.has_read.update(c, None),
             owed: self.owed.update(c, {}),
             sent_back: self.sent_back - {c},
             had_the_offer: self.had_the_offer - {c},
@@ -535,6 +560,7 @@ impl World {
             calls: self.calls.update(c, World::at_rest()),
             wire: {World::without_its_caller(m, c) for m in self.wire},
             saw: self.saw.update(c, None),
+            has_read: self.has_read.update(c, None),
             owed: self.owed.update(c, {}),
             sent_back: self.sent_back - {c},
             had_the_offer: self.had_the_offer - {c},
@@ -616,6 +642,14 @@ impl World {
         }
     }
 
+    // For (e).
+    fn has_now_read(self, c: Caller, q: History) -> World {
+        World {
+            ..self,
+            has_read: self.has_read.update(c, Some(q)),
+        }
+    }
+
     // The store has what the head says that was asked for last.
     fn agrees(self, c: Caller, q: History) -> World {
         let call = self.calls[c];
@@ -632,19 +666,20 @@ impl World {
         let call = self.calls[c];
         require let HasHead(h) = call.stage;
         let q = self.store[call.task];
+        let reads = self.has_now_read(c, q);
         if call.wants != None && !COMPARES_BEFORE_IT_JUDGES {
-            self.agrees(c, q)
+            reads.agrees(c, q)
         } else {
             match World::compare(h, q) {
-                Same => self.agrees(c, q),
-                OneBehind => self.goes_on(c, Behind(h)),
-                Bad(why) => self.holds_it(c, why),
+                Same => reads.agrees(c, q),
+                OneBehind => reads.goes_on(c, Behind(h)),
+                Bad(why) => reads.holds_it(c, why),
                 More => if !TAKES_THE_HEAD_EXACTLY && World::continues(q, h) {
-                    self.agrees(c, q)
+                    reads.agrees(c, q)
                 } else if ASKS_FOR_THE_HEAD_AGAIN {
-                    self.goes_on(c, Ahead(q))
+                    reads.goes_on(c, Ahead(q))
                 } else {
-                    self.holds_it(c, NotCommitted)
+                    reads.holds_it(c, NotCommitted)
                 },
             }
         }
@@ -746,7 +781,7 @@ impl World {
         let q = if JUDGES_WHAT_IT_HAS_COMPARED { compared } else { self.store[call.task] };
         let r = Request { task: call.task, to };
         match World::verdict(q, to) {
-            IsThere => self.answers(c, Receipt(r, true)),
+            IsThere => self.has_now_read(c, q).answers(c, Receipt(r, true)),
             IsReused => self.answers(c, Refused(r, Reused)),
             IsStale => self.answers(c, Refused(r, Stale)),
             IsTrouble(why) => self.holds_it(c, why),
@@ -815,7 +850,7 @@ impl World {
         && (!(s in self.ended) || !AN_ENDED_SESSION_HOLDS_NOTHING)
     }
 
-    // PROPOSED. A new start names the offer that is accepted now, or none if the task is not in the inbox.
+    // A new start names the offer that is accepted now, or none if the task is not in the inbox.
     fn has_the_offer(self, i: Task, brings: Brings) -> Bool {
         match brings {
             NoStart => true,
@@ -919,7 +954,12 @@ impl World {
         match m.from {
             Some(c) => World {
                 ..self.answers(c, Refused(m.request, no)),
-                refused: if NOTES_REFUSALS { self.refused | {m.request} } else { self.refused },
+                refused:
+                    if NOTES_REFUSALS {
+                        self.refused | {Refusal { request: m.request, why: no }}
+                    } else {
+                        self.refused
+                    },
             },
             None => World {
                 ..self,
@@ -940,7 +980,7 @@ impl World {
 
     fn hears_of_another_head(self, m: Commit) -> World {
         match m.from {
-            // PROPOSED: only once.
+            // Only once.
             Some(c) => if c in self.sent_back {
                 self.answers(c, NotVerified(m.request.task))
             } else {
@@ -972,8 +1012,16 @@ impl World {
             requests: self.requests | (if STORES_THE_REQUEST_FIRST { {} } else { {r} }),
         };
         match World::verdict(self.store[call.task], to) {
-            IsNext => if is_heard { stored.answers(c, Receipt(r, false)) } else { stored },
-            IsThere => if is_heard { stored.answers(c, Receipt(r, false)) } else { stored },
+            IsNext => if is_heard {
+                stored.has_now_read(c, stored.store[call.task]).answers(c, Receipt(r, false))
+            } else {
+                stored
+            },
+            IsThere => if is_heard {
+                stored.has_now_read(c, stored.store[call.task]).answers(c, Receipt(r, false))
+            } else {
+                stored
+            },
             other => self.holds_it(c, World::why(other)),
         }
     }
@@ -1014,7 +1062,7 @@ impl World {
         }
     }
 
-    // PROPOSED. The first offer, or a newer version of it. That can clear the accepted one: after a decline or a result.
+    // The first offer, or a newer version of it. That can clear the accepted one: after a decline or a result.
     action task_is_offered(self, i: Task, clears: Bool) -> World {
         require HAS_AN_INBOX;
         let next = match self.inbox[i] {
@@ -1074,7 +1122,7 @@ impl World {
         }
     }
 
-    // PROPOSED. Whether this can have been in the inbox before. It takes in a few that were not.
+    // Whether this can have been in the inbox before. It takes in a few that were not.
     fn can_have_been(self, i: Task, before: Inbox) -> Bool {
         match before {
             NotThere => true,
@@ -1105,19 +1153,24 @@ impl World {
             head: self.head.update(i, left),
             inbox: self.inbox.update(i, before),
             due:
-                self.due.update(
-                    i,
-                    World::with_due(World::known_here(self.due[i], self.store[i]), left)
-                ),
+                if LEAVES_OUT_WHAT_ONO_FORGOT {
+                    self.due.update(
+                        i,
+                        World::with_due(World::known_here(self.due[i], self.store[i]), left)
+                    )
+                } else {
+                    self.due
+                },
             owed:
                 {
-                    c -> if self.calls[c].task == i {
+                    c -> if LEAVES_OUT_WHAT_ONO_FORGOT && self.calls[c].task == i {
                         World::known_here(self.owed[c], self.store[i])
                     } else {
                         self.owed[c]
                     } for c: Caller
                 },
             harmed: self.harmed | {i},
+            set_back: self.set_back | {i},
         }
     }
 
@@ -1128,7 +1181,6 @@ impl World {
             store_went_back: self.store_went_back + 1,
             store: self.store.update(i, World::first(self.store[i], n)),
             harmed: self.harmed | {i},
-            robbed: self.robbed | {i},
         }
     }
 
@@ -1162,6 +1214,7 @@ impl World {
                     self.store[i].push(Entry { session: s, id, owner, text, brings: NoStart })
                 ),
             harmed: self.harmed | {i},
+            written_into: self.written_into | {i},
         }
     }
 
@@ -1232,7 +1285,7 @@ impl World {
         }
     }
 
-    // ─── What has to hold: (a) to (k) of the section, and one more ───────────
+    // ─── What has to hold: (a) to (l) of the section, and two more ───────────
 
     // Whether the step to `next` was a commit for this task, and of what.
     fn committed(self, next: World, i: Task) -> Option<History> {
@@ -1267,7 +1320,9 @@ impl World {
     // (c), first half.
     fn the_store_has_only_what_was_committed(self) -> Bool {
         all i in TASKS {
-            i in self.harmed || World::continues(self.head[i], self.store[i])
+            i in self.written_into
+            || i in self.set_back
+            || World::continues(self.head[i], self.store[i])
         }
     }
 
@@ -1295,15 +1350,16 @@ impl World {
         }
     }
 
-    // (e). A store that loses the record right after it was read is left out: see `a_receipt_for_what_has_just_been_lost`.
+    // (e). By what this very call has read in the store or put there. What the store loses after that: see
+    // `a_receipt_for_what_has_just_been_lost`.
     fn a_receipt_is_for_its_own_committed_record(self) -> Bool {
         match self.told {
             Receipt(r, _) => match self.basis {
-                Some(basis) => match basis.saw {
-                    Some(saw) => saw.len() >= r.to.len()
+                Some(basis) => match (basis.saw, basis.has_read) {
+                    (Some(saw), Some(q)) => saw.len() >= r.to.len()
                     && World::first(saw, r.to.len()) == r.to
-                    && (World::continues(self.store[r.task], r.to) || r.task in self.robbed),
-                    None => false,
+                    && World::continues(q, r.to),
+                    _ => false,
                 },
                 None => false,
             },
@@ -1311,7 +1367,7 @@ impl World {
         }
     }
 
-    // (e), to the letter.
+    // (e), also for what the store loses after this call has read it.
     fn a_receipt_is_for_what_is_in_the_store_now(self) -> Bool {
         match self.told {
             Receipt(r, _) => World::continues(self.store[r.task], r.to),
@@ -1326,12 +1382,11 @@ impl World {
         }
     }
 
-    // (f)
+    // (f). Only somebody who writes past the tools can put an operation into the store twice, and nobody into the head.
     fn an_operation_takes_effect_once(self) -> Bool {
         all i in TASKS {
-            i in self.harmed
-            || World::has_each_operation_once(self.head[i])
-            && World::has_each_operation_once(self.store[i])
+            World::has_each_operation_once(self.head[i])
+            && (i in self.written_into || World::has_each_operation_once(self.store[i]))
         }
     }
 
@@ -1353,7 +1408,7 @@ impl World {
         }
     }
 
-    // (i)
+    // (i), as long as ono-otp does not forget the head.
     fn the_owner_stays(self) -> Bool {
         all i in TASKS {
             all n in 0..self.head[i].len() {
@@ -1362,7 +1417,7 @@ impl World {
         }
     }
 
-    // (i), to the letter.
+    // (i), also if it does.
     fn a_task_never_gets_another_owner(self, next: World) -> Bool {
         all i in TASKS {
             all d in self.due[i] {
@@ -1392,7 +1447,7 @@ impl World {
         }
     }
 
-    // (l), PROPOSED.
+    // (l)
     fn a_start_names_the_offer_of_that_step(self, next: World) -> Bool {
         all i in TASKS {
             match self.committed(next, i) {
@@ -1412,9 +1467,10 @@ impl World {
         )
     }
 
-    // Another one, so that step 5 and step 2 do not go round in a circle: whoever is sent back gets its answer in step 3.
+    // Another one, so that step 5 and step 2 do not go round in a circle: whoever is sent back gets its answer in step 3,
+    // unless ono-otp went back.
     fn nobody_is_sent_back_twice(self) -> Bool {
-        self.harmed != {}
+        self.set_back != {}
         || (
             all c: Caller {
                 !(c in self.sent_back)
@@ -1661,7 +1717,21 @@ impl World {
     fn no_refused_request_comes(self, next: World) -> Bool {
         all i in TASKS {
             match self.committed(next, i) {
-                Some(h) => !(Request { task: i, to: h } in self.refused),
+                Some(h) => all x in self.refused {
+                    x.request != Request { task: i, to: h }
+                },
+                None => true,
+            }
+        }
+    }
+
+    fn no_start_refused_for_its_offer_comes(self, next: World) -> Bool {
+        all i in TASKS {
+            match self.committed(next, i) {
+                Some(h) => !(Refusal {
+                    request: Request { task: i, to: h },
+                    why: OtherOffer,
+                } in self.refused),
                 None => true,
             }
         }
@@ -1707,7 +1777,7 @@ impl World {
         }
     }
 
-    // PROPOSED: a second time ends as "not verified".
+    // A second time ends as "not verified".
     fn no_head_fails_to_fit_twice(self, next: World) -> Bool {
         all c: Caller {
             !(c in self.sent_back)
@@ -1765,6 +1835,7 @@ model records {
     const HAS_LOCKS = false;
     const SESSIONS_END = false;
     const NOTES_REFUSALS = false;
+    const LEAVES_OUT_WHAT_ONO_FORGOT = true;
     const OFFERS = 2;
     const HAS_AN_INBOX = false;
     const CHECKS_THE_ROLE_IN_THE_COMMIT = true;
@@ -1990,7 +2061,7 @@ model takes_the_head_for_a_wake {
     expect = invariant(World::only_the_head_is_shown);
 }
 
-// Not in the section. Another operation can have put the same record there, and the digest of the record does not tell the two apart.
+// Another operation can have put the same record there, and the digest of the record does not tell the two apart. It breaks (e) too.
 model compares_only_the_records {
     ..written_past_the_tools;
     const COMPARES_THE_OPERATION = false;
@@ -2128,7 +2199,7 @@ model a_late_finish_moves_the_ref_back {
     expect = step_property(World::the_ref_never_goes_back);
 }
 
-// ─── Where the words of the section say more than holds ───
+// ─── More than holds. Each of these has to fail, so that nobody claims it ───
 
 // (e): the store loses the record after it was read and before the answer.
 model a_receipt_for_what_has_just_been_lost {
@@ -2148,7 +2219,7 @@ model another_owner_after_ono_went_back {
     expect = step_property(World::a_task_never_gets_another_owner);
 }
 
-// (d): ono-otp and the store lose the same record. Then nothing is left that shows it.
+// (d) is not claimed if both sides lose the same record: nothing is left that shows it.
 model both_go_back {
     ..the_head_goes_back;
     const STORE_GOES_BACK = 1;
@@ -2157,7 +2228,16 @@ model both_go_back {
     expect = invariant(World::a_read_misses_nothing);
 }
 
-// Step 5: what it refuses for the role, or for the tab, is refused only for now.
+// (d) has an exception, and needs it: ono-otp forgets a record before step 6, and a read says that there is nothing.
+model a_read_misses_what_ono_forgot {
+    ..the_head_goes_back;
+    const LEAVES_OUT_WHAT_ONO_FORGOT = false;
+    invariants = [World::a_read_misses_nothing];
+    step_properties = [];
+    expect = invariant(World::a_read_misses_nothing);
+}
+
+// Step 5 refuses only for now. The caller is told so, sends nothing more, and an earlier copy is committed when the role is back.
 model a_refused_request_can_still_come {
     ..records;
     const REVISIONS = 1;
@@ -2365,7 +2445,7 @@ model a_task_goes_on_beside_a_held_one {
     expect = invariant(World::no_task_goes_on_beside_a_held_one);
 }
 
-// ─── PROPOSED: step 5 checks the offer ───
+// ─── Step 5 checks the offer ───
 
 model offers {
     ..records;
@@ -2466,6 +2546,15 @@ model a_refused_start_gets_its_receipt_later {
     invariants = [World::no_refused_start_gets_a_receipt_later];
     step_properties = [];
     expect = invariant(World::no_refused_start_gets_a_receipt_later);
+}
+
+// The same as `a_refused_request_can_still_come`, for the offer.
+model a_refused_start_can_still_come {
+    ..offers;
+    const NOTES_REFUSALS = true;
+    invariants = [];
+    step_properties = [World::no_start_refused_for_its_offer_comes];
+    expect = step_property(World::no_start_refused_for_its_offer_comes);
 }
 
 // Only if ono-otp goes back.
