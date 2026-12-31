@@ -595,13 +595,14 @@ impl Server {
     }
 
     fn ask(&self, number: u64, request: &Request) -> Result<String, String> {
+        // Role changes are writes, but independent of the handoff store and its capability probe.
+        let changing = matches!(request, Request::ChangeRole { .. });
         let timeout = self.tools.timeout();
         let deadline = Instant::now() + timeout;
-        let changing = matches!(request, Request::ChangeRole { .. });
-        let writing = changing || matches!(request, Request::InboxWrite { .. });
+        let writing = matches!(request, Request::InboxWrite { .. });
         let unreachable = |e: io::Error| {
             let socket = self.socket.display();
-            if writing {
+            if changing || writing {
                 return format!("Nothing was written. Cannot reach onod at {socket} ({e}).");
             }
             let why = self
@@ -612,7 +613,7 @@ impl Server {
                 Tools::Handoff => why,
             }
         };
-        if matches!(request, Request::InboxWrite { .. } | Request::Inbox { .. }) {
+        if writing || matches!(request, Request::Inbox { .. }) {
             // Older daemons recognize Status and ignore new response fields.
             // Probe each time: the server can outlive a daemon restart.
             let probe = UnixStream::connect(&self.socket).map_err(unreachable)?;
@@ -647,7 +648,7 @@ impl Server {
         // Nobody waits for onod any more, though the harness may have to wait for this.
         let _ = stream.shutdown(Shutdown::Both);
         match answer {
-            Ok(Some(Response::Error { message })) if writing => Err(message),
+            Ok(Some(Response::Error { message })) if changing || writing => Err(message),
             Ok(Some(Response::Error { message })) => Err(self.tools.failed(message)),
             Ok(Some(Response::Done)) if changing => Ok("Role change accepted.".into()),
             _ if changing => Err(ipc::ROLE_UNCERTAIN.into()),
