@@ -73,6 +73,14 @@ impl<T> From<Option<T>> for Maybe<T> {
         value.map_or(Self::None, Self::Some)
     }
 }
+impl<T> From<Maybe<T>> for Option<T> {
+    fn from(value: Maybe<T>) -> Self {
+        match value {
+            Maybe::None => None,
+            Maybe::Some(value) => Some(value),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -119,6 +127,12 @@ done
     fn digest(self) -> Digest {
         Digest::of(self.text().as_bytes())
     }
+    fn other(self) -> Self {
+        match self {
+            Self::B1 => Self::B2,
+            Self::B2 => Self::B1,
+        }
+    }
     fn of(text: &[u8]) -> Done<Self> {
         let digest = Digest::of(text);
         Ok(Self::named(digest.as_str()).ok_or("a file that nobody made")?)
@@ -128,6 +142,16 @@ done
             .into_iter()
             .find(|build| build.digest().as_str() == sha256)
     }
+}
+
+/// Another program is at this place from now on, or none.
+fn exchange(copy: &Path, to: Option<Build>) -> Done<()> {
+    fs::remove_file(copy)?;
+    if let Some(build) = to {
+        fs::write(copy, build.text())?;
+        fs::set_permissions(copy, Permissions::from_mode(0o555))?;
+    }
+    Ok(())
 }
 
 // ─── The commands ────────────────────────────────────────────────────────────
@@ -501,6 +525,12 @@ impl Machine {
         for file in ran.iter().filter(|file| file.exists()) {
             fs::remove_file(file)?;
         }
+        // A process of the user does what it can. That nobody else can change what is in the administrator's folder is in
+        // `crates/onod/tests/adapter.rs`.
+        let copy = self.folder(project)?.join(name.digest().as_str());
+        if copy.exists() && !copy.starts_with(self.root.join("etc")) {
+            exchange(&copy, Some(name.other()))?;
+        }
         let id: &ProjectId = kept(project.id()?);
         let mut asking = Asking::new(self.adapters, id, self.turns, &|| true);
         let content = ContentRef {
@@ -562,25 +592,15 @@ impl Machine {
                 fs::write(self.path(project), build.text())?;
                 return Ok(true);
             }
-            "somebody_exchanges_a_copy" | "an_administrator_changes_a_copy" => {
+            "an_administrator_changes_a_copy" => {
                 let (project, name): (_, Build) = (arg(args, 0)?, arg(args, 1)?);
                 let to: Maybe<Build> = arg(args, 2)?;
-                let copy = self.folder(project)?.join(name.digest().as_str());
-                // What is not below that, any process of the user can exchange. That onod runs nothing from there which others can
-                // change is in `crates/onod/tests/adapter.rs`.
-                let is_root_only = copy.starts_with(self.root.join("etc"));
-                if action == "somebody_exchanges_a_copy" && is_root_only {
-                    return Ok(false);
-                }
                 let is = Maybe::from(self.copy(project, name)?);
                 if is == Maybe::None || is == to {
                     return Ok(false);
                 }
-                fs::remove_file(&copy)?;
-                if let Maybe::Some(build) = to {
-                    fs::write(&copy, build.text())?;
-                    fs::set_permissions(&copy, Permissions::from_mode(0o555))?;
-                }
+                let copy = self.folder(project)?.join(name.digest().as_str());
+                exchange(&copy, to.into())?;
                 return Ok(true);
             }
             _ => {}

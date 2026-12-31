@@ -67,14 +67,16 @@ attempt, and what follows then, are in the design only.
 `specs/`. Its driver is `crates/ono/drive/settle.mjs`, and its Rust mutants are in `mutant.mjs`
 as well. They get a copy of `crates/ono` too.
 
-A project's adapter has three drives, run from `specs/`, with their mutants in `mutant.mjs`. In
+A project's adapter has drives, run from `specs/`, with their mutants in `mutant.mjs`. In
 `handoff-adapter.spock`, `approval_drive` runs the real `ono handoff adapter set` and `remove`
-(`crates/ono/examples/handoff_approval.rs`), and `runs_drive` onod's runner with several calls at once
-and real time limits. In `handoff-answers.spock`, `asking_drive` has a program that answers late, twice,
-unreadably, before the question or not at all (both in `examples/handoff_adapter.rs`). Not in any of
-them: a hook that comes meanwhile and one long line, which `tests/handoff.rs` and `tests/adapter.rs`
-have, an onod that starts anew during a run, and two faults that onod cannot have, since no request to
-it sets an adapter and it cannot tell whether a program answers from memory.
+(`crates/ono/examples/handoff_approval.rs`), and `runs_drive` onod's runner with several calls at
+once, callers that hang up and real time limits. In `handoff-answers.spock`, `asking_drive` has a
+program that answers late, twice, unreadably, before the question or not at all (both in
+`examples/handoff_adapter.rs`). Not in any of them: a hook that comes meanwhile and one long line,
+which `tests/handoff.rs` and `tests/adapter.rs` have, an onod that starts anew during a run, a copy
+that is exchanged between the look and the start, for which a test in `tests/adapter.rs` has 400
+runs, and two faults that onod cannot have, since no request to it sets an adapter and it cannot
+tell whether a program answers from memory.
 
 `specs/adoption-and-rename.spock` drives `onod::names` together with ono-otp, and is run from
 `specs/` too. Its driver is `drive/rename.mjs`, which has Rex, the person and both connections, and

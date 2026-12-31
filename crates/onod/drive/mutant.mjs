@@ -51,6 +51,8 @@ const files = {
   program: "crates/onod/src/handoff/adapter/program.rs",
   // "ono handoff adapter".
   handoffCommand: "crates/ono/src/handoff.rs",
+  // What an administrator runs for it.
+  asRoot: "crates/ono/src/admin.rs",
   offer: "crates/ono-handoff/src/offer.rs",
   handoffAnswers: "crates/ono-handoff/src/adapter.rs",
   handoffFacts: "crates/ono-handoff/src/facts.rs",
@@ -88,32 +90,48 @@ const rules = {
   an_unasked_prompt_waits: ["handoffView", "PromptFact::Unknown(why) => (PromptState::Unknown,", "PromptFact::Unknown(why) => (PromptState::Queued,"],
   // Which program onod runs for a project, from specs/handoff-adapter.spock.
   runs_the_file_at_the_path: ["adapter", "Program::start(&copy)", "Program::start(Path::new(&approved.path))"],
-  looks_only_when_it_is_set: ["adapter", "        check(self.state, self.project, &approved.sha256)?;\n", ""],
+  looks_only_when_it_is_set: ["adapter", "self.adapters.whole(self.project, &approved.sha256)?", "self.adapters.copy(self.project, &approved.sha256)"],
   sets_it_where_no_password_is_asked: ["handoffCommand", "if !machine.asks_for_a_password()? {", "if !machine.asks_for_a_password()? && false {"],
   runs_what_another_project_has_approved: ["adapter", "Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),", `Err(error) if error.kind() == ErrorKind::NotFound => {
                 let file = self.file(project);
-                let all = file.parent().and_then(|directory| fs::read_dir(directory).ok()).into_iter().flatten().flatten();
-                Ok(all.filter_map(|entry| fs::read(entry.path()).ok())
+                let all = file.parent().and_then(|directory| std::fs::read_dir(directory).ok()).into_iter().flatten().flatten();
+                Ok(all.filter_map(|entry| std::fs::read(entry.path()).ok())
                     .filter_map(|text| serde_json::from_slice::<Approval>(&text).ok())
                     .find_map(|approval| approval.adapter))
             }`],
-  approves_the_file_as_it_is_by_then: ["handoffCommand", "    let adapters = machine.adapters();\n    let file =", `    let mut approval = approval.clone();
+  approves_the_file_as_it_is_by_then: ["handoffCommand", "    let adapters = machine.adapters();\n    let file =", `    let (mut approval, mut program) = (approval.clone(), program.to_vec());
     if let Some(adapter) = &mut approval.adapter {
-        adapter.sha256 = adapter::digest(Path::new(&adapter.path)).map_err(|e| e.to_string())?;
+        program = adapter::read(Path::new(&adapter.path)).map_err(|e| e.to_string())?;
+        adapter.sha256 = Digest::of(&program);
     }
-    let approval = &approval;
+    let (approval, program) = (&approval, &program[..]);
     let adapters = machine.adapters();
     let file =`],
   removes_it_before_a_person_agrees: ["handoffCommand", '    let done = "Removed.', '    let _ = std::fs::remove_file(machine.adapters().file(project));\n    let done = "Removed.'],
-  removes_only_the_copy: ["handoffCommand", "        adapter: None,\n    };\n    let done", `        adapter: machine.adapters().approved(project).ok().flatten(),
+  // Without the copy too, there would be nothing left to see of it.
+  removes_only_the_copy: ["handoffCommand", `        adapter: None,
     };
-    let done`],
+    let done = "Removed. Whatever only the project knows is unknown from now on.";
+    approve(machine, &approval, &[], done, no_sudo, out)`, `        adapter: machine.adapters().approved(project).ok().flatten(),
+    };
+    let done = "Removed. Whatever only the project knows is unknown from now on.";
+    let copy = approval.adapter.as_ref().map(|adapter| machine.adapters().copy(project, &adapter.sha256));
+    let program = copy.and_then(|copy| std::fs::read(copy).ok()).unwrap_or_default();
+    approve(machine, &approval, &program, done, no_sudo, out)`],
   one_file_for_all_projects: ["adapter", "let name = project.as_file_name();\n        match &self.place", 'let name = "all";\n        match &self.place'],
-  one_folder_for_projects_that_differ_in_capitals: ["adapter", 'state.join("adapters").join(project.as_file_name())', 'state.join("adapters").join(project.as_str())'],
+  one_folder_for_projects_that_differ_in_capitals: ["adapter", 'self.file(project).with_extension("")', 'self.file(project).with_file_name(format!("adapter.{}", project.as_str()))'],
   takes_the_path_of_the_person: ["program", '.env("PATH", PATH)', '.env("PATH", env::var_os("PATH").unwrap_or_default())'],
   names_the_copy_that_is_approved_by_then: ["adapter", "            self.aside = program.end();\n", "            self.aside = program.end();\n            self.by = self.adapters.approved(self.project).ok().flatten();\n"],
-  copies_under_one_name: ["adapter", "folder(state, project).join(sha256.as_str())", 'folder(state, project).join("adapter")'],
-  leaves_a_copy_that_is_there: ["adapter", "    let folder = folder(state, project);\n    DirBuilder", "    if copy(state, project, &digest).exists() {\n        return Ok(digest);\n    }\n    let folder = folder(state, project);\n    DirBuilder"],
+  copies_under_one_name: ["adapter", "self.folder(project).join(sha256.as_str())", '{ let _ = sha256; self.folder(project).join("adapter") }'],
+  leaves_a_copy_that_is_there: ["asRoot", '/bin/mv -f "$new" "$1" && shift 3', '{ [ -e "$1" ] || /bin/mv -f "$new" "$1"; } && shift 3'],
+  // The file is exchanged after a person has seen its digest.
+  keeps_whatever_it_is_given: ["asRoot", 'if [ "${sum%% *}" != "$2" ]; then', "if false; then"],
+  // The copy is exchanged after onod has looked at it. This is where the copies were at first.
+  keeps_the_copies_where_the_user_can_write: ["adapter", 'self.file(project).with_extension("")', `{
+            let file = self.file(project);
+            let root = file.ancestors().nth(2).unwrap_or(&file);
+            root.join("state/adapters").join(project.as_file_name())
+        }`],
   // How many of them run at a time.
   runs_a_project_twice_at_once: ["adapter", "while !is_next(&lines) {", "while false && !is_next(&lines) {"],
   leaves_the_program_when_it_is_answered: ["program", `        if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
@@ -139,6 +157,8 @@ const rules = {
 `],
   a_busy_project_holds_up_the_line: ["adapter", "line.and_then(VecDeque::front) == Some(&number)", "line.is_some() && lines.of.values().flatten().min() == Some(&number)"],
   two_places_for_the_machine: ["adapter", "line.and_then(VecDeque::front) == Some(&number)", "line.and_then(VecDeque::front) == Some(&number) && lines.of.values().filter_map(VecDeque::front).filter(|other| **other < number).count() < 2"],
+  goes_on_for_nobody: ["program", "if !is_waited_for() {", "if !is_waited_for() && false {"],
+  stays_in_the_line_for_nobody: ["adapter", "} else if !is_waited_for() {", "} else if !is_waited_for() && false {"],
   // What the program is asked, and which of its answers count, from specs/handoff-answers.spock.
   an_early_end_is_no_evidence: ["handoffProject", "Err(why) => (not_answered(), Some(why)),", "Err(Failure::Ended) => { let now = ono.now(); (vec![Observed { fact: ActionFact::Unknown(Why::NoEvidence), asked_at: now, answered_at: now }], None) }\n            Err(why) => (not_answered(), Some(why)),"],
   a_time_limit_is_missing: ["handoffProject", "Err(why) => (unseen(ContentFact::Unknown, read_at), Some(why)),", "Err(Failure::TooSlow) => { let now = ono.now(); (Observed { fact: ContentFact::Missing, asked_at: now, answered_at: now }, None) }\n            Err(why) => (unseen(ContentFact::Unknown, read_at), Some(why)),"],
@@ -377,7 +397,7 @@ const rules = {
   an_open_session_gets_the_note: ["background","let [session] = candidates[..] else {","let open: Vec<_> = candidates.iter().copied().filter(|s| !s.ended()).collect();\n    let candidates = if open.is_empty() { candidates } else { open };\n    let [session] = candidates[..] else {"],
   // crates/ono/drive/settle.mjs
   no_approval_is_needed: ["deciding", "approved.map(Question::Decide)", "Some(Question::Decide(approved.unwrap_or_else(|| Decision { message: settle.message.clone(), session: settle.session.clone(), attempt: settle.attempt.clone(), action: settle.action, seen: 0 })))"],
-  anybody_can_write_the_approval: ["admin", "!found.is_file() || found.uid() != self.owner || found.mode() & 0o022 != 0", "!found.is_file() || found.uid() != self.owner"],
+  anybody_can_write_the_approval: ["admin", "!found.is_file() || !is_only_of(self.owner, &found)", "!found.is_file() || found.uid() != self.owner"],
   any_message_is_approved: ["decision", "(found.settle() == *settle).then_some(found)", "{ let mine = Decision { message: settle.message.clone(), ..found }; (mine.settle() == *settle).then_some(mine) }"],
   any_session_is_approved: ["decision", "(found.settle() == *settle).then_some(found)", "{ let mine = Decision { session: settle.session.clone(), ..found }; (mine.settle() == *settle).then_some(mine) }"],
   any_attempt_is_approved: ["decision", "(found.settle() == *settle).then_some(found)", "{ let mine = Decision { attempt: settle.attempt.clone(), ..found }; (mine.settle() == *settle).then_some(mine) }"],
@@ -385,7 +405,7 @@ const rules = {
   the_approval_forgets_what_was_shown: ["decision", "(found.settle() == *settle).then_some(found)", "(found.settle() == *settle).then_some(Decision { seen: u32::MAX, ..found })"],
   ono_settles_without_a_password: ["prompt", "if !machine.asks_for_a_password()? {", "if false {"],
   an_older_worker_is_asked: ["deciding", "                self.questions.is_known,\n", "                true,\n"],
-  onod_does_not_wait_for_the_hello: ["daemon", "    wait_for_hello(shared)?;\n    let late", "    let late"],
+  onod_does_not_wait_for_the_hello: ["daemon", "    if !wait_for_hello(shared, || has_time() && (until.is_none() || !gone(stream)))? || !has_time()\n    {", "    if !has_time() {"],
   the_last_worker_counts_for_the_next: ["deciding", "self.questions.is_known = false;", ""],
   a_lost_connection_is_a_yes: ["deciding", "\"the connection to the worker broke, so it is not known whether the prompt was settled: run this again\"", "return Ok(Told::Settled)"],
   a_lost_connection_is_a_no: ["deciding", "\"the connection to the worker broke, so it is not known whether the prompt was settled: run this again\"", "\"Nobody has to decide about this prompt any more.\""],
@@ -598,7 +618,7 @@ if (isOfOno) {
 } else if (["stops", "turns_alone", "switches", "files", "files_alone", "steps", "closes", "resumes"].includes(model)) {
   copy("crates/onod/examples/park.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/rex_server.rs");
-} else if (["asking", "asking_three_questions", "asking_one_that_only_answers", "asking_one_that_never_answers", "driven_runs", "driven_runs_of_which_two_hang"].includes(model)) {
+} else if (["asking", "asking_three_questions", "asking_one_that_only_answers", "asking_one_that_never_answers", "driven_runs", "driven_runs_of_which_two_hang", "driven_runs_whose_callers_hang_up"].includes(model)) {
   copy("crates/onod/examples/handoff_adapter.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/examples/handoff_adapter/asking.rs");
   copy("crates/onod/examples/handoff_adapter/runs.rs");

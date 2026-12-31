@@ -10,14 +10,18 @@ use ono_handoff::{
     names::Scope,
     record::{ContentRef, Task},
 };
-use onod::handoff::adapter::Failure;
+use onod::handoff::adapter::{Asking, Failure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
-    sync::mpsc::{Receiver, TryRecvError, channel},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, TryRecvError, channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -56,14 +60,23 @@ enum Phase {
     Over,
 }
 
+/// What the call returned.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum End {
+    Answered,
+    OutOfTime,
+    /// Nobody waited for it.
+    Left,
+}
+
 struct Call {
     project: Project,
     /// As far as the model is.
     phase: Phase,
     came: Option<Instant>,
     result: Option<Receiver<Result<(), Failure>>>,
-    /// What the call returned.
-    was_answered: Option<bool>,
+    end: Option<End>,
+    is_waited_for: Arc<AtomicBool>,
     /// In steps of the model.
     age: u32,
     ran_for: u32,
@@ -102,7 +115,8 @@ impl Machine {
                 phase: Phase::NotYet,
                 came: None,
                 result: None,
-                was_answered: None,
+                end: None,
+                is_waited_for: Arc::new(AtomicBool::new(true)),
                 age: 0,
                 ran_for: 0,
             };
@@ -180,8 +194,10 @@ cat > /dev/null"#
         call.phase = Phase::Waits;
         call.came = Some(Instant::now());
         call.result = Some(told);
+        let is_waited_for = Arc::clone(&call.is_waited_for);
         thread::spawn(move || {
-            let mut asking = setup.asking(&id);
+            let is_waited_for = || is_waited_for.load(Ordering::Relaxed);
+            let mut asking = Asking::new(&setup.adapters, &id, &setup.turns, &is_waited_for);
             let answer = asking.ask(&OfContent {
                 task: &task,
                 content: &content,
@@ -206,9 +222,10 @@ cat > /dev/null"#
                 Err(TryRecvError::Disconnected) => return Err("a call panicked".into()),
             };
             call.result = None;
-            call.was_answered = Some(match answer.as_ref().map_err(Failure::cause) {
-                Ok(()) => true,
-                Err(Failure::OutOfTime | Failure::NoTurn) => false,
+            call.end = Some(match answer.as_ref().map_err(Failure::cause) {
+                Ok(()) => End::Answered,
+                Err(Failure::OutOfTime | Failure::NoTurn) => End::OutOfTime,
+                Err(Failure::NobodyWaits) => End::Left,
                 Err(why) => return Err(why.to_string().into()),
             });
         }
@@ -230,7 +247,21 @@ cat > /dev/null"#
             .any(|(_, call)| phases.contains(&call.phase))
     }
     fn can_start(&self, name: Name) -> bool {
-        self.calls[&name].age < LIMIT && !self.has_another(name, &[Phase::Asks, Phase::Ends])
+        let call = &self.calls[&name];
+        let is_waited_for = call.is_waited_for.load(Ordering::Relaxed);
+        is_waited_for && call.age < LIMIT && !self.has_another(name, &[Phase::Asks, Phase::Ends])
+    }
+    /// Whoever has the project in the model has really let go of it already, so this one may have started. The model is a step behind.
+    fn is_ahead(&self, name: Name) -> bool {
+        let project = self.calls[&name].project;
+        let mut before = self.calls.iter().filter(|(other, call)| {
+            **other != name
+                && call.project == project
+                && matches!(call.phase, Phase::Asks | Phase::Ends)
+        });
+        let has_ended =
+            |(other, call): (&Name, &Call)| call.end.is_some() && !self.is_running(*other);
+        before.clone().next().is_some() && before.all(has_ended)
     }
     /// Of those that wait, in the order in which they came.
     fn before(&self, name: Name) -> impl Iterator<Item = Name> {
@@ -259,6 +290,7 @@ cat > /dev/null"#
             match call.phase {
                 Phase::NotYet | Phase::Over => false,
                 Phase::Ends => true,
+                _ if !call.is_waited_for.load(Ordering::Relaxed) => true,
                 Phase::Asks => !self.hanging.contains(&call.project) || call.age >= LIMIT,
                 Phase::Waits => {
                     call.age >= LIMIT || !self.has_another(*name, &[Phase::Asks, Phase::Ends])
@@ -298,6 +330,7 @@ cat > /dev/null"#
         for call in self.calls.values() {
             if let (Some(came), Phase::Waits | Phase::Asks) = (call.came, call.phase)
                 && call.age < LIMIT
+                && call.is_waited_for.load(Ordering::Relaxed)
                 && came.elapsed() + STEP / 6 > STEP * LIMIT
             {
                 return Err("this machine is too slow for the limit of a call".into());
@@ -340,6 +373,10 @@ impl Driven for Machine {
                 if self.before(name).any(|other| self.can_start(other)) {
                     return Ok(false);
                 }
+                self.hears()?;
+                if self.is_ahead(name) {
+                    return Ok(false);
+                }
                 let wait = if self.can_start(name) {
                     self.time_left()
                 } else {
@@ -352,16 +389,33 @@ impl Driven for Machine {
             }
             "it_is_answered" if phase == Phase::Asks && !self.hanging.contains(&project) => {
                 fs::write(self.file("go", name), "")?;
-                if !self.sees(SOON, |all| all.calls[&name].was_answered == Some(true))? {
+                if !self.sees(SOON, |all| all.calls[&name].end == Some(End::Answered))? {
                     return Ok(false);
                 }
                 Phase::Ends
             }
             "it_runs_out_of_time" if matches!(phase, Phase::Waits | Phase::Asks) => {
-                let is_out = |all: &Self| all.calls[&name].was_answered == Some(false);
+                let is_out = |all: &Self| all.calls[&name].end == Some(End::OutOfTime);
                 // Its time is over already. Another step later it would be too late.
                 let wait = if age >= LIMIT { STEP / 2 } else { A_MOMENT };
                 if !self.sees(wait, is_out)? {
+                    return Ok(false);
+                }
+                match phase {
+                    Phase::Asks => Phase::Ends,
+                    _ => Phase::Over,
+                }
+            }
+            // As `onod` sees that a connection has ended. Whether it does is in `tests/handoff.rs`.
+            "its_caller_hangs_up" if matches!(phase, Phase::Waits | Phase::Asks) => {
+                let call = self.call(name)?;
+                return Ok(age < LIMIT && call.is_waited_for.swap(false, Ordering::Relaxed));
+            }
+            "it_leaves_with_its_caller" if matches!(phase, Phase::Waits | Phase::Asks) => {
+                let has_hung_up = !self.calls[&name].is_waited_for.load(Ordering::Relaxed);
+                // Another step later others could be out of time.
+                let wait = if has_hung_up { STEP / 2 } else { A_MOMENT };
+                if !self.sees(wait, |all| all.calls[&name].end == Some(End::Left))? {
                     return Ok(false);
                 }
                 match phase {
@@ -410,7 +464,8 @@ impl Driven for Machine {
                     "age": call.age,
                     "ran_for": call.ran_for,
                     "was_answered": matches!(call.phase, Phase::Ends | Phase::Over)
-                        && call.was_answered == Some(true),
+                        && call.end == Some(End::Answered),
+                    "is_left": !call.is_waited_for.load(Ordering::Relaxed),
                 });
                 (name, told)
             })

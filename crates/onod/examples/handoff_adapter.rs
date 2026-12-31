@@ -110,7 +110,9 @@ fn begin(model: &str, root: PathBuf, seed: u64) -> Done<Box<dyn Driven>> {
         }
         "asking_three_questions" => Box::new(asking::Machine::new(root, 3, 2, seed)?),
         "asking_one_that_never_answers" => Box::new(asking::Machine::new(root, 2, 0, seed)?),
-        "driven_runs" => Box::new(runs::Machine::new(root, 1, seed)?),
+        "driven_runs" | "driven_runs_whose_callers_hang_up" => {
+            Box::new(runs::Machine::new(root, 1, seed)?)
+        }
         "driven_runs_of_which_two_hang" => Box::new(runs::Machine::new(root, 2, seed)?),
         _ => return Err(format!("there is no driver for {model}").into()),
     })
