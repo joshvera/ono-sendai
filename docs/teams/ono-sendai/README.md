@@ -7,7 +7,7 @@
 | `eng`, also the orchestrator | `executor`, `reviewer`, `lander`, `perf` |
 | `research` | `researcher`, `formalizer`, `critic`, `backlog`, `auditor` |
 
-Each agent reports to the lead that started it. The user decides on goals and designs.
+Each agent reports to the lead that its role belongs to. The user decides on goals and designs.
 
 ## From an idea to `main`
 
@@ -21,13 +21,18 @@ Each agent reports to the lead that started it. The user decides on goals and de
 | 6. Model | formalizer, then a reviewer | An approved spec whose broken variants fail |
 | 7. Offer | research to eng | eng accepts the task |
 | 8. Build | executor | A commit and the results of its checks |
-| 9. Review | reviewer, not the author, another model | APPROVE for that exact commit |
-| 10. Land | lander | The commit on `main`, and its CI passes |
-| 11. Check the outcome | research | It came about, or a new question goes to step 1 |
+| 9. Review | reviewer, not the author, another model | APPROVE for that exact commit, with the model of the reviewer |
+| 10. Land | lander | The same patch on `main`, and its CI passes |
+| 11. Deploy, if it has to be | eng, within what the user has allowed | It runs, and research is told |
+| 12. Check the outcome | research | It came about, or a new question goes to step 1 |
 
-**Most work skips steps.** A routine repair against an agreed requirement goes from 1 to 8. Steps 3 to 6 are for changes of behavior that are not trivial. Step 5 is not asked again within what was decided.
+**Most work skips steps.** A repair against an agreed requirement, and what the user asks eng for directly, go to eng at once. **eng decides whether a change of behavior is not trivial and writes that into the brief.** If it is, step 6 is needed also for a small repair, and eng asks research for it. The project's rule is that such a change lands only with a Spock spec and a drive test that replays it against the real code. Step 5 is not asked again within what was decided.
 
-Specs are reviewed by eng's reviewers: research asks eng for one.
+**The way back:** if the model shows that the design is wrong, it goes to step 3, and to the user again if what they decided changes. Conflicts and findings go to the author of the commit.
+
+Specs are reviewed by eng's reviewers: research asks eng for one, and eng passes the verdict on.
+
+Offers in step 7 need the role inbox (RFD 0017), which is not used live yet. Until then the two leads send each other prompts.
 
 ## Two loops beside it
 
