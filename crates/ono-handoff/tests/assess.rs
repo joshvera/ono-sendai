@@ -5,7 +5,7 @@ use std::fs;
 
 use ono_handoff::facts::{
     AboutPrompt, ActionFact, Assessment, Busy, ContentFact, Hold, Holder, MatchInPart, Observed,
-    OnoFacts, PromptFact, Reply, Why, WhyNoHolder, assess,
+    OnoFacts, PromptFact, Reply, Why, WhyNoHolder, assess, whose_end_matters,
 };
 use ono_handoff::git::GitStore;
 use ono_handoff::names::{FieldName, Revision, Timestamp};
@@ -785,6 +785,38 @@ fn a_proved_turn_is_held_unless_ono_says_now_that_its_own_session_has_ended() {
         let found = about(&start("s", 1), &ono, started);
         assert!(is_held(&found), "{what}: {session:?}");
     }
+}
+
+/// Whoever asks ono needs this answer for no other prompt.
+#[test]
+fn the_end_of_a_session_matters_only_for_a_turn_that_is_unconfirmed() {
+    let asked_of = |start: &Start, content| whose_end_matters(start, &reply(content));
+    let prompt = start("s", 1);
+    let unconfirmed = || submission("running", Some("unconfirmed"));
+    let session = "h:session-a".try_into().unwrap();
+    assert_eq!(asked_of(&prompt, unconfirmed()), Some(session));
+
+    let mut queued = unconfirmed();
+    queued["submission"]["delivery"] = json!("followUp");
+    let mut of_another = unconfirmed();
+    of_another["submission"]["agentId"] = json!("h:session-b");
+    for other in [
+        queued,
+        of_another,
+        submission("running", None),
+        submission("completed", None),
+        submission("running", Some("not_linked")),
+        submission("failed", Some("busy")),
+        json!({ "error": { "code": "unknownSubmission" } }),
+        Value::Null,
+    ] {
+        assert_eq!(asked_of(&prompt, other.clone()), None, "{other}");
+    }
+    let mut created = start("s", 1);
+    created.how = How::Create {
+        key: "a-create-key".try_into().unwrap(),
+    };
+    assert_eq!(asked_of(&created, unconfirmed()), None);
 }
 
 /// ono can give any other one to the next holder of the role, and says nothing of that.

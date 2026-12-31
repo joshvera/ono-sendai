@@ -89,6 +89,20 @@ name!(
     "a project ID",
     |text| is_id(text, 1) && stored_length(text) <= 200
 );
+impl ProjectId {
+    /// As a part of a file's name. No two projects have the same, also where the disk does not tell case apart.
+    pub fn as_file_name(&self) -> String {
+        let mut name = String::new();
+        for byte in self.0.bytes() {
+            if byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-') {
+                name.push(char::from(byte));
+            } else {
+                name.push_str(&format!("%{byte:02x}"));
+            }
+        }
+        name
+    }
+}
 name!(
     /// One task in a project. It is also part of a name in the store, and lowercase since a disk may not tell case apart.
     Scope,
@@ -177,7 +191,8 @@ name!(
 );
 
 impl Digest {
-    pub(crate) fn of(bytes: &[u8]) -> Self {
+    /// Of these bytes.
+    pub fn of(bytes: &[u8]) -> Self {
         Self(hex(&Sha256::digest(bytes)))
     }
 }

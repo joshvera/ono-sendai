@@ -80,7 +80,7 @@ const rules = {
   a_start_can_be_rewritten: ["history", "find(|start| !now.contains(start))", "find(|_| false)"],
   a_start_can_be_moved: ["history", "find(|(n, start)| now.get(*n) != Some(start))", "find(|_| false)"],
   a_start_can_come_late: ["history", "find(|start| start.against != revision && !has_id(before, start))", "find(|_| false)"],
-  one_name_for_two_tasks: ["git", "name.push_str(&format!(\"%{byte:02x}\"));", "name.push(char::from(byte.to_ascii_lowercase()));"],
+  one_name_for_two_tasks: ["names", "name.push_str(&format!(\"%{byte:02x}\"));", "name.push(char::from(byte.to_ascii_lowercase()));"],
   // Reading.
   does_not_heed_the_wake: ["history", "&& Some(known) > readable", "&& false"],
   does_not_notice_another_history: ["history", ".is_none_or(|entry| entry.tip.record != wake.record)", ".is_none()"],

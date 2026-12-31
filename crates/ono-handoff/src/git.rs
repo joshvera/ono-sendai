@@ -46,17 +46,8 @@ pub struct Published {
 /// `refs/ono-handoff/v1/<project>/<scope>`. In the project, each byte but `a-z`, `0-9`, `_` and `-` is `%` and two digits: Git
 /// refuses some of them in a name, and a disk may not tell uppercase from lowercase.
 pub fn ref_of(task: &Task) -> String {
-    let mut name = String::from(NAMESPACE);
-    for byte in task.project.as_str().bytes() {
-        if byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-') {
-            name.push(char::from(byte));
-        } else {
-            name.push_str(&format!("%{byte:02x}"));
-        }
-    }
-    name.push('/');
-    name.push_str(task.scope.as_str());
-    name
+    let (project, scope) = (task.project.as_file_name(), &task.scope);
+    format!("{NAMESPACE}{project}/{scope}")
 }
 
 /// None if [`ref_of`] never gives this name.

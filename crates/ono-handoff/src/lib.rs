@@ -29,8 +29,10 @@
 //!   work is over. That is a decision of a person or of the owner, and proves nothing of the start.
 //! - A revision that brings a start names the offer that it is for in its evidence. [`store::Whole::offer_behind`] finds that one,
 //!   whatever later revisions name.
+//! - ono asks a project through a program of its own, for which [`adapter`] has the lines, the trait and the function.
 //! - How far the work has come is not judged here. That is the product's own matter, by what it retains now.
 
+pub mod adapter;
 pub mod facts;
 pub mod git;
 mod history;

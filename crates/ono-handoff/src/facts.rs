@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::names::{FieldName, SessionAddress, StartId, Timestamp};
@@ -151,7 +152,8 @@ pub trait ProductFacts {
     fn work(&self, record: &Record) -> Observed<WorkFact>;
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WorkFact {
     Open,
     /// The task leaves the pending view.
@@ -159,7 +161,8 @@ pub enum WorkFact {
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ContentFact {
     Matches,
     /// Another content is retained there now.
@@ -276,10 +279,32 @@ pub enum Why {
 }
 
 /// Which fields of a receipt agree with a start, and which are not proved. It has the names of the fields only.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "Fields", into = "Fields")]
 pub struct MatchInPart {
     by: Vec<FieldName>,
     unproved: Vec<FieldName>,
+}
+
+/// [`MatchInPart`] as it is written.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Fields {
+    by: Vec<FieldName>,
+    unproved: Vec<FieldName>,
+}
+
+impl TryFrom<Fields> for MatchInPart {
+    type Error = &'static str;
+    fn try_from(Fields { by, unproved }: Fields) -> Result<Self, Self::Error> {
+        Self::new(by, unproved).ok_or("this is no match in part")
+    }
+}
+
+impl From<MatchInPart> for Fields {
+    fn from(MatchInPart { by, unproved }: MatchInPart) -> Self {
+        Self { by, unproved }
+    }
 }
 
 impl MatchInPart {
@@ -478,6 +503,17 @@ pub fn whom_to_ask(record: &Record, project: &Reply) -> Option<SessionAddress> {
         Named::IfItLives(session) => Some(session),
         Named::Known(_) => None,
     }
+}
+
+/// The session about which `agents_get` has to be asked for [`AboutPrompt::session`], by the answer about the prompt of this start. None
+/// if its end could clear nothing: the start was no prompt, the prompt is not `unconfirmed`, or it was not for its session alone.
+pub fn whose_end_matters(start: &Start, reply: &Reply) -> Option<SessionAddress> {
+    let How::Prompt { session, request } = &start.how else {
+        return None;
+    };
+    let fact = replies::prompt(&reply.content, session, request, Busy::Unknown);
+    let is_open = fact == PromptFact::Unknown(Why::Unconfirmed);
+    (is_open && replies::is_for_its_session_alone(&reply.content)).then(|| session.clone())
 }
 
 fn holder(record: &Record, ono: &OnoFacts, read_at: Timestamp) -> (Observed<Holder>, Option<u64>) {
