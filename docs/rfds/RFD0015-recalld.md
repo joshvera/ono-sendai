@@ -1,10 +1,10 @@
 # RFD 0015: `recalld`, a memory of past sessions on the machine
 
-- Status: Draft. The readers of step 1 are written. Their review found that a session can be in several files at once and that `agy` names no folder, and sections 2 to 7 now answer that. Not reviewed again
+- Status: Draft. Section 6 (wordings, hits of one session) and section 14 (a reranker) were changed after the reranker's test, and nobody has reviewed that. The readers of step 1 are written. Their review found that a session can be in several files at once and that `agy` names no folder, and sections 2 to 7 now answer that. Not reviewed again
 - Date: 2026-12-30
 - Issue: [#103](https://github.com/joshvera/ono-sendai/issues/103)
 - Models: [`specs/recalld.spock`](../../specs/recalld.spock)
-- Measurements: [transcripts as a record](../research/2026-12-30-transcripts-as-a-record.md), [embeddings and search](../research/2026-12-30-embeddings-and-search.md), [vectors against keywords](../research/2026-12-30-vectors-against-keywords.md)
+- Measurements: [transcripts as a record](../research/2026-12-30-transcripts-as-a-record.md), [embeddings and search](../research/2026-12-30-embeddings-and-search.md), [vectors against keywords](../research/2026-12-30-vectors-against-keywords.md), [a reranker](../research/2026-12-30-reranker-test.md)
 
 ## Summary
 
@@ -28,7 +28,7 @@ An agent cannot look up what was said or done in an earlier session, and the har
 |---|---|
 | Step 1: the redactor, and readers for all four harnesses | Step 4: `onod`'s journal of roles, and searching by role or `ono` project |
 | Step 2: the daemon, the record, `status`, `forget`, `redact` | Step 5: `scan` (SQL for agents) |
-| Step 3: the index by keywords, `recalld mcp`, `search`, `open`, `scope` | Step 6: vectors, if a test on the queries that agents really send speaks for them |
+| Step 3: the index by keywords, `recalld mcp`, `search`, `open`, `scope` | Step 6: vectors or a reranker, if a test on the queries that agents really send speaks for them |
 
 # Part 1: steps 1 to 3
 
@@ -317,16 +317,35 @@ So whoever wants to know the parent asks the reader, and does not look for a fie
 
 | Tool | Takes | Returns |
 |---|---|---|
-| `search` | `queries`: one to four wordings of the same question; optional `scope`, `harness`, `folder`, `since`, `until`, `kinds`, `limit` (10, at most 50) | for each hit: address, time, harness, folder, kind, source, and up to 500 characters around it. And `scope`, `complete`, `behind`, `skipped`, and `beyond: {all: {hits, behind}}` |
+| `search` | `queries`: one to four wordings of the same question; optional `scope`, `harness`, `folder`, `since`, `until`, `kinds`, `limit` (10, at most 50) | for each hit: address, time, harness, folder, kind, source, and up to 500 characters around it. And `scope`, `complete`, `behind`, `skipped`, `asWords`, and `beyond: {all: {hits, behind}}` |
 | `open` | `address`; optional `before`, `after`, `as`: `"text"` (if nothing is said) or `"lines"` | what is around the address, up to 20,000 characters, and the address to go on from. `text` is the events as plain text, with one short line ahead of each: number, time, source, tool, and the address of its long result. `lines` is the stored lines |
 | `scope` | nothing | who the caller is taken for and why, what its search covers, how many sessions that is, how many are behind, and the machine's name |
 
 - **`scope`** is `"session"` (the caller's, with its subagents), `"repository"` or `"all"`. **If nothing is said, it is the repository** of the caller's session, with all its worktrees, and without a repository the folder (for a session of `agy`, see "Where a session worked" in section 2). Every answer says which was used and how much there is beyond it, and the tool's description says to widen. Step 4 adds `"role"` and `"project"`.
-- **Up to four wordings in one call.** The tool's description asks for them: different words for the same thing, such as those that the text itself would have used. In each, the words are quoted for FTS5, stop words are left out, and the others are joined by OR and ranked by `bm25`. What stands in quotation marks is one phrase. So no wording is a syntax error. The best 50 of each are joined by reciprocal rank fusion (k = 60), and if two are equal, the newer one comes first.
+- **Up to four wordings in one call.** The tool's description asks for them: different words for the same thing, such as those that the text itself would have used. It also names what FTS5 understands: phrases in quotation marks, `AND`, `OR`, `NOT`, parentheses, and `*` at the end of a word.
+- **Each wording is first run as it was written.** If FTS5 calls it a syntax error, or it finds nothing in the scope, it is run as words: quoted for FTS5, without stop words, joined by OR, and with what stands in quotation marks as one phrase. So no wording fails for its syntax, and `asWords` names those that were run so. Both are ranked by `bm25`. The best 50 of each wording are joined by reciprocal rank fusion (k = 60), and if two are equal, the newer one comes first.
 - **They are one search:** one pass, one snapshot of each database, one answer. For `forget` and `redact` it is running until that answer is out, text of the hits included (section 7).
 - **Searching itself may take 3 seconds.** Then SQLite is interrupted. `skipped` names the wordings that were not finished, and `complete` is `false`.
 - **`hits` beyond the scope** says how many of the best 50 of each wording, over everything, lie outside of it. All that match would be no useful number, since one common word is enough to match.
-- **No more than two hits come from one session, and no more than four from a session together with its subagents**, with the number of the others. A long attempt that was given up has many passages, and would else push out the short session that decided the matter.
+- **No more than four hits come from one session, and no more than six from a session together with its subagents**, with the number of the others. A long attempt that was given up has many passages, and would else push out the short session that decided the matter.
+
+**Why as written, and why four.** Counted on the 340 English questions of the [reranker's test](../research/2026-12-30-reranker-test.md), four wordings each, without a model. How many have the answer, or at least a passage of its session, in the first 8:
+
+| Wordings | Most hits of a session | The answer | Its session |
+|---|--:|--:|--:|
+| As words only (the last draft) | 2 | 121 | 313 |
+| As words only | no limit | 170 | 306 |
+| **As written, else as words** | 2 | 143 | 311 |
+| | 3 | 163 | 308 |
+| | **4** | **173** | **306** |
+| | 5 | 177 | 305 |
+| | no limit | 185 | 305 |
+
+- **A low limit loses the passage and hardly ever the session.** An agent can still open that session, but has to find the place in it.
+- **These numbers are from after the test**, on the questions that suggested the change, so they are likely too good. Whoever wrote the wordings had been asked for FTS5 queries, and 1,100 of the 1,360 had an operator. Agents may write otherwise. Step 3's trial shows it.
+- Without the second run, a wording that finds nothing adds nothing. That found 189 instead of 185 without a limit. The second run is there for agents that write whole sentences, of which FTS5 wants every word.
+- The six for a session with its subagents was not measured.
+
 - **A line that was given up** by a rewind can be found, and the hit says so (section 4).
 - **`open` stays in one source.** At the beginning of a file that a rewind in Codex began, it also names the address of the line that the conversation goes on from: in the other files, the last one ahead of this number that was not given up.
 
@@ -505,7 +524,7 @@ By the project's rule each step lands with its drive, in `crates/recalld/drive/`
   - an answer during the first import, during a `rebuild` and during a long `redact` says that it is behind
   - a harmless mark in an answer after the harness has decoded the JSON
   - no hit from an earlier search, also if a script in Codex made the call
-  - four wordings, of which one is only stop words, one has FTS5's own signs, and one runs out of time
+  - four wordings, of which one is only stop words, one is a syntax error in FTS5, one is valid and finds nothing, and one runs out of time. A valid one with `AND`, a phrase or `NOT` is run as written
   - from the record alone, for each harness: the wordings of a search, its scope, its hits in their order, and what was opened then
 - **Then it is tried.** Nothing shows yet that agents will search: about 1 in 100 looked into an old transcript by itself, though nobody had told them that they could ([measurements](../research/2026-12-30-transcripts-as-a-record.md)). After two weeks of real work a person looks in the record, where the calls are: how many sessions searched unasked, how often a hit was opened, and whether it was of use. Steps 4 to 6 wait for that.
 
@@ -569,6 +588,30 @@ If vectors come, this is known:
 - **Each vector has the name of its model**, and vectors of two models are never compared.
 - **After a year** there would be 12 million at the rate of the last week, or 2.7 million without Codex's `guardian` sessions (idea 3). The first is too much for a background program.
 
+### A reranker instead
+
+Keywords find 50 passages, and a small model on this machine puts them in order. **It is not in the first version.** In the [test](../research/2026-12-30-reranker-test.md) of 340 public questions, keywords alone were those of the last draft, without a limit for each session:
+
+| | Answer in the first 8 | Search, median | Over 2 s |
+|---|--:|--:|--:|
+| Keywords | 170 | 0.2 s | not counted |
+| `bge-reranker-v2-m3` | 215 | 3.3 s | 95 of 100 |
+| `gte-reranker-modernbert-base` | 223 | 1.7 s | 29 of 100 |
+
+- **By the rule fixed before the test it failed**: `bge`, which the rule names, was to take at most 500 ms.
+- **The user then allowed about 2 s.** `gte` fits that in the median, but it was picked after the results. Its median was between 0.8 and 2.2 s in three runs, by how hot and busy the Mac was. It needs about 2 GB of memory.
+- **It was not compared with the keywords of section 6 as they are now**, which find more without a model.
+
+**The next test.** The rule is a proposal. It is fixed before the first run.
+
+1. **When:** after step 3's trial, on the searches in the record (section 11). At least 200 questions, chosen before anything is ranked. The passages and questions stay on this machine, apart from what the judges in step 3 read.
+2. **Two arms:** keywords as in section 6, and `gte` over the first 50 of the same keywords, before the limit for each session. Both then get that limit.
+3. **Judging:** the first 8 of both arms are put together and shuffled. A judge says of each passage whether it answers the question, and does not know which arm found it. The user says beforehand which model judges, since it reads text from their sessions.
+4. **Time:** each search is run on the Mac in ordinary use, with load and thermal level noted. No run is thrown out for them. If the order is not there 3 s after the search began, the keywords' order is given, **and that is what is judged**. So slow searches count against the reranker.
+5. **Worth building if** the reranker answers at least 5 more per 100 in the first 8, the 95% interval lies above 0, and the median is at most 2 s. The share of searches that fell back is reported.
+
+If it passes, it is a part that can be left out: without the model, or if it is late, the search goes on with keywords, as with vectors.
+
 ## 15. Ideas to vet
 
 > **None of these is part of the design.** They go beyond the decisions of 2026-12-30 (issue #103) or against them, and wait for the user. One that is accepted moves into part 1. One that is refused moves to "Alternatives" with the reason.
@@ -588,7 +631,7 @@ If vectors come, this is known:
 | 11 | **Signs of how it ended** (critic) | Each passage is marked with plain facts: the command failed, the turn was interrupted or rewound, a commit followed. They are a filter, and later may count in the ranking | A reader for each harness, and wrong guesses. "The person corrected the agent" cannot be told safely | Failed, interrupted and rewound as a filter: yes. Ranking by it: only after a test |
 | 12 | **A hint when a file is touched** (critic) | An index of files and commands. A hook tells the agent in one line that earlier sessions failed at the file that it opens | **Against "an agent has to ask".** A hook at each tool call, noise, and a way in for text from old sessions. The index alone is a cheap filter for `search` (`path`) | The filter: yes. The hook: not now |
 | 13 | **Keep less of what is old** (critic) | **Against "nothing expires".** After some months, results of tools are replaced by a pointer to git or dropped, and the rest is kept | An old address may open less than it did. It is the only answer to 90 GB a year other than a larger disk | Not now. Look at `recalld status` after three months |
-| 14 | **Rank again when reading, instead of vectors** (critic) | Keywords find 50 candidates, for several wordings at once, and a small local model puts them in order. At most one vector for each session | A model that has to be warm, and by the critic's guess 150 to 400 ms for each search. What shares no word with the question is not found | Not tested. The four keyword queries, read one after the other, hold an answer in their top 5 for at least 90 of 100 questions, and the joined top 5 for 77. So ranking again has up to about 13 to win. Worth a test before any vectors |
+| 14 | **Rank again when reading, instead of vectors** (critic) | Keywords find 50 candidates, for several wordings at once, and a small local model puts them in order. At most one vector for each session | A model that has to be warm, and 1.7 s for each search as measured, where the critic guessed 150 to 400 ms. What shares no word with the question is not found | Tested on public questions: more answers, and too slow for the first rule. Not in the first version. A new test is in section 14 |
 | 15 | **No daemon** (critic) | **Against the decision for a daemon.** Each `recalld mcp` reads and writes the SQLite file itself, and a job every 15 minutes copies files | Every agent's process writes to the same index, the first search after a pause has to catch up by itself, and none can keep a model warm. That a daemon holds files open is no longer a reason (section 2) | No, but it is closer than it was. If there is to be no model at all, look again |
 | 17 | **`why`: from a line of code to the session** (critic) | A commit is tied to the session and the turns that made it, and `why(path, lines)` goes from `git blame` to them. The critic would keep this in `refs/notes` | Finds only what ended in a commit, and a squash or rebase changes its ID. **Notes in git can be pushed, and would put text from sessions into a public repository** | As a filter of `search` (`commit`, beside idea 12's `path`): yes, after `search`. In git's notes: no |
 | 18 | **Rules become checks** (critic) | What a person corrects twice is proposed as a hook, a test, a linter's rule or a skill, in a diff that a person merges. Only what cannot be checked becomes a note | Works for rules, not for facts. Somebody has to review each. Not a part of `recalld` | Yes, as one sentence in the orchestrator's instructions, which costs no code. Idea 1 stays for the rest |
