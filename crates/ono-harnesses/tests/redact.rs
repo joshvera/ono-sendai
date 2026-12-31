@@ -137,6 +137,7 @@ fn the_name_of_a_field_says_what_its_string_is() {
         ("passphrase", "one two three"),
         ("token", "a1B2c3d4e5F6g7H8 \"x\""),
         ("api_key", "a1B2c3d4"),
+        ("primaryKey", "q1Zt9e3779b1Xw8rLm4Vb7Nc2Hd5Jf6Gk0Pa3Sy=="),
     ] {
         assert_eq!(
             line(json!({ "a": 1, name: value, "z": "horse" })),

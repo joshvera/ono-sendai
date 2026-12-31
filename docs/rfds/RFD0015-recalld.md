@@ -184,7 +184,7 @@ Each row is a test in `crates/ono-harnesses`.
 | | Before | Now |
 |---|---|---|
 | `password: Tr0ub4dor&xyz=1` | `&xyz=1` was left over | a value without quotes ends at `&` only in a URL: after `://`, or after a `?` with a field. In a form such as `password=x&page=2` the fields behind it go too |
-| `cache key: build-a81b…`, `public key: …` | taken out, though it is no secret | `key` after `cache`, `object`, `partition`, `primary`, `foreign`, `idempotency` or `public` is no secret's name, if the name ends there. After other names a UUID or 40 hex digits are still taken out, since tokens look like that too |
+| `cache key: build-a81b…`, `public key: …` | taken out, though it is no secret | `key` after `cache`, `object`, `partition`, `foreign`, `idempotency` or `public` is no secret's name, if the name ends there. `primary` is not among them, since Azure calls its access keys "Primary Key". After other names a UUID or 40 hex digits are still taken out, since tokens look like that too |
 | A secret from another line | kept where nothing marks it | looked for in the whole session (`Secrets`). One without a digit only if it has 12 characters or more and one of them is no letter, or a placeholder such as `password: something` would take that word out of the whole session |
 | More than 256 different secrets | the others were not looked for | 1,000 for a session, and 16 MiB of them. `Secrets::has_more` says if a session has more, for `status`. All are looked for in one go, by a table of their first 8 bytes |
 | A label from before | `[REDACTED:named-secret]: x` took out `x` | a label names no secret, so `recalld redact` does not take out what stands behind one |

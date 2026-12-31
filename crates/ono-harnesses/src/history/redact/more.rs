@@ -1008,7 +1008,6 @@ mod tests {
                 "S3_OBJECT_KEY",
                 "s3ObjectKey",
                 "partitionKey",
-                "primary key",
                 "foreign_key",
                 "Idempotency-Key",
                 "public key",
@@ -1032,6 +1031,11 @@ mod tests {
                 "publicSecretKey",
                 "private_key",
                 "cache_api_key",
+                // Azure has its access keys under these names.
+                "Primary Key",
+                "primaryKey",
+                "PRIMARY_KEY",
+                "secondaryKey",
             ] {
                 hides(&format!("{name}: "), value, "");
                 hides(&format!("{{\"{name}\": \""), value, "\"}");

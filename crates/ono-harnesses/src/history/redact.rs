@@ -716,6 +716,7 @@ fn named_values(text: &str, lower: &str, marks: Marks, spans: &mut Vec<Span>) {
 
 /// `cache key`, `publicKey` and `S3_OBJECT_KEY`: whether the `key` that begins here is the
 /// last word of a name whose value anybody may see.
+/// `primary` is none of these: Azure has access keys that are called "Primary Key".
 fn names_no_secret(text: &str, key: usize) -> bool {
     const KINDS: &[&str] = &[
         "cache",
@@ -723,7 +724,6 @@ fn names_no_secret(text: &str, key: usize) -> bool {
         "idempotency",
         "object",
         "partition",
-        "primary",
         "public",
     ];
     let bytes = text.as_bytes();
