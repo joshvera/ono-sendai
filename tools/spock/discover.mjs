@@ -27,6 +27,7 @@ const slowSpecDrives = [
   "specs/heavy-queue.spock",
   "specs/heavy-switch.spock",
   "specs/host-watch.spock",
+  "specs/nested-hooks.spock",
   "specs/pr-bundles.spock",
   "specs/pr-watch.spock",
   "specs/report-tool.spock",

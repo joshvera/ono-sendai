@@ -246,10 +246,27 @@ fn refused(programs: &[Option<PathBuf>], refusal: Refusal) -> Refusal {
 /// since each version has its own, and so has Codex's daemon.
 fn is_nested(programs: &[Option<PathBuf>]) -> bool {
     let mut agents = agents(programs);
-    let Some(agent) = agents.next().and_then(name) else {
+    let Some(first) = agents.next().and_then(name) else {
         return false;
     };
-    agents.any(|program| name(program) == Some(agent))
+    let agent = nesting_name(first);
+    agents
+        .filter_map(name)
+        .any(|outer| nesting_name(outer) == agent)
+}
+
+/// A running `agy` can be renamed to `agy.<digits>.old` by its updater.
+/// Only nesting needs this equivalence. Shells, Codex's shared daemon and
+/// the three programs of a hosted Claude session still use exact names.
+fn nesting_name(file: &str) -> &str {
+    let stamp = file
+        .strip_prefix("agy.")
+        .and_then(|s| s.strip_suffix(".old"));
+    if stamp.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
+        "agy"
+    } else {
+        file
+    }
 }
 
 /// From the program that ran the hook upwards, without the shell in between.
@@ -451,6 +468,14 @@ mod tests {
             &["/ono", "/bin/sh", "/codex", "/node"],
             &["/ono", "/node"],
             &["/ono", "/bin/sh"],
+            &["/ono", "/pi", "/node"],
+            &["/ono", "/node", "/pi"],
+            &["/ono", "/agy", "/claude"],
+            &["/ono", "/claude", "/claude.12.old"],
+            &["/ono", "/codex", "/codex.12.old"],
+            &["/ono", "/pi", "/pi.12.old"],
+            &["/ono", "/node", "/node.12.old"],
+            &["/ono", "/agy", "/agy.12.old/tool"],
         ] {
             assert!(!chain(own), "{own:?}");
         }
@@ -464,8 +489,49 @@ mod tests {
             &["/ono", "/bin/sh", "/2.0/claude", "/bin/zsh", "/1.0/claude"],
             // Codex's daemon, which the Codex of some tab has started.
             &["/ono", "/bin/sh", "/daemon/codex", "/npm/codex", "/bin/sh"],
+            &["/ono", "/bin/sh", "/agy", "/bin/zsh", "/agy.123.old"],
+            &["/ono", "/agy.0.old", "/other/agy"],
+            &["/ono", "/agy.007.old", "/agy.184467440737095516160.old"],
         ] {
             assert!(chain(nested), "{nested:?}");
         }
+        for other in [
+            "agy.old",
+            "agy..old",
+            "agy.+1.old",
+            "agy.-1.old",
+            "agy.1a.old",
+            "agy.１２.old",
+            "agy.1.2.old",
+            "agy.1",
+            "agy.1.old.bak",
+            "agy.1.old (deleted)",
+            "agy-helper.1.old",
+            "xagy.1.old",
+            "AGY.1.old",
+            "agy.1.OLD",
+        ] {
+            assert!(!chain(&["ono", "agy", other]), "{other}");
+            assert!(!chain(&["ono", other, "agy"]), "{other}");
+        }
+    }
+
+    #[test]
+    fn an_updated_tab_refuses_a_nested_hook_but_the_nearest_tab_still_wins() {
+        let chain = ["ono", "sh", "agy", "zsh", "agy.47.old"];
+        let caller = Caller(
+            (10..)
+                .zip(chain)
+                .map(|(pid, name)| Ancestor {
+                    process: ProcessIdentity { pid, started: 1 },
+                    program: Some(name.into()),
+                    has_terminal: None,
+                })
+                .collect(),
+        );
+        let mut roots = Roots::from([("outer".into(), caller.0[4].process)]);
+        assert_eq!(session_of(&caller, &roots), Err(Refusal::Nested));
+        roots.insert("inner".into(), caller.0[2].process);
+        assert_eq!(session_of(&caller, &roots), Ok("inner"));
     }
 }
