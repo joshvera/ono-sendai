@@ -27,7 +27,8 @@ Each step is useful without the next one.
 - **Everybody else is there for one task**, and ends with it: workers, and the critics and reviewers who check them.
 - **Write it down once.** A small entry that lasts, and at most a wake that points to it. Nobody confirms that they have read it. That something was delivered does not mean that it was accepted.
 - **Chat is for discussion.** A change of scope or acceptance is recorded before anybody acts on it.
-- **Worker and orchestrator are roles too**, like those that a project defines. What this RFD says of a role goes for all of them. Today the code treats them differently: the orchestrator's role becomes vacant when its session ends, and a custom role goes on naming the ended session. Step 2 has to work for both.
+- **A lasting role is the orchestrator's or one that the project defines.** What this RFD says of a role goes for both alike, and only they can own a task. Every other session is a *worker*. That is a role in ono too, but many sessions have it at once, so it has no single holder, and `ono-handoff` refuses it as an owner.
+- **Today ono treats the two kinds of lasting role differently.** The orchestrator's role becomes vacant when its session ends, and a custom role goes on naming the ended session. A prompt to the orchestrator follows the role unless it is sent with `turn`, and one to the holder of a custom role stays with that session. Step 2 needs one meaning of "holds the role".
 - **A rule belongs in code, where that is possible.** The goal is that few checks live only in the instructions of a project or a role. An agent can forget an instruction, and a compaction can lose it.
 - **Agents use this through MCP tools**, and later perhaps through MCP events instead of typed wakes. New parts are written in Rust, or in TypeScript where ono already has it.
 - **ono has the mechanics, and the project has the policy.** ono does not decide what is accepted, what may start, or whether work is done.
@@ -49,12 +50,24 @@ The record does not say whether the work was accepted. That stays with the proje
 
 ## 3. What a new holder is told
 
-It reads the latest revision, asks ono and the project what is the case now, and calls `assess`. For each start there are **two questions, and neither answers the other**:
+It reads the latest revision, asks ono and the project what is the case now, and calls `assess`. For a start by a prompt there are **two questions, and neither answers the other**:
 
 - Did an agent get the prompt? ono knows that.
 - Was the work begun? Only the project knows that.
 
-An answer counts only if it was asked for after the record was read. What nobody can tell is `Unknown`, and **a task with an open question is held**. Other tasks go on.
+For a new agent and an action of the project's own there is only the second one. What nobody can tell is `Unknown`.
+
+An answer proves something only if it was asked for after the record was read. An earlier one still counts against its opposite: if the two disagree, the start is contradictory.
+
+**A task is held as long as one of its starts is not cleared up**, or a text that the record names is not known to be what it was. Other tasks go on. That is not the same as "something is unknown":
+
+| Start | Cleared up when |
+|---|---|
+| A prompt | ono says that an agent took it, or that it was refused and no evidence speaks for a start. If it was cancelled, or failed with an unknown end, the project has to prove that the work was begun or was not. **As long as ono can still deliver it, no proof helps** |
+| A new agent | The project proves that it was started. That it was not is not enough, since ono can still try again |
+| An action of the project's own | The project proves that it was begun or was not |
+
+Contradictory evidence keeps any of them open. Whether the work is over is another question again. If the project does not know, the task stays on the list as unknown, and is not held for that.
 
 Three answers are easy to misread:
 
@@ -68,9 +81,9 @@ Three answers are easy to misread:
 
 In a Git repository of the project's own on the machine, bare, with no worktree and no remote. Each task has one ref.
 
-- **A writer names the tip that it has read.** If two write at once, one wins, and the other is told `Stale` and reads again.
+- **A writer names the tip that it has read.** If two write different things at once, one wins. The other is told `Stale` and reads again, or `NotPublished` if it met the winner's lock, and then tries the same request again.
 - **Each request has an operation ID.** The same request again gets the first receipt, also after a crash. The same ID with other contents is refused.
-- **The list of open tasks is built anew each time** from the refs and the wakes. A lost cache or wake loses no task.
+- **The list of open tasks is built anew each time** from the refs, the wakes and what the project says is over. As long as a task's ref is there, a lost cache or wake does not lose the task.
 - **Damage holds that one task.** An older revision never stands in for a later one that cannot be read. If a task could be missing from the list, there is no list. If Git's list of packed refs cannot be trusted, the store answers for no task.
 - **A loss that nobody knows of cannot be seen.** If the store goes back to an older, sound state, only a wake, a receipt or an expected tip shows it. So "there is no such task" alone is no permission to start.
 
@@ -78,7 +91,7 @@ Git gives a move of a ref from an expected value and a history that can be check
 
 ## 5. What was decided
 
-- **Strict rules stay strict.** Seven rules have a looser version that would hold less. All seven stand, since each looser one either showed harm in a model or would have to rest on something that ono does not say.
+- **Strict rules stay strict.** For seven rules there was a looser version, and all seven stand. Most are about when a start is held. One is about what may be published: a new start has to be against the revision that brings it. [The research note](../research/2026-12-30-handoff-models.md#rules-that-were-decided) has each rule, its reason and its price.
 - **Some starts are therefore held for good**, for example a prompt whose agent was erased. The way out is a decision by a person or the owner that the work is over. It proves nothing about the start.
 - **A start that somebody forgot is not added later as if it had been there.** What is known of it goes into the evidence.
 - **Archive an agent that an open task names, and do not erase it.**
