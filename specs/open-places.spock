@@ -1,0 +1,1266 @@
+// A limit on open tabs of one harness, H, for each project.
+//
+// A program outside ono decides the numbers and writes a file. `onod` reads it, and `ono-otp` counts and refuses. `Places` has who takes a place
+// and what is refused, with a number that can change at any time. `Numbers` has where the number comes from, when it ends, and who is told of
+// a raise.
+//
+// Each step is one step of `ono-otp`, which takes one command after the other. Two creates "at once" are two commands before `onod` has
+// answered the first.
+//
+// A model whose name says what goes wrong leaves one rule out, or reads it in another way, and has to fail.
+//
+// Not modeled: prompts, which nothing here reads or changes, the form of the file, clocks that differ between machines, archived projects, how
+// a waiting signal is typed, and a team that is set or removed while a signal waits.
+
+type Session;
+type Key;
+type Lead;
+type Machine;
+
+// ─── Who takes a place ───────────────────────────────────────────────────────
+
+const STARTING_COUNTS: Bool;
+const BEING_DELETED_COUNTS: Bool;
+// Each time from the state. Otherwise a number is kept that goes up with a create and down when a session ends.
+const THE_COUNT_IS_READ: Bool;
+const ONLY_THE_PROJECT_COUNTS: Bool;
+const ONLY_THE_HARNESS_COUNTS: Bool;
+const LEADS_DO_NOT_COUNT: Bool;
+const PLAIN_ROLES_COUNT_IN_A_TEAM: Bool;
+const A_KNOWN_KEY_COMES_FIRST: Bool;
+const A_REFUSAL_STORES_NOTHING: Bool;
+const NOBODY_OPENS_WITHOUT_A_PROJECT: Bool;
+const ONLY_A_CREATE_NEEDS_A_PLACE: Bool;
+const A_RESTART_NEEDS_NO_PLACE: Bool;
+const A_LOWER_NUMBER_CLOSES_NOTHING: Bool;
+// Bounds.
+const MOST: Int;
+const HAS_OTHERS: Bool;
+const HAS_ROLES: Bool;
+const THE_SOURCE_CHANGES: Bool;
+// Only for a witness.
+const REMEMBERS_REFUSALS: Bool;
+
+type Status =
+    | NotYet
+    // `onod` has not answered yet.
+    | Starting
+    // Working or at rest.
+    | Open
+    | BeingDeleted
+    | Ended
+    // It never opened, and ono has forgotten it.
+    | Gone
+
+// The number is project A's. Project B has room.
+type Place =
+    | InA
+    | InB
+    | InNone
+
+// Of project A. `Chief` is the orchestrator, or a lead in a team. `Plain` is a custom role that is no lead.
+type Post =
+    | Chief
+    | Plain
+
+type Got =
+    | Opened(Session)
+    | TheFirstAnswer(Session)
+    | NoPlace
+
+struct Answer {
+    key: Key,
+    place: Place,
+    is_h: Bool,
+    got: Got,
+}
+
+struct Places {
+    is_set_up: Bool,
+    // Also 0 if the project is not named, or the numbers have run out.
+    number: Int,
+    has_team: Bool,
+    status: Map<Session, Status>,
+    place: Map<Session, Place>,
+    is_h: Map<Session, Bool>,
+    resumes: Map<Session, Option<Session>>,
+    holder: Map<Post, Option<Session>>,
+    last: Map<Post, Option<Session>>,
+    creations: Map<Key, Option<Session>>,
+    // What the client asks with this key. The same key with something else is a conflict, as today.
+    asks: Map<Key, Option<(Place, Bool)>>,
+    // Both only for the models that need them.
+    refused: Set<Key>,
+    booked: Int,
+    // Of the last step, if that was a create.
+    answer: Option<Answer>,
+}
+
+impl Places {
+    action init() -> Places {
+        any is_set_up: Bool, number in 0..=MOST, has_team: Bool {
+            require (has_team ==> HAS_ROLES) && (is_set_up || THE_SOURCE_CHANGES);
+            Places {
+                is_set_up,
+                number,
+                has_team,
+                status: {s -> NotYet for s: Session},
+                place: {s -> InNone for s: Session},
+                is_h: {s -> true for s: Session},
+                resumes: {s -> None for s: Session},
+                holder: {p -> None for p: Post},
+                last: {p -> None for p: Post},
+                creations: {k -> None for k: Key},
+                asks: {k -> None for k: Key},
+                refused: {},
+                booked: 0,
+                answer: None,
+            }
+        }
+    }
+
+    // ─── The count ───────────────────────────────────────────────────────────
+
+    fn has_ended(self, s: Session) -> Bool {
+        match self.status[s] {
+            NotYet => true,
+            Starting => false,
+            Open => false,
+            BeingDeleted => false,
+            Ended => true,
+            Gone => true,
+        }
+    }
+
+    // Rule 5. A role is suspended while its session is being deleted, so that one counts, as rule 1 says.
+    fn is_exempt(self, s: Session) -> Bool {
+        self.status[s] != BeingDeleted
+            && (self.holder[Chief] == Some(s) || self.holder[Plain] == Some(s) && !self.has_team)
+    }
+
+    // Rules 1 and 5, to judge by.
+    fn takes_a_place(self, s: Session) -> Bool {
+        !self.has_ended(s) && self.is_h[s] && self.place[s] == InA && !self.is_exempt(s)
+    }
+
+    fn taken(self) -> Int {
+        {s for s: Session if self.takes_a_place(s)}.len()
+    }
+
+    // What ono counts.
+    fn is_counted(self, s: Session) -> Bool {
+        let is_open = !self.has_ended(s) && (STARTING_COUNTS || self.status[s] != Starting) && (BEING_DELETED_COUNTS || self.status[s] != BeingDeleted);
+        let is_exempt = LEADS_DO_NOT_COUNT && self.is_exempt(s)
+            || !PLAIN_ROLES_COUNT_IN_A_TEAM && self.status[s] != BeingDeleted && self.holder[Plain] == Some(s);
+        is_open && !is_exempt && (self.is_h[s] || !ONLY_THE_HARNESS_COUNTS) && (self.place[s] == InA || !ONLY_THE_PROJECT_COUNTS)
+    }
+
+    fn count(self) -> Int {
+        if THE_COUNT_IS_READ { {s for s: Session if self.is_counted(s)}.len() } else { self.booked }
+    }
+
+    fn is_refused(self, place: Place, is_h: Bool) -> Bool {
+        self.is_set_up && is_h && match place {
+            InA => self.count() >= self.number,
+            InB => false,
+            InNone => NOBODY_OPENS_WITHOUT_A_PROJECT,
+        }
+    }
+
+    // ─── Opening ─────────────────────────────────────────────────────────────
+
+    fn opened(self, s: Session, place: Place, is_h: Bool, status: Status, resumes: Option<Session>) -> Places {
+        Places {
+            ..self,
+            status: self.status.update(s, status),
+            place: self.place.update(s, place),
+            is_h: self.is_h.update(s, is_h),
+            resumes: self.resumes.update(s, resumes),
+            answer: None,
+        }
+    }
+
+    fn says(self, key: Key, place: Place, is_h: Bool, got: Got) -> Option<Answer> {
+        Some(Answer { key, place, is_h, got })
+    }
+
+    // `agents_create`. `s` is the name that a new session would get.
+    action is_asked_to_create(self, k: Key, s: Session, place: Place, is_h: Bool) -> Places {
+        require self.status[s] == NotYet && (HAS_OTHERS || is_h && place != InB);
+        require self.asks[k] == None || self.asks[k] == Some((place, is_h));
+        let asked = Places { ..self, asks: self.asks.update(k, Some((place, is_h))) };
+        asked.create(k, s, place, is_h)
+    }
+
+    fn create(self, k: Key, s: Session, place: Place, is_h: Bool) -> Places {
+        let is_full = self.is_refused(place, is_h) || k in self.refused && !A_REFUSAL_STORES_NOTHING;
+        match self.creations[k] {
+            Some(first) => if is_full && !A_KNOWN_KEY_COMES_FIRST {
+                Places { ..self, answer: self.says(k, place, is_h, NoPlace) }
+            } else {
+                Places { ..self, answer: self.says(k, place, is_h, TheFirstAnswer(first)) }
+            },
+            None => if is_full {
+                Places { ..self, answer: self.says(k, place, is_h, NoPlace), refused: if A_REFUSAL_STORES_NOTHING && !REMEMBERS_REFUSALS { self.refused } else { self.refused | {k} } }
+            } else {
+                Places {
+                    ..self.opened(s, place, is_h, Starting, None),
+                    creations: self.creations.update(k, Some(s)),
+                    booked: if THE_COUNT_IS_READ || place != InA || !is_h { self.booked } else { self.booked + 1 },
+                    answer: self.says(k, place, is_h, Opened(s)),
+                }
+            },
+        }
+    }
+
+    action has_opened(self, s: Session) -> Places {
+        require self.status[s] == Starting;
+        Places { ..self, status: self.status.update(s, Open), answer: None }
+    }
+
+    // `neverThere` in `host.ts`. The key is free again, and the session before it is the last holder again.
+    action never_opened(self, s: Session) -> Places {
+        require self.status[s] == Starting;
+        Places {
+            ..self,
+            status: self.status.update(s, Gone),
+            holder: {p -> if self.holder[p] == Some(s) { None } else { self.holder[p] } for p: Post},
+            last: {p -> if self.holder[p] == Some(s) { self.resumes[s] } else { self.last[p] } for p: Post},
+            creations: {k -> if self.creations[k] == Some(s) { None } else { self.creations[k] } for k: Key},
+            answer: None,
+        }
+    }
+
+    fn needs_a_place(self, s: Session) -> Bool {
+        !ONLY_A_CREATE_NEEDS_A_PLACE && self.is_refused(self.place[s], self.is_h[s])
+    }
+
+    fn has_no_successor(self, old: Session) -> Bool {
+        all s: Session { self.resumes[s] == Some(old) ==> self.has_ended(s) }
+    }
+
+    fn can_be_woken(self, old: Session) -> Bool {
+        self.status[old] == Ended && self.has_no_successor(old)
+    }
+
+    // `agents_wake`
+    action is_woken(self, old: Session, s: Session) -> Places {
+        require self.status[s] == NotYet && self.can_be_woken(old) && !self.needs_a_place(old);
+        self.opened(s, self.place[old], self.is_h[old], Starting, Some(old))
+    }
+
+    fn can_be_restarted(self, old: Session) -> Bool {
+        self.can_be_woken(old) && self.place[old] == InA && exists p: Post { self.last[p] == Some(old) }
+    }
+
+    // `restart.ts`: a wake that gives the roles back, in one step.
+    action is_restarted(self, old: Session, s: Session) -> Places {
+        require self.status[s] == NotYet && self.can_be_restarted(old);
+        require A_RESTART_NEEDS_NO_PLACE || !self.is_refused(InA, self.is_h[old]);
+        Places {
+            ..self.opened(s, InA, self.is_h[old], Starting, Some(old)),
+            holder: {p -> if self.last[p] == Some(old) { Some(s) } else { self.holder[p] } for p: Post},
+            last: {p -> if self.last[p] == Some(old) { None } else { self.last[p] } for p: Post},
+        }
+    }
+
+    // A person started it.
+    action is_adopted(self, s: Session, place: Place) -> Places {
+        require self.status[s] == NotYet && HAS_OTHERS;
+        require ONLY_A_CREATE_NEEDS_A_PLACE || !self.is_refused(place, true);
+        self.opened(s, place, true, Open, None)
+    }
+
+    // ─── Moving, roles and the end ───────────────────────────────────────────
+
+    action is_moved(self, s: Session, place: Place) -> Places {
+        require !self.has_ended(s) && self.place[s] != place && (HAS_OTHERS || place != InB);
+        require ONLY_A_CREATE_NEEDS_A_PLACE || !self.is_refused(place, self.is_h[s]);
+        Places {
+            ..self,
+            place: self.place.update(s, place),
+            holder: {p -> if self.holder[p] == Some(s) { None } else { self.holder[p] } for p: Post},
+            answer: None,
+        }
+    }
+
+    action is_given(self, p: Post, s: Session) -> Places {
+        require HAS_ROLES && self.place[s] == InA && (self.status[s] == Starting || self.status[s] == Open) && self.holder[p] != Some(s);
+        Places { ..self, holder: self.holder.update(p, Some(s)), last: self.last.update(p, None), answer: None }
+    }
+
+    action the_team_is_set_or_removed(self) -> Places {
+        require HAS_ROLES;
+        Places { ..self, has_team: !self.has_team, answer: None }
+    }
+
+    action ends(self, s: Session) -> Places {
+        require self.status[s] == Open || self.status[s] == BeingDeleted;
+        Places {
+            ..self,
+            status: self.status.update(s, Ended),
+            holder: {p -> if self.holder[p] == Some(s) { None } else { self.holder[p] } for p: Post},
+            last: {p -> if self.holder[p] == Some(s) { Some(s) } else { self.last[p] } for p: Post},
+            booked: if self.booked > 0 && self.place[s] == InA { self.booked - 1 } else { self.booked },
+            answer: None,
+        }
+    }
+
+    // The orchestrator and a lead are protected.
+    action is_to_be_deleted(self, s: Session) -> Places {
+        require self.status[s] == Open && self.holder[Chief] != Some(s);
+        Places { ..self, status: self.status.update(s, BeingDeleted), answer: None }
+    }
+
+    action the_delete_fails(self, s: Session) -> Places {
+        require self.status[s] == BeingDeleted;
+        Places { ..self, status: self.status.update(s, Open), answer: None }
+    }
+
+    // ─── The number ──────────────────────────────────────────────────────────
+
+    action the_number_is(self, n: Int) -> Places {
+        require self.is_set_up && n != self.number;
+        let too_many = {s for s: Session if self.takes_a_place(s) && self.taken() > n && !A_LOWER_NUMBER_CLOSES_NOTHING};
+        Places { ..self, number: n, status: {s -> if s in too_many { Ended } else { self.status[s] } for s: Session}, answer: None }
+    }
+
+    action the_source_is_set_up_or_removed(self) -> Places {
+        require THE_SOURCE_CHANGES;
+        Places { ..self, is_set_up: !self.is_set_up, answer: None }
+    }
+
+    action next(self) -> Places {
+        any {
+            self.the_team_is_set_or_removed(),
+            self.the_source_is_set_up_or_removed(),
+            any n in 0..=MOST {
+                self.the_number_is(n)
+            },
+            any s: Session {
+                self.has_opened(s),
+                self.never_opened(s),
+                self.ends(s),
+                self.is_to_be_deleted(s),
+                self.the_delete_fails(s),
+                any p: Post {
+                    self.is_given(p, s)
+                },
+                any place: Place {
+                    self.is_moved(s, place),
+                    self.is_adopted(s, place),
+                    any k: Key, is_h: Bool {
+                        self.is_asked_to_create(k, s, place, is_h)
+                    },
+                },
+                any old: Session {
+                    self.is_woken(old, s),
+                    self.is_restarted(old, s),
+                },
+            },
+        }
+    }
+
+    // ─── What has to hold ────────────────────────────────────────────────────
+
+    // Rule 3, by what is open before the step.
+    fn there_is_room_for(self, a: Answer) -> Bool {
+        !self.is_set_up || !a.is_h || match a.place {
+            InA => self.taken() < self.number,
+            InB => true,
+            InNone => false,
+        }
+    }
+
+    fn a_create_opens_only_with_room(self, next: Places) -> Bool {
+        match next.answer {
+            None => true,
+            Some(a) => match a.got {
+                Opened(_) => self.there_is_room_for(a),
+                TheFirstAnswer(_) => true,
+                NoPlace => true,
+            },
+        }
+    }
+
+    fn a_create_is_refused_only_without_room(self, next: Places) -> Bool {
+        match next.answer {
+            None => true,
+            Some(a) => a.got == NoPlace ==> !self.there_is_room_for(a),
+        }
+    }
+
+    fn a_repeat_gets_its_first_answer(self, next: Places) -> Bool {
+        match next.answer {
+            None => true,
+            Some(a) => match self.creations[a.key] {
+                None => true,
+                Some(first) => a.got == TheFirstAnswer(first),
+            },
+        }
+    }
+
+    // Whoever is refused has changed nothing.
+    fn a_refusal_changes_nothing(self, next: Places) -> Bool {
+        match next.answer {
+            None => true,
+            Some(a) => a.got == NoPlace ==> Places { ..next, answer: None } == Places { ..self, answer: None, asks: next.asks },
+        }
+    }
+
+    // Rule 4.
+    fn a_number_closes_nothing(self, next: Places) -> Bool {
+        self.number != next.number ==> self.status == next.status
+    }
+
+    fn nothing_else_is_refused(self) -> Bool {
+        all s: Session {
+            self.status[s] != NotYet || (all old: Session { self.can_be_woken(old) ==> enabled(self.is_woken(old, s)) })
+        } && all s: Session {
+            self.has_ended(s) || (all p: Place { p != self.place[s] && (HAS_OTHERS || p != InB) ==> enabled(self.is_moved(s, p)) })
+        }
+    }
+
+    fn a_restart_is_never_refused(self) -> Bool {
+        all s: Session, old: Session {
+            self.status[s] == NotYet && self.can_be_restarted(old) ==> enabled(self.is_restarted(old, s))
+        }
+    }
+
+    // A holder that is restarted takes no place, and leaves the others theirs.
+    fn a_chief_that_is_restarted_takes_no_place(self, next: Places) -> Bool {
+        all s: Session {
+            self.status[s] == NotYet && next.status[s] == Starting && self.last[Chief] != None && next.resumes[s] == self.last[Chief] && next.last[Chief] == None ==>
+                next.holder[Chief] == Some(s) && next.taken() == self.taken() && next.count() == self.count()
+        }
+    }
+
+    // ─── Reachable ───────────────────────────────────────────────────────────
+
+    fn no_second_create_comes_while_the_first_starts(self, next: Places) -> Bool {
+        match next.answer {
+            None => true,
+            Some(a) => !(a.got == NoPlace && a.place == InA && self.number == 1 && self.taken() == 1
+                && exists s: Session { self.takes_a_place(s) && self.status[s] == Starting }),
+        }
+    }
+
+    fn no_repeat_comes_in_a_full_project(self, next: Places) -> Bool {
+        match next.answer {
+            None => true,
+            Some(a) => match a.got {
+                Opened(_) => true,
+                TheFirstAnswer(_) => !(a.place == InA && a.is_h && self.is_set_up && self.number > 0 && self.taken() >= self.number),
+                NoPlace => true,
+            },
+        }
+    }
+
+    fn no_key_works_after_a_refusal(self, next: Places) -> Bool {
+        match next.answer {
+            None => true,
+            Some(a) => match a.got {
+                Opened(_) => !(a.key in self.refused),
+                TheFirstAnswer(_) => true,
+                NoPlace => true,
+            },
+        }
+    }
+
+    fn no_project_is_above_its_number(self) -> Bool {
+        !(self.is_set_up && self.taken() > self.number && self.number > 0)
+    }
+
+    fn no_delete_fails_in_a_full_project(self, next: Places) -> Bool {
+        !(self.is_set_up && self.number > 0 && self.taken() == self.number && exists s: Session {
+            self.status[s] == BeingDeleted && next.status[s] == Open && self.takes_a_place(s)
+        })
+    }
+
+    fn nobody_asks_without_a_project(self, next: Places) -> Bool {
+        match next.answer {
+            None => true,
+            Some(a) => !(a.got == NoPlace && a.place == InNone),
+        }
+    }
+
+    fn no_restart_in_a_full_project(self, next: Places) -> Bool {
+        !(self.is_set_up && self.number > 0 && self.taken() >= self.number && self.holder[Chief] == None && self.last[Chief] != None
+            && exists s: Session { next.holder[Chief] == Some(s) && next.resumes[s] == self.last[Chief] })
+    }
+
+    // A tab that is moved out makes room for the next. So the number does not bound how many tabs creates and moves open.
+    fn creates_open_no_more_than_the_number(self) -> Bool {
+        {s for s: Session if !self.has_ended(s) && self.is_h[s] && self.creations_have(s)}.len() <= MOST
+    }
+
+    fn creations_have(self, s: Session) -> Bool {
+        exists k: Key { self.creations[k] == Some(s) }
+    }
+
+    // Then only somebody who is there can become the lead, or a restart.
+    fn no_full_project_is_without_a_chief(self, next: Places) -> Bool {
+        match next.answer {
+            None => true,
+            Some(a) => !(a.got == NoPlace && a.place == InA && self.holder[Chief] == None && self.last[Chief] == None && self.number > 0),
+        }
+    }
+}
+
+// ─── The numbers, and who hears of a raise ───────────────────────────────────
+
+const A_BAD_FILE_LEAVES_THE_LAST_GOOD_NUMBERS: Bool;
+const NUMBERS_RUN_OUT: Bool;
+const WITHOUT_GOOD_NUMBERS_NOBODY_OPENS: Bool;
+const A_PROJECT_THAT_IS_NOT_NAMED_OPENS_NOTHING: Bool;
+const NUMBERS_ABOVE_THE_TOTAL_ARE_BAD: Bool;
+const A_SECOND_MACHINE_IS_REFUSED: Bool;
+const A_REMOVAL_ENDS_THE_LIMIT: Bool;
+// And not with what holds just now, which is none once the numbers have run out.
+const PUBLISHED_NUMBERS_ARE_COMPARED: Bool;
+const THE_FIRST_NUMBER_IS_NO_RAISE: Bool;
+const EACH_LEAD_IS_TOLD: Bool;
+const AN_UNREAD_SIGNAL_KEEPS_ITS_OLD_NUMBER: Bool;
+const AN_UNREAD_SIGNAL_TAKES_THE_NEWEST: Bool;
+const AN_UNREAD_SIGNAL_ENDS_WITH_THE_RAISE: Bool;
+const ONLY_THAT_ENDS_IT: Bool;
+// Bounds.
+const TOTAL: Int;
+// The orchestrator's name among the leads.
+const CHIEF: Lead;
+
+type Limit =
+    | NoLimit
+    | AtMost(Int)
+    | NoNewTab
+
+// What a file says of project A and project B. One that is not named has no number.
+struct Said {
+    a: Option<Int>,
+    b: Option<Int>,
+}
+
+type Kept =
+    | NeverGood
+    | Good(Said)
+    | RanOut(Said)
+
+struct Raise {
+    from: Int,
+    to: Int,
+}
+
+struct Numbers {
+    has_team: Bool,
+    // The machine whose file counts.
+    source: Option<Machine>,
+    kept: Kept,
+    // The last number that was published for project A.
+    published: Option<Int>,
+    // Project A's. Each waits for whoever has the role, also while that is nobody.
+    unread: Map<Lead, Option<Raise>>,
+    // Only to judge by: what holds by rules 6 and 7, and for each lead the number to which the next one has to be compared.
+    holds: Kept,
+    known: Map<Lead, Option<Int>>,
+    // What the last step did: a file was published for the source, or a signal was read.
+    publishes: Option<Int>,
+    reads: Option<Lead>,
+}
+
+impl Numbers {
+    action init() -> Numbers {
+        any has_team: Bool {
+            Numbers {
+                has_team,
+                source: None,
+                kept: NeverGood,
+                published: None,
+                unread: {l -> None for l: Lead},
+                holds: NeverGood,
+                known: {l -> None for l: Lead},
+                publishes: None,
+                reads: None,
+            }
+        }
+    }
+
+    // Without a team the orchestrator alone, who has one name of the leads here.
+    fn is_told(self, l: Lead) -> Bool {
+        self.has_team || l == CHIEF
+    }
+
+    fn quiet(self) -> Numbers {
+        Numbers { ..self, publishes: None, reads: None }
+    }
+
+    // ─── The source ──────────────────────────────────────────────────────────
+
+    action a_machine_names_a_source(self, m: Machine) -> Numbers {
+        require self.source != Some(m) && (self.source == None || !A_SECOND_MACHINE_IS_REFUSED);
+        Numbers { ..self.quiet(), source: Some(m) }
+    }
+
+    // What waits goes too: there is no limit that it could be about.
+    action the_source_is_removed(self) -> Numbers {
+        require self.source != None;
+        Numbers {
+            ..self.quiet(),
+            source: if A_REMOVAL_ENDS_THE_LIMIT { None } else { self.source },
+            kept: NeverGood,
+            published: None,
+            unread: {l -> None for l: Lead},
+            holds: NeverGood,
+            known: {l -> None for l: Lead},
+        }
+    }
+
+    fn number(self, n: Option<Int>) -> Int {
+        match n {
+            Some(i) => i,
+            None => 0,
+        }
+    }
+
+    // `is_well_formed` is false for a file that is missing or cannot be read.
+    action a_file_is_read(self, said: Said, is_well_formed: Bool) -> Numbers {
+        require self.source != None;
+        let is_within = self.number(said.a) + self.number(said.b) <= TOTAL;
+        if is_well_formed && (is_within || !NUMBERS_ABOVE_THE_TOTAL_ARE_BAD) {
+            let next = Numbers { ..self.quiet(), kept: Good(said), holds: if is_within { Good(said) } else { self.holds } };
+            match said.a {
+                None => next,
+                Some(n) => next.after(self, n),
+            }
+        } else {
+            Numbers { ..self.quiet(), kept: if A_BAD_FILE_LEAVES_THE_LAST_GOOD_NUMBERS { self.kept } else { NeverGood } }
+        }
+    }
+
+    action the_numbers_run_out(self) -> Numbers {
+        require let Good(said) = self.holds;
+        Numbers { ..self.quiet(), kept: if NUMBERS_RUN_OUT { RanOut(said) } else { self.kept }, holds: RanOut(said) }
+    }
+
+    // What `ono-otp` goes by.
+    fn limit(self, is_a: Bool) -> Limit {
+        if self.source == None {
+            NoLimit
+        } else {
+            match self.kept {
+                NeverGood => if WITHOUT_GOOD_NUMBERS_NOBODY_OPENS { NoNewTab } else { NoLimit },
+                RanOut(_) => NoNewTab,
+                Good(said) => match (if is_a { said.a } else { said.b }) {
+                    Some(n) => AtMost(n),
+                    None => if A_PROJECT_THAT_IS_NOT_NAMED_OPENS_NOTHING { NoNewTab } else { NoLimit },
+                },
+            }
+        }
+    }
+
+    // ─── A raise ─────────────────────────────────────────────────────────────
+
+    fn compared(self) -> Option<Int> {
+        if PUBLISHED_NUMBERS_ARE_COMPARED {
+            self.published
+        } else {
+            match self.limit(true) {
+                NoLimit => None,
+                AtMost(n) => Some(n),
+                NoNewTab => if self.published == None { None } else { Some(0) },
+            }
+        }
+    }
+
+    // Rule 8, for one lead.
+    fn then_waits(self, l: Lead, n: Int) -> Option<Raise> {
+        match self.unread[l] {
+            Some(r) => if n <= r.from && AN_UNREAD_SIGNAL_ENDS_WITH_THE_RAISE || n < r.to && !ONLY_THAT_ENDS_IT {
+                None
+            } else {
+                Some(Raise {
+                    from: if AN_UNREAD_SIGNAL_KEEPS_ITS_OLD_NUMBER { r.from } else { r.to },
+                    to: if AN_UNREAD_SIGNAL_TAKES_THE_NEWEST { n } else { r.to },
+                })
+            },
+            None => match self.compared() {
+                None => if THE_FIRST_NUMBER_IS_NO_RAISE { None } else { Some(Raise { from: 0, to: n }) },
+                Some(old) => if n > old && (EACH_LEAD_IS_TOLD || l == CHIEF) { Some(Raise { from: old, to: n }) } else { None },
+            },
+        }
+    }
+
+    // A number for project A has come. `known` stays where it was as long as the lead has a raise to hear of.
+    fn after(self, before: Numbers, n: Int) -> Numbers {
+        Numbers {
+            ..self,
+            published: Some(n),
+            publishes: Some(n),
+            unread: {l -> if self.is_told(l) { before.then_waits(l, n) } else { None } for l: Lead},
+            known: {l -> match before.known[l] {
+                None => Some(n),
+                Some(k) => if n > k { Some(k) } else { Some(n) },
+            } for l: Lead},
+        }
+    }
+
+    action is_read(self, l: Lead) -> Numbers {
+        require self.unread[l] != None;
+        Numbers {
+            ..self.quiet(),
+            unread: self.unread.update(l, None),
+            known: self.known.update(l, self.published),
+            reads: Some(l),
+        }
+    }
+
+    action next(self) -> Numbers {
+        any {
+            self.the_source_is_removed(),
+            self.the_numbers_run_out(),
+            self.a_file_is_read(Said { a: None, b: None }, false),
+            any l: Lead {
+                self.is_read(l)
+            },
+            any m: Machine {
+                self.a_machine_names_a_source(m)
+            },
+            any a in 0..=TOTAL, b in 0..=TOTAL {
+                self.a_file_is_read(Said { a: Some(a), b: Some(b) }, true)
+            },
+            any n in 0..=TOTAL {
+                self.a_file_is_read(Said { a: None, b: Some(n) }, true),
+                self.a_file_is_read(Said { a: Some(n), b: None }, true),
+            },
+        }
+    }
+
+    // ─── What has to hold ────────────────────────────────────────────────────
+
+    // Rule 7.
+    fn is_right(self, is_a: Bool) -> Bool {
+        let limit = self.limit(is_a);
+        if self.source == None {
+            limit == NoLimit
+        } else {
+            match self.holds {
+                NeverGood => limit == NoNewTab,
+                RanOut(_) => limit == NoNewTab,
+                Good(said) => match (if is_a { said.a } else { said.b }) {
+                    Some(n) => limit == AtMost(n),
+                    None => limit == NoNewTab,
+                },
+            }
+        }
+    }
+
+    fn the_limit_is_what_was_said_last(self) -> Bool {
+        self.is_right(true) && self.is_right(false)
+    }
+
+    // Rule 6.
+    fn all_together_stay_within_the_total(self) -> Bool {
+        match (self.limit(true), self.limit(false)) {
+            (AtMost(a), AtMost(b)) => a + b <= TOTAL,
+            (_, _) => true,
+        }
+    }
+
+    fn a_second_machine_waits_for_the_removal(self, next: Numbers) -> Bool {
+        self.source != None && next.source != None ==> next.source == self.source
+    }
+
+    fn a_removed_source_limits_nobody(self, next: Numbers) -> Bool {
+        next.kept == NeverGood && self.kept != NeverGood && next.published == None ==> next.source == None
+    }
+
+    // Rule 8. Whoever is told has a raise to hear of if and only if the newest number is above the one that they know.
+    fn whoever_should_hear_of_a_raise_does(self) -> Bool {
+        all l: Lead {
+            self.is_told(l) ==> match (self.known[l], self.published) {
+                (Some(k), Some(n)) => if n > k { self.unread[l] == Some(Raise { from: k, to: n }) } else { self.unread[l] == None },
+                (_, _) => self.unread[l] == None,
+            }
+        }
+    }
+
+    // A signal comes only with a number that is above the one before it.
+    fn only_a_raise_tells(self, next: Numbers) -> Bool {
+        all l: Lead {
+            self.unread[l] == None && next.unread[l] != None ==> match (self.published, next.published) {
+                (Some(old), Some(new)) => new > old,
+                (_, _) => false,
+            }
+        }
+    }
+
+    // ─── Reachable ───────────────────────────────────────────────────────────
+
+    // 3, 5, 4 and unread, here with 1, 3, 2.
+    fn no_unread_raise_gets_smaller(self, next: Numbers) -> Bool {
+        all l: Lead {
+            match (self.unread[l], next.unread[l]) {
+                (Some(old), Some(new)) => !(old.from == new.from && new.to < old.to),
+                (_, _) => true,
+            }
+        }
+    }
+
+    fn no_unread_raise_is_over(self, next: Numbers) -> Bool {
+        !(exists l: Lead { self.unread[l] != None && next.unread[l] == None && next.reads == None && next.source != None })
+    }
+
+    fn no_two_leads_know_different_numbers(self) -> Bool {
+        !(self.has_team && all l: Lead { self.unread[l] != None } && exists k: Lead, l: Lead { self.unread[k] != self.unread[l] })
+    }
+
+    fn no_numbers_come_back(self, next: Numbers) -> Bool {
+        match (self.holds, next.holds) {
+            (RanOut(old), Good(new)) => !(old == new && old.a == Some(1)),
+            (_, _) => true,
+        }
+    }
+
+    fn no_numbers_outlast_a_bad_file(self, next: Numbers) -> Bool {
+        !(self.publishes != None && next.publishes == None && next.reads == None && next.holds == self.holds && self.source == next.source
+            && next.limit(true) == AtMost(1))
+    }
+
+    fn nobody_waits_for_a_first_good_file(self) -> Bool {
+        !(self.source != None && self.kept == NeverGood)
+    }
+}
+
+model places {
+    type Session = {s1, s2, s3};
+    type Key = {k1, k2};
+    type Lead = {eng, research};
+    type Machine = {m1, m2};
+    const CHIEF = eng;
+    const STARTING_COUNTS = true;
+    const BEING_DELETED_COUNTS = true;
+    const THE_COUNT_IS_READ = true;
+    const ONLY_THE_PROJECT_COUNTS = true;
+    const ONLY_THE_HARNESS_COUNTS = true;
+    const LEADS_DO_NOT_COUNT = true;
+    const PLAIN_ROLES_COUNT_IN_A_TEAM = true;
+    const A_KNOWN_KEY_COMES_FIRST = true;
+    const A_REFUSAL_STORES_NOTHING = true;
+    const NOBODY_OPENS_WITHOUT_A_PROJECT = true;
+    const ONLY_A_CREATE_NEEDS_A_PLACE = true;
+    const A_RESTART_NEEDS_NO_PLACE = true;
+    const A_LOWER_NUMBER_CLOSES_NOTHING = true;
+    const MOST = 2;
+    const HAS_OTHERS = true;
+    const HAS_ROLES = false;
+    const THE_SOURCE_CHANGES = true;
+    const REMEMBERS_REFUSALS = false;
+    // Of `Numbers`.
+    const A_BAD_FILE_LEAVES_THE_LAST_GOOD_NUMBERS = true;
+    const NUMBERS_RUN_OUT = true;
+    const WITHOUT_GOOD_NUMBERS_NOBODY_OPENS = true;
+    const A_PROJECT_THAT_IS_NOT_NAMED_OPENS_NOTHING = true;
+    const NUMBERS_ABOVE_THE_TOTAL_ARE_BAD = true;
+    const A_SECOND_MACHINE_IS_REFUSED = true;
+    const A_REMOVAL_ENDS_THE_LIMIT = true;
+    const PUBLISHED_NUMBERS_ARE_COMPARED = true;
+    const THE_FIRST_NUMBER_IS_NO_RAISE = true;
+    const EACH_LEAD_IS_TOLD = true;
+    const AN_UNREAD_SIGNAL_KEEPS_ITS_OLD_NUMBER = true;
+    const AN_UNREAD_SIGNAL_TAKES_THE_NEWEST = true;
+    const AN_UNREAD_SIGNAL_ENDS_WITH_THE_RAISE = true;
+    const ONLY_THAT_ENDS_IT = true;
+    const TOTAL = 3;
+    init = Places::init;
+    next = Places::next;
+    symmetry = [Session, Key, Machine];
+    invariants = [Places::nothing_else_is_refused, Places::a_restart_is_never_refused];
+    step_properties = [
+        Places::a_create_opens_only_with_room,
+        Places::a_create_is_refused_only_without_room,
+        Places::a_repeat_gets_its_first_answer,
+        Places::a_refusal_changes_nothing,
+        Places::a_number_closes_nothing,
+        Places::a_chief_that_is_restarted_takes_no_place,
+    ];
+    deadlock = false;
+}
+
+model places_with_four_sessions {
+    ..places;
+    type Session = {s1, s2, s3, s4};
+    type Key = {k1};
+}
+
+model places_with_roles {
+    ..places;
+    const HAS_OTHERS = false;
+    const HAS_ROLES = true;
+}
+
+model places_with_roles_and_four_sessions {
+    ..places_with_roles;
+    type Session = {s1, s2, s3, s4};
+    type Key = {k1};
+}
+
+model numbers {
+    ..places;
+    init = Numbers::init;
+    next = Numbers::next;
+    invariants = [
+        Numbers::the_limit_is_what_was_said_last,
+        Numbers::all_together_stay_within_the_total,
+        Numbers::whoever_should_hear_of_a_raise_does,
+    ];
+    step_properties = [
+        Numbers::a_second_machine_waits_for_the_removal,
+        Numbers::a_removed_source_limits_nobody,
+        Numbers::only_a_raise_tells,
+    ];
+}
+
+model numbers_up_to_five {
+    ..numbers;
+    type Lead = {eng, research, docs};
+    const TOTAL = 5;
+}
+
+// Rules left out: who takes a place.
+
+model a_starting_tab_takes_no_place {
+    ..places;
+    const STARTING_COUNTS = false;
+    invariants = [];
+    step_properties = [Places::a_create_opens_only_with_room];
+    expect = step_property(Places::a_create_opens_only_with_room);
+}
+
+model a_tab_that_is_being_deleted_takes_no_place {
+    ..places;
+    const BEING_DELETED_COUNTS = false;
+    invariants = [];
+    step_properties = [Places::a_create_opens_only_with_room];
+    expect = step_property(Places::a_create_opens_only_with_room);
+}
+
+model the_count_is_kept_apart {
+    ..places;
+    const THE_COUNT_IS_READ = false;
+    invariants = [];
+    step_properties = [Places::a_create_is_refused_only_without_room];
+    expect = step_property(Places::a_create_is_refused_only_without_room);
+}
+
+model other_projects_take_places {
+    ..places;
+    const ONLY_THE_PROJECT_COUNTS = false;
+    invariants = [];
+    step_properties = [Places::a_create_is_refused_only_without_room];
+    expect = step_property(Places::a_create_is_refused_only_without_room);
+}
+
+model other_harnesses_take_places {
+    ..places;
+    const ONLY_THE_HARNESS_COUNTS = false;
+    invariants = [];
+    step_properties = [Places::a_create_is_refused_only_without_room];
+    expect = step_property(Places::a_create_is_refused_only_without_room);
+}
+
+model leads_take_places {
+    ..places_with_roles;
+    const LEADS_DO_NOT_COUNT = false;
+    invariants = [];
+    step_properties = [Places::a_create_is_refused_only_without_room];
+    expect = step_property(Places::a_create_is_refused_only_without_room);
+}
+
+model a_plain_role_takes_no_place_in_a_team {
+    ..places_with_roles;
+    const PLAIN_ROLES_COUNT_IN_A_TEAM = false;
+    invariants = [];
+    step_properties = [Places::a_create_opens_only_with_room];
+    expect = step_property(Places::a_create_opens_only_with_room);
+}
+
+model a_repeat_is_refused_in_a_full_project {
+    ..places;
+    const A_KNOWN_KEY_COMES_FIRST = false;
+    invariants = [];
+    step_properties = [Places::a_repeat_gets_its_first_answer];
+    expect = step_property(Places::a_repeat_gets_its_first_answer);
+}
+
+model a_refusal_is_stored {
+    ..places;
+    const A_REFUSAL_STORES_NOTHING = false;
+    invariants = [];
+    step_properties = [Places::a_refusal_changes_nothing];
+    expect = step_property(Places::a_refusal_changes_nothing);
+}
+
+model a_refused_key_never_works {
+    ..places;
+    const A_REFUSAL_STORES_NOTHING = false;
+    invariants = [];
+    step_properties = [Places::a_create_is_refused_only_without_room];
+    expect = step_property(Places::a_create_is_refused_only_without_room);
+}
+
+model a_create_without_a_project_opens {
+    ..places;
+    const NOBODY_OPENS_WITHOUT_A_PROJECT = false;
+    invariants = [];
+    step_properties = [Places::a_create_opens_only_with_room];
+    expect = step_property(Places::a_create_opens_only_with_room);
+}
+
+model a_move_or_a_wake_needs_a_place {
+    ..places;
+    const ONLY_A_CREATE_NEEDS_A_PLACE = false;
+    invariants = [Places::nothing_else_is_refused];
+    step_properties = [];
+    expect = invariant(Places::nothing_else_is_refused);
+}
+
+model a_restart_needs_a_place {
+    ..places_with_roles;
+    const A_RESTART_NEEDS_NO_PLACE = false;
+    invariants = [Places::a_restart_is_never_refused];
+    step_properties = [];
+    expect = invariant(Places::a_restart_is_never_refused);
+}
+
+model a_lower_number_closes_tabs {
+    ..places;
+    const A_LOWER_NUMBER_CLOSES_NOTHING = false;
+    invariants = [];
+    step_properties = [Places::a_number_closes_nothing];
+    expect = step_property(Places::a_number_closes_nothing);
+}
+
+// Rules left out: the numbers.
+
+model a_bad_file_ends_the_numbers {
+    ..numbers;
+    const A_BAD_FILE_LEAVES_THE_LAST_GOOD_NUMBERS = false;
+    invariants = [Numbers::the_limit_is_what_was_said_last];
+    step_properties = [];
+    expect = invariant(Numbers::the_limit_is_what_was_said_last);
+}
+
+model numbers_never_run_out {
+    ..numbers;
+    const NUMBERS_RUN_OUT = false;
+    invariants = [Numbers::the_limit_is_what_was_said_last];
+    step_properties = [];
+    expect = invariant(Numbers::the_limit_is_what_was_said_last);
+}
+
+model no_limit_before_the_first_good_file {
+    ..numbers;
+    const WITHOUT_GOOD_NUMBERS_NOBODY_OPENS = false;
+    invariants = [Numbers::the_limit_is_what_was_said_last];
+    step_properties = [];
+    expect = invariant(Numbers::the_limit_is_what_was_said_last);
+}
+
+model no_limit_for_a_project_that_is_not_named {
+    ..numbers;
+    const A_PROJECT_THAT_IS_NOT_NAMED_OPENS_NOTHING = false;
+    invariants = [Numbers::the_limit_is_what_was_said_last];
+    step_properties = [];
+    expect = invariant(Numbers::the_limit_is_what_was_said_last);
+}
+
+model numbers_above_the_total_count {
+    ..numbers;
+    const NUMBERS_ABOVE_THE_TOTAL_ARE_BAD = false;
+    invariants = [Numbers::all_together_stay_within_the_total];
+    step_properties = [];
+    expect = invariant(Numbers::all_together_stay_within_the_total);
+}
+
+model a_second_machine_takes_over {
+    ..numbers;
+    const A_SECOND_MACHINE_IS_REFUSED = false;
+    invariants = [];
+    step_properties = [Numbers::a_second_machine_waits_for_the_removal];
+    expect = step_property(Numbers::a_second_machine_waits_for_the_removal);
+}
+
+model a_removal_leaves_no_new_tabs {
+    ..numbers;
+    const A_REMOVAL_ENDS_THE_LIMIT = false;
+    invariants = [];
+    step_properties = [Numbers::a_removed_source_limits_nobody];
+    expect = step_property(Numbers::a_removed_source_limits_nobody);
+}
+
+model numbers_that_come_back_are_a_raise {
+    ..numbers;
+    const PUBLISHED_NUMBERS_ARE_COMPARED = false;
+    invariants = [];
+    step_properties = [Numbers::only_a_raise_tells];
+    expect = step_property(Numbers::only_a_raise_tells);
+}
+
+model the_first_number_is_a_raise {
+    ..numbers;
+    const THE_FIRST_NUMBER_IS_NO_RAISE = false;
+    invariants = [];
+    step_properties = [Numbers::only_a_raise_tells];
+    expect = step_property(Numbers::only_a_raise_tells);
+}
+
+model one_lead_is_told {
+    ..numbers;
+    const EACH_LEAD_IS_TOLD = false;
+    invariants = [Numbers::whoever_should_hear_of_a_raise_does];
+    step_properties = [];
+    expect = invariant(Numbers::whoever_should_hear_of_a_raise_does);
+}
+
+model an_unread_raise_forgets_where_it_began {
+    ..numbers;
+    const AN_UNREAD_SIGNAL_KEEPS_ITS_OLD_NUMBER = false;
+    invariants = [Numbers::whoever_should_hear_of_a_raise_does];
+    step_properties = [];
+    expect = invariant(Numbers::whoever_should_hear_of_a_raise_does);
+}
+
+model an_unread_raise_keeps_a_number_that_is_over {
+    ..numbers;
+    const AN_UNREAD_SIGNAL_TAKES_THE_NEWEST = false;
+    invariants = [Numbers::whoever_should_hear_of_a_raise_does];
+    step_properties = [];
+    expect = invariant(Numbers::whoever_should_hear_of_a_raise_does);
+}
+
+model an_unread_raise_stays_after_it_is_over {
+    ..numbers;
+    const AN_UNREAD_SIGNAL_ENDS_WITH_THE_RAISE = false;
+    invariants = [Numbers::whoever_should_hear_of_a_raise_does];
+    step_properties = [];
+    expect = invariant(Numbers::whoever_should_hear_of_a_raise_does);
+}
+
+model an_unread_raise_goes_with_any_lower_number {
+    ..numbers;
+    const ONLY_THAT_ENDS_IT = false;
+    invariants = [Numbers::whoever_should_hear_of_a_raise_does];
+    step_properties = [];
+    expect = invariant(Numbers::whoever_should_hear_of_a_raise_does);
+}
+
+// Reachable.
+
+model a_second_create_comes_while_the_first_starts {
+    ..places;
+    invariants = [];
+    step_properties = [Places::no_second_create_comes_while_the_first_starts];
+    expect = step_property(Places::no_second_create_comes_while_the_first_starts);
+}
+
+model a_repeat_comes_in_a_full_project {
+    ..places;
+    invariants = [];
+    step_properties = [Places::no_repeat_comes_in_a_full_project];
+    expect = step_property(Places::no_repeat_comes_in_a_full_project);
+}
+
+model a_key_works_after_a_refusal {
+    ..places;
+    const REMEMBERS_REFUSALS = true;
+    invariants = [];
+    step_properties = [Places::no_key_works_after_a_refusal];
+    expect = step_property(Places::no_key_works_after_a_refusal);
+}
+
+model a_project_is_above_its_number {
+    ..places;
+    invariants = [Places::no_project_is_above_its_number];
+    step_properties = [];
+    expect = invariant(Places::no_project_is_above_its_number);
+}
+
+model a_delete_fails_in_a_full_project {
+    ..places;
+    invariants = [];
+    step_properties = [Places::no_delete_fails_in_a_full_project];
+    expect = step_property(Places::no_delete_fails_in_a_full_project);
+}
+
+model somebody_asks_without_a_project {
+    ..places;
+    invariants = [];
+    step_properties = [Places::nobody_asks_without_a_project];
+    expect = step_property(Places::nobody_asks_without_a_project);
+}
+
+model a_restart_in_a_full_project {
+    ..places_with_roles;
+    invariants = [];
+    step_properties = [Places::no_restart_in_a_full_project];
+    expect = step_property(Places::no_restart_in_a_full_project);
+}
+
+// Rule 5: "a new tab counts until it gets the role". So nobody can open one for a vacant lead here.
+model a_full_project_is_without_a_chief {
+    ..places_with_roles;
+    invariants = [];
+    step_properties = [Places::no_full_project_is_without_a_chief];
+    expect = step_property(Places::no_full_project_is_without_a_chief);
+}
+
+model creates_and_moves_go_past_the_number {
+    ..places;
+    const HAS_OTHERS = false;
+    const THE_SOURCE_CHANGES = false;
+    const MOST = 1;
+    invariants = [Places::creates_open_no_more_than_the_number];
+    step_properties = [];
+    expect = invariant(Places::creates_open_no_more_than_the_number);
+}
+
+model an_unread_raise_gets_smaller {
+    ..numbers;
+    invariants = [];
+    step_properties = [Numbers::no_unread_raise_gets_smaller];
+    expect = step_property(Numbers::no_unread_raise_gets_smaller);
+}
+
+model an_unread_raise_is_over {
+    ..numbers;
+    invariants = [];
+    step_properties = [Numbers::no_unread_raise_is_over];
+    expect = step_property(Numbers::no_unread_raise_is_over);
+}
+
+model two_leads_know_different_numbers {
+    ..numbers;
+    invariants = [Numbers::no_two_leads_know_different_numbers];
+    step_properties = [];
+    expect = invariant(Numbers::no_two_leads_know_different_numbers);
+}
+
+model numbers_come_back {
+    ..numbers;
+    invariants = [];
+    step_properties = [Numbers::no_numbers_come_back];
+    expect = step_property(Numbers::no_numbers_come_back);
+}
+
+model numbers_outlast_a_bad_file {
+    ..numbers;
+    invariants = [];
+    step_properties = [Numbers::no_numbers_outlast_a_bad_file];
+    expect = step_property(Numbers::no_numbers_outlast_a_bad_file);
+}
+
+model everybody_waits_for_a_first_good_file {
+    ..numbers;
+    invariants = [Numbers::nobody_waits_for_a_first_good_file];
+    step_properties = [];
+    expect = invariant(Numbers::nobody_waits_for_a_first_good_file);
+}
