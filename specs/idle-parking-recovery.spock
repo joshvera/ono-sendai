@@ -9,6 +9,9 @@ type Fault =
     | ForgetRoot
     | SessionOnly
     | KeepSplit
+    | QuestionOpens
+    | KeepQuestion
+    | LoadQuestion
     | KeepClear
     | TurnOnly
 
@@ -152,6 +155,7 @@ model erasing_the_middle_hides_the_owner {
 type Stage =
     | Asleep
     | Pending
+    | Question
     | Accepted
     | Awake
     | Refused
@@ -168,6 +172,7 @@ struct Return {
     project: Place,
     sent: Place,
     stored: Place,
+    standing: Bool,
     clear_failed: Bool,
     interested: Bool,
     holder: Bool,
@@ -179,7 +184,7 @@ struct Return {
 impl Return {
     action init() -> Return {
         Return {
-            stage: Asleep, project: Grove, sent: Beside, stored: Beside, clear_failed: false,
+            stage: Asleep, project: Grove, sent: Beside, stored: Beside, standing: false, clear_failed: false,
             interested: true, holder: false, own: false, other: false, reading: false,
         }
     }
@@ -213,6 +218,17 @@ impl Return {
         self.installed(Accepted)
     }
 
+    // An unanswered open can ask for permission first. It can still be refused, even after a reconnect.
+    action question(self) -> Return {
+        require self.stage == Pending;
+        Self { ..self, stage: Question, standing: true, stored: if FAULT == QuestionOpens { self.sent } else { self.stored } }
+    }
+
+    action allow(self) -> Return {
+        require self.stage == Question;
+        Self { ..self, stage: Pending, standing: false }
+    }
+
     // An event can be the first evidence that the tab opened.
     action ready(self) -> Return {
         require self.stage == Pending || self.stage == Accepted;
@@ -221,25 +237,34 @@ impl Return {
 
     fn failed(self, stage: Stage) -> Return {
         let other = self.interested && FAULT != SessionOnly;
-        Self { ..self, stage, clear_failed: false, own: true, other, reading: other && self.holder }
+        Self {
+            ..self, stage, clear_failed: false, own: true, other, reading: other && self.holder,
+            standing: self.standing && stage == Refused && FAULT == KeepQuestion,
+        }
     }
 
     action refusal(self) -> Return {
-        require self.stage == Pending;
+        require self.stage == Pending || self.stage == Question;
         self.failed(Refused)
     }
 
+    // A stored failure can still have the old question queued beside it.
+    action load_old_failure(self) -> Return {
+        require self.stage == Question;
+        Self { ..self.failed(Refused), standing: FAULT == LoadQuestion }
+    }
+
     action end(self) -> Return {
-        require self.stage == Awake || self.stage == Accepted;
+        require self.has_tab();
         if self.stage == Awake {
             Self { ..self, stage: Over, clear_failed: false }
         } else {
-            self.failed(TooSoon)
+            self.installed(TooSoon).failed(TooSoon)
         }
     }
 
     fn has_tab(self) -> Bool {
-        self.stage == Pending || self.stage == Accepted || self.stage == Awake
+        self.stage == Pending || self.stage == Question || self.stage == Accepted || self.stage == Awake
     }
 
     action clear_failure(self) -> Return {
@@ -257,9 +282,12 @@ impl Return {
             self.only_completions(),
             self.give_the_role(),
             self.open(),
+            self.question(),
+            self.allow(),
             self.ok(),
             self.ready(),
             self.refusal(),
+            self.load_old_failure(),
             self.end(),
             self.clear_failure(),
             self.reconnect(),
@@ -279,13 +307,20 @@ impl Return {
     fn no_clear_of_a_gone_tab(self) -> Bool {
         !self.clear_failed || self.has_tab()
     }
+
+    fn only_a_live_question_is_told(self) -> Bool {
+        self.standing == (self.stage == Question)
+    }
 }
 
 model a_return {
     const FAULT = Sound;
     init = Return::init;
     next = Return::next;
-    invariants = [Return::failure_goes_to_each_role, Return::the_place_of_the_last_tab, Return::no_clear_of_a_gone_tab];
+    invariants = [
+        Return::failure_goes_to_each_role, Return::the_place_of_the_last_tab,
+        Return::no_clear_of_a_gone_tab, Return::only_a_live_question_is_told,
+    ];
     deadlock = false;
 }
 
@@ -305,6 +340,24 @@ model a_late_clear_brings_the_composer_back {
     ..a_return;
     const FAULT = KeepClear;
     expect = invariant(Return::no_clear_of_a_gone_tab);
+}
+
+model a_question_confirms_an_open {
+    ..a_return;
+    const FAULT = QuestionOpens;
+    expect = invariant(Return::the_place_of_the_last_tab);
+}
+
+model a_question_outlives_a_refused_open {
+    ..a_return;
+    const FAULT = KeepQuestion;
+    expect = invariant(Return::only_a_live_question_is_told);
+}
+
+model an_old_question_survives_reload {
+    ..a_return;
+    const FAULT = LoadQuestion;
+    expect = invariant(Return::only_a_live_question_is_told);
 }
 
 // A read result with its report. Sequence 1 represents the end. Today's worker can

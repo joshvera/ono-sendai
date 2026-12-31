@@ -85,6 +85,16 @@ export const block = [
 ];
 export const late = (a, session) => a.must({ type: "clear_failed", key: { session, attempt: "typed" } });
 
+export const questions = a => a.state.mailbox.filter(m => m.source.worker === a.worker && m.source.kind === "blocked");
+
+export function oldFailure(a) {
+  const held = questions(a);
+  answer(a, opening(a), "missing");
+  // The previous worker recorded the failure but left the question in the mailbox.
+  a.state = { ...a.state, mailbox: [...held, ...a.state.mailbox] };
+  reload(a);
+}
+
 
 // Each walk observes state and effects of the real transition. A refused command is an
 // observable result here. Disabled actions have their own guards in the models.
@@ -153,9 +163,12 @@ function returning() {
         }
         case "give_the_role": a.promote(other, reader); break;
         case "open": if (!wake(a)) return false; break;
+        case "question": say(a, block[0]); break;
+        case "allow": say(a, block[1]); break;
         case "ok": answer(a, opening(a)); break;
         case "ready": ready(a); break;
         case "refusal": answer(a, opening(a), "missing"); break;
+        case "load_old_failure": oldFailure(a); break;
         case "end": end(a); break;
         case "clear_failure": late(a, tabOf(worker(a))); break;
         case "reconnect": reconnect(a); break;
@@ -169,10 +182,12 @@ function returning() {
       const s = worker(a);
       const failures = a.state.mailbox.filter(m => m.source.worker === s.id && m.source.kind === "failed");
       const once = project => failures.filter(m => m.target.orchestratorOf === project).length === 1;
-      const stage = s.ended ? "Over" : s.compute === "resuming" ? opening(a) ? "Pending" : "Accepted"
+      const awaiting = s.blocks.size ? "Question" : "Pending";
+      const stage = s.ended ? "Over" : s.compute === "resuming" ? opening(a) ? awaiting : "Accepted"
         : s.compute !== "parked" ? "Awake" : tabOf(s) !== s.id ? "TooSoon" : failures.length ? "Refused" : "Asleep";
       return {
         stage, sent, project: place(a.state.projects.get(a.projectId).placement), stored: place(s.placement),
+        standing: questions(a).length > 0,
         clear_failed: a.state.failedClears.has(s.id),
         interested: role()?.on.includes("failed"), holder: a.state.projects.get(other).orchestrator.session === reader,
         own: once(a.projectId), other: once(other),

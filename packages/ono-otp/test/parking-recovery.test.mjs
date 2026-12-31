@@ -5,7 +5,7 @@ import { patch } from "../drive/mutations.mjs";
 patch("before rollout", ["parking", "const AVAILABLE = false;", "const AVAILABLE = true;"]);
 const { alarm, answer, change, end, features, finish, finished, parked, parking, pending, read, ready, say, setting, team, worker } =
   await import("../drive/parking-world.mjs");
-const { block, chain, erase, group, late, older, opening, reconnect, reload, split, transfer, wake } =
+const { block, chain, erase, group, late, older, opening, questions, reconnect, reload, split, transfer, wake } =
   await import("../drive/parking-recovery.mjs");
 const { restartable, restored } = await import("#otp/restart");
 const { tabOf } = await import("#otp/tabs");
@@ -189,6 +189,54 @@ for (const first of ["ok", "ready", "working"]) {
     assert.deepEqual(a.sent("host_command")[0].placement, { group: "Updated" });
   });
 }
+
+for (const result of ["refusal", "accepted", "ready", "ended"]) {
+  test("a question leaves the open pending through reconnect until " + result, () => {
+    const a = split();
+    const before = worker(a).placement;
+    const original = tabOf(worker(a));
+    a.prompt(a.worker, "check");
+    const open = opening(a);
+    say(a, block[0]);
+    assert.equal(questions(a).length, 1);
+    group(a, "Later");
+    reconnect(a);
+    assert.deepEqual(worker(a).placement, before);
+    if (result === "refusal") {
+      answer(a, open, "missing");
+      assert.equal(a.status("check"), "failed");
+      assert.equal(worker(a).compute, "parked");
+      assert.equal(questions(a).length, 0);
+      assert.equal(failures(a).length, 1);
+      assert.equal(tabOf(worker(a)), original);
+      assert.deepEqual(worker(a).placement, before);
+      return;
+    }
+    if (result === "accepted") answer(a, open);
+    if (result === "ended") end(a, "crashed");
+    if (result === "ready") {
+      say(a, block[1]);
+      ready(a);
+    }
+    assert.deepEqual(worker(a).placement, { group: "Updated" });
+    assert.equal(tabOf(worker(a)), open.session);
+    assert.equal(questions(a).length, result === "accepted" ? 1 : 0);
+  });
+}
+
+test("a stored failure keeps the notice and discards the question from the lost tab", () => {
+  const a = split();
+  wake(a);
+  say(a, block[0]);
+  const held = questions(a);
+  assert.equal(held.length, 1);
+  end(a, "crashed");
+  a.state = { ...a.state, mailbox: [...held, ...a.state.mailbox] };
+  reload(a);
+  assert.equal(questions(a).length, 0);
+  assert.equal(failures(a).length, 1);
+  assert.equal(worker(a).compute, "parked");
+});
 
 test("a resumed tab stored with a stale split can be restarted after an upgrade", () => {
   const a = split();
