@@ -250,7 +250,7 @@ Then the real `ono-otp`, `onod` and store are driven with the steps that the mod
 
 ## 9. Amendment: a worker hands in what it did
 
-- Status: Proposed on 2026-12-30. An independent critic of another model found it needed, and asked for three changes, which are made here and not checked yet. There is no model and no code. The inbox can be built without it
+- Status: Proposed on 2026-12-30. An independent critic of another model found it needed, and asked for changes twice. The three of the first round are closed. The one of the second, that `answer` must not mix two things, is made here as it proposed, and it has not read that again. There is no model and no code. The inbox can be built without it
 
 ### The problem
 
@@ -267,6 +267,7 @@ One more tool, whose name is a proposal, and one more use of `answer`:
 | `deliver` | the main agent of a session of the project that has not ended or been archived, in a project that is not archived | all but closed | unchanged |
 | `answer`, to a delivery | the home role. Names one or more open deliveries of this task, each as `taken` or `sent back`, with a reason | all but closed | unchanged |
 
+- **One call of `answer` is either for challenges or for deliveries, never for both and never for neither.** The two have different rules: challenges are answered by the role that they are addressed to, and deliveries only by the home role, with a verdict for each. If one call could name both, the check for one would let the other pass, and a correction by a worker would refuse Eng's reply to a question. Each call is about one task, like every write.
 - **Neither moves the head.** So they never make another's write stale, and several workers can deliver at once.
 - **A delivery stands alone.** It names the offer that the worker was given, by its digest, and says what was done, the exact commits, what was checked with which outcome, and what is open. ono checks that the offer is one of this task, and nothing else of it.
 - **It is written like every entry**: text first, then one transition in `ono-otp`, which checks the conditions of the table. The caller rules of section 3 and the repeats of rule 3 count unchanged. The digest covers these fields too: the offer, the earlier delivery that it corrects, and which deliveries are taken, sent back or left open.
@@ -285,7 +286,7 @@ The first draft had `onod` work that out and show it. It can be wrong in both di
 ### What follows
 
 - `report_status` stays as it is. It wakes Eng, and the delivery is what Eng then reads. A worker delivers first and reports after that.
-- Eng's hint covers deliveries (rule 6).
+- Eng's hint covers deliveries (rule 6). An answer to a delivery gives nobody a hint. The worker holds no role, and nothing waits for Research.
 - **A worker whose harness cannot be checked by section 3 cannot deliver.** For `agy`, RFD 0013 refuses a call with a `parent_conversation_id`. That has to be shown for these tools too. Pi stays out. What such a worker did goes through Eng, as today.
 - A session of the project that has nothing to do with the task can deliver. It is shown by whom, and the limit above holds for it.
 
@@ -299,8 +300,8 @@ An extension of `specs/handoff-inbox.spock`, or one of its own with the state of
   - (o) No result and no close was committed while a delivery was open that it did not name.
   - (p) A delivery was committed by a session of the project at that step, with neither of them ended or archived, and is shown as that session's.
   - (q) A session has at most ten deliveries in one task.
-- **Mutants:** a delivery moves the head (m); a new head ends the deliveries, or a session ends that of another (n); a result ignores one that came in between (o); an ended or archived session delivers, a session delivers in an archived project, or the text says who it is from (p); only open deliveries are counted (q).
-- **Reachable:** the worker's tab ends right after the delivery and Eng is replaced, and the new holder finds it; a delivery and a result cross in both orders; two workers deliver for one task; a delivery comes after the result, and Eng answers it; a correction and an answer cross, and the answer is refused and made again; an answer is repeated with the other verdict under the same ID, and is a conflict; a delivery for an offer that is not the accepted one any more; a reply is lost and repeated.
+- **Mutants:** a delivery moves the head (m); a new head ends the deliveries, a session ends that of another, or a role that is not home to the task answers one because a challenge is addressed to it (n); a result ignores one that came in between (o); an ended or archived session delivers, a session delivers in an archived project, or the text says who it is from (p); only open deliveries are counted (q).
+- **Reachable:** the worker's tab ends right after the delivery and Eng is replaced, and the new holder finds it; a delivery and a result cross in both orders; two workers deliver for one task; a delivery comes after the result, and Eng answers it; a correction and an answer cross, and the answer is refused and made again; an answer is repeated with the other verdict under the same ID, and is a conflict; an open challenge and an open delivery in one task, answered by two calls of two roles; a delivery for an offer that is not the accepted one any more; a reply is lost and repeated.
 
 ### Considered
 
