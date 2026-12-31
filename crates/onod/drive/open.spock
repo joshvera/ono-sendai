@@ -262,7 +262,8 @@ test moved_counts_as_gone {
     args = ["open", "moved_counts_as_gone"];
     coverage = strict;
     disabled_every = 4;
-    seeds = 64;
+    // Spock 0.21 first exposes this fault at seed 68.
+    seeds = 96;
     steps = 60;
     expect = diverges;
 }
