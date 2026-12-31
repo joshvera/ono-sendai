@@ -186,16 +186,33 @@ impl Roles {
         }
     }
 
-    // By these supervisions.
+    // By these supervisions. Whoever has ended hears of nobody.
     fn is_heard_of(self, w: Session, supervisions: Set<(Session, By)>) -> Bool {
         exists (o, b) in supervisions {
             o == w && match b {
                 TheOrchestrator => true,
                 LeadOf(_) => true,
                 AnotherOrchestrator => true,
-                Only(by) => self.status[by] == Runs || !WHO_HAS_ENDED_SUPERVISES_NOBODY,
+                Only(by) => self.status[by] == Runs,
             }
         }
+    }
+
+    // What the upgrade goes by.
+    fn counts_as_heard_of(self, w: Session, supervisions: Set<(Session, By)>) -> Bool {
+        self.is_heard_of(w, supervisions) || !WHO_HAS_ENDED_SUPERVISES_NOBODY && exists (o, _) in supervisions { o == w }
+    }
+
+    // A lead, also one from which an older one has taken the role. Somebody is to hear of it, whatever becomes of who asked for it by name.
+    fn has_or_had_a_lead(self, s: Session) -> Bool {
+        self.has_team && (self.holds_a_lead(s) || exists l: Lead { self.as_left.holder[l] == Some(s) })
+    }
+
+    // Only an older one had given it that role, and takes it again. Then all is as today, also if nobody heard of it before.
+    fn without_the_role_of(self, was: Option<Session>) -> Roles {
+        let are_alone = {o for o: Session if self.code == Older && was == Some(o)
+            && !self.is_heard_of(o, self.supervisions) && !self.has_or_had_a_lead(o)};
+        Roles { ..self, alone: self.alone | are_alone }
     }
 
     fn holds_a_lead(self, s: Session) -> Bool {
@@ -223,7 +240,12 @@ impl Roles {
     // At the end of every step.
     fn done(self) -> Roles {
         // Where a session is that has ended and left nothing behind makes no difference.
-        let next = Roles { ..self, place: {s -> if self.status[s] == Runs || self.left_something(s) { self.place[s] } else { Nowhere } for s: Session} };
+        let next = Roles {
+            ..self,
+            place: {s -> if self.status[s] == Runs || self.left_something(s) { self.place[s] } else { Nowhere } for s: Session},
+            // From the moment that somebody hears of them on, that is not to stop without a reason.
+            alone: {s for s in self.alone if !self.is_heard_of(s, self.supervisions)},
+        };
         if self.code == Older { Roles { ..next, has_changed: true } } else { Roles { ..next, as_left: next.now() } }
     }
 
@@ -292,7 +314,8 @@ impl Roles {
                 alone: self.alone - {s},
             }.without_own_mail().done()
         } else {
-            given.done()
+            // Somebody is to hear of it when the newer one is back, unless that role is taken from it again.
+            Roles { ..given, alone: if self.has_team { self.alone - {s} } else { self.alone } }.without_the_role_of(self.holder[l]).done()
         }
     }
 
@@ -341,7 +364,7 @@ impl Roles {
                 self.supervisions | {(o, TheOrchestrator) for o: Session if self.holder[l] == Some(o)}
             },
             was_orchestrator: if l == self.orchestrators_lead && self.has_team { None } else { self.was_orchestrator },
-        }.done()
+        }.without_the_role_of(self.holder[l]).done()
     }
 
     // `projects_update` with a role that nobody holds. Of a lead only an older one lets that be.
@@ -378,11 +401,11 @@ impl Roles {
                 None => None,
                 Some((w, b)) => if b != Only(s) { self.signal } else { self.goes_on_to(w, s) },
             },
-            inherited: (self.inherited - {s}) | {w for (w, b) in by if b == TheOrchestrator && self.place[w] != Here},
+            inherited: (self.inherited - {s}) | {w for w in watched if self.place[s] == Here && self.place[w] != Here},
             was_orchestrator: if is_orchestrator && self.place[s] == Here { Some(s) } else { self.was_orchestrator },
         };
         // As today nobody hears of them then.
-        let are_alone = {w for (w, _) in stays if !next.is_heard_of(w, next.supervisions)};
+        let are_alone = {w for w in watched if self.place[s] == Nowhere && !next.is_heard_of(w, next.supervisions) && !self.has_or_had_a_lead(w)};
         Roles { ..next, alone: (self.alone - {s}) | are_alone }.without_own_mail().done()
     }
 
@@ -430,8 +453,8 @@ impl Roles {
             inherited: if from == Here { self.inherited - {s} } else { self.inherited },
             was_orchestrator: if self.was_orchestrator == Some(s) { None } else { self.was_orchestrator },
         };
-        let is_heard_of = next.is_heard_of(s, next.supervisions);
-        Roles { ..next, alone: if to != Here { self.alone } else if is_heard_of { self.alone - {s} } else { self.alone | {s} } }.done()
+        let is_alone = to == Here && !next.is_heard_of(s, next.supervisions) && !self.has_or_had_a_lead(s);
+        Roles { ..next, alone: self.alone | (if is_alone { {s} } else { {} }) }.done()
     }
 
     // ─── A signal ────────────────────────────────────────────────────────────
@@ -502,10 +525,10 @@ impl Roles {
             AnotherOrchestrator => AnotherOrchestrator,
         }) for (w, b) in self.supervisions if self.is_here(w) || !self.is_a_role_here(b) || b == TheOrchestrator || !SUPERVISIONS_OF_THOSE_WHO_LEFT_GO};
         let holders = {(s, TheOrchestrator) for s: Session if self.holds_a_lead(s) && self.orchestrator != Some(s)
-            && (HOLDERS_ALWAYS_REPORT_TO_THE_ORCHESTRATOR || !self.is_heard_of(s, converted))};
+            && (HOLDERS_ALWAYS_REPORT_TO_THE_ORCHESTRATOR || !self.counts_as_heard_of(s, converted))};
         let stored = converted | holders;
         let held = {(s, TheOrchestrator) for s: Session if (exists l: Lead { self.as_left.holder[l] == Some(s) })
-            && self.is_here(s) && self.orchestrator != Some(s) && !self.is_heard_of(s, stored)};
+            && self.is_here(s) && self.orchestrator != Some(s) && !self.counts_as_heard_of(s, stored)};
         Roles {
             ..self,
             has_team: false,
@@ -575,11 +598,12 @@ impl Roles {
                 && self.last_orchestrator == None
                 && (all l: Lead { l in self.defined })
                 && (all a: Lead, b: Lead { a != b && self.holder[a] != None ==> self.holder[a] != self.holder[b] })
-                && (all s: Session { self.holds_a_lead(s) ==> self.lead_of(s) == None })
+                && (all s: Session { self.holds_a_lead(s) ==> self.belongs[s] == None })
         )
     }
 
-    // Section 2. Also none that has ended: to wake it would give its lead to the new one. Everybody here was given to a lead of this project.
+    // Section 2, by what the code takes for its lead. Also none that has ended: to wake it would give its lead to the new one. Everybody here was given
+    // to a lead of this project.
     fn nobody_belongs_to_a_lead_of_another_project(self) -> Bool {
         self.code == Newer ==> all s: Session { self.place[s] != Here ==> self.lead_of(s) == None }
     }
@@ -594,7 +618,7 @@ impl Roles {
             } else if self.holds_a_lead(s) {
                 by == {}
             } else {
-                match self.lead_of(s) {
+                match self.belongs[s] {
                     Some(l) => by <= {LeadOf(l)},
                     None => by <= {TheOrchestrator},
                 }
