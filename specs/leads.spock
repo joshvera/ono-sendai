@@ -2567,7 +2567,6 @@ struct Applies {
     held: Set<Lead>,
     plans: Map<Planner, Option<Plan>>,
     lost_a_change: Bool,
-    took_what_is_held: Bool,
     refused: Bool,
 }
 
@@ -2584,7 +2583,6 @@ impl Applies {
                 held: {},
                 plans: {p -> None for p: Planner},
                 lost_a_change: false,
-                took_what_is_held: false,
                 refused: false,
             }
         }
@@ -2647,15 +2645,13 @@ impl Applies {
     action applies(self, p: Planner) -> Applies {
         require let Some(plan) = self.plans[p];
         require !plan.is_half_done;
-        let takes = self.takes_what_is_held(plan.to);
-        if !self.is_as_planned(plan.from) || APPLY_REFUSES_BY_WHAT_IS_HELD_NOW && takes {
+        if !self.is_as_planned(plan.from) || APPLY_REFUSES_BY_WHAT_IS_HELD_NOW && self.takes_what_is_held(plan.to) {
             Applies { ..self, plans: self.plans.update(p, None), refused: true }
         } else {
             let judged = Applies {
                 ..self,
                 plans: self.plans.update(p, None),
                 lost_a_change: self.lost_a_change || self.now != plan.from,
-                took_what_is_held: self.took_what_is_held || takes,
                 refused: false,
             };
             if APPLY_IS_ONE_STEP {
@@ -2693,8 +2689,18 @@ impl Applies {
         !self.lost_a_change
     }
 
-    fn nobody_loses_what_is_held(self) -> Bool {
-        !self.took_what_is_held
+    // Section 7, by the two teams and by who holds what, and not by what the code refuses.
+    fn nobody_loses_what_is_held(self, next: Applies) -> Bool {
+        let had = self.now;
+        let has = next.now;
+        had != has ==>
+            (all l in self.held {
+                match had.kinds[l] {
+                    IsALead => has.kinds[l] == IsALead,
+                    IsPlain => has.kinds[l] != IsNone,
+                    IsNone => true,
+                }
+            }) && (had.orchestrator in self.held ==> has.orchestrator in self.held)
     }
 
     // (h). The stored team changes by one new text, or into the whole of what somebody has planned. So nobody sees half a team.
@@ -2728,8 +2734,8 @@ model applies {
     init = Applies::init;
     next = Applies::next;
     symmetry = [Lead];
-    invariants = [Applies::no_change_is_undone_unseen, Applies::nobody_loses_what_is_held];
-    step_properties = [Applies::all_of_a_plan_holds_or_none];
+    invariants = [Applies::no_change_is_undone_unseen];
+    step_properties = [Applies::all_of_a_plan_holds_or_none, Applies::nobody_loses_what_is_held];
 }
 
 model apply_ignores_the_digest {
@@ -2767,9 +2773,9 @@ model apply_is_two_steps {
 model apply_trusts_the_refusals_of_the_plan {
     ..applies;
     const APPLY_REFUSES_BY_WHAT_IS_HELD_NOW = false;
-    invariants = [Applies::nobody_loses_what_is_held];
-    step_properties = [];
-    expect = invariant(Applies::nobody_loses_what_is_held);
+    invariants = [];
+    step_properties = [Applies::nobody_loses_what_is_held];
+    expect = step_property(Applies::nobody_loses_what_is_held);
 }
 
 model a_plan_is_too_old {
