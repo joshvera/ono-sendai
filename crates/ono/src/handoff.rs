@@ -394,6 +394,34 @@ mod tests {
     }
 
     #[test]
+    fn failed_installs_leave_no_temporary_program_or_approval() {
+        let _turn = crate::alone();
+        let machine = Played::new();
+        let etc = machine.root.join("etc");
+        fs::create_dir(&etc).unwrap();
+        let other = etc.join(".new.abcdef");
+        fs::write(&other, b"in use").unwrap();
+        let approval = etc.join("approval");
+        let program = b"#!/bin/sh\nexit 0\n";
+        let digest = Digest::of(program);
+        for name in ["directory".into(), "x".repeat(300)] {
+            let target = etc.join(name);
+            if target.ends_with("directory") {
+                fs::create_dir(&target).unwrap();
+            }
+            let before = machine.kept();
+            let keep =
+                admin::keep(&target, digest.as_str(), LARGEST, (&approval, "ok".into())).unwrap();
+            let write = admin::write(&[(&target, "ok".into())]).unwrap();
+            for command in [keep, write] {
+                assert!(machine.as_administrator(&command, program).is_err());
+                assert_eq!(machine.kept(), before);
+                assert_eq!(fs::read(&other).unwrap(), b"in use");
+            }
+        }
+    }
+
+    #[test]
     fn a_person_sees_the_program_that_the_password_approves_and_onod_then_accepts_it() {
         let _turn = crate::alone();
         let machine = Played::new();

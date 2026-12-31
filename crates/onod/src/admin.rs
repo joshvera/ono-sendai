@@ -94,9 +94,14 @@ pub fn is_of_the_system(path: &Path) -> io::Result<bool> {
     let mut at = PathBuf::new();
     let mut links = 0;
     while let Some(part) = left.pop_front() {
-        if part.components().next() == Some(Component::ParentDir) {
-            at.pop();
-            continue;
+        match part.components().next() {
+            // A relative link target may begin with "./". It adds no level for ".." to leave.
+            Some(Component::CurDir) => continue,
+            Some(Component::ParentDir) => {
+                at.pop();
+                continue;
+            }
+            _ => {}
         }
         // From the root again, if that is what the part is.
         let there = at.join(&part);
@@ -110,7 +115,7 @@ pub fn is_of_the_system(path: &Path) -> io::Result<bool> {
             let mut to = parts(&fs::read_link(&there)?);
             to.append(&mut left);
             left = to;
-        } else if is_only_of(0, &found) {
+        } else if is_only_of(0, &found) && (left.is_empty() || found.is_dir()) {
             at = there;
         } else {
             return Ok(false);
@@ -123,6 +128,13 @@ pub fn is_of_the_system(path: &Path) -> io::Result<bool> {
 mod tests {
     use super::*;
     use std::{env, os::unix::fs::symlink, process};
+
+    #[test]
+    fn a_parent_after_a_dot_still_has_to_leave_a_directory() {
+        assert!(is_of_the_system(Path::new("/usr/bin/./../bin/env")).unwrap());
+        let through_a_file = is_of_the_system(Path::new("/usr/bin/env/./../env"));
+        assert!(!matches!(through_a_file, Ok(true)), "{through_a_file:?}");
+    }
 
     #[test]
     fn only_what_root_alone_can_change_is_of_the_system() {
