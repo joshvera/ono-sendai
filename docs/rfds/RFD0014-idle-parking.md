@@ -323,7 +323,7 @@ Order: lanes 5 and 6 of RFD 0013 first, and some days to count who says `done`. 
 | `two_prompts` | 121,180 | Two prompts at any time, with a question or a failure at the resume |
 | `whatever_waits_is_settled` | 112,080 | Liveness: every prompt gets an outcome, or the worker shows that it asks something. Every delete gets its answer |
 | `upkeep` | 1,716 | What the rest of `ono-otp` goes by while a tab closes, is gone or opens: the turn's clock, which prompts are stuck and why, the composer, and that a failed resume is told in the same step. One step is one whole transition |
-| `three_finished_workers`, `each_gets_its_turn` | 1,199,097 and 27,518 | The delay, the second try, and that each gets its turn although others are refused, for a while or always |
+| `three_finished_workers`, `each_gets_its_turn` | 1,162,383 and 26,853 | The delay, the second try, and that each gets its turn although others are refused, for a while or always |
 
 **Each rule is a constant at the top of its spec, and a negative control turns it off.** There are 59 and 9, and 7 in `idle-parking-upkeep.spock`. The name of a control says what goes wrong without its rule, for example `a_result_that_nobody_read_is_closed` or `an_early_end_ends_the_worker`. Section 10 names those that answer a finding.
 
