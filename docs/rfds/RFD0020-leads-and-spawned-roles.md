@@ -1,6 +1,6 @@
 # RFD 0020: leads, spawned roles and the team file
 
-- Status: Draft. Two reviews asked for changes. Those of the second are made here and wait for a check. Nothing is modeled or built
+- Status: Draft. Accepted as a design at `793a371`, after four rounds with one critic. Four gaps in the wording that the last round named are closed since. Nothing is modeled or built
 - Date: 2026-12-31
 - Changes [RFD 0018](RFD0018-who-holds-a-role.md): the orchestrator's role follows a lead (section 3)
 - Builds on [RFD 0002](RFD0002-supervision-and-model-selection.md) (supervision), [RFD 0005](RFD0005-role-timer-and-silence.md) (timers), [RFD 0010](RFD0010-restart.md) (restart) and [RFD 0017](RFD0017-role-inbox.md) (a role's inbox)
@@ -330,6 +330,7 @@ Until step 4 the team is set with the MCP tool `projects_team_set`.
 - **An older `ono-worker` cannot read a lead's target. So before a rollback the team is removed from each project**, with `ono team remove` or `projects_team_set` with `team: null`. A setting of `ono-worker` that refuses new teams is turned on first, so that none comes in between. The removal is one step:
   - Leads become plain custom roles with their texts and holders, and the orchestrator stays who it is.
   - **Each former lead's holder but the orchestrator gets the supervision for the orchestrator that every worker has by default.** None was stored while there was a team.
+  - If nobody is the orchestrator, the last holder of its lead becomes the orchestrator's last holder too. Otherwise a restart would give back the lead alone.
   - Supervisions, waiting signals and timers of leads become the orchestrator's. A timer's note names the lead that it was for.
   - Prompts for the orchestrator's lead become the orchestrator's, whether they wait or are on their way.
   - Of the other leads, a prompt that is on its way or unconfirmed becomes one for the session that it was sent to, with several attempts that of the latest. A waiting one becomes one for the lead's present holder.
@@ -337,10 +338,10 @@ Until step 4 the team is set with the MCP tool `projects_team_set`.
   - Templates are dropped, so export the team first. Their agents go on, and are told what is for workers.
 - After that nothing is left that an older one does not know, and nothing that could be out of date when the new one comes back. The team is applied again then.
 - **If somebody rolls back without that**, lead mail stays unread until the new one is back, and the older one may have changed what the team rests on. **Then the upgrade removes the team.** It does not try to repair it, so there is one end state:
-  - **How it knows.** With each step the new code keeps `asLeft`: who holds each lead, and a digest of the project's roles, holders and last holders, of which sessions belong to it and have not ended, and of their supervisions. An older one leaves that as it was. When the state is loaded, the two are compared. If they agree, nothing that matters here has changed and the team stays, so an ordinary start changes nothing.
+  - **How it knows.** With each step the new code keeps `asLeft`: who holds each lead, and a digest of the project's roles, holders and last holders, of its three instruction texts, of which sessions belong to it and have not ended, and of their supervisions. An older one leaves that as it was. When the state is loaded, the two are compared. If they agree, nothing that matters here has changed and the team stays, so an ordinary start changes nothing. The digest names the version of its rule, and is compared by that rule and before any other step of the upgrade. Otherwise a new version that counts differently would remove every team.
   - **What it does.** The same as the removal above, with `Project.orchestrator` as the one that counts. It can refuse nothing, so prompts for a vacant lead go to the shelf, where those for a session that has ended go today, for 7 days.
   - Who held a lead by `asLeft` gets the default supervision too, if it is still in the project, is not the orchestrator and nobody supervises it. The older code took the role away and gave it none.
-  - A supervision for a lead is dropped if its worker is not in the project any more. If the orchestrator then supervises a worker twice, the two become one.
+  - A supervision for a lead is dropped if its worker is not in the project any more, and so are the worker's `lead` and `spawn`. If the orchestrator then supervises a worker twice, the two become one that hears whatever either heard.
   - It is written to the log, with the team as it was, so that it can be applied again.
 
 ## 9. Open
