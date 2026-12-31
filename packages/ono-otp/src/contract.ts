@@ -1,4 +1,5 @@
 // Account-local domain interface. MCP owns external schemas and result formatting.
+import type { Commit, Entry, Hint, Receipt } from "./inbox";
 import type {
   ActiveHold, Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, Effort, EndReason, Event, FailureCause,
   FoundAgent, Harness, HistoryContent, HistoryEnd, HistoryRefusal, HostReport, Lifecycle, Outcome, ReportState, Role, Settle, Stop, StopResult, Unresolved,
@@ -234,6 +235,8 @@ export type CancelResult =
   | { status: "stop"; stop: Stop; result: StopResult };
 
 export type State = {
+  readonly inbox: ReadonlyMap<string, Entry>;
+  readonly inboxHints: ReadonlyMap<string, Hint>;
   readonly revision: number;
   readonly hosts: ReadonlyMap<string, Host>;
   // What each host that is online has last said that can be adopted. Read it with adoptable, which
@@ -479,6 +482,7 @@ export type RestartedRole = { role: string; holder: "new" | "other" | "vacant"; 
 // A failed open completes the matching request with an error. Never wait for ready.
 export type Input =
   | HostReport
+  | { type: "inbox"; call: Commit }
   | { type: "command"; command: Command }
   | { type: "connection"; host: Host }
   | { type: "event"; event: Event }
@@ -512,7 +516,7 @@ export type Effect =
   | { type: "alarm"; at: number };
 
 // Time in Unix milliseconds. Allocate IDs deterministically from the supplied input ID.
-export type CommandResponse = Commands["projects_timer_set" | "projects_timer_cancel" | "agents_create" | "agents_adopt" | "agents_prompt" | "agents_supervise" | "agents_unsupervise"]["value"];
+export type CommandResponse = { receipt: Receipt } | Commands["projects_timer_set" | "projects_timer_cancel" | "agents_create" | "agents_adopt" | "agents_prompt" | "agents_supervise" | "agents_unsupervise"]["value"];
 export type Transition = (
   state: State, input: Input, context: { now: number; inputId: string; mailboxLimit: number },
 ) => Result<{ state: State; effects: readonly Effect[]; response?: CommandResponse }>;

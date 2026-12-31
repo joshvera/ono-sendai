@@ -68,6 +68,51 @@ test("a new account starts empty", () => {
   same(new Store(new Storage()).load(), empty);
 });
 
+function offerTo(account, projectId, tab) {
+  account.command({ name: "projects_update", args: { projectId, workerRoles: { eng: "Build" } } });
+  const call = {
+    project: projectId, task: "forecast", operation: "open", digest: "b".repeat(64),
+    host: "h", tab, first: tab, conversation: "rain",
+    write: { kind: "offer", as: "orchestrator", home: "eng" },
+  };
+  account.must({ type: "inbox", call });
+  return call;
+}
+
+test("an inbox entry and its hint survive or roll back together, including across an old writer", () => {
+  const a = Account.team();
+  const storage = new Storage();
+  const store = new Store(storage);
+  const legacy = ({ inbox, inboxHints, ...rest }) => rest;
+  store.commit(legacy(empty), legacy(a.state), NO_ALARM);
+  same(store.load(), a.state);
+
+  const before = a.state;
+  const first = offerTo(a, a.projectId, a.orchestrator);
+  store.commit(before, a.state, NO_ALARM);
+  const offered = a.state;
+  const amend = { ...first, operation: "amend", digest: "a".repeat(64),
+    write: { kind: "amend", head: first.digest, challenges: [] } };
+  a.must({ type: "inbox", call: amend });
+  storage.failAt = storage.writes + 2;
+  assert.throws(() => store.commit(offered, a.state, NO_ALARM), /disk full/);
+  same(new Store(storage).load(), offered);
+  storage.failAt = Infinity;
+  store.commit(offered, a.state, NO_ALARM);
+
+  // The old Store only reads and writes fields present in its own empty state.
+  const old = legacy(store.load());
+  store.commit(old, { ...old, revision: old.revision + 1 }, NO_ALARM);
+  const back = new Store(storage).load();
+  same(back, { ...a.state, revision: old.revision + 1 });
+  assert.deepEqual([...back.inbox.values()].map(e => e.digest), [first.digest, amend.digest]);
+  assert.deepEqual([...back.inboxHints.values()], [{ project: first.project, role: "eng", digest: amend.digest }]);
+  a.state = back;
+  a.must({ type: "inbox", call: first });
+  assert.equal(a.state, back);
+  assert.equal(a.response.receipt.position, 1);
+});
+
 test("every field of a busy account is read back as it was, after every input", () => {
   const account = Account.team();
   const storage = persisted(account);
@@ -170,6 +215,7 @@ test("every field of a busy account is read back as it was, after every input", 
   assert.equal(account.state.toldWaits.size, 1);
 
   account.run("projects_timer_set", { projectId, name: "ci", minutes: 1, note: "look" });
+  offerTo(account, queueing, lead);
 
   // Agents that a person started, one of them adopted.
   account.must({ type: "connection", host: { id: "h", online: true, features: ["effort", "names", "adopt"] } });

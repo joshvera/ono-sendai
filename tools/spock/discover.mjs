@@ -44,6 +44,7 @@ export const drives = [
   "specs/handoff-adapter.spock",
   "specs/handoff-answers.spock",
   "specs/handoff-callers.spock",
+  "specs/handoff-commits.spock",
   "specs/handoff-entries.spock",
   "specs/handoff-line.spock",
   "specs/handoff-lookups.spock",

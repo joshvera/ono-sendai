@@ -39,11 +39,14 @@ export const workerOfCommand = ({ worker, session }: Pick<HostCommand, "session"
 
 // ─── What a host says ────────────────────────────────────────────────────────
 
+// The inbox transition resolves its current tab together with the host.
+type Ordinary = Exclude<Input, { type: "inbox" }>;
+
 /**
  * The input about the worker, or null if it is about an older tab. Only what nobody but a host says is translated. Commands
  * and a person's decisions name the worker, whoever they come from, and an answer to a command is found by its request.
  */
-export function fromHost(state: State, input: Input): Input | null {
+export function fromHost(state: State, input: Ordinary): Ordinary | null {
   const about = (tab: string): string | null => {
     const owner = ownerOf(state, tab);
     if (!owner) return tab;

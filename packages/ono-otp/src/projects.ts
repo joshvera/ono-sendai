@@ -3,6 +3,7 @@ import { ASSIGNMENT_LIMIT, assignmentFor, fitsFor, fitsShared, isValidRoleName }
 import { invalid, nameKey, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
 import { cleared, given, holderOf, isDefined, ORCHESTRATOR, rolesStoredFor, storedFor, storedIn, suspension } from "#otp/holders";
 import { releaseMisdirected } from "#otp/mailbox";
+import { needsRole } from "#otp/inbox";
 import { beginsToRead, promote, setProject, strip, superviseByRole, tell, unsupervise } from "#otp/roles";
 import * as timers from "#otp/timers";
 
@@ -83,6 +84,8 @@ function applyRolePatch(
         `Role "${role}" must match /^[a-z][a-z0-9_-]{0,31}$/ and cannot be "orchestrator" or "worker".`);
     }
     if (value === null || value === "") {
+      const tasks = needsRole(state, project.id, role);
+      if (tasks.length > 0) return invalid("workerRoles", `Role "${role}" is needed by open tasks: ${tasks.join(", ")}.`);
       const holder = storedFor(project, role);
       if (holder !== null) {
         const why = suspension(project, state.sessions.get(holder));

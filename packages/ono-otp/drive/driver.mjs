@@ -13,6 +13,7 @@ const { fixtures } = await import("./fixtures.ts");
 const make = model === "supervision" || model === "once" ? (await import("./supervision.mjs"))[model]
   : size ? await import("./wakes.mjs").then(({ wakes }) => () => wakes(size))
   : model === "reports" ? (await import("./reports.mjs")).reports
+  : model.startsWith("inbox_") ? await import("./inbox.mjs").then(({ inbox }) => () => inbox(model))
   : model === "telling" || model === "room" ? await import(`./${model}.mjs`).then(found => found[model])
   : model === "one_copy" ? (await import("./copies.mjs")).oneCopy
   : model === "role_instructions" ? await import("./role-instructions.mjs").then(({ roleInstructions }) => () => roleInstructions({ texts: 2 }))

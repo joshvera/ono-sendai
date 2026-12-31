@@ -1,0 +1,1263 @@
+// RFD 0017 §2 and §9. The commit part of handoff-inbox.spock, starting
+// with an offer. The entry number stands for its digest. On every step
+// an answer names all open entries of its kind, and a close names both
+// kinds. A result sees all deliveries. The second model varies those sets,
+// the caller and the roles. The third races two decisions with a transfer.
+type Status = | Offered | Accepted | Declined | Returned | ClosedTask
+type Move = | Amend | Accept | Decline | Result | Close
+type Side = | Ask | Reply | Deliver | Decide
+type Turn = | Home | Offering | Nobody
+type Fault = | Stale | CloseAccepted | DeclineAccepted | Closed | Replaces | Keeps
+    | Asks | Answers | Delivers | LosesQuestions | LosesDeliveries | ResultEnds
+    | CloseHead | WrongTurn | PerTool | RecheckRole
+const BUG: Set<Fault>;
+type Probe = | PMember | POwner | POtherHost | POldTab | PEnded | PArchived
+    | PSuspended | PVacant | PUndefined | PSelf | PNamed | POtherName
+    | PLine | PTalk | PEarlier | POtherOffer | PReplay | PConflict
+    | PSuccessor | PAnotherTask | PChallengeSelf | PQuestionTarget | PAnotherRole | PMissingQuestion
+    | PSpentQuestion | PCloseQuestion | PDropHome | PDropMaker | PDropAsking | PNotOffer
+    | PNotOwn | PSpentDelivery | PLimit | PNotHome | PMixed | PEmpty
+    | PMissingDelivery | PResultDelivery | PCloseDelivery | PVerdict | PDuplicate | PAuthor
+    | PHints | PPing | PEcho | PRepeatedHint | PNewTab | PExisting
+    | PSameSession | PAddressed | PCorrected | PBothWays | PText | PNoLine
+    | PNoTalk | PDropClosed | PLate | PBadVerdict | PAnswersDelivery | PAnswersQuestion
+    | PNamedChallenge | PNoHint | PNoDecisionHint | PDeclinedHint | PResultHint | PAskedHint
+    | PPartial | PComposed | PHeld
+const BREAK: Set<Probe>;
+
+struct Task {
+    status: Status, turn: Turn, count: 1..=6, head: 1..=6, offer: 1..=6, accepted: 0..=6,
+    questions: 0..=5, deliveries: 0..=5, #right: Bool,
+}
+
+impl Task {
+    action init() -> Task {
+        Task { status: Offered, turn: Home, count: 1, head: 1, offer: 1, accepted: 0,
+            questions: 0, deliveries: 0, #right: true }
+    }
+
+    fn allowed(self, kind: Move) -> Bool {
+        match kind {
+            Amend => self.status != ClosedTask,
+            Accept => self.status in {Offered, Accepted},
+            Decline => self.status in {Offered, Declined},
+            Result => self.status in {Accepted, Returned},
+            Close => self.status in {Offered, Declined, Returned},
+        }
+    }
+
+    // The first head can be named both when it is current and after a
+    // change. Both arguments therefore occur in the drive's input catalog.
+    action change(self, kind: Move, first: Bool) -> Task {
+        let stale = first && self.head != 1;
+        require self.count < 6 && (!stale || Stale in BUG);
+        require self.allowed(kind) || self.status == ClosedTask && Closed in BUG && kind == Amend
+            || self.status == Accepted && (kind == Close && CloseAccepted in BUG
+                || kind == Decline && DeclineAccepted in BUG);
+        let n = self.count + 1;
+        let stays = self.status == Accepted && !(Replaces in BUG);
+        let after = match kind {
+            Amend => if stays { Accepted } else { Offered },
+            Accept => Accepted, Decline => Declined, Result => Returned, Close => ClosedTask,
+        };
+        let turn = if after == ClosedTask { Nobody } else if after in {Offered, Accepted} { Home } else { Offering };
+        Self { ..self, count: n, status: after,
+            turn: if WrongTurn in BUG { Home } else { turn },
+            head: if kind == Close && !(CloseHead in BUG) { self.head } else { n },
+            offer: if kind == Amend { n } else { self.offer },
+            accepted: if kind == Accept { self.offer }
+                else if kind == Amend && !stays && !(Keeps in BUG) { 0 } else { self.accepted },
+            questions: if kind == Close || LosesQuestions in BUG { 0 } else { self.questions },
+            deliveries: if kind == Close || LosesDeliveries in BUG || kind == Result && ResultEnds in BUG
+                { 0 } else { self.deliveries },
+            #right: !stale && self.allowed(kind) && !(kind == Amend && self.status == Accepted && !stays)
+                && !(kind == Close && CloseHead in BUG)
+                && !(kind != Close && LosesQuestions in BUG && self.questions > 0)
+                && !(kind != Close && self.deliveries > 0 && (LosesDeliveries in BUG || kind == Result && ResultEnds in BUG)),
+        }
+    }
+
+    action beside(self, kind: Side) -> Task {
+        require self.count < 6 && self.status != ClosedTask;
+        require kind != Reply || self.questions > 0;
+        require kind != Decide || self.deliveries > 0;
+        let n = self.count + 1;
+        let moves = kind == Ask && Asks in BUG || kind == Deliver && Delivers in BUG;
+        let takes = kind == Reply && Answers in BUG && self.accepted != 0 && self.offer != self.accepted;
+        Self { ..self, count: n, head: if moves { n } else { self.head },
+            accepted: if takes { self.offer } else { self.accepted },
+            questions: if kind == Ask { self.questions + 1 } else if kind == Reply { 0 } else { self.questions },
+            deliveries: if kind == Deliver { self.deliveries + 1 } else if kind == Decide { 0 } else { self.deliveries },
+            #right: !moves && !takes,
+        }
+    }
+
+    action next(self) -> Task {
+        any {
+            any k: Move { any old: Bool { self.change(k, old) } },
+            any k: Side { self.beside(k) },
+        }
+    }
+    fn one_agreement(self) -> Bool {
+        self.#right && (self.accepted != 0 || !(self.status in {Accepted, Returned}))
+        && (self.status != Offered || self.accepted == 0)
+        && (self.turn == Home) == (self.status in {Offered, Accepted})
+        && (self.turn == Offering) == (self.status in {Declined, Returned})
+    }
+}
+
+model task {
+    const BUG = {};
+    const BREAK = {};
+    init = Task::init;
+    next = Task::next;
+    invariants = [Task::one_agreement];
+    deadlock = false;
+}
+
+// Each probe is a short history ending in a write, repeat, or role deletion.
+// A receipt has to identify the exact original commit. For successful writes
+// the driver also checks the surviving list, author, verdicts and role hints.
+type ReplyKind = | Written | Refused | SameReceipt | Collision | Wrong
+struct Checks { result: ReplyKind, #wanted: ReplyKind }
+impl Checks {
+    action init() -> Checks { Checks { result: Refused, #wanted: Refused } }
+    action attempt(self, p: Probe) -> Checks {
+        let want = if p in {PReplay, PRepeatedHint, PNewTab} { SameReceipt }
+            else if p in {PConflict, PSuccessor} { Collision }
+            else if p in {PVacant, PEarlier, PAnotherTask, PVerdict, PAuthor, PHints, PPing, PEcho,
+                PAddressed, PCorrected, PDropClosed, PLate, PAnswersDelivery, PAnswersQuestion, PNoHint,
+                PNoDecisionHint, PDeclinedHint, PResultHint, PAskedHint, PComposed, PHeld} { Written }
+            else { Refused };
+        let broken = if want == Refused { Written }
+            else if want == Collision { SameReceipt }
+            else if p in {PVacant, PEarlier, PReplay, PNewTab, PDropClosed, PLate} { Refused }
+            else if p == PAnotherTask { Collision }
+            else { Wrong };
+        Checks { result: if p in BREAK { broken } else { want }, #wanted: want }
+    }
+    action next(self) -> Checks { any p: Probe { self.attempt(p) } }
+    fn exact(self) -> Bool { self.result == self.#wanted }
+}
+
+model checks {
+    ..task;
+    init = Checks::init;
+    next = Checks::next;
+    invariants = [Checks::exact];
+}
+
+// A lost reply and a transfer may cross in either order. Two live sessions
+// compete for one operation ID. A refusal reserves nothing. A change of
+// tool changes the digest, even when both sessions send the same text.
+type Holder = | East | West
+type Choice = | Undecided | Agree | RefuseWork
+
+struct Race {
+    holder: Holder, author: Holder, saved: Choice, reply: ReplyKind,
+    #right: Bool,
+}
+
+impl Race {
+    action init() -> Race {
+        Race { holder: East, author: East, saved: Undecided, reply: Refused, #right: true }
+    }
+
+    action transfer(self) -> Race {
+        Self { ..self, holder: if self.holder == East { West } else { East } }
+    }
+
+    action submit(self, who: Holder, agrees: Bool) -> Race {
+        let kind = if agrees { Agree } else { RefuseWork };
+        let holds = who == self.holder;
+        let used = self.saved != Undecided;
+        let found = used && (kind == self.saved || !(PerTool in BUG));
+        let same = who == self.author && kind == self.saved;
+        let outcome = if found && (holds || !(RecheckRole in BUG)) {
+            if same { SameReceipt } else { Collision }
+        } else if holds { Written } else { Refused };
+        Self { ..self, reply: outcome,
+            saved: if outcome == Written { kind } else { self.saved },
+            author: if outcome == Written { who } else { self.author },
+            #right: if used {
+                if same { outcome == SameReceipt } else { outcome == Collision }
+            } else { (outcome == Written) == holds },
+        }
+    }
+
+    action next(self) -> Race {
+        any {
+            self.transfer(),
+            any who: Holder { any agrees: Bool { self.submit(who, agrees) } },
+        }
+    }
+
+    fn first_receipt(self) -> Bool { self.#right }
+}
+
+model race {
+    ..task;
+    init = Race::init;
+    next = Race::next;
+    invariants = [Race::first_receipt];
+}
+
+model ignores_the_head {
+    ..task;
+    const BUG = {Stale};
+    expect = invariant(Task::one_agreement);
+}
+
+model closes_accepted {
+    ..task;
+    const BUG = {CloseAccepted};
+    expect = invariant(Task::one_agreement);
+}
+
+model declines_accepted {
+    ..task;
+    const BUG = {DeclineAccepted};
+    expect = invariant(Task::one_agreement);
+}
+
+model writes_after_close {
+    ..task;
+    const BUG = {Closed};
+    expect = invariant(Task::one_agreement);
+}
+
+model amendment_loses_acceptance {
+    ..task;
+    const BUG = {Replaces};
+    expect = invariant(Task::one_agreement);
+}
+
+model reopens_with_old_acceptance {
+    ..task;
+    const BUG = {Keeps};
+    expect = invariant(Task::one_agreement);
+}
+
+model question_moves_head {
+    ..task;
+    const BUG = {Asks};
+    expect = invariant(Task::one_agreement);
+}
+
+model reply_accepts_amendment {
+    ..task;
+    const BUG = {Answers};
+    expect = invariant(Task::one_agreement);
+}
+
+model delivery_moves_head {
+    ..task;
+    const BUG = {Delivers};
+    expect = invariant(Task::one_agreement);
+}
+
+model head_ends_questions {
+    ..task;
+    const BUG = {LosesQuestions};
+    expect = invariant(Task::one_agreement);
+}
+
+model head_ends_deliveries {
+    ..task;
+    const BUG = {LosesDeliveries};
+    expect = invariant(Task::one_agreement);
+}
+
+model result_ends_deliveries {
+    ..task;
+    const BUG = {ResultEnds};
+    expect = invariant(Task::one_agreement);
+}
+
+model close_moves_head {
+    ..task;
+    const BUG = {CloseHead};
+    expect = invariant(Task::one_agreement);
+}
+
+model waits_for_other_role {
+    ..task;
+    const BUG = {WrongTurn};
+    expect = invariant(Task::one_agreement);
+}
+
+test task_drive {
+    model = task;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["inbox_task"];
+    coverage = strict;
+    seeds = 384;
+    steps = 8;
+    disabled_every = 3;
+    shrink = false;
+    expect = ok;
+}
+
+test ignores_the_head {
+    ..task_drive;
+    args = ["inbox_task", "ignores_the_head"];
+    expect = diverges;
+}
+
+test closes_accepted {
+    ..task_drive;
+    args = ["inbox_task", "closes_accepted"];
+    expect = diverges;
+}
+
+test declines_accepted {
+    ..task_drive;
+    args = ["inbox_task", "declines_accepted"];
+    expect = diverges;
+}
+
+test writes_after_close {
+    ..task_drive;
+    args = ["inbox_task", "writes_after_close"];
+    expect = diverges;
+}
+
+test amendment_loses_acceptance {
+    ..task_drive;
+    args = ["inbox_task", "amendment_loses_acceptance"];
+    expect = diverges;
+}
+
+test reopens_with_old_acceptance {
+    ..task_drive;
+    args = ["inbox_task", "reopens_with_old_acceptance"];
+    expect = diverges;
+}
+
+test question_moves_head {
+    ..task_drive;
+    args = ["inbox_task", "question_moves_head"];
+    expect = diverges;
+}
+
+test reply_accepts_amendment {
+    ..task_drive;
+    args = ["inbox_task", "reply_accepts_amendment"];
+    expect = diverges;
+}
+
+test delivery_moves_head {
+    ..task_drive;
+    args = ["inbox_task", "delivery_moves_head"];
+    expect = diverges;
+}
+
+test head_ends_questions {
+    ..task_drive;
+    args = ["inbox_task", "head_ends_questions"];
+    expect = diverges;
+}
+
+test head_ends_deliveries {
+    ..task_drive;
+    args = ["inbox_task", "head_ends_deliveries"];
+    expect = diverges;
+}
+
+test result_ends_deliveries {
+    ..task_drive;
+    args = ["inbox_task", "result_ends_deliveries"];
+    expect = diverges;
+}
+
+test close_moves_head {
+    ..task_drive;
+    args = ["inbox_task", "close_moves_head"];
+    expect = diverges;
+}
+
+test waits_for_other_role {
+    ..task_drive;
+    args = ["inbox_task", "waits_for_other_role"];
+    expect = diverges;
+}
+
+model another_project {
+    ..checks;
+    const BREAK = {PMember};
+    expect = invariant(Checks::exact);
+}
+
+model a_former_holder {
+    ..checks;
+    const BREAK = {POwner};
+    expect = invariant(Checks::exact);
+}
+
+model another_host {
+    ..checks;
+    const BREAK = {POtherHost};
+    expect = invariant(Checks::exact);
+}
+
+model old_tab_can_write {
+    ..checks;
+    const BREAK = {POldTab};
+    expect = invariant(Checks::exact);
+}
+
+model ended_can_deliver {
+    ..checks;
+    const BREAK = {PEnded};
+    expect = invariant(Checks::exact);
+}
+
+model archived_can_deliver {
+    ..checks;
+    const BREAK = {PArchived};
+    expect = invariant(Checks::exact);
+}
+
+model archived_project_takes_delivery {
+    ..checks;
+    const BREAK = {PSuspended};
+    expect = invariant(Checks::exact);
+}
+
+model no_offer_to_vacancy {
+    ..checks;
+    const BREAK = {PVacant};
+    expect = invariant(Checks::exact);
+}
+
+model undefined_home {
+    ..checks;
+    const BREAK = {PUndefined};
+    expect = invariant(Checks::exact);
+}
+
+model same_home {
+    ..checks;
+    const BREAK = {PSelf};
+    expect = invariant(Checks::exact);
+}
+
+model missing_as {
+    ..checks;
+    const BREAK = {PNamed};
+    expect = invariant(Checks::exact);
+}
+
+model answers_for_another_role {
+    ..checks;
+    const BREAK = {POtherName};
+    expect = invariant(Checks::exact);
+}
+
+model ignores_first {
+    ..checks;
+    const BREAK = {PLine};
+    expect = invariant(Checks::exact);
+}
+
+model ignores_conversation {
+    ..checks;
+    const BREAK = {PTalk};
+    expect = invariant(Checks::exact);
+}
+
+model checks_the_first_offer {
+    ..checks;
+    const BREAK = {PEarlier};
+    expect = invariant(Checks::exact);
+}
+
+model result_names_any_offer {
+    ..checks;
+    const BREAK = {POtherOffer};
+    expect = invariant(Checks::exact);
+}
+
+model rechecks_project {
+    ..checks;
+    const BREAK = {PReplay};
+    expect = invariant(Checks::exact);
+}
+
+model replays_other_digest {
+    ..checks;
+    const BREAK = {PConflict};
+    expect = invariant(Checks::exact);
+}
+
+model replays_other_session {
+    ..checks;
+    const BREAK = {PSuccessor};
+    expect = invariant(Checks::exact);
+}
+
+model deduplicates_across_tasks {
+    ..checks;
+    const BREAK = {PAnotherTask};
+    expect = invariant(Checks::exact);
+}
+
+model questions_own_role {
+    ..checks;
+    const BREAK = {PChallengeSelf};
+    expect = invariant(Checks::exact);
+}
+
+model questions_a_delivery {
+    ..checks;
+    const BREAK = {PQuestionTarget};
+    expect = invariant(Checks::exact);
+}
+
+model answers_foreign_question {
+    ..checks;
+    const BREAK = {PAnotherRole};
+    expect = invariant(Checks::exact);
+}
+
+model answers_unknown_question {
+    ..checks;
+    const BREAK = {PMissingQuestion};
+    expect = invariant(Checks::exact);
+}
+
+model answers_twice {
+    ..checks;
+    const BREAK = {PSpentQuestion};
+    expect = invariant(Checks::exact);
+}
+
+model closes_past_question {
+    ..checks;
+    const BREAK = {PCloseQuestion};
+    expect = invariant(Checks::exact);
+}
+
+model drops_home {
+    ..checks;
+    const BREAK = {PDropHome};
+    expect = invariant(Checks::exact);
+}
+
+model drops_offering {
+    ..checks;
+    const BREAK = {PDropMaker};
+    expect = invariant(Checks::exact);
+}
+
+model drops_questioner {
+    ..checks;
+    const BREAK = {PDropAsking};
+    expect = invariant(Checks::exact);
+}
+
+model delivers_for_a_result {
+    ..checks;
+    const BREAK = {PNotOffer};
+    expect = invariant(Checks::exact);
+}
+
+model corrects_anothers {
+    ..checks;
+    const BREAK = {PNotOwn};
+    expect = invariant(Checks::exact);
+}
+
+model corrects_answered {
+    ..checks;
+    const BREAK = {PSpentDelivery};
+    expect = invariant(Checks::exact);
+}
+
+model counts_only_open {
+    ..checks;
+    const BREAK = {PLimit};
+    expect = invariant(Checks::exact);
+}
+
+model outsider_decides {
+    ..checks;
+    const BREAK = {PNotHome};
+    expect = invariant(Checks::exact);
+}
+
+model answers_both {
+    ..checks;
+    const BREAK = {PMixed};
+    expect = invariant(Checks::exact);
+}
+
+model answers_neither {
+    ..checks;
+    const BREAK = {PEmpty};
+    expect = invariant(Checks::exact);
+}
+
+model names_unknown_delivery {
+    ..checks;
+    const BREAK = {PMissingDelivery};
+    expect = invariant(Checks::exact);
+}
+
+model result_misses_delivery {
+    ..checks;
+    const BREAK = {PResultDelivery};
+    expect = invariant(Checks::exact);
+}
+
+model close_misses_delivery {
+    ..checks;
+    const BREAK = {PCloseDelivery};
+    expect = invariant(Checks::exact);
+}
+
+model loses_verdict {
+    ..checks;
+    const BREAK = {PVerdict};
+    expect = invariant(Checks::exact);
+}
+
+model accepts_duplicates {
+    ..checks;
+    const BREAK = {PDuplicate};
+    expect = invariant(Checks::exact);
+}
+
+model forgets_author {
+    ..checks;
+    const BREAK = {PAuthor};
+    expect = invariant(Checks::exact);
+}
+
+model forgets_questioners {
+    ..checks;
+    const BREAK = {PHints};
+    expect = invariant(Checks::exact);
+}
+
+model no_delivery_hint {
+    ..checks;
+    const BREAK = {PPing};
+    expect = invariant(Checks::exact);
+}
+
+model hints_to_writer {
+    ..checks;
+    const BREAK = {PEcho};
+    expect = invariant(Checks::exact);
+}
+
+model repeat_gives_hint {
+    ..checks;
+    const BREAK = {PRepeatedHint};
+    expect = invariant(Checks::exact);
+}
+
+model forgets_first_tab {
+    ..checks;
+    const BREAK = {PNewTab};
+    expect = invariant(Checks::exact);
+}
+
+model overwrites_open_task {
+    ..checks;
+    const BREAK = {PExisting};
+    expect = invariant(Checks::exact);
+}
+
+model takes_own_offer {
+    ..checks;
+    const BREAK = {PSameSession};
+    expect = invariant(Checks::exact);
+}
+
+model answers_as_wrong_holder {
+    ..checks;
+    const BREAK = {PAddressed};
+    expect = invariant(Checks::exact);
+}
+
+model leaves_correction_open {
+    ..checks;
+    const BREAK = {PCorrected};
+    expect = invariant(Checks::exact);
+}
+
+model decides_instead_of_answering {
+    ..checks;
+    const BREAK = {PBothWays};
+    expect = invariant(Checks::exact);
+}
+
+model keeps_entry_text {
+    ..checks;
+    const BREAK = {PText};
+    expect = invariant(Checks::exact);
+}
+
+model missing_line {
+    ..checks;
+    const BREAK = {PNoLine};
+    expect = invariant(Checks::exact);
+}
+
+model missing_conversation {
+    ..checks;
+    const BREAK = {PNoTalk};
+    expect = invariant(Checks::exact);
+}
+
+model closed_blocks_deletion {
+    ..checks;
+    const BREAK = {PDropClosed};
+    expect = invariant(Checks::exact);
+}
+
+model refuses_after_return {
+    ..checks;
+    const BREAK = {PLate};
+    expect = invariant(Checks::exact);
+}
+
+model believes_verdict {
+    ..checks;
+    const BREAK = {PBadVerdict};
+    expect = invariant(Checks::exact);
+}
+
+model decision_drops_others {
+    ..checks;
+    const BREAK = {PAnswersDelivery};
+    expect = invariant(Checks::exact);
+}
+
+model answer_drops_others {
+    ..checks;
+    const BREAK = {PAnswersQuestion};
+    expect = invariant(Checks::exact);
+}
+
+model missing_challenge_role {
+    ..checks;
+    const BREAK = {PNamedChallenge};
+    expect = invariant(Checks::exact);
+}
+
+model hints_on_accept {
+    ..checks;
+    const BREAK = {PNoHint};
+    expect = invariant(Checks::exact);
+}
+
+model hints_on_decision {
+    ..checks;
+    const BREAK = {PNoDecisionHint};
+    expect = invariant(Checks::exact);
+}
+
+model forgets_decline {
+    ..checks;
+    const BREAK = {PDeclinedHint};
+    expect = invariant(Checks::exact);
+}
+
+model forgets_return {
+    ..checks;
+    const BREAK = {PResultHint};
+    expect = invariant(Checks::exact);
+}
+
+model forgets_address {
+    ..checks;
+    const BREAK = {PAskedHint};
+    expect = invariant(Checks::exact);
+}
+
+model accepts_unseen_delivery {
+    ..checks;
+    const BREAK = {PPartial};
+    expect = invariant(Checks::exact);
+}
+
+model ignores_named_role {
+    ..checks;
+    const BREAK = {PComposed};
+    expect = invariant(Checks::exact);
+}
+
+model forgets_delivery_role {
+    ..checks;
+    const BREAK = {PHeld};
+    expect = invariant(Checks::exact);
+}
+
+test checks_drive {
+    model = checks;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["inbox_checks"];
+    coverage = strict;
+    seeds = 16;
+    steps = 48;
+    shrink = false;
+    expect = ok;
+}
+
+test another_project {
+    ..checks_drive;
+    args = ["inbox_checks", "another_project"];
+    expect = diverges;
+}
+
+test a_former_holder {
+    ..checks_drive;
+    args = ["inbox_checks", "a_former_holder"];
+    expect = diverges;
+}
+
+test another_host {
+    ..checks_drive;
+    args = ["inbox_checks", "another_host"];
+    expect = diverges;
+}
+
+test old_tab_can_write {
+    ..checks_drive;
+    args = ["inbox_checks", "old_tab_can_write"];
+    expect = diverges;
+}
+
+test ended_can_deliver {
+    ..checks_drive;
+    args = ["inbox_checks", "ended_can_deliver"];
+    expect = diverges;
+}
+
+test archived_can_deliver {
+    ..checks_drive;
+    args = ["inbox_checks", "archived_can_deliver"];
+    expect = diverges;
+}
+
+test archived_project_takes_delivery {
+    ..checks_drive;
+    args = ["inbox_checks", "archived_project_takes_delivery"];
+    expect = diverges;
+}
+
+test no_offer_to_vacancy {
+    ..checks_drive;
+    args = ["inbox_checks", "no_offer_to_vacancy"];
+    expect = diverges;
+}
+
+test undefined_home {
+    ..checks_drive;
+    args = ["inbox_checks", "undefined_home"];
+    expect = diverges;
+}
+
+test same_home {
+    ..checks_drive;
+    args = ["inbox_checks", "same_home"];
+    expect = diverges;
+}
+
+test missing_as {
+    ..checks_drive;
+    args = ["inbox_checks", "missing_as"];
+    expect = diverges;
+}
+
+test answers_for_another_role {
+    ..checks_drive;
+    args = ["inbox_checks", "answers_for_another_role"];
+    expect = diverges;
+}
+
+test ignores_first {
+    ..checks_drive;
+    args = ["inbox_checks", "ignores_first"];
+    expect = diverges;
+}
+
+test ignores_conversation {
+    ..checks_drive;
+    args = ["inbox_checks", "ignores_conversation"];
+    expect = diverges;
+}
+
+test checks_the_first_offer {
+    ..checks_drive;
+    args = ["inbox_checks", "checks_the_first_offer"];
+    expect = diverges;
+}
+
+test result_names_any_offer {
+    ..checks_drive;
+    args = ["inbox_checks", "result_names_any_offer"];
+    expect = diverges;
+}
+
+test rechecks_project {
+    ..checks_drive;
+    args = ["inbox_checks", "rechecks_project"];
+    expect = diverges;
+}
+
+test replays_other_digest {
+    ..checks_drive;
+    args = ["inbox_checks", "replays_other_digest"];
+    expect = diverges;
+}
+
+test replays_other_session {
+    ..checks_drive;
+    args = ["inbox_checks", "replays_other_session"];
+    expect = diverges;
+}
+
+test deduplicates_across_tasks {
+    ..checks_drive;
+    args = ["inbox_checks", "deduplicates_across_tasks"];
+    expect = diverges;
+}
+
+test questions_own_role {
+    ..checks_drive;
+    args = ["inbox_checks", "questions_own_role"];
+    expect = diverges;
+}
+
+test questions_a_delivery {
+    ..checks_drive;
+    args = ["inbox_checks", "questions_a_delivery"];
+    expect = diverges;
+}
+
+test answers_foreign_question {
+    ..checks_drive;
+    args = ["inbox_checks", "answers_foreign_question"];
+    expect = diverges;
+}
+
+test answers_unknown_question {
+    ..checks_drive;
+    args = ["inbox_checks", "answers_unknown_question"];
+    expect = diverges;
+}
+
+test answers_twice {
+    ..checks_drive;
+    args = ["inbox_checks", "answers_twice"];
+    expect = diverges;
+}
+
+test closes_past_question {
+    ..checks_drive;
+    args = ["inbox_checks", "closes_past_question"];
+    expect = diverges;
+}
+
+test drops_home {
+    ..checks_drive;
+    args = ["inbox_checks", "drops_home"];
+    expect = diverges;
+}
+
+test drops_offering {
+    ..checks_drive;
+    args = ["inbox_checks", "drops_offering"];
+    expect = diverges;
+}
+
+test drops_questioner {
+    ..checks_drive;
+    args = ["inbox_checks", "drops_questioner"];
+    expect = diverges;
+}
+
+test delivers_for_a_result {
+    ..checks_drive;
+    args = ["inbox_checks", "delivers_for_a_result"];
+    expect = diverges;
+}
+
+test corrects_anothers {
+    ..checks_drive;
+    args = ["inbox_checks", "corrects_anothers"];
+    expect = diverges;
+}
+
+test corrects_answered {
+    ..checks_drive;
+    args = ["inbox_checks", "corrects_answered"];
+    expect = diverges;
+}
+
+test counts_only_open {
+    ..checks_drive;
+    args = ["inbox_checks", "counts_only_open"];
+    expect = diverges;
+}
+
+test outsider_decides {
+    ..checks_drive;
+    args = ["inbox_checks", "outsider_decides"];
+    expect = diverges;
+}
+
+test answers_both {
+    ..checks_drive;
+    args = ["inbox_checks", "answers_both"];
+    expect = diverges;
+}
+
+test answers_neither {
+    ..checks_drive;
+    args = ["inbox_checks", "answers_neither"];
+    expect = diverges;
+}
+
+test names_unknown_delivery {
+    ..checks_drive;
+    args = ["inbox_checks", "names_unknown_delivery"];
+    expect = diverges;
+}
+
+test result_misses_delivery {
+    ..checks_drive;
+    args = ["inbox_checks", "result_misses_delivery"];
+    expect = diverges;
+}
+
+test close_misses_delivery {
+    ..checks_drive;
+    args = ["inbox_checks", "close_misses_delivery"];
+    expect = diverges;
+}
+
+test loses_verdict {
+    ..checks_drive;
+    args = ["inbox_checks", "loses_verdict"];
+    expect = diverges;
+}
+
+test accepts_duplicates {
+    ..checks_drive;
+    args = ["inbox_checks", "accepts_duplicates"];
+    expect = diverges;
+}
+
+test forgets_author {
+    ..checks_drive;
+    args = ["inbox_checks", "forgets_author"];
+    expect = diverges;
+}
+
+test forgets_questioners {
+    ..checks_drive;
+    args = ["inbox_checks", "forgets_questioners"];
+    expect = diverges;
+}
+
+test no_delivery_hint {
+    ..checks_drive;
+    args = ["inbox_checks", "no_delivery_hint"];
+    expect = diverges;
+}
+
+test hints_to_writer {
+    ..checks_drive;
+    args = ["inbox_checks", "hints_to_writer"];
+    expect = diverges;
+}
+
+test repeat_gives_hint {
+    ..checks_drive;
+    args = ["inbox_checks", "repeat_gives_hint"];
+    expect = diverges;
+}
+
+test forgets_first_tab {
+    ..checks_drive;
+    args = ["inbox_checks", "forgets_first_tab"];
+    expect = diverges;
+}
+
+test overwrites_open_task {
+    ..checks_drive;
+    args = ["inbox_checks", "overwrites_open_task"];
+    expect = diverges;
+}
+
+test takes_own_offer {
+    ..checks_drive;
+    args = ["inbox_checks", "takes_own_offer"];
+    expect = diverges;
+}
+
+test answers_as_wrong_holder {
+    ..checks_drive;
+    args = ["inbox_checks", "answers_as_wrong_holder"];
+    expect = diverges;
+}
+
+test leaves_correction_open {
+    ..checks_drive;
+    args = ["inbox_checks", "leaves_correction_open"];
+    expect = diverges;
+}
+
+test decides_instead_of_answering {
+    ..checks_drive;
+    args = ["inbox_checks", "decides_instead_of_answering"];
+    expect = diverges;
+}
+
+test keeps_entry_text {
+    ..checks_drive;
+    args = ["inbox_checks", "keeps_entry_text"];
+    expect = diverges;
+}
+
+test missing_line {
+    ..checks_drive;
+    args = ["inbox_checks", "missing_line"];
+    expect = diverges;
+}
+
+test missing_conversation {
+    ..checks_drive;
+    args = ["inbox_checks", "missing_conversation"];
+    expect = diverges;
+}
+
+test closed_blocks_deletion {
+    ..checks_drive;
+    args = ["inbox_checks", "closed_blocks_deletion"];
+    expect = diverges;
+}
+
+test refuses_after_return {
+    ..checks_drive;
+    args = ["inbox_checks", "refuses_after_return"];
+    expect = diverges;
+}
+
+test believes_verdict {
+    ..checks_drive;
+    args = ["inbox_checks", "believes_verdict"];
+    expect = diverges;
+}
+
+test decision_drops_others {
+    ..checks_drive;
+    args = ["inbox_checks", "decision_drops_others"];
+    expect = diverges;
+}
+
+test answer_drops_others {
+    ..checks_drive;
+    args = ["inbox_checks", "answer_drops_others"];
+    expect = diverges;
+}
+
+test missing_challenge_role {
+    ..checks_drive;
+    args = ["inbox_checks", "missing_challenge_role"];
+    expect = diverges;
+}
+
+test hints_on_accept {
+    ..checks_drive;
+    args = ["inbox_checks", "hints_on_accept"];
+    expect = diverges;
+}
+
+test hints_on_decision {
+    ..checks_drive;
+    args = ["inbox_checks", "hints_on_decision"];
+    expect = diverges;
+}
+
+test forgets_decline {
+    ..checks_drive;
+    args = ["inbox_checks", "forgets_decline"];
+    expect = diverges;
+}
+
+test forgets_return {
+    ..checks_drive;
+    args = ["inbox_checks", "forgets_return"];
+    expect = diverges;
+}
+
+test forgets_address {
+    ..checks_drive;
+    args = ["inbox_checks", "forgets_address"];
+    expect = diverges;
+}
+
+test accepts_unseen_delivery {
+    ..checks_drive;
+    args = ["inbox_checks", "accepts_unseen_delivery"];
+    expect = diverges;
+}
+
+test ignores_named_role {
+    ..checks_drive;
+    args = ["inbox_checks", "ignores_named_role"];
+    expect = diverges;
+}
+
+test forgets_delivery_role {
+    ..checks_drive;
+    args = ["inbox_checks", "forgets_delivery_role"];
+    expect = diverges;
+}
+
+model reuses_id_for_other_tool {
+    ..race;
+    const BUG = {PerTool};
+    expect = invariant(Race::first_receipt);
+}
+
+model rechecks_role_on_retry {
+    ..race;
+    const BUG = {RecheckRole};
+    expect = invariant(Race::first_receipt);
+}
+
+test race_drive {
+    model = race;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["inbox_race"];
+    coverage = strict;
+    seeds = 16;
+    steps = 48;
+    shrink = false;
+    expect = ok;
+}
+
+test reuses_id_for_other_tool {
+    ..race_drive;
+    args = ["inbox_race", "reuses_id_for_other_tool"];
+    expect = diverges;
+}
+
+test rechecks_role_on_retry {
+    ..race_drive;
+    args = ["inbox_race", "rechecks_role_on_retry"];
+    expect = diverges;
+}

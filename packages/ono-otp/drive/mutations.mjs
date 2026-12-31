@@ -1,8 +1,10 @@
 // One broken rule each: [source file, expression that occurs once, replacement]. A file of another package has its path in packages/.
 // Names follow the controls in specs/ where the design model has the same rule.
 import { registerHooks } from "node:module";
+import { inboxMutations } from "./inbox-mutations.mjs";
 
 export const mutations = {
+  ...inboxMutations,
   // mailbox.spock
   settled_when_busy: ["host", 'const pending = busy(draft, key, state === "typing");', "taken(draft, key, null); const pending = undefined;"],
   old_orchestrator_settles: ["wakes", "recipient(draft.next, unit.mail.target) === session && unit.events.every", "unit.events.every"],
