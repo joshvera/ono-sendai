@@ -1,0 +1,360 @@
+// RFD 0017, sections 2 and 9. The local part of Inbox::digest, is_a_write,
+// store and entry_is_damaged in handoff-inbox.spock. No operation is committed here.
+// Two requests that differ in one field, or in the order of one list.
+type Field = | Project | Task | Operation | Tool | Text | Head | Home | Role | Offer | Target | Challenges | Deliveries | Verdict | Correction
+type Order = | Questions | Handins | Decisions
+type Invalid = | Extra | MissingRole | MissingHead | Twice | Repeated | TwoVerdicts | Empty | NoVerdict | Mixed | BothOffers | NoAnswer
+type Result = | Equal | Different | Refused
+const OMITTED: Set<Field>;
+const UNSORTED: Set<Order>;
+const ALLOWED: Set<Invalid>;
+
+type File = | Missing | Whole | Corrupt | Wrong | InvalidRef
+type Read = | Absent | Found | Damaged | Other
+const REPAIRS: Set<File>;
+const CHECK_DIGEST: Bool;
+const LEAVE_WHOLE: Bool;
+const CHECK_RESULT: Bool;
+const ONLY_THIS_PROJECT: Bool;
+const CHECK_PROJECT: Bool;
+
+struct Forms { result: Result, #expected: Result }
+impl Forms {
+    action init() -> Forms { Forms { result: Equal, #expected: Equal } }
+    action change(self, field: Field) -> Forms {
+        Forms { result: if field in OMITTED { Equal } else { Different }, #expected: Different }
+    }
+    action reorder(self, list: Order) -> Forms {
+        Forms { result: if list in UNSORTED { Different } else { Equal }, #expected: Equal }
+    }
+    action malformed(self, problem: Invalid) -> Forms {
+        Forms { result: if problem in ALLOWED { Different } else { Refused }, #expected: Refused }
+    }
+    action next(self) -> Forms {
+        any {
+            any f: Field { self.change(f) },
+            any l: Order { self.reorder(l) },
+            any i: Invalid { self.malformed(i) },
+        }
+    }
+    fn the_whole_request(self) -> Bool { self.result == self.#expected }
+}
+
+model forms {
+    const OMITTED = {};
+    const UNSORTED = {};
+    const ALLOWED = {};
+    const REPAIRS = {Missing, Wrong, InvalidRef, Corrupt};
+    const CHECK_DIGEST = true;
+    const LEAVE_WHOLE = true;
+    const CHECK_RESULT = true;
+    const ONLY_THIS_PROJECT = true;
+    const CHECK_PROJECT = true;
+    deadlock = false;
+    init = Forms::init;
+    next = Forms::next;
+    invariants = [Forms::the_whole_request];
+}
+
+model text_alone {
+    ..forms;
+    const OMITTED = {Project, Task, Operation, Tool, Head, Home, Role, Offer, Target, Challenges, Deliveries, Verdict, Correction};
+    expect = invariant(Forms::the_whole_request);
+}
+
+model role_not_hashed {
+    ..forms;
+    const OMITTED = {Role};
+    expect = invariant(Forms::the_whole_request);
+}
+
+model offer_not_hashed {
+    ..forms;
+    const OMITTED = {Offer};
+    expect = invariant(Forms::the_whole_request);
+}
+
+model verdict_not_hashed {
+    ..forms;
+    const OMITTED = {Verdict};
+    expect = invariant(Forms::the_whole_request);
+}
+
+model challenge_order_counts {
+    ..forms;
+    const UNSORTED = {Questions};
+    expect = invariant(Forms::the_whole_request);
+}
+
+model delivery_order_counts {
+    ..forms;
+    const UNSORTED = {Handins, Decisions};
+    expect = invariant(Forms::the_whole_request);
+}
+
+model allows_extra {
+    ..forms;
+    const ALLOWED = {Extra};
+    expect = invariant(Forms::the_whole_request);
+}
+
+model allows_missing_role {
+    ..forms;
+    const ALLOWED = {MissingRole};
+    expect = invariant(Forms::the_whole_request);
+}
+
+model allows_repeated_challenge {
+    ..forms;
+    const ALLOWED = {Twice};
+    expect = invariant(Forms::the_whole_request);
+}
+
+model allows_repeated_delivery {
+    ..forms;
+    const ALLOWED = {Repeated, TwoVerdicts};
+    expect = invariant(Forms::the_whole_request);
+}
+
+model allows_empty_answer {
+    ..forms;
+    const ALLOWED = {Empty, NoVerdict};
+    expect = invariant(Forms::the_whole_request);
+}
+
+model allows_mixed_answer {
+    ..forms;
+    const ALLOWED = {Mixed};
+    expect = invariant(Forms::the_whole_request);
+}
+
+// A real bare repository. A second project has its own entry throughout.
+// A lock belongs to another writer. A repeat of a whole entry needs no lock.
+struct Local {
+    read: Read, stored: Bool, isolated: Bool,
+    file: File, #wanted: File, #receipt: Bool,
+}
+impl Local {
+    action init() -> Local {
+        Local { read: Absent, stored: false, isolated: true, file: Missing, #wanted: Missing, #receipt: false }
+    }
+    fn observe(self) -> Local {
+        Self { ..self, read: match self.file {
+            Missing => Absent,
+            Whole => Found,
+            Wrong => if CHECK_DIGEST { Damaged } else { Other },
+            _ => Damaged,
+        }}
+    }
+    action store(self, locked: Bool) -> Local {
+        let did = if self.file == Whole { LEAVE_WHOLE || !locked }
+            else { !locked && self.file in REPAIRS };
+        let should = !locked || self.#wanted == Whole;
+        Self { ..self, stored: did || !CHECK_RESULT,
+            file: if did { Whole } else { self.file },
+            #wanted: if should { Whole } else { self.#wanted }, #receipt: should,
+        }.observe()
+    }
+    action damage(self, how: File) -> Local {
+        require self.file == Whole && how != Whole;
+        Self { ..self, file: how, #wanted: how }.observe()
+    }
+    // Also look up a misplaced ref whose digest matches the other project's entry.
+    action look(self) -> Local { Self { ..self, isolated: ONLY_THIS_PROJECT && CHECK_PROJECT }.observe() }
+    action next(self) -> Local {
+        any {
+            any locked: Bool { self.store(locked) },
+            any how: File { self.damage(how) },
+            self.look(),
+        }
+    }
+    fn only_after_it_is_whole(self) -> Bool {
+        self.file == self.#wanted && self.stored == self.#receipt && self.read != Other && self.isolated
+    }
+}
+
+model local_entries {
+    ..forms;
+    deadlock = false;
+    init = Local::init;
+    next = Local::next;
+    invariants = [Local::only_after_it_is_whole];
+}
+
+model leaves_a_bad_object {
+    ..local_entries;
+    const REPAIRS = {Missing, Wrong, InvalidRef};
+    expect = invariant(Local::only_after_it_is_whole);
+}
+
+model leaves_a_bad_ref {
+    ..local_entries;
+    const REPAIRS = {Missing, Wrong, Corrupt};
+    expect = invariant(Local::only_after_it_is_whole);
+}
+
+model forgets_a_lost_entry {
+    ..local_entries;
+    const REPAIRS = {Wrong, InvalidRef, Corrupt};
+    expect = invariant(Local::only_after_it_is_whole);
+}
+
+model reads_another_entry {
+    ..local_entries;
+    const CHECK_DIGEST = false;
+    expect = invariant(Local::only_after_it_is_whole);
+}
+
+model writes_the_same_again {
+    ..local_entries;
+    const LEAVE_WHOLE = false;
+    expect = invariant(Local::only_after_it_is_whole);
+}
+
+model reports_a_failed_store {
+    ..local_entries;
+    const CHECK_RESULT = false;
+    expect = invariant(Local::only_after_it_is_whole);
+}
+
+model lists_another_project {
+    ..local_entries;
+    const ONLY_THIS_PROJECT = false;
+    expect = invariant(Local::only_after_it_is_whole);
+}
+
+model reads_another_project {
+    ..local_entries;
+    const CHECK_PROJECT = false;
+    expect = invariant(Local::only_after_it_is_whole);
+}
+
+test forms_drive {
+    model = forms;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "ono-handoff", "--example", "handoff_entries", "--", "forms"];
+    coverage = strict;
+    disabled_every = 0;
+    seeds = 12;
+    steps = 48;
+    expect = ok;
+}
+
+test text_alone_drive {
+    ..forms_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    expect = diverges;
+    shrink = false;
+    args = ["text_alone", "handoff_entries", "forms"];
+}
+
+test role_not_hashed_drive {
+    ..text_alone_drive;
+    args = ["role_not_hashed", "handoff_entries", "forms"];
+}
+
+test offer_not_hashed_drive {
+    ..text_alone_drive;
+    args = ["offer_not_hashed", "handoff_entries", "forms"];
+}
+
+test verdict_not_hashed_drive {
+    ..text_alone_drive;
+    args = ["verdict_not_hashed", "handoff_entries", "forms"];
+}
+
+test challenge_order_counts_drive {
+    ..text_alone_drive;
+    args = ["challenge_order_counts", "handoff_entries", "forms"];
+}
+
+test delivery_order_counts_drive {
+    ..text_alone_drive;
+    args = ["delivery_order_counts", "handoff_entries", "forms"];
+}
+
+test allows_extra_drive {
+    ..text_alone_drive;
+    args = ["allows_extra", "handoff_entries", "forms"];
+}
+
+test allows_missing_role_drive {
+    ..text_alone_drive;
+    args = ["allows_missing_role", "handoff_entries", "forms"];
+}
+
+test allows_repeated_challenge_drive {
+    ..text_alone_drive;
+    args = ["allows_repeated_challenge", "handoff_entries", "forms"];
+}
+
+test allows_repeated_delivery_drive {
+    ..text_alone_drive;
+    args = ["allows_repeated_delivery", "handoff_entries", "forms"];
+}
+
+test allows_empty_answer_drive {
+    ..text_alone_drive;
+    args = ["allows_empty_answer", "handoff_entries", "forms"];
+}
+
+test allows_mixed_answer_drive {
+    ..text_alone_drive;
+    args = ["allows_mixed_answer", "handoff_entries", "forms"];
+}
+
+test local_entries_drive {
+    ..forms_drive;
+    model = local_entries;
+    args = ["run", "-q", "--locked", "-p", "ono-handoff", "--example", "handoff_entries", "--", "local"];
+    disabled_every = 5;
+    seeds = 6;
+    steps = 20;
+}
+
+test leaves_a_bad_object_drive {
+    ..local_entries_drive;
+    runtime = node;
+    entry = "crates/ono-handoff/drive/mutant.mjs";
+    expect = diverges;
+    shrink = false;
+    args = ["leaves_a_bad_object", "handoff_entries", "local"];
+}
+
+test leaves_a_bad_ref_drive {
+    ..leaves_a_bad_object_drive;
+    args = ["leaves_a_bad_ref", "handoff_entries", "local"];
+}
+
+test forgets_a_lost_entry_drive {
+    ..leaves_a_bad_object_drive;
+    args = ["forgets_a_lost_entry", "handoff_entries", "local"];
+}
+
+test reads_another_entry_drive {
+    ..leaves_a_bad_object_drive;
+    args = ["reads_another_entry", "handoff_entries", "local"];
+}
+
+test writes_the_same_again_drive {
+    ..leaves_a_bad_object_drive;
+    args = ["writes_the_same_again", "handoff_entries", "local"];
+}
+
+test reports_a_failed_store_drive {
+    ..leaves_a_bad_object_drive;
+    args = ["reports_a_failed_store", "handoff_entries", "local"];
+}
+
+test lists_another_project_drive {
+    ..leaves_a_bad_object_drive;
+    args = ["lists_another_project", "handoff_entries", "local"];
+}
+
+test reads_another_project_drive {
+    ..leaves_a_bad_object_drive;
+    args = ["reads_another_project", "handoff_entries", "local"];
+}

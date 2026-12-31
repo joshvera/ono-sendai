@@ -31,11 +31,15 @@
 //!   whatever later revisions name.
 //! - ono asks a project through a program of its own, for which [`adapter`] has the lines, the trait and the function.
 //! - How far the work has come is not judged here. That is the product's own matter, by what it retains now.
+//!
+//! RFD 0017 adds [`inbox::Entry`] and [`git::inbox`] beside those records. Local presence gives no receipt from
+//! the project. The entry rules and the drive against a real repository are in `specs/handoff-entries.spock`.
 
 pub mod adapter;
 pub mod facts;
 pub mod git;
 mod history;
+pub mod inbox;
 pub mod names;
 pub mod offer;
 pub mod pending;

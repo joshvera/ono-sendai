@@ -1,7 +1,7 @@
 //! How the revisions are kept in Git. No other module knows of it.
 //!
-//! The repository is the product's: bare, on one machine, apart from every source checkout, and never pushed. Only plumbing
-//! touches it, so there is no index, no checkout, no branch that moves and no network.
+//! The repository is the product's: bare, on one machine, apart from every source checkout, and never pushed.
+//! Git plumbing writes records. See [`inbox`] for the separate entry refs and how a broken loose ref is repaired.
 //!
 //! - Each task has the ref [`ref_of`]. It leads to the commit of the latest revision.
 //! - The commit of revision 1 has no parent. Every other one has a single parent, the commit of the revision before.
@@ -13,6 +13,7 @@
 //! something failed. So [`GitStore`] looks at the history before it writes and again after that, and only the history counts.
 
 mod command;
+pub mod inbox;
 mod objects;
 
 use std::collections::BTreeSet;
@@ -31,7 +32,7 @@ use crate::store::{
     Damage, Latest, Listed, PublishError, Receipt, Request, Store, Trouble, Wake, Whole,
 };
 
-/// Every ref of this crate is below it, and nothing else is.
+/// All handoff records are below it. Inbox entries have their own namespace.
 pub const NAMESPACE: &str = "refs/ono-handoff/v1/";
 
 /// `operation.json`.
@@ -344,9 +345,9 @@ impl GitStore {
     }
 
     /// The names of all files and links where the refs are. Git says nothing of a directory that it cannot read.
-    fn files(&self) -> Result<BTreeSet<String>, String> {
+    fn files(&self, namespace: &str) -> Result<BTreeSet<String>, String> {
         let mut names = BTreeSet::new();
-        let top = NAMESPACE.trim_end_matches('/');
+        let top = namespace.trim_end_matches('/');
         self.check_way(top).map_err(|failure| match failure {
             Failure::Corrupt(reason) | Failure::Unavailable(reason) => reason,
         })?;
@@ -376,13 +377,13 @@ impl GitStore {
         Ok(names)
     }
 
-    fn names(&self) -> Result<BTreeSet<String>, String> {
+    fn names(&self, namespace: &str) -> Result<BTreeSet<String>, String> {
         self.check_packed()?;
         // Not in one moment, so what goes from a file into the list of packed refs in between is in the second.
-        let mut names = self.files()?;
+        let mut names = self.files(namespace)?;
         let listed = self
             .git
-            .run(&["for-each-ref", "--format=%(refname)", NAMESPACE], b"")?;
+            .run(&["for-each-ref", "--format=%(refname)", namespace], b"")?;
         if listed.code != 0 {
             return Err(listed.reason());
         }
@@ -397,8 +398,6 @@ impl GitStore {
         }
         let listed = String::from_utf8(listed.stdout).map_err(|error| error.to_string())?;
         names.extend(listed.lines().map(str::to_owned));
-        // The link itself is among them. A task stays, whatever its ref is behind.
-        names.retain(|name| task_of(name).is_some() || !self.is_behind_a_link(name));
         Ok(names)
     }
 }
@@ -447,7 +446,9 @@ impl Store for GitStore {
     }
 
     fn tasks(&self) -> Result<Vec<Listed>, Trouble> {
-        let names = self.names().map_err(Trouble::Unavailable)?;
+        let mut names = self.names(NAMESPACE).map_err(Trouble::Unavailable)?;
+        // The link itself is among them. A task stays, whatever its ref is behind.
+        names.retain(|name| task_of(name).is_some() || !self.is_behind_a_link(name));
         let listed = |name: String| match task_of(&name) {
             Some(task) => Listed::Task(task),
             None => Listed::Unnamed(name),

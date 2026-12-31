@@ -24,6 +24,27 @@ const reason = "new().find(|seen| seen.fact != ActionFact::Unknown(Why::NoEviden
 // Each has the name of its control in the spec, if there is one. [module, unique expression, replacement], or a list of these if it
 // takes several faults at once.
 const rules = {
+  // RFD 0017. The local entry and its Git copy, before any commit by ono-otp.
+  text_alone: ["inbox", "serde_json::to_vec(self)?", "serde_json::to_vec(&self.0.text)?"],
+  role_not_hashed: ["inbox", "Ok(Digest::of(&serde_json::to_vec(self)?))", "let mut copy = self.clone(); if let Write::Offer(Offer::New { role, .. }) | Write::Challenge { role, .. } = &mut copy.0.write { *role = Role::Orchestrator; } Ok(Digest::of(&serde_json::to_vec(&copy)?))"],
+  offer_not_hashed: ["inbox", "Ok(Digest::of(&serde_json::to_vec(self)?))", "let mut copy = self.clone(); if let Write::Result { head, offer, .. } = &mut copy.0.write { *offer = head.clone(); } Ok(Digest::of(&serde_json::to_vec(&copy)?))"],
+  verdict_not_hashed: ["inbox", "Ok(Digest::of(&serde_json::to_vec(self)?))", "let mut copy = self.clone(); if let Write::Answer(Answer::Deliveries { deliveries }) = &mut copy.0.write { for d in deliveries { d.verdict = Verdict::Taken; } } Ok(Digest::of(&serde_json::to_vec(&copy)?))"],
+  challenge_order_counts: ["inbox", "challenges.sort_unstable();", ""],
+  delivery_order_counts: [["inbox", "deliveries.sort_unstable();", ""], ["inbox", "deliveries.sort_unstable_by(|a, b| a.delivery.cmp(&b.delivery));", ""]],
+  allows_extra: ["inbox", "#[serde(tag = \"tool\", rename_all = \"snake_case\", deny_unknown_fields)]", "#[serde(tag = \"tool\", rename_all = \"snake_case\")]"],
+  allows_missing_role: [["inbox", "use serde::{Deserialize, Serialize};", "use serde::{Deserialize, Serialize};\nfn default_role() -> Role { Role::Orchestrator }"], ["inbox", "home: Role,\n        #[serde(rename = \"as\")]", "home: Role,\n        #[serde(rename = \"as\", default = \"default_role\")]"]],
+  allows_repeated_challenge: ["inbox", "if challenges.windows(2).any(|pair| pair[0] == pair[1]) {", "if false {"],
+  allows_repeated_delivery: ["inbox", "if previous == Some(delivery) {", "if false && previous == Some(delivery) {"],
+  allows_empty_answer: [["inbox", "if challenges.is_empty() {", "if false {"], ["inbox", "if deliveries.is_empty() {", "if false {"]],
+  allows_mixed_answer: ["inbox", "#[serde(untagged, deny_unknown_fields)]\npub enum Answer", "#[serde(untagged)]\npub enum Answer"],
+  leaves_a_bad_object: ["git/inbox", "            copy,\n", "            copy: 0,\n"],
+  leaves_a_bad_ref: ["git/inbox", "replace_broken_ref(&path, &id).map_err(unavailable)?;", "return Err(Trouble::Unavailable(reason));"],
+  forgets_a_lost_entry: [["git/inbox", "            copy,\n", "            copy: 0,\n"], ["git/inbox", "let id = self.write(\"blob\", &bytes)", "let existing = self.git.run(&[\"hash-object\", \"--stdin\"], &bytes).and_then(|r| r.text()).map_err(unavailable)?; if self.git.run(&[\"cat-file\", \"-e\", existing.trim()], b\"\").is_ok_and(|e| e.code == 0) { return Ok(digest); } let id = self.write(\"blob\", &bytes)"]],
+  reads_another_entry: ["git/inbox", "if &actual != digest || &entry.request().project != project {", "if &entry.request().project != project {"],
+  writes_the_same_again: ["git/inbox", "Ok(found) if &found == entry => return Ok(digest),", "Ok(found) if &found == entry => {}"],
+  reports_a_failed_store: ["git/inbox", "if let Err(reason) = updated {", "if updated.is_err() { return Ok(digest); } if let Err(reason) = updated {"],
+  lists_another_project: [["git/inbox", "self.names(&prefix)", "self.names(NAMESPACE)"], ["git/inbox", "name.strip_prefix(&prefix)", "name.rsplit('/').next()"]],
+  reads_another_project: ["git/inbox", "if &actual != digest || &entry.request().project != project {", "if &actual != digest {"],
   // What ono's answer says of a prompt.
   takes_cancelled_for_not_started: ["replies", "PromptFact::Unknown(Why::Cancelled),", "PromptFact::Refused,"],
   ignores_the_error_code: ["replies", "PromptFact::Unknown(Why::Unconfirmed),", "PromptFact::Taken { ended: false },"],
