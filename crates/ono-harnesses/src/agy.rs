@@ -123,12 +123,8 @@ fn before_invocation(call: PreInvocation, transcript: Option<&Path>) -> (Moment,
     }
     let history = transcript.and_then(|path| History::read(path, call.initial_num_steps).ok());
     if !first {
-        let compacted = history.is_some_and(|history| history.context == Context::Compacted);
-        let moment = if compacted {
-            Moment::Start
-        } else {
-            Moment::Other
-        };
+        let lost = history.is_some_and(|history| history.context == Context::Lost);
+        let moment = if lost { Moment::Start } else { Moment::Other };
         return (moment, None);
     }
     // Without the transcript, add the assignment twice rather than not at all,
@@ -139,7 +135,7 @@ fn before_invocation(call: PreInvocation, transcript: Option<&Path>) -> (Moment,
     // After a subagent has finished, `lastUserInput` is still the old prompt.
     let prompt = history.prompted.then_some(call.last_user_input);
     let moment = match (history.context, &prompt) {
-        (Context::Missing | Context::Compacted, _) => Moment::Start,
+        (Context::Missing | Context::Lost, _) => Moment::Start,
         (Context::Present, Some(_)) => Moment::Prompt,
         (Context::Present, None) => Moment::AgentPrompt,
     };
@@ -150,8 +146,8 @@ fn before_invocation(call: PreInvocation, transcript: Option<&Path>) -> (Moment,
 enum Context {
     /// An assignment was added and is still there.
     Present,
-    /// A compaction came after the last one.
-    Compacted,
+    /// A compaction or rewind may have taken it away.
+    Lost,
     /// None was ever added.
     Missing,
 }
@@ -218,19 +214,27 @@ impl History {
         let last = initial_num_steps.checked_sub(1);
         let mut prompted = None;
         let mut context = None;
+        let mut newer = None;
         // From the end, since both answers are usually in the last few steps.
         // A step still being written does not parse and is skipped.
         for step in text
             .rsplit(|byte| *byte == b'\n')
             .filter_map(|line| serde_json::from_slice::<Step>(line).ok())
         {
+            // Reading backwards, reaching an equal or higher step takes us
+            // onto the abandoned branch. Neither answer can come from there.
+            if newer.is_some_and(|index| step.step_index >= index) {
+                context.get_or_insert(Context::Lost);
+                break;
+            }
+            newer = Some(step.step_index);
             if Some(step.step_index) == last {
                 prompted = Some(step.kind == "USER_INPUT");
             }
             if context.is_none() {
                 context = match step.kind.as_str() {
                     // First, since a summary may quote the assignment.
-                    "CHECKPOINT" => Some(Context::Compacted),
+                    "CHECKPOINT" => Some(Context::Lost),
                     _ if step.has_assignment() => Some(Context::Present),
                     _ => None,
                 };

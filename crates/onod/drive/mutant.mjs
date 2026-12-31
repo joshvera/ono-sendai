@@ -8,6 +8,7 @@ const files = {
   input: "crates/onod/src/delivery/input.rs",
   held: "crates/onod/src/delivery/held.rs",
   mod: "crates/onod/src/delivery/mod.rs",
+  parts: "crates/onod/src/delivery/parts.rs",
   status: "crates/onod/src/delivery/status.rs",
   log: "crates/onod/src/log/mod.rs",
   line: "crates/onod/src/log/line.rs",
@@ -65,6 +66,7 @@ const files = {
 };
 // [module, unique expression, replacement]
 const rules = {
+  keeps_the_abandoned_assignment: ["parts", "s.forget_injected();", "() ;"],
   // RFD 0017, host side of the role inbox.
   one_bad_task_loses_the_list: ["inbox", "entries.iter().any(|e| e[\"damaged\"] == true)", "true"],
   forgets_newer_offer: ["inbox", "InboxStatus::Accepted | InboxStatus::Returned", "InboxStatus::Accepted"],
@@ -700,6 +702,8 @@ if (isOfOno) {
   copy("crates/onod/examples/inbox_link.rs", "crates/onod/examples/" + example + ".rs");
 } else if (model === "handoff_callers") {
   copy("crates/onod/examples/handoff_callers.rs", "crates/onod/examples/" + example + ".rs");
+} else if (model === "assignment_rewind") {
+  copy("crates/onod/examples/assignment_rewind.rs", "crates/onod/examples/" + example + ".rs");
 } else if (model === "handoff_line") {
   copy("crates/onod/examples/handoff_line.rs", "crates/onod/examples/" + example + ".rs");
 } else if (["handoff_reads", "a_prompt_is_out", "a_revision_is_lost"].includes(model)) {

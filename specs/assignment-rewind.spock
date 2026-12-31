@@ -1,0 +1,142 @@
+// One conversation ID and one assignment revision. A new transcript part can go
+// back before the assignment. Ordinary growth keeps it. See assignment.spock for
+// revisions, full pastes and lost starts, and history.spock for transcript parts.
+// A branch appended inside a file with no other signal is invisible here.
+const FORGET_ON_BREAK: Bool;
+
+struct Branch {
+    held: Bool,       // The harness still has the assignment.
+    due: Bool,        // Would onod offer it on the next prompt?
+    pending: 0..=2,   // No answer, one for this branch, or one for an abandoned branch.
+}
+
+impl Branch {
+    action init() -> Branch { Branch { held: false, due: true, pending: 0 } }
+
+    action prompt(self) -> Branch {
+        require self.pending == 0;
+        Self { ..self, pending: if self.due { 1 } else { 0 } }
+    }
+    action answer(self) -> Branch {
+        require self.pending != 0;
+        Branch {
+            held: self.held || self.pending == 1,
+            due: self.due && self.pending != 1,
+            pending: 0,
+        }
+    }
+    action lose_answer(self) -> Branch {
+        require self.pending != 0;
+        Self { ..self, pending: 0 }
+    }
+    fn rewound(self) -> Branch {
+        Branch {
+            held: false,
+            due: FORGET_ON_BREAK || self.due,
+            pending: if self.pending == 0 { 0 } else { 2 },
+        }
+    }
+    action new_file(self) -> Branch { self.rewound() }
+    action replaced(self) -> Branch { self.rewound() }
+    action shortened(self) -> Branch { self.rewound() }
+    action append(self) -> Branch { self }
+    action restart(self) -> Branch {
+        require self.pending == 0;
+        self
+    }
+    action next(self) -> Branch {
+        any {
+            self.prompt(), self.answer(), self.lose_answer(), self.new_file(),
+            self.replaced(), self.shortened(), self.append(), self.restart(),
+        }
+    }
+    fn offer_exactly_what_this_branch_lacks(self) -> Bool { self.due != self.held }
+}
+
+model assignment_rewind {
+    const FORGET_ON_BREAK = true;
+    init = Branch::init;
+    next = Branch::next;
+    invariants = [Branch::offer_exactly_what_this_branch_lacks];
+}
+
+model revision_alone_survives_a_rewind {
+    ..assignment_rewind;
+    const FORGET_ON_BREAK = false;
+    expect = invariant(Branch::offer_exactly_what_this_branch_lacks);
+}
+
+test rewind_drive {
+    model = assignment_rewind;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "assignment_rewind"];
+    seeds = 32;
+    steps = 24;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test keeps_the_abandoned_assignment {
+    ..rewind_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["assignment_rewind", "keeps_the_abandoned_assignment"];
+    expect = diverges;
+}
+
+// Pi signals tree navigation. agy repeats a step number. Either way, the
+// adapter must ask again until a prompt gets an answer on this branch.
+struct Adapter {
+    held: Bool,
+    needs: Bool,
+    asked: Bool, // Last prompt carried a start, including a retry.
+}
+
+impl Adapter {
+    action init() -> Adapter { Adapter { held: false, needs: true, asked: false } }
+    action rewind(self) -> Adapter {
+        Self { ..self, held: false, needs: FORGET_ON_BREAK || self.needs }
+    }
+    action prompt(self) -> Adapter {
+        Adapter { held: self.held || self.needs, needs: false, asked: self.needs }
+    }
+    action lost(self) -> Adapter { Self { ..self, asked: self.needs } }
+    action next(self) -> Adapter {
+        any { self.rewind(), self.prompt(), self.lost() }
+    }
+    fn branch_without_assignment_needs_start(self) -> Bool { self.held != self.needs }
+}
+
+model adapter_rewind {
+    const FORGET_ON_BREAK = true;
+    init = Adapter::init;
+    next = Adapter::next;
+    invariants = [Adapter::branch_without_assignment_needs_start];
+}
+
+model trusts_an_answer_before_a_rewind {
+    ..adapter_rewind;
+    const FORGET_ON_BREAK = false;
+    expect = invariant(Adapter::branch_without_assignment_needs_start);
+}
+
+test pi_tree_drive {
+    model = adapter_rewind;
+    mode = drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/pi-tree.mjs";
+    seeds = 6;
+    steps = 10;
+    coverage = strict;
+    expect = ok;
+}
+
+test agy_steps_drive {
+    ..pi_tree_drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "assignment_rewind", "--", "agy"];
+}

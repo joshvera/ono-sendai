@@ -45,7 +45,7 @@ interface ProviderAnswer {
   resets_at: number | null;
 }
 interface Pi {
-  on(event: "session_start", handler: () => void): void;
+  on(event: "session_start" | "session_tree", handler: () => void): void;
   on(event: "session_compact", handler: (event: unknown, ctx: Context) => void): void;
   on(event: "session_compact_failed", handler: () => void): void;
   on(
@@ -231,6 +231,9 @@ export default function (pi: Pi) {
     starts += 1;
   });
   pi.on("session_compact", () => {
+    starts += 1;
+  });
+  pi.on("session_tree", () => {
     starts += 1;
   });
   pi.on("before_agent_start", async (event, ctx) => {

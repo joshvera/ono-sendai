@@ -470,6 +470,17 @@ const CHECKPOINT: &str =
 const RESULT: &str = r#"{"step_index":3,"type":"GENERIC","content":"ok"}"#;
 
 #[test]
+fn agy_does_not_count_an_assignment_on_an_abandoned_branch() {
+    // As in agy-rewound-0, a user step takes the place of an earlier step.
+    let prompt = json!({"step_index":1,"type":"USER_INPUT","content":"try again"}).to_string();
+    let transcript = Transcript::new(&[USER, ASSIGNED, RESULT, &prompt, ""].join("\n"));
+    let hook = pre_invocation(0, 2, "try again", &transcript.0);
+    let adapter = Agy::default();
+    assert_eq!(adapter.moment(&hook), Moment::Start);
+    assert_eq!(adapter.submitted_prompt(&hook), Some("try again"));
+}
+
+#[test]
 fn agy_gets_its_assignment_back_after_a_compaction_inside_a_turn() {
     let compacted = Transcript::new(&[USER, ASSIGNED, CHECKPOINT, RESULT, ""].join("\n"));
     let hook = pre_invocation(3, 4, "hi", &compacted.0);

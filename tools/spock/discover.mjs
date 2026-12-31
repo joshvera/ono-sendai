@@ -35,6 +35,7 @@ const slowSpecDrives = [
   "specs/settle.spock",
   "specs/waiting-prompts.spock",
   "specs/wake-batching.spock",
+  "specs/assignment-rewind.spock",
 ];
 export const drives = [
   ...find("tools/spock/drive/*.spock"),
@@ -74,6 +75,7 @@ export const drives = [
   "specs/supervision-v2.spock",
   "specs/waiting-prompts.spock",
   "specs/wake-batching.spock",
+  "specs/assignment-rewind.spock",
   ...rustDrives,
   ...find("packages/*/drive/*.spock"),
 ];

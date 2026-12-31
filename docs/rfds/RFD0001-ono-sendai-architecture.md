@@ -968,12 +968,17 @@ restart, `ono-worker` sends the assignments of the host's sessions before any de
   The same goes for a compaction in Claude Code while `onod` is down. Codex runs its start hook only with the next prompt, so there that prompt
   has to come while `onod` is down too.
   Up to fifty typed prompts then run without it, and so do those a person types in between. The count is on file too, and starts again
-  only when a hook confirms a prompt that had it, not at the paste, which may never be taken. A person who rewinds the
-  conversation to before the assignment has the same effect. `specs/assignment.spock` checks these rules.
+  only when a hook confirms a prompt that had it, not at the paste, which may never be taken. A rewind that leaves
+  the same file growing and sends no start hook in Claude Code or Codex has the same effect. `specs/assignment.spock` checks these rules.
+- **After a visible rewind the next prompt gets the assignment again.** A hook that names another transcript file,
+  or finds the old one replaced or shorter, can belong to a branch that lost the assignment even under the same
+  conversation ID. `onod` forgets the earlier answer before the hook can confirm a prompt that already brings
+  the assignment. A late answer from the old branch no longer counts. Pi asks again after tree navigation.
+  In `agy`, step numbers start over from the point of the rewind. The search for the assignment and the prompt
+  stops there. `specs/assignment-rewind.spock` checks these rules.
 - **Pi and `agy` need no such count.** Pi's extension asks again until a hook has had an answer, and `agy`'s transcript shows a
   compaction at every hook. A hook from a tab that `onod` does not know yet, as
-  just after a restart, waits up to 0.3 s for Rex to list the tab. After that it gets an error instead of an empty answer, so Pi asks again after it too. A rewind is the exception: in Pi `onod` does not hear of it, and the
-  assignment comes back only with the next start or revision. Whether `agy`'s transcript shows a rewind was not checked.
+  just after a restart, waits up to 0.3 s for Rex to list the tab. After that it gets an error instead of an empty answer, so Pi asks again after it too.
 - **An Esc can go unseen** if it took the text back out of the conversation while `onod` was down, and another turn was completed before `onod`
   came back. In Claude Code and Codex the count makes up for that. Pi kept the text after an Esc when it was tried.
 - **The cutoff is the paste**: the prompt goes by the newest revision `onod` knew at that moment. A handover or
@@ -1293,7 +1298,7 @@ and forty to [`agents_history`](../research/2026-12-23-agents-history.md), and a
 | `one_attempt_for_both_tabs` | 3,063 | The same if both tabs are given the same message and attempt, so that both texts have one marker. It takes for granted that such an attempt is not settled while the hook of its prompt is on its way |
 | `open_without_answer` | 278,932 | One open whose answer can be lost, while a person renames, moves, closes and brings back its tab, another tab has its label, and `onod` and Rex restart: after `failed` its tab is not there, not even hidden, and none appears later; `onod` follows no other tab and no placeholder; and an outcome never changes. It does not open the second tab itself: `failed` stands for it. It takes for granted the three assumptions named in section 2, that a person who settles an open is right, that Rex names a tab's program correctly and never uses a block id twice, that no line in the file is lost, and that `onod` can tell when a block is gone for good |
 | `lost_answers_are_settled` | 6,094 | The same in time and without restarts: every lost answer is settled. That needs a repeated request to be answered at some point, each placeholder to write its id or go away, and `onod` to look at a tab while it is shown, even if a person keeps hiding it |
-| `assignment` | 3,621,666 | One conversation with two revisions of the assignment, compactions, clears, lost hooks, lost and late answers, failed attempts, Esc, use in another tab and `onod` restarts: at most fifty confirmed prompts run after the conversation has lost the assignment, however many hooks are lost; none does unless `onod` never heard of a compaction or the prompt's own hook got no answer; and after a hook that got no answer the next prompt has it, unless there was a compaction before that `onod` never heard of. A rewind counts as such a compaction. It leaves out how `agy` finds the assignment in its transcript |
+| `assignment` | 3,621,666 | One conversation with two revisions of the assignment, compactions, clears, lost hooks, lost and late answers, failed attempts, Esc, use in another tab and `onod` restarts: at most fifty confirmed prompts run after the conversation has lost the assignment, however many hooks are lost; none does unless `onod` never heard of a compaction or the prompt's own hook got no answer; and after a hook that got no answer the next prompt has it, unless there was a compaction before that `onod` never heard of. An unseen rewind counts as such a compaction. It leaves out how `agy` finds the assignment in its transcript |
 | `a_repeated_start_needs_no_refresh` | 3,579 | The same for Pi and `agy`, whose compactions `onod` always hears of in the end: without a count, at most one confirmed prompt in a row runs without the assignment |
 | `placement` | 35 | Ownership and placement change independently; an explicit placement is honored, then the project's default, then its name |
 

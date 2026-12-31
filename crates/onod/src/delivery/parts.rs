@@ -321,6 +321,11 @@ impl Log {
                 self.remember(id, |s| s.note_sighting(sighting))
             }
             Some(sighting) => self.update(id, |s| {
+                // A rewind can keep the conversation ID but start another file.
+                // Forget before this hook can confirm a full paste on the new branch.
+                if !s.parts.is_empty() {
+                    s.forget_injected();
+                }
                 s.begin_part(sighting);
                 s.note_sighting(sighting);
                 Ok(())
