@@ -102,7 +102,7 @@ How it was checked: three models with controls and witnesses, drives that replay
 
 1. **Tools for agents.** Today `ono-handoff` is a library that nothing in ono calls. An agent needs MCP tools for that. They are in the local server `ono_handoff`, together with those of the inbox (RFD 0017): `record` publishes a revision, `status` reads the record with its assessment, and `pending` lists the tasks that are not known to be over. (`read` is about the inbox.) They need the caller's identity from step 2 for every write, and section 9 says how a write counts. Reading can come before.
    - **The reading tools take no facts from the caller**, only a task and wakes. An agent that could say "this was never started" could clear a hold by a mistake. A wake can only add a hold.
-   - ono asks for its own facts after the record was read. The facts of the project come from an adapter that the project provides and ono trusts, also asked after that. **Without an adapter every fact of the project is `Unknown`.** Then every task is held, since nobody vouches for its texts, and none leaves the list. That is enough to look at, and not to work with.
+   - ono asks for its own facts after the record was read. The facts of the project come from an adapter that the project provides and a person has set up, also asked after that (section 10). **Without an adapter every fact of the project is `Unknown`.** Then every task is held, since nobody vouches for its texts, and none leaves the list. That is enough to look at, and not to work with.
    - **A record says for which offer a start is made.** This is about **ordinary** starts, those that are published before their attempt. `evidence` is a list of references without a meaning of their own, so one gets a form: the locator `ono-offer:<digest of the entry>`, with that same digest as its `sha256`. It counts in `evidence` only.
      - If the task is in the inbox, a revision that brings new ordinary starts, one or several, has exactly one such reference. It is **the offer that is accepted at that step**, and all of these starts are for it. If the task is closed there, or has no accepted offer, no ordinary start can be put on record.
      - If the task is not in the inbox, there must be none. For which offer such a start was is unknown, also if one is made later.
@@ -269,3 +269,75 @@ A spec of its own, with `publish` as one step, since `specs/handoff-store.spock`
 - Who takes over the tasks of a role that is deleted. A role with open tasks in the inbox cannot be deleted (RFD 0017). `ono-otp` does not know which records are of work that is over, so for those the proposal is that a person decides.
 - Whether a first record of a task that is in the inbox has to come from the role that accepted it. `ono-otp` could check that in the same step.
 - How long steps 4 to 6 take together. To be measured with the inbox's commit.
+
+## 10. Amendment: how ono asks a project
+
+- Status: Proposed on 2026-12-30. An independent critic of another model found nothing to cut, and accepted it in the second round, after four changes. Its two small notes of that round are taken in here. There is no model and no code
+
+### The problem
+
+Three things about a task only its project knows: whether the texts that a record names are still what they were, whether a start was really begun, and whether the work is over. `ono-handoff` asks for them through `ProductFacts`, a trait of the crate. That is enough for a program that links the crate. But the tools `status` and `pending` run in `onod`, which knows no project. Without an answer every task is held and none leaves the list (section 6).
+
+### The decision
+
+**A project provides a program, and `onod` runs it and asks.** The program is called the project's *adapter*. It gives the answers of `ProductFacts` and nothing else.
+
+- **One run for each call of `status` or `pending`**, and both are about the caller's project only. `onod` starts it, asks one question after the other on its input, reads one answer for each from its output, and ends it. JSON, one line each. So it cannot carry anything from one call to the next by just staying alive.
+- **Three questions**: `content` (a task and a reference with its digest), `start` (a task and a start as it is in the record), and `work` (a record). The answers are those of the trait: matches, differs, missing, unknown. All evidence on the start, also if it is contradictory. Open, over, unknown.
+- **Each question has a random ID, and its answer repeats that.** With numbers in a row, an answer that was written too early could pass for that to the next question.
+- **The times are `onod`'s**: before the question is written and after the answer is read. The adapter names none. `onod` asks only in a later millisecond than that in which the record was read or the list was begun, since the crate counts nothing from the same one.
+- **So an adapter may only say what it has looked up for this question**, and nothing that it remembers. Otherwise an old answer would get a new time, and could clear a hold or take a task off the list. Evidence that lasts, such as a receipt, is looked up anew like everything else.
+- **Anything but a proper answer is "unknown"**, with the reason: no adapter, a damaged one, no start, a time limit, an answer with another ID, one that cannot be read or is too long, an early end. After the first of these the run is ended, and all questions that are left are unknown too. It is never "missing", "not started" or "over", and never "no evidence", which would say that somebody has looked. The crate has no word for this yet: `Why` gets one, "nobody could be asked". An empty list of evidence means "no evidence", so `onod` must never return one after a failure. For a content and for the work, the tools show the reason beside the fact.
+- **It is not told who asks**, and nothing that the caller said is passed on.
+- **What it does not know, it calls "unknown"**: a version of a record or a form of the project's own state that is newer than the adapter. An old copy could otherwise answer "over" or "not started" by rules that the project has changed. ono cannot notice that, so the project's state should carry a version that the adapter checks.
+- **It starts in the folder of its copy**, with nothing beside it, and finds the project by a path of its own.
+- **It only reads.** ono cannot enforce that. It is a condition for whoever writes one.
+
+### Who may set it
+
+A person does, on the machine: `ono handoff adapter set <project> <path>`. No MCP tool can set or change it.
+
+**`onod` makes a copy in a folder of its own, and runs only that.** It keeps the SHA-256 of the copy and looks at it before each run. If the copy is damaged, it is not run, every answer is "unknown", and the tools say why. A new build of the adapter changes nothing until a person sets it again. Until then the earlier one goes on answering.
+
+That keeps an adapter that is being worked on apart from the one that counts. It does not stop an agent that wants to get around it: it runs as the same user and can type the command too. Only one file is copied, so an adapter should be one compiled program.
+
+`status` and `pending` both show the digest of the copy and when it was set, and say so if the file at the path is another one by now. That is a note and stops nothing. `pending` needs it most, since a wrong "over" takes a task off the list before anybody asks for its `status`.
+
+### What the crate gets
+
+A function for the other side, which answers the questions on standard input. It takes a trait of its own with the same three questions, whose answers have **no times**. It must not take `ProductFacts`: there an old answer has its old time, and that would be lost on the way. A project in Rust writes that trait and three lines. A project in another language writes JSON.
+
+### What follows
+
+- **"Over" is the project's word**, and the only way out for a start that is held for good (section 5). ono takes the task off the list and says nothing about its starts. `status` still shows them.
+- **A slow adapter makes a slow list.** The proposal is 5 seconds for a question and 30 for a call. What is not answered by then is unknown, and the task stays on the list. Both are to be measured with a real project.
+- **One broken adapter concerns its project only.**
+- What a machine's `onod` is worth when it says `busy` stays as it is: unknown, unless whoever runs the machine vouches for it.
+
+### The model
+
+Small, as an extension of [`specs/handoff-answers.spock`](../../specs/handoff-answers.spock), which has the rules for times.
+
+- **Holds always:**
+  - (a) Without a proper answer to this very question a fact is "nobody could be asked". It is never one that says that somebody has looked: not "no evidence", "missing", "not started" or "over".
+  - (b) A task leaves the list only by "over", asked for after the list was begun and answered by the copy that was set. A task whose history is not sound never leaves it.
+  - (c) An answer that comes after its question was given up counts for no question.
+  - (d) Only the copy that was set is ever asked, and only if it is whole.
+  - (e) No fact has a later time than the look that it comes from.
+- **Mutants:** an early end is "no evidence" (a); a time limit drops the task (b); the next question gets the late answer of the one before (c); the file at the path is run, or the digest is looked at only when it is set (d); the adapter answers from memory (e).
+- The drive runs a real program that answers late, twice, wrongly, too much or not at all, writes the next answer before the question, and one that is built anew or damaged between two calls.
+
+### Considered
+
+| | Why not |
+|---|---|
+| The caller brings the facts | An agent could clear a hold by a mistake (section 6) |
+| Files of a fixed form that ono reads | Every project would have to write its state twice, and the copy gets old. Whether a commit is retained or a job ran is not in a file |
+| A service of the project that is always running | One more thing to run and to find dead. Its answers could come from memory |
+| A library that `onod` loads | A crash of it is a crash of `onod`, and it would have to be built for each version |
+| An MCP server of the project | It would do. But a model can call such tools as well, and it needs more than three questions and answers |
+
+### Open
+
+- (e) rests on the adapter, and ono cannot check it. The trait without times makes the mistake harder, and no more.
+- Whether two calls at once may run two adapters. Nothing speaks against it but the load.
