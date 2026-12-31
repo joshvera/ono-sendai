@@ -1442,6 +1442,7 @@ type Edit = | MixedPair | MissingOffer | ExtraOffer | Lost | RemovedMark | Added
     | Displaced | OrdinaryBefore | MarkedBefore | SameAttempt | OwnRevision
     | ClaimOne | AnotherClaim | Carried | OutOfOrder
 const RELEASES_TURN: Bool;
+struct RevisionEdit { starts: Starts, names: Set<Offer> }
 struct Readback {
     tale: Tale, attempts: Seq<Attempt>, offer: Offer,
     tried: Int, revision: Int, answer: Refusal,
@@ -1461,8 +1462,9 @@ impl Readback {
         } } } }
     }
     fn show(self, story: Tale, why: Refusal) -> Readback {
-        let shown = Tale::latest(story.read());
-        Self { ..self, tale: story, tried: self.tried + 1, revision: story.read().len(),
+        let history = story.read();
+        let shown = Tale::latest(history);
+        Self { ..self, tale: story, tried: self.tried + 1, revision: history.len(),
             answer: why, ids: shown.map(fn(s) { s.id }),
             against: shown.map(fn(s) { s.against }),
             marks: shown.map(fn(s) { match Tale::shown(s) {
@@ -1480,10 +1482,10 @@ impl Readback {
         let revision = t.history.len() + 1;
         let complaint = Tale::complaint(before, now, revision);
         let refusal = if complaint == None { Tale::complaint_about_offers(before, now, names) } else { complaint };
-        match refusal {
-            Some(why) => self.show(t, why),
-            None => self.show(Tale { ..t, history: t.history.push(now), offers: t.offers.push(names) }, NoComplaint),
-        }
+        let next = if refusal == None {
+            Tale { ..t, history: t.history.push(now), offers: t.offers.push(names) }
+        } else { t };
+        self.show(next, match refusal { None => NoComplaint, Some(why) => why })
     }
     action propose(self, edit: Edit) -> Readback {
         let schedule = [MissingOffer, ExtraOffer, MixedPair, Lost, RemovedMark, AddedMark,
@@ -1497,23 +1499,26 @@ impl Readback {
         let c = Start { id: 3, attempt: self.attempts[2], mark: Late(Said(1)), against: 2 };
         let d = Start { id: 4, attempt: self.attempts[3], mark: Late(Said(1)), against: 4 };
         let one = {self.offer};
-        match edit {
-            MixedPair => self.write([a,b], one),
-            MissingOffer => self.write([a,b], {}),
-            ExtraOffer => self.write([b], {o for o: Offer}),
-            Lost => self.write([a], {}),
-            RemovedMark => self.write([a, Start { ..b, mark: Unmarked }], one),
-            AddedMark => self.write([Start { ..a, mark: Late(Unsaid) }, b], {}),
-            Displaced => self.write([b,a], {}),
-            OrdinaryBefore => self.write(old.push(Start { ..c, against: 1, mark: Unmarked }), one),
-            MarkedBefore => self.write(old.push(Start { ..c, against: 1, mark: Late(Unsaid) }), {}),
-            SameAttempt => self.write(old.push(Start { ..c, attempt: b.attempt }), {}),
-            OwnRevision => self.write(old.push(Start { ..c, mark: Late(Said(2)) }), {}),
-            ClaimOne => self.write(old.push(c), {}),
-            AnotherClaim => self.write([a,b,Start { ..c, mark: Late(Unsaid) }], {}),
-            Carried => self.write(old, one),
-            OutOfOrder => self.write(old.push(d), {}),
-        }
+        // Keep one call to write for the whole set of edits. Spock 0.18
+        // otherwise compiles a copy of the history checks for every arm.
+        let change = match edit {
+            MixedPair => RevisionEdit { starts: [a,b], names: one },
+            MissingOffer => RevisionEdit { starts: [a,b], names: {} },
+            ExtraOffer => RevisionEdit { starts: [b], names: {o for o: Offer} },
+            Lost => RevisionEdit { starts: [a], names: {} },
+            RemovedMark => RevisionEdit { starts: [a, Start { ..b, mark: Unmarked }], names: one },
+            AddedMark => RevisionEdit { starts: [Start { ..a, mark: Late(Unsaid) }, b], names: {} },
+            Displaced => RevisionEdit { starts: [b,a], names: {} },
+            OrdinaryBefore => RevisionEdit { starts: old.push(Start { ..c, against: 1, mark: Unmarked }), names: one },
+            MarkedBefore => RevisionEdit { starts: old.push(Start { ..c, against: 1, mark: Late(Unsaid) }), names: {} },
+            SameAttempt => RevisionEdit { starts: old.push(Start { ..c, attempt: b.attempt }), names: {} },
+            OwnRevision => RevisionEdit { starts: old.push(Start { ..c, mark: Late(Said(2)) }), names: {} },
+            ClaimOne => RevisionEdit { starts: old.push(c), names: {} },
+            AnotherClaim => RevisionEdit { starts: [a,b,Start { ..c, mark: Late(Unsaid) }], names: {} },
+            Carried => RevisionEdit { starts: old, names: one },
+            OutOfOrder => RevisionEdit { starts: old.push(d), names: {} },
+        };
+        self.write(change.starts, change.names)
     }
     action settle(self) -> Readback {
         require self.tried == 15;
