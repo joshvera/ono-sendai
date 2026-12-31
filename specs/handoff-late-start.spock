@@ -10,8 +10,8 @@
 //
 // Steps: somebody makes an attempt, whether or not it is on record. Somebody publishes a next revision, with whatever they like
 // done to the starts: one is added at any place, as new or as late, against any revision, with any claim; or one of the earlier
-// ones is left out, moved or changed. The store takes it or says why not. The project learns what became of an attempt, or says
-// whether the work is over. In `past_the_tools` somebody writes a revision that the store would refuse.
+// ones is left out, moved or changed. The store takes it or says why not. The project learns what became of an attempt, or decides
+// that the work is over, or takes that back. In `past_the_tools` somebody writes a revision that the store would refuse.
 //
 // What a caller sees is `told`, the answer to the last publication, and `shown`, `shown_offer`, `offer_of_one_told_of`, `is_held`
 // and `is_listed`, which a drive would have to compare after each step.
@@ -19,19 +19,28 @@
 // A late start is against the revision that adds it, as every start is, and has a mark. In the mark is a claim: which revision
 // the work was really against, or that nobody says. A claim can be wrong, and the store cannot know.
 //
-// A revision can name offers (RFD 0017). One that brings a new ordinary start names exactly one, and that is the one the start is
-// for. A late start needs none. For which offer it was made is unknown for good: the revision that adds it does not say so, nor its
-// claim, nor that it is settled. If one revision brings both, its offer is that of the ordinary one alone. The same goes for an
-// attempt that only evidence tells of. An unknown offer is no hold, and nothing here permits or forbids an attempt.
+// A revision names one offer (RFD 0017) or none, and never two, whatever it brings. One that brings a new ordinary start names
+// exactly one, and that is the one the start is for. A late start needs none. For which offer it was made is unknown for good: the
+// revision that adds it does not say so, nor its claim, nor that it is settled. If one revision brings both, its offer is that of
+// the ordinary one alone. The same goes for an attempt that only evidence tells of. An unknown offer is no hold, and nothing here
+// permits or forbids an attempt.
+//
+// A late start can bring a task back to the list that the project called over. ono keeps no "over": it asks the project at each
+// call, with the record as it is by then. The project's adapter promises to say "over" only if the decision took in every start of
+// that record, and else "open" or "unknown", which both leave the task on the list. ono cannot check that, so it is no rule for the
+// code here, and has no control. A witness shows what happens if the promise is broken.
 //
 // Bounds: two attempts and four revisions, or three of each, and one offer that each revision names. Or two attempts, three
-// revisions and two offers, of which a revision names any. A revision adds one start at most, or there an ordinary one and a late
-// one.
+// revisions and two offers, of which somebody can try to name any. A revision adds one start at most, or there an ordinary one and
+// a late one.
 //
 // Taken for granted:
+// - The task is in the inbox, and the offer that a revision names is the one that is accepted at that step. For a task that is not in
+//   the inbox RFD 0016 wants no offer, also for an ordinary start, whose offer is then unknown. That is not modeled.
 // - `publish` is one step, and a request always continues the tip. Stale writers, operation IDs, crashes and lost replies are in
 //   specs/handoff-store.spock.
-// - What settles a start is one fact here, and stays so. Which answers settle one is in specs/handoff-recovery.spock.
+// - What settles a start is one fact here, and stays so. Which answers settle one is in specs/handoff-recovery.spock: a proof by the
+//   project alone is not enough for a prompt that can still be delivered, and ono's word alone is not enough for any.
 // - Two starts are the same attempt if they have the same request, key or receipt. Whoever adds one late knows that.
 
 const REVISIONS: Int;
@@ -41,6 +50,8 @@ const WRITES_PAST_THE_TOOLS: Int;
 const WRITERS_SAY_WHAT_IS_LATE: Bool;
 // And nobody marks an attempt that is still to come. So each late start in a counterexample was really forgotten.
 const WRITERS_MARK_ONLY_WHAT_WAS_MADE: Bool;
+// The project's adapter keeps its promise: it says "over" only if the decision took in every start of the record. ono cannot check it.
+const OVER_IS_SAID_OF_EVERY_START: Bool;
 // A revision can name any offers and bring an ordinary start and a late one, and evidence can tell of attempts.
 const OFFERS_DIFFER: Bool;
 // Each is a rule for the code. A control turns one off.
@@ -62,6 +73,7 @@ const TAKES_NO_OFFER_FROM_A_CLAIM: Bool;
 const TAKES_NO_OFFER_FROM_A_PROOF: Bool;
 const TAKES_NO_OFFER_FOR_WHAT_EVIDENCE_TELLS_OF: Bool;
 const SHOWS_THE_OFFER_OF_AN_ORDINARY_START_BESIDE_A_LATE_ONE: Bool;
+const REFUSES_TWO_OFFERS: Bool;
 const REFUSES_A_NEW_START_WITHOUT_ONE_OFFER: Bool;
 const TAKES_A_LATE_START_WITHOUT_AN_OFFER: Bool;
 const HOLDS_A_LATE_START: Bool;
@@ -97,6 +109,7 @@ type Refusal =
     | StartTwice
     | ClaimNotEarlier
     | ClaimOutOfOrder
+    | TwoOffers
     | NotOneOffer
     | Broken
 
@@ -120,7 +133,8 @@ struct Tale {
     made: Set<Attempt>,
     // It is known what became of these.
     settled: Set<Attempt>,
-    is_over: Bool,
+    // The project decided that the work is over, and these were on record then.
+    decided_with: Option<Set<Attempt>>,
     writes_past_the_tools: 0..=WRITES_PAST_THE_TOOLS,
     told: Told,
     // Which revision each attempt was really against: the one that had it before it was made, or else the latest when it was made.
@@ -136,7 +150,7 @@ impl Tale {
             told_of: {},
             made: {},
             settled: {},
-            is_over: false,
+            decided_with: None,
             writes_past_the_tools: 0,
             told: Silence,
             #truth: {a -> None for a: Attempt},
@@ -244,16 +258,23 @@ impl Tale {
         }
     }
 
-    // This one is for the tool that publishes, and not for the store, so a reader does not look for it.
-    fn has_its_offer(before: Starts, now: Starts, names: Set<Offer>) -> Bool {
+    // These two are for the tool that publishes, and not for the store, so a reader does not look for them. The first is about the
+    // form, and holds for every revision.
+    fn complaint_about_offers(before: Starts, now: Starts, names: Set<Offer>) -> Option<Refusal> {
         let needs_one = fn(start: Start) {
             !(start.id in Tale::ids(before))
             && (!Tale::is_late(start) || !TAKES_A_LATE_START_WITHOUT_AN_OFFER)
         };
-        !REFUSES_A_NEW_START_WITHOUT_ONE_OFFER
-        || names.len() == 1
-        || all n in 0..now.len() {
-            !needs_one(now[n])
+        if REFUSES_TWO_OFFERS && names.len() > 1 {
+            Some(TwoOffers)
+        } else if REFUSES_A_NEW_START_WITHOUT_ONE_OFFER
+        && names.len() != 1
+        && exists n in 0..now.len() {
+            needs_one(now[n])
+        } {
+            Some(NotOneOffer)
+        } else {
+            None
         }
     }
 
@@ -348,8 +369,8 @@ impl Tale {
         } else {
             let before = Tale::latest(self.history);
             let complaint = Tale::complaint(before, now, revision);
-            if complaint == None && !Tale::has_its_offer(before, now, names) {
-                Some(NotOneOffer)
+            if complaint == None {
+                Tale::complaint_about_offers(before, now, names)
             } else {
                 complaint
             }
@@ -422,10 +443,22 @@ impl Tale {
         }
     }
 
-    action the_project_says_whether_it_is_over(self) -> Tale {
+    // For the first time, or once more with what was added since.
+    action the_project_decides_that_it_is_over(self) -> Tale {
+        let on_record = Tale::attempts(Tale::latest(self.history));
+        require self.decided_with != Some(on_record);
         Self {
             ..self,
-            is_over: !self.is_over,
+            decided_with: Some(on_record),
+            told: Silence,
+        }
+    }
+
+    action the_project_takes_that_back(self) -> Tale {
+        require self.decided_with != None;
+        Self {
+            ..self,
+            decided_with: None,
             told: Silence,
         }
     }
@@ -440,7 +473,8 @@ impl Tale {
                 self.somebody_writes_past_the_tools(now, names),
             },
             any a: Attempt { self.an_attempt_is_made(a), self.it_is_known_what_became_of_it(a), },
-            self.the_project_says_whether_it_is_over(),
+            self.the_project_decides_that_it_is_over(),
+            self.the_project_takes_that_back(),
         }
     }
 
@@ -534,8 +568,25 @@ impl Tale {
         }
     }
 
+    // What the project's adapter answers of the latest record. Otherwise it is "open" or "unknown", which is the same for the list.
+    fn is_said_to_be_over(self) -> Bool {
+        match self.decided_with {
+            Some(starts) => !OVER_IS_SAID_OF_EVERY_START
+            || Tale::attempts(Tale::latest(self.history)) <= starts,
+            None => false,
+        }
+    }
+
     fn is_listed(self) -> Bool {
-        self.history != [] && (self.is_broken() || !self.is_over)
+        self.history != [] && (self.is_broken() || !self.is_said_to_be_over())
+    }
+
+    // Somebody added it after the project had decided.
+    fn is_newer_than_the_decision(self, start: Start) -> Bool {
+        match self.decided_with {
+            Some(starts) => !(start.attempt in starts),
+            None => false,
+        }
     }
 
     // ─── What has to hold ────────────────────────────────────────────────────
@@ -740,7 +791,28 @@ impl Tale {
         }
     }
 
-    // Whatever else is on record, with every claim that can be true, and whatever offers the revision names.
+    // Late or not, marked or not. This rests on the project's promise, and on nothing that ono does.
+    fn no_start_leaves_the_list_by_an_older_decision(self) -> Bool {
+        let starts = Tale::latest(self.read());
+        self.is_listed()
+        || all n in 0..starts.len() {
+            !self.is_newer_than_the_decision(starts[n])
+        }
+    }
+
+    // Whatever that revision brings.
+    fn no_revision_names_two_offers(self) -> Bool {
+        all n in 0..self.offers.len() {
+            self.offers[n].len() <= 1
+        }
+    }
+
+    // The same, and narrower.
+    fn no_late_start_comes_with_two_offers(self) -> Bool {
+        !self.some_late(fn(s) { s.attempt in self.made && self.offers[s.against - 1].len() > 1 })
+    }
+
+    // Whatever else is on record, with every claim that can be true, and whether the revision names an offer or none.
     fn a_forgotten_start_can_be_added(self) -> Bool {
         let before = Tale::latest(self.history);
         let revision = self.history.len() + 1;
@@ -748,7 +820,7 @@ impl Tale {
         self.is_broken()
         || all a: Attempt,
         claim in claims,
-        names in Tale::choices_of_offers() {
+        names in {names for names in Tale::choices_of_offers() if names.len() <= 1} {
             let late = Start {
                 id: before.len() + 1,
                 attempt: a,
@@ -757,7 +829,7 @@ impl Tale {
             };
             a in Tale::attempts(before)
             || Tale::complaint(before, before.push(late), revision) == None
-            && Tale::has_its_offer(before, before.push(late), names)
+            && Tale::complaint_about_offers(before, before.push(late), names) == None
         }
     }
 
@@ -842,6 +914,24 @@ impl Tale {
         self.is_listed() || !self.some_late(fn(s) { s.attempt in self.made && self.is_held(s) })
     }
 
+    // The project had decided on a record with a start in it, and not with this one.
+    fn some_held_late_start_is_newer_than_the_decision(self) -> Bool {
+        self.decided_with != Some({})
+        && self.some_late(
+            fn(s) {
+                s.attempt in self.made && self.is_held(s) && self.is_newer_than_the_decision(s)
+            }
+        )
+    }
+
+    fn no_late_start_is_missed_by_an_older_decision(self) -> Bool {
+        self.is_listed() || !self.some_held_late_start_is_newer_than_the_decision()
+    }
+
+    fn no_late_start_puts_a_task_back_on_the_list(self) -> Bool {
+        !(self.is_listed() && self.some_held_late_start_is_newer_than_the_decision())
+    }
+
     fn no_late_start_was_for_another_offer(self) -> Bool {
         !self.some_late(fn(s) { self.is_another(self.offers[s.against - 1], s.attempt) })
     }
@@ -887,11 +977,13 @@ model late_starts {
     const TAKES_NO_OFFER_FROM_A_PROOF = true;
     const TAKES_NO_OFFER_FOR_WHAT_EVIDENCE_TELLS_OF = true;
     const SHOWS_THE_OFFER_OF_AN_ORDINARY_START_BESIDE_A_LATE_ONE = true;
+    const REFUSES_TWO_OFFERS = true;
     const REFUSES_A_NEW_START_WITHOUT_ONE_OFFER = true;
     const TAKES_A_LATE_START_WITHOUT_AN_OFFER = true;
     const WRITES_PAST_THE_TOOLS = 0;
     const WRITERS_SAY_WHAT_IS_LATE = false;
     const WRITERS_MARK_ONLY_WHAT_WAS_MADE = false;
+    const OVER_IS_SAID_OF_EVERY_START = true;
     const REFUSES_A_LOST_START = true;
     const COMPARES_THE_MARK = true;
     const COMPARES_THE_CLAIM = true;
@@ -923,7 +1015,9 @@ model late_starts {
         Tale::the_offer_of_a_late_start_stays_unknown,
         Tale::what_is_not_settled_is_held,
         Tale::what_is_settled_is_not_held,
+        Tale::no_revision_names_two_offers,
         Tale::a_forgotten_start_can_be_added,
+        Tale::no_start_leaves_the_list_by_an_older_decision,
     ];
     symmetry = [
         Attempt,
@@ -955,7 +1049,9 @@ model writers_who_say_what_is_late {
         Tale::each_ordinary_start_has_its_offer,
         Tale::what_is_not_settled_is_held,
         Tale::what_is_settled_is_not_held,
+        Tale::no_revision_names_two_offers,
         Tale::a_forgotten_start_can_be_added,
+        Tale::no_start_leaves_the_list_by_an_older_decision,
     ];
 }
 
@@ -967,8 +1063,8 @@ model past_the_tools {
     const WRITES_PAST_THE_TOOLS = 1;
 }
 
-// Revisions name no offer, one or both, and can bring an ordinary start and a late one. Evidence tells of attempts that are not on
-// record.
+// Somebody tries to name no offer, one or both, and a revision can bring an ordinary start and a late one. Evidence tells of
+// attempts that are not on record.
 model two_offers {
     ..writers_who_say_what_is_late;
     const REVISIONS = 3;
@@ -1134,6 +1230,15 @@ model a_late_start_hides_the_offer_of_an_ordinary_one {
     expect = invariant(Tale::each_ordinary_start_has_its_offer);
 }
 
+// It brings a late start and no ordinary one, so nothing else keeps it from naming both.
+model a_late_start_can_come_with_two_offers {
+    ..two_offers;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const REFUSES_TWO_OFFERS = false;
+    invariants = [Tale::no_late_start_comes_with_two_offers];
+    expect = invariant(Tale::no_late_start_comes_with_two_offers);
+}
+
 model a_new_start_can_come_without_one_offer {
     ..two_offers;
     const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
@@ -1214,6 +1319,14 @@ model two_starts_can_be_late {
     expect = invariant(Tale::no_two_late_starts);
 }
 
+// The project had called it over, and has to look again.
+model a_late_start_can_put_a_task_back_on_the_list {
+    ..writers_who_say_what_is_late;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    invariants = [Tale::no_late_start_puts_a_task_back_on_the_list];
+    expect = invariant(Tale::no_late_start_puts_a_task_back_on_the_list);
+}
+
 model a_late_start_can_be_for_another_offer {
     ..two_offers;
     const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
@@ -1263,7 +1376,8 @@ model a_write_past_the_tools_can_be_noticed {
     expect = invariant(Tale::nothing_past_the_tools_is_noticed);
 }
 
-// Limits, and no mistakes. The first is the largest: the store sees a new start, and nobody says that it was made already.
+// Limits, and no mistakes of the code. The first is the largest: the store sees a new start, and nobody says that it was made
+// already. So a forgotten start that is added without the mark is taken for one of the revision that brings it, and for its offer.
 model a_late_start_can_pass_for_a_new_one {
     ..late_starts;
     const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
@@ -1299,10 +1413,20 @@ model a_forgotten_start_can_run_while_nothing_is_held {
     expect = invariant(Tale::nothing_runs_that_holds_nothing);
 }
 
-// The project called the work over, maybe before anybody knew of this start.
+// The project called the work over with this start on record. That is its right, as for every other start.
 model a_held_late_start_can_be_missing_from_the_list {
     ..writers_who_say_what_is_late;
     const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
     invariants = [Tale::every_held_late_start_is_listed];
     expect = invariant(Tale::every_held_late_start_is_listed);
+}
+
+// A broken promise, and no rule of the code that is off: the adapter says "over" by a decision from before the late start. The start
+// is held, and no list has it. Nothing in ono can notice that.
+model an_older_decision_can_hide_a_late_start {
+    ..writers_who_say_what_is_late;
+    const WRITERS_MARK_ONLY_WHAT_WAS_MADE = true;
+    const OVER_IS_SAID_OF_EVERY_START = false;
+    invariants = [Tale::no_late_start_is_missed_by_an_older_decision];
+    expect = invariant(Tale::no_late_start_is_missed_by_an_older_decision);
 }
