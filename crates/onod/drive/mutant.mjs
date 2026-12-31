@@ -38,6 +38,11 @@ const files = {
   claude: "crates/ono-harnesses/src/claude.rs",
   context: "crates/ono-harnesses/src/context.rs",
   tool: "crates/ono-harnesses/src/report.rs",
+  tab: "crates/ono-harnesses/src/history/tab.rs",
+  parked: "crates/ono-harnesses/src/parked.rs",
+  clean: "crates/onod/src/delivery/clean_stop.rs",
+  park: "crates/onod/src/park.rs",
+  parking: "crates/onod/src/engine/parking.rs",
 };
 // [module, unique expression, replacement]
 const rules = {
@@ -371,6 +376,36 @@ const rules = {
   a_start_without_a_prompt_has_a_turn: ["table", "(_, Some(Status::Idle)) | (Start::Bare, _) => return ControlFlow::Break(None),", "(_, Some(Status::Idle)) => return ControlFlow::Break(None),"],
   a_question_while_loading_has_a_turn: ["table", "(_, Some(Status::Idle)) | (Start::Bare, _) => return ControlFlow::Break(None),", "(_, Some(Status::Idle)) => return ControlFlow::Break(None),\n        (Start::Bare, now) if !matches!(now, Some(Status::Blocked { .. })) => return ControlFlow::Break(None),"],
   other_harnesses_are_held: ["kinds", "(harness == Harness::Agy).then_some(start)", "Some(start)"],
+  // ─── park.spock
+  missing_crons_count_as_none: ["claude", "crons.is_some_and(Vec::is_empty)", "crons.is_none_or(Vec::is_empty)"],
+  missing_jobs_count_as_none: ["claude", "jobs == Some(true) && crons", "jobs != Some(false) && crons"],
+  a_stop_beside_a_job_leaves_nothing_behind: ["claude", "jobs == Some(true) && crons", "jobs.is_some() && crons"],
+  a_late_stop_writes_an_entry: ["engine", "        let (Some(prompt), Moment::Prompt | Moment::Start) = (&parsed.prompt, &parsed.moment)", "        if parsed.hook.left_nothing() && let Ok(id) = caller::session_of(caller, &self.roots) {\n            let id = id.to_owned();\n            let sighting = Sighting::new(harness, &parsed.conversation, &parsed.moment, None);\n            self.log.see(&id, sighting.as_ref())?;\n            self.log.note_stop(&id, true)?;\n        }\n        let (Some(prompt), Moment::Prompt | Moment::Start) = (&parsed.prompt, &parsed.moment)"],
+  an_entry_counts_for_any_conversation: ["park", "stop.conversation == conversation.id && self", "self"],
+  a_stop_beside_a_job_leaves_the_entry: ["clean", "if session.clean_stop == stop {", "if session.clean_stop == stop || !left_nothing {"],
+  a_later_file_is_not_read: ["park", "&& !later.any(|later| {", "&& !later.take(0).any(|later| {"],
+  an_earlier_stop_counts: ["clean", ".filter(|stop| stop.turn == turn)", ".filter(|_| turn != \"\")"],
+  a_reply_since_does_not_matter: ["park", "            && !lines.replied_after(stop.place)\n", "\n"],
+  an_unknown_format_says_nothing_was_written: ["park", "lines.replied_by(stop.place)\n", "true\n"],
+  an_unfinished_line_is_no_reason: ["tab", "if last_end(file, self.at, length)? != length {", "if false {"],
+  a_file_that_cannot_be_read_is_no_reason: ["park", "Err(e) => Some(format!(\"{} cannot be read: {e}\", path.display())),", "Err(_) => None,"],
+  a_durable_cron_is_closed: ["park", "Ok(found) if found.tasks.is_empty() => None,", "Ok(_) => None,"],
+  a_choice_is_forgotten: ["park", "if let Some(choice) = chosen {", "if let Some(choice) = chosen.filter(|_| false) {"],
+  a_large_conversation_is_closed: ["park", "Some(size) if size >= LARGE => {", "Some(size) if size == u64::MAX => {"],
+  a_held_summary_is_closed: ["park", "Ok(false) => None,\n        Ok(true) => Some(", "Ok(_) => None,\n        Ok(true) => Some("],
+  a_moved_transcript_is_lost: ["park", "parts.iter().rev().filter(|other| other.file == Some(id))", "parts.iter().rev().filter(|other| std::ptr::eq(*other, part))"],
+  the_sequence_is_not_compared: ["parking", "if session.sequence() > park.after {", "if false {"],
+  a_draft_is_closed: ["rest", "if !screen.is_empty_composer(harness) {", "if false {"],
+  a_restart_forgets_the_stop: ["mod", "#[serde(default)]\n    clean_stop: Option<CleanStop>,", "#[serde(skip)]\n    clean_stop: Option<CleanStop>,"],
+  one_look_is_enough: ["parking", "if park.stage == Stage::Fresh {", "if false {"],
+  a_look_in_vain_counts_as_the_first: ["parking", "if self.stage == Stage::Looked {", "if false {"],
+  a_close_is_repeated_blindly: ["parking", "if park.stage == Stage::Sent {", "if false {"],
+  a_tab_out_of_sight_refuses: ["parking", "Unrest::Unread | Unrest::Busy(BusyState::Closing | BusyState::RexUnavailable) => {", "Unrest::Unread | Unrest::Busy(BusyState::Closing | BusyState::RexUnavailable) if false => {"],
+  a_moved_tab_counts_as_closed: ["engine", "if !ended {\n                            return Ok(None);", "if !ended && !matches!(goal, Goal::Park) {\n                            return Ok(None);"],
+  a_look_says_ready: ["parking", "if let Some(reason) = engine.park_refusal(id, park)? {", "if let Some(reason) = engine.park_refusal(id, park)? {\n            engine.log.hold_for_restart(id, true)?;\n            engine.log.hold_for_restart(id, false)?;"],
+  a_process_by_hand_is_not_seen: ["engine", "                Ok(None) => {}\n                Ok(Some(pid)) => {", "                Ok(_) => {}\n                Ok(Some(pid)) => {"],
+  a_record_outlasts_its_process: ["parked", "started(record.pid).is_some_and(is_its_own)", "started(record.pid).is_some_and(|at| is_its_own(at) || true)"],
+  records_that_cannot_be_read_are_none: ["engine", "                Err(e) => {\n                    return Err(format!(\n                        \"cannot tell whether its conversation is open elsewhere", "                Err(_) => {}\n                Err(e) => {\n                    return Err(format!(\n                        \"cannot tell whether its conversation is open elsewhere"],
 };
 
 process.chdir(resolve(import.meta.dirname, "../../.."));
@@ -420,7 +455,7 @@ if (moduleName === "control") {
   tree(rex + "/src").forEach(path => copy(path));
   manifest = withRex(manifest);
 }
-if (["table", "kinds", "control", "agy", "claude", "context", "tool"].includes(moduleName)) {
+if (["table", "kinds", "control", "agy", "claude", "context", "tool", "tab", "parked"].includes(moduleName)) {
   const table = "crates/ono-harnesses";
   const harnesses = absolute(read(table + "/Cargo.toml"));
   put(table + "/Cargo.toml", (moduleName === "control" ? withRex(harnesses) : harnesses)
@@ -443,6 +478,9 @@ if (isOfOno) {
 } else if (["binding", "turns", "served", "owed"].includes(model)) {
   copy("crates/onod/examples/report_status.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/machine.rs");
+  copy("crates/onod/tests/common/rex_server.rs");
+} else if (["stops", "turns_alone", "switches", "files", "files_alone", "steps", "closes", "resumes"].includes(model)) {
+  copy("crates/onod/examples/park.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/rex_server.rs");
 } else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing", "orchestrator_autocompact", "report_tool", "ws_backpressure"].includes(model) ? model : model === "launch_policy" ? "orchestrator_autocompact" : ["agy_start", "agy_waits", "agy_answers_late", "agy_asks", "a_start_without_a_prompt", "another_harness"].includes(model) ? "agy_start" : model === "beside_shells" ? "resting" : ["heard", "shared", "shared_same"].includes(model) ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");

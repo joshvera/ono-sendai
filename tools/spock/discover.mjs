@@ -65,7 +65,7 @@ export const specs = find("specs/**/*.spock");
 const largeSpecs = ["specs/delivery.spock", "specs/handoff-answers.spock", "specs/handoff-recovery.spock", "specs/handoff-store.spock", "specs/ono-otp.spock", "specs/pr-bundles.spock", "specs/role-timer.spock", "specs/waiting-prompts.spock"];
 
 // Each takes so long that nothing else fits beside it under the job's time limit.
-const aloneDrives = ["crates/onod/drive/agy-start.spock", "crates/onod/drive/report-status.spock"];
+const aloneDrives = ["crates/onod/drive/agy-start.spock", "crates/onod/drive/park.spock", "crates/onod/drive/report-status.spock"];
 
 const RUST_DRIVE_SHARDS = 3;
 const SLOW_SPEC_DRIVE_SHARDS = 3;

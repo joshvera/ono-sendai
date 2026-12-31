@@ -1,0 +1,1063 @@
+// onod's half of a park (specs/idle-parking.spock and section 4 of RFD 0014), replayed against the real engine and
+// log. Rex is a server that the driver plays, and the agent is the driver itself. It writes the transcript, the hooks
+// and the files of Claude Code.
+
+type Agent =
+    | AtRest
+    | InTurn
+    | BesideAJob
+
+// What onod has on file of the last `Stop`.
+type Entry =
+    | Missing
+    | OfAnEarlierTurn
+    | OfThisTurn
+
+type Hearing =
+    | InTime
+    // After `ono hook` has given up.
+    | TooLate
+    | Never
+
+// Which of its two lists a `Stop` has.
+type Lists =
+    | Both
+    | NoCrons
+    | NoJobs
+
+type Choice =
+    | Model
+    | Effort
+    | Directory
+    | Permission
+
+type Durable =
+    | NoFile
+    | NoTasks
+    | ATask
+    | Garbage
+
+type Place =
+    | Here
+    // Closed by a person who can undo it, or on its way to another session.
+    | Away
+    | Gone
+
+type Stage =
+    | Fresh
+    | Looked
+    | Told
+
+// How Rex takes the close.
+type Rex =
+    | Closes
+    | ClosesSilently
+    | Refuses
+    // The tab has just left.
+    | LosesIt
+    // It does nothing.
+    | SaysNothing
+
+type Process =
+    | NotThere
+    | Running
+    // Its record is there, and it is not.
+    | Killed
+    // Another program has its number by now.
+    | Replaced
+    | OfAnother
+    // The records cannot be read.
+    | Hidden
+
+type Answer =
+    | Silence
+    // The first look found nothing.
+    | Rests
+    | Works
+    | Jobs
+    | Draft
+    | News
+    | Schedule
+    | Chosen(Choice)
+    | Large
+    // No reply says how large it is. A rule that comes earlier is there first.
+    | SizeUnknown
+    | Summary
+    | OnDisk
+    | Unreadable
+    | Later
+    | NotClosed
+    | Refused
+    | Done
+    | Opens
+    | IsOpen
+
+struct Parking {
+    agent: Agent,
+    // A wakeup or a cron is set, whoever knows of it.
+    set: Bool,
+    entry: Entry,
+    // The agent has replied since.
+    spoken: Bool,
+    // The tab has the other of two conversations, and the entry is about that one.
+    elsewhere: Bool,
+    of_elsewhere: Bool,
+    chosen: Option<Choice>,
+    // The transcript names a reply as onod thinks.
+    is_known: Bool,
+    is_large: Bool,
+    has_summary: Bool,
+    durable: Durable,
+    // The last line of the transcript is not complete.
+    is_cut: Bool,
+    // The transcript is in the folder of a worktree.
+    in_worktree: Bool,
+    draft: Bool,
+    // An event that the worker had not heard of when it asked.
+    news: Bool,
+    tab: Place,
+    ended: Bool,
+    stage: Option<Stage>,
+    // How often Rex was told to close the tab.
+    closes: Int,
+    // A look made onod say an event.
+    spoke: Bool,
+    process: Process,
+    answer: Answer,
+}
+
+impl Parking {
+    fn new() -> Parking {
+        Parking {
+            agent: AtRest, set: false, entry: Missing, spoken: false, elsewhere: false, of_elsewhere: false,
+            chosen: None, is_known: false, is_large: false, has_summary: false, durable: NoFile, is_cut: false,
+            in_worktree: false, draft: false, news: false, tab: Here, ended: false, stage: None, closes: 0,
+            spoke: false, process: NotThere, answer: Silence,
+        }
+    }
+
+    action init() -> Parking {
+        Parking::new()
+    }
+
+    // One turn has ended, with a `Stop` that left nothing behind.
+    action init_done() -> Parking {
+        Parking { ..Parking::new(), entry: OfThisTurn, is_known: true }
+    }
+
+    action init_ended() -> Parking {
+        Parking { ..Parking::new(), entry: OfThisTurn, is_known: true, tab: Gone, ended: true }
+    }
+
+    fn after(self) -> Parking {
+        Self { ..self, answer: Silence }
+    }
+
+    // ─── What says that nothing is set ───────────────────────────────────────
+
+    action turn_starts(self) -> Parking {
+        require self.agent == AtRest;
+        Self { ..self.after(), agent: InTurn, entry: if self.entry == Missing { Missing } else { OfAnEarlierTurn } }
+    }
+
+    // It writes a reply, and may set a wakeup. After a `Stop` that is what happens if another hook says to go on.
+    action works(self, sets: Bool) -> Parking {
+        require self.agent == InTurn;
+        self.after().replies().sets_if(sets)
+    }
+
+    action it_deletes_them(self) -> Parking {
+        require self.agent == InTurn && self.set;
+        Self { ..self.after().replies(), set: false }
+    }
+
+    fn replies(self) -> Parking {
+        Self { ..self, spoken: self.entry != Missing, is_known: true }
+    }
+
+    fn sets_if(self, sets: Bool) -> Parking {
+        Self { ..self, set: self.set || sets }
+    }
+
+    // The reply before a `Stop` is in the file when its hook runs.
+    fn stopped(self, heard: Hearing, left_nothing: Bool) -> Parking {
+        let replied = self.replies();
+        if heard != InTime { replied } else {
+            if left_nothing {
+                Self { ..replied, entry: OfThisTurn, spoken: false, of_elsewhere: self.elsewhere }
+            } else {
+                replied.without_an_entry()
+            }
+        }
+    }
+
+    fn without_an_entry(self) -> Parking {
+        Self { ..self, entry: Missing, spoken: false, of_elsewhere: false }
+    }
+
+    action stops(self, heard: Hearing, lists: Lists) -> Parking {
+        require self.agent == InTurn && (heard == InTime || lists == Both);
+        self.after().stopped(heard, !self.set && lists == Both)
+    }
+
+    action turn_ends(self) -> Parking {
+        require self.agent != AtRest;
+        let over = Self { ..self.after(), agent: AtRest };
+        if self.entry == OfThisTurn { over } else { over.without_an_entry() }
+    }
+
+    // `ono hook` still waits, and nobody knows which turn it is about.
+    action a_stop_comes_after_the_end(self) -> Parking {
+        require self.agent == AtRest;
+        self.after().without_an_entry()
+    }
+
+    action rests_beside_a_job(self, heard: Hearing) -> Parking {
+        require self.agent == InTurn;
+        Self { ..self.after().stopped(heard, false), agent: BesideAJob }
+    }
+
+    // A helper's cron is the session's. The helper writes to a file of its own.
+    action the_job_sets_a_cron(self) -> Parking {
+        require self.agent == BesideAJob;
+        Self { ..self.after(), set: true }
+    }
+
+    action goes_on(self, sets: Bool) -> Parking {
+        require self.agent == BesideAJob;
+        Self { ..self.after().replies().sets_if(sets), agent: InTurn }
+    }
+
+    // `/resume`. The crons of the tab stay set.
+    action the_conversation_is_switched(self) -> Parking {
+        require self.agent == AtRest;
+        Self { ..self.after(), elsewhere: !self.elsewhere }
+    }
+
+    // Rex's status is a hook of Claude Code too. If onod knows that it was down, or that Rex was, it holds the tab anyway.
+    action a_turn_goes_unheard(self, sets: Bool) -> Parking {
+        require self.agent == AtRest;
+        self.after().replies().sets_if(sets)
+    }
+
+    // ─── A look ──────────────────────────────────────────────────────────────
+
+    // Why the tab stays open, if it is found.
+    fn speaks_against(self) -> Option<Answer> {
+        match self.agent {
+            InTurn => Some(Works),
+            BesideAJob => Some(Jobs),
+            AtRest => if self.draft { Some(Draft) } else { if self.news { Some(News) } else { self.is_on_file() } },
+        }
+    }
+
+    fn is_on_file(self) -> Option<Answer> {
+        let says_nothing_is_set = self.entry != Missing && !self.spoken && self.elsewhere == self.of_elsewhere && self.is_known;
+        if self.is_cut { Some(Unreadable) } else {
+            if !says_nothing_is_set { Some(Schedule) } else {
+                match self.chosen {
+                    Some(choice) => Some(Chosen(choice)),
+                    None => if self.is_large { Some(Large) } else { if self.has_summary { Some(Summary) } else { self.is_in_the_folder() } },
+                }
+            }
+        }
+    }
+
+    fn is_in_the_folder(self) -> Option<Answer> {
+        match self.durable {
+            NoFile => None,
+            NoTasks => None,
+            ATask => Some(OnDisk),
+            Garbage => Some(Unreadable),
+        }
+    }
+
+    // The worker asks, with all that it could have heard, and onod looks once.
+    action is_asked_and_looks(self) -> Parking {
+        match self.speaks_against() {
+            Some(why) => Self { ..self, answer: why },
+            None => Self { ..self, answer: Rests },
+        }
+    }
+
+    action stopping(self) -> Parking {
+        any {
+            self.turn_starts(),
+            any sets: Bool { self.works(sets), self.goes_on(sets), self.a_turn_goes_unheard(sets) },
+            self.it_deletes_them(),
+            any heard: Hearing, lists: Lists { self.stops(heard, lists) },
+            self.turn_ends(),
+            self.a_stop_comes_after_the_end(),
+            any heard: Hearing { self.rests_beside_a_job(heard) },
+            self.the_job_sets_a_cron(),
+            self.the_conversation_is_switched(),
+            self.is_asked_and_looks(),
+        }
+    }
+
+    // One turn after another, with and without a `Stop`.
+    action turning(self) -> Parking {
+        any {
+            self.turn_starts(), self.stops(InTime, Both), self.turn_ends(), self.rests_beside_a_job(InTime),
+            self.is_asked_and_looks(),
+        }
+    }
+
+    // What only another conversation shows, since the walk above seldom gets there.
+    action switching(self) -> Parking {
+        any {
+            self.a_turn_passes(false, true), self.a_turn_goes_unheard(false),
+            self.the_conversation_is_switched(),
+            self.is_asked_and_looks(),
+        }
+    }
+
+    // Whatever onod has missed.
+    fn nothing_that_is_set_is_overlooked(self) -> Bool {
+        self.answer == Rests ==> !self.set && self.agent == AtRest
+    }
+
+    // ─── What the files say ──────────────────────────────────────────────────
+
+    // With a `Stop` that left nothing behind. `is_known`: the format is the one that onod knows.
+    action a_turn_passes(self, is_large: Bool, is_known: Bool) -> Parking {
+        require self.agent == AtRest && !self.set && !self.is_cut && (is_known || !self.is_known && !is_large);
+        Self {
+            ..self.after(), entry: OfThisTurn, spoken: false, of_elsewhere: self.elsewhere, is_known: is_known, is_large: is_large,
+        }
+    }
+
+    action a_person_chooses(self, what: Choice) -> Parking {
+        require !self.is_cut;
+        Self { ..self.after(), chosen: if self.chosen == None { Some(what) } else { self.chosen } }
+    }
+
+    action it_is_compacted(self) -> Parking {
+        require self.is_large && !self.is_cut;
+        Self { ..self.after(), is_large: false }
+    }
+
+    action a_summary_is_made(self) -> Parking {
+        require !self.has_summary && !self.in_worktree;
+        Self { ..self.after(), has_summary: true }
+    }
+
+    action the_summary_is_used(self) -> Parking {
+        require self.has_summary;
+        Self { ..self.after(), has_summary: false }
+    }
+
+    action the_folders_file_is(self, what: Durable) -> Parking {
+        require self.durable != what;
+        Self { ..self.after(), durable: what }
+    }
+
+    action a_line_is_begun(self) -> Parking {
+        require !self.is_cut;
+        Self { ..self.after(), is_cut: true }
+    }
+
+    action the_line_is_finished(self) -> Parking {
+        require self.is_cut;
+        Self { ..self.after(), is_cut: false }
+    }
+
+    // `EnterWorktree` renames the transcript in the middle of a turn, or `ExitWorktree` does.
+    action the_transcript_moves(self) -> Parking {
+        require self.is_known && !self.is_cut && !self.has_summary;
+        Self { ..self.after(), entry: OfThisTurn, is_large: false, in_worktree: !self.in_worktree }
+    }
+
+    action filing(self) -> Parking {
+        any {
+            any is_large: Bool, is_known: Bool { self.a_turn_passes(is_large, is_known) },
+            any what: Choice { self.a_person_chooses(what) },
+            self.it_is_compacted(), self.a_summary_is_made(), self.the_summary_is_used(),
+            any what: Durable { self.the_folders_file_is(what) },
+            self.a_line_is_begun(), self.the_line_is_finished(), self.the_transcript_moves(),
+            self.is_asked_and_looks(),
+        }
+    }
+
+    // A person's choice stays, and would hide the rest.
+    action filing_without_choices(self) -> Parking {
+        any {
+            any is_large: Bool, is_known: Bool { self.a_turn_passes(is_large, is_known) },
+            self.it_is_compacted(), self.a_summary_is_made(), self.the_summary_is_used(),
+            any what: Durable { self.the_folders_file_is(what) },
+            self.a_line_is_begun(), self.the_line_is_finished(), self.the_transcript_moves(),
+            self.is_asked_and_looks(),
+        }
+    }
+
+    // ─── The steps of a park ─────────────────────────────────────────────────
+
+    // Also again: on a new connection the worker repeats what has no answer, and onod starts over.
+    action is_asked(self) -> Parking {
+        Self { ..self.after(), stage: Some(Fresh), news: false }
+    }
+
+    fn says(self, answer: Answer) -> Parking {
+        Self { ..self, answer: answer, stage: None, news: false }
+    }
+
+    fn cannot_tell(self) -> Parking {
+        Self { ..self, answer: Later, stage: if self.stage == Some(Told) { Some(Told) } else { Some(Fresh) } }
+    }
+
+    action looks(self, rex: Rex) -> Parking {
+        require self.stage != None;
+        if self.ended { self.says(Done) } else {
+            if self.tab != Here { self.cannot_tell() } else {
+                if self.stage == Some(Told) { self.says(NotClosed) } else {
+                    match self.speaks_against() {
+                        Some(why) => self.says(why),
+                        None => if self.stage == Some(Fresh) {
+                            Self { ..self, stage: Some(Looked), answer: Rests }
+                        } else {
+                            self.tells_rex(rex)
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    fn tells_rex(self, rex: Rex) -> Parking {
+        let told = Self { ..self, closes: self.closes + 1, stage: Some(Told), answer: Later };
+        match rex {
+            Closes => Self { ..told, tab: Gone }.says(Done),
+            ClosesSilently => Self { ..told, tab: Gone },
+            Refuses => told.says(Refused),
+            LosesIt => Self { ..told, tab: Away },
+            SaysNothing => told,
+        }
+    }
+
+    // Rex does not say how the agent is.
+    action looks_in_vain(self) -> Parking {
+        require self.stage != None && !self.ended;
+        self.cannot_tell()
+    }
+
+    action the_tab_leaves(self) -> Parking {
+        require self.tab == Here;
+        Self { ..self.after(), tab: Away }
+    }
+
+    // onod then says how it is.
+    action the_tab_comes_back(self) -> Parking {
+        require self.tab == Away && !self.ended;
+        Self { ..self.after(), tab: Here, news: self.stage != None }
+    }
+
+    action it_has_ended(self) -> Parking {
+        require self.tab != Here && !self.ended;
+        Self { ..self.after(), tab: Gone, ended: true, news: self.stage != None }
+    }
+
+    action a_turn_comes_between(self) -> Parking {
+        require self.tab == Here;
+        Self { ..self.after(), news: self.stage != None }
+    }
+
+    action a_person_types(self) -> Parking {
+        require self.tab == Here && !self.draft;
+        Self { ..self.after(), draft: true }
+    }
+
+    action a_person_clears_it(self) -> Parking {
+        require self.tab == Here && self.draft;
+        Self { ..self.after(), draft: false }
+    }
+
+    action a_cron_goes_to_the_folder(self) -> Parking {
+        require self.durable == NoFile;
+        Self { ..self.after(), durable: ATask }
+    }
+
+    action the_folder_is_clean_again(self) -> Parking {
+        require self.durable == ATask;
+        Self { ..self.after(), durable: NoFile }
+    }
+
+    // onod finds the tab again by itself.
+    action rex_is_lost_and_found(self) -> Parking {
+        require self.tab == Here;
+        Self { ..self.after(), news: self.stage != None }
+    }
+
+    action onod_starts_again(self) -> Parking {
+        Self { ..self.after(), stage: None, news: false }
+    }
+
+    action stepping(self) -> Parking {
+        any {
+            self.is_asked(),
+            any rex: Rex { self.looks(rex) },
+            self.looks_in_vain(),
+            self.the_tab_leaves(), self.the_tab_comes_back(), self.it_has_ended(), self.a_turn_comes_between(),
+            self.a_person_types(), self.a_person_clears_it(), self.a_cron_goes_to_the_folder(),
+            self.the_folder_is_clean_again(), self.rex_is_lost_and_found(), self.onod_starts_again(),
+        }
+    }
+
+    // Only what a close needs and what follows it, since the walk above seldom gets there.
+    action closing(self) -> Parking {
+        any {
+            self.is_asked(),
+            any rex: Rex { self.looks(rex) },
+            self.looks_in_vain(), self.the_tab_comes_back(), self.it_has_ended(),
+        }
+    }
+
+    // ─── The resume ──────────────────────────────────────────────────────────
+
+    action the_process_is(self, what: Process) -> Parking {
+        require self.process != what;
+        Self { ..self.after(), process: what }
+    }
+
+    action is_told_to_open_it(self) -> Parking {
+        Self {
+            ..self, answer: match self.process {
+                Running => IsOpen,
+                Hidden => IsOpen,
+                _ => Opens,
+            },
+        }
+    }
+
+    action resuming(self) -> Parking {
+        any { any what: Process { self.the_process_is(what) }, self.is_told_to_open_it() }
+    }
+}
+
+model stops {
+    init = Parking::init;
+    next = Parking::stopping;
+    invariants = [Parking::nothing_that_is_set_is_overlooked];
+    deadlock = false;
+}
+
+model turns_alone { ..stops; next = Parking::turning; }
+
+model switches { ..stops; init = Parking::init_done; next = Parking::switching; }
+
+model files { init = Parking::init; next = Parking::filing; deadlock = false; }
+
+model files_alone { init = Parking::init; next = Parking::filing_without_choices; deadlock = false; }
+
+model steps { init = Parking::init_done; next = Parking::stepping; deadlock = false; }
+
+model closes { init = Parking::init_done; next = Parking::closing; deadlock = false; }
+
+model resumes { init = Parking::init_ended; next = Parking::resuming; deadlock = false; }
+
+test stops_drive {
+    model = stops;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "park", "--", "stops"];
+    coverage = strict;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = ok;
+}
+
+test turns_alone_drive {
+    ..stops_drive;
+    model = turns_alone;
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "park", "--", "turns_alone"];
+    seeds = 16;
+    steps = 16;
+}
+
+test switches_drive {
+    ..stops_drive;
+    model = switches;
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "park", "--", "switches"];
+    seeds = 32;
+    steps = 16;
+}
+
+test files_drive {
+    model = files;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "park", "--", "files"];
+    coverage = strict;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 24;
+    expect = ok;
+}
+
+test files_alone_drive {
+    model = files_alone;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "park", "--", "files_alone"];
+    coverage = strict;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 24;
+    expect = ok;
+}
+
+test steps_drive {
+    model = steps;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "park", "--", "steps"];
+    coverage = strict;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = ok;
+}
+
+test closes_drive {
+    model = closes;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "park", "--", "closes"];
+    coverage = strict;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 16;
+    expect = ok;
+}
+
+test resumes_drive {
+    model = resumes;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "park", "--", "resumes"];
+    coverage = strict;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 16;
+    steps = 16;
+    expect = ok;
+}
+
+// Each control breaks one rule in the shipped code (mutant.mjs).
+
+test missing_crons_count_as_none {
+    model = stops;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["stops", "missing_crons_count_as_none"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test missing_jobs_count_as_none {
+    model = stops;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["stops", "missing_jobs_count_as_none"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_stop_beside_a_job_leaves_nothing_behind {
+    model = stops;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["stops", "a_stop_beside_a_job_leaves_nothing_behind"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_late_stop_writes_an_entry {
+    model = stops;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["stops", "a_late_stop_writes_an_entry"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test an_entry_counts_for_any_conversation {
+    model = switches;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["switches", "an_entry_counts_for_any_conversation"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 16;
+    expect = diverges;
+}
+
+test a_stop_beside_a_job_leaves_the_entry {
+    model = turns_alone;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["turns_alone", "a_stop_beside_a_job_leaves_the_entry"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 16;
+    expect = diverges;
+}
+
+test a_later_file_is_not_read {
+    model = switches;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["switches", "a_later_file_is_not_read"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 16;
+    expect = diverges;
+}
+
+test an_earlier_stop_counts {
+    model = turns_alone;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["turns_alone", "an_earlier_stop_counts"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 16;
+    expect = diverges;
+}
+
+test a_reply_since_does_not_matter {
+    model = stops;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["stops", "a_reply_since_does_not_matter"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test an_unknown_format_says_nothing_was_written {
+    model = files_alone;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["files_alone", "an_unknown_format_says_nothing_was_written"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test an_unfinished_line_is_no_reason {
+    model = files_alone;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["files_alone", "an_unfinished_line_is_no_reason"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_file_that_cannot_be_read_is_no_reason {
+    model = files_alone;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["files_alone", "a_file_that_cannot_be_read_is_no_reason"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_durable_cron_is_closed {
+    model = files_alone;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["files_alone", "a_durable_cron_is_closed"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_choice_is_forgotten {
+    model = files;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["files", "a_choice_is_forgotten"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 32;
+    steps = 16;
+    expect = diverges;
+}
+
+test a_large_conversation_is_closed {
+    model = files_alone;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["files_alone", "a_large_conversation_is_closed"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_held_summary_is_closed {
+    model = files_alone;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["files_alone", "a_held_summary_is_closed"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_moved_transcript_is_lost {
+    model = files_alone;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["files_alone", "a_moved_transcript_is_lost"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test the_sequence_is_not_compared {
+    model = steps;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["steps", "the_sequence_is_not_compared"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_draft_is_closed {
+    model = steps;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["steps", "a_draft_is_closed"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_restart_forgets_the_stop {
+    model = steps;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["steps", "a_restart_forgets_the_stop"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test one_look_is_enough {
+    model = closes;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closes", "one_look_is_enough"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 16;
+    expect = diverges;
+}
+
+test a_look_in_vain_counts_as_the_first {
+    model = closes;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closes", "a_look_in_vain_counts_as_the_first"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 16;
+    expect = diverges;
+}
+
+test a_close_is_repeated_blindly {
+    model = closes;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closes", "a_close_is_repeated_blindly"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 16;
+    expect = diverges;
+}
+
+test a_tab_out_of_sight_refuses {
+    model = closes;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closes", "a_tab_out_of_sight_refuses"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 16;
+    expect = diverges;
+}
+
+test a_moved_tab_counts_as_closed {
+    model = closes;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["closes", "a_moved_tab_counts_as_closed"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 16;
+    expect = diverges;
+}
+
+test a_look_says_ready {
+    model = steps;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["steps", "a_look_says_ready"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
+test a_process_by_hand_is_not_seen {
+    model = resumes;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["resumes", "a_process_by_hand_is_not_seen"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 16;
+    steps = 16;
+    expect = diverges;
+}
+
+test a_record_outlasts_its_process {
+    model = resumes;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["resumes", "a_record_outlasts_its_process"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 16;
+    steps = 16;
+    expect = diverges;
+}
+
+test records_that_cannot_be_read_are_none {
+    model = resumes;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["resumes", "records_that_cannot_be_read_are_none"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 16;
+    steps = 16;
+    expect = diverges;
+}
