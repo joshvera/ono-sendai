@@ -1,0 +1,174 @@
+// One part at a time, as in history.spock. Physical turns 1, 2. A rewind
+// writes 3 in place of 2. Turn 4 has no usable branch evidence. Each
+// turn is a prompt and an answer. The first page holds one pair.
+// The drive uses Pi parents, Claude human prompts and agy step numbers.
+// Codex changes parts instead (covered by history::pages and onod).
+const FOLLOW: Bool;
+const PIN: Bool;
+const WARN: Bool;
+const PRESERVE: Bool;
+const MARK: Bool;
+const BY_RECORD: Bool;
+
+struct Reading {
+    replaced: Bool,
+    damaged: Bool,
+    // 0 = idle, 1 = from start, 2 = from end
+    direction: 0..=2,
+    saved_replaced: Bool,
+    saved_damaged: Bool,
+    // Pair numbers in file order, concatenated. 0 before the first read.
+    shown: 0..=234,
+    partial: Bool,
+    rewound: Bool,
+    expected: 0..=234,
+    uncertain: Bool,
+    omitted: Bool,
+}
+
+impl Reading {
+    action init() -> Reading {
+        Reading {
+            replaced: false, damaged: false, direction: 0,
+            saved_replaced: false, saved_damaged: false,
+            shown: 0, partial: false, rewound: false,
+            expected: 0, uncertain: false, omitted: false,
+        }
+    }
+
+    action replace(self) -> Reading {
+        require !self.replaced && !self.damaged;
+        Self { ..self, replaced: true }
+    }
+
+    action damage(self) -> Reading {
+        require !self.damaged;
+        Self { ..self, damaged: true }
+    }
+
+    fn read(self, from_start: Bool, more: Bool) -> Reading {
+        let old = if more { self.saved_replaced } else { self.replaced };
+        let lost = if more { self.saved_damaged } else { self.damaged };
+        let fork = if PIN { old } else { self.replaced };
+        let unknown = if PIN { lost } else { self.damaged };
+        let keep = unknown && PRESERVE || !FOLLOW;
+
+        // The file after a rewind is 123, of which just 13 is active.
+        // A broken link makes it unsafe to suppress anything.
+        let page = if !more {
+            if from_start { 1 } else { if unknown { 4 } else { if fork { 3 } else { 2 } } }
+        } else {
+            if from_start {
+                if unknown {
+                    if fork { if keep { 234 } else { 34 } } else { 24 }
+                } else { if fork { if keep { 23 } else { 3 } } else { 2 } }
+            } else {
+                if unknown {
+                    if fork { if keep { 123 } else { 13 } } else { 12 }
+                } else { if fork && keep { 12 } else { 1 } }
+            }
+        };
+        // Oracle: split 12, 13, 124 or 1234 at the requested end.
+        let wanted = if lost {
+            if more {
+                if old { if from_start { 234 } else { 123 } }
+                else { if from_start { 24 } else { 12 } }
+            } else { if from_start { 1 } else { 4 } }
+        } else {
+            if from_start != more { 1 } else { if old { 3 } else { 2 } }
+        };
+        Self {
+            ..self,
+            direction: if more { 0 } else { if from_start { 1 } else { 2 } },
+            saved_replaced: old, saved_damaged: lost,
+            shown: page, partial: unknown && WARN, rewound: fork && !keep && MARK,
+            expected: wanted, uncertain: lost, omitted: old && !lost,
+        }
+    }
+
+    action start(self) -> Reading { self.read(true, false) }
+    action end(self) -> Reading { self.read(false, false) }
+    action more(self) -> Reading {
+        require self.direction != 0;
+        self.read(self.direction == 1, true)
+    }
+    action turn(self) -> Reading {
+        Self {
+            ..self, shown: if BY_RECORD || !self.replaced { 2 } else { 0 },
+            partial: false, rewound: false, expected: 2, uncertain: false, omitted: false,
+        }
+    }
+    action next(self) -> Reading {
+        any { self.replace(), self.damage(), self.start(), self.end(), self.more(), self.turn() }
+    }
+    fn right_page(self) -> Bool { self.shown == self.expected }
+    fn tells_of_gaps(self) -> Bool { self.partial == self.uncertain }
+    fn tells_of_branches(self) -> Bool { self.rewound == self.omitted }
+}
+
+model history_branch {
+    const FOLLOW = true;
+    const PIN = true;
+    const WARN = true;
+    const PRESERVE = true;
+    const MARK = true;
+    const BY_RECORD = true;
+    init = Reading::init;
+    next = Reading::next;
+    invariants = [Reading::right_page, Reading::tells_of_gaps, Reading::tells_of_branches];
+}
+
+model reads_in_file_order {
+    ..history_branch;
+    const FOLLOW = false;
+    invariants = [Reading::right_page];
+    expect = invariant(Reading::right_page);
+}
+model follows_a_later_rewind {
+    ..history_branch;
+    const PIN = false;
+    invariants = [Reading::right_page];
+    expect = invariant(Reading::right_page);
+}
+model assumes_a_missing_parent_is_a_root {
+    ..history_branch;
+    const PRESERVE = false;
+    invariants = [Reading::right_page];
+    expect = invariant(Reading::right_page);
+}
+model claims_a_broken_chain_is_complete {
+    ..history_branch;
+    const WARN = false;
+    expect = invariant(Reading::tells_of_gaps);
+}
+model silently_hides_an_old_tool_call {
+    ..history_branch;
+    const MARK = false;
+    expect = invariant(Reading::tells_of_branches);
+}
+model hides_the_original_turn {
+    ..history_branch;
+    const BY_RECORD = false;
+    expect = invariant(Reading::right_page);
+}
+
+test pi_history {
+    model = history_branch;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "ono-harnesses", "--example", "history_branch", "--", "pi"];
+    seeds = 32;
+    steps = 24;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+test claude_history {
+    ..pi_history;
+    args = ["run", "-q", "--locked", "-p", "ono-harnesses", "--example", "history_branch", "--", "claude"];
+}
+test agy_history {
+    ..pi_history;
+    args = ["run", "-q", "--locked", "-p", "ono-harnesses", "--example", "history_branch", "--", "agy"];
+}

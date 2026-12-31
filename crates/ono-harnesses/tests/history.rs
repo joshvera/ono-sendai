@@ -313,6 +313,70 @@ fn every_linked_turn_of_the_probe_shows_its_own_prompt_and_answer_and_no_other()
 }
 
 #[test]
+fn pi_whole_history_after_a_rewind() {
+    check_rewind("pi-rewound-0.jsonl");
+}
+
+#[test]
+fn claude_whole_history_after_a_rewind() {
+    check_rewind("claude-rewound-0.jsonl");
+}
+
+#[test]
+fn agy_whole_history_after_a_rewind() {
+    check_rewind("agy-rewound-0.jsonl");
+}
+
+fn check_rewind(name: &str) {
+    let row = recorded().into_iter().find(|r| r.file == name).unwrap();
+    let linked = links_of(name);
+    let file = File::open(fixture(name)).unwrap();
+    let transcript = Transcript::open(
+        row.harness,
+        &row.conversation,
+        &named(&row),
+        &file,
+        (0, None),
+        &linked,
+    )
+    .unwrap();
+    for from in [Start, End] {
+        let query = Query {
+            turn: None,
+            from,
+            position: None,
+            limit: 200,
+        };
+        let old = transcript
+            .read(&Query {
+                turn: Some((&linked[1], Ending::Over)),
+                ..query
+            })
+            .unwrap();
+        assert_eq!(answers(&old.items), ["ANSWER-b5"]);
+        let page = transcript.read(&query).unwrap();
+        assert_eq!(answers(&page.items), ["ANSWER-a5", "ANSWER-b5"]);
+        assert_eq!(page.items.len(), 4);
+        assert!(!page.partial);
+        // The words are identical. Only the original has a link.
+        assert!(page.items.iter().all(|item| !old.items.contains(item)));
+        assert!(page.items[2..].iter().all(|item| item.turn.is_none()));
+    }
+}
+
+#[test]
+fn whole_history_keeps_text_and_warns_when_a_parent_or_step_is_missing() {
+    for harness in [Harness::Pi, Harness::Claude, Harness::Agy] {
+        let mut file = Written::new(harness);
+        file.turn("a", "one", "ANSWER-a");
+        file.turn("b", "two", "ANSWER-b");
+        let page = file.whole(Start, None, 200);
+        assert_eq!(texts(&page), ["one", "ANSWER-a", "two", "ANSWER-b"]);
+        assert!(page.partial, "{harness:?}");
+    }
+}
+
+#[test]
 fn reading_a_whole_recording_gives_the_same_items_from_both_ends_and_in_any_pages() {
     let mut files: Vec<_> = recorded();
     files.dedup_by(|a, b| a.file == b.file);
