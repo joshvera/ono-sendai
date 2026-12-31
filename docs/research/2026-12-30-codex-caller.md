@@ -344,3 +344,52 @@ The first time, the model declined to run the commands as unfamiliar programs, a
 
 **Not run:** `read-only` and `danger-full-access`, a command that is let out of the sandbox by an approval (it should
 behave as with network access, inferred), a subagent's shell, other shells, Linux, and a real `onod`.
+
+## Claude Code's Bash sandbox and `onod`'s socket
+
+A seventh round, 2026-12-30 to 31: Claude Code 2.1.358 in its terminal UI, macOS, Haiku, a private Rex server.
+`sandbox: {enabled: true, failIfUnavailable: true}` was given in `--settings`; the user's settings were left out.
+`ONO_SOCKET` pointed at a throwaway listener, and the Bash probe connected to it and closed without sending.
+
+| Question | Answer |
+|---|---|
+| does a Bash command reach `ONO_SOCKET` by default? | **no** (`Operation not permitted`) |
+| from a `general-purpose` subagent? | **no** |
+| does `ono mcp`, as an MCP server, still reach it? | **yes** |
+| does `ono hook`, as a `PreToolUse` hook, still reach it? | **yes** |
+| can the model get a command out with `dangerouslyDisableSandbox`? | **yes** (below) |
+| does `allowUnsandboxedCommands: false` stop that? | **yes** |
+
+- With the default settings, a command with `dangerouslyDisableSandbox` asked the person (the prompt says
+  "unsandboxed") and, approved, connected. **With a `permissions.allow` rule that matches the command, it left the
+  sandbox and connected with no prompt at all.**
+- With `allowUnsandboxedCommands: false` the flag did nothing: both commands stayed in the sandbox, the allowed one
+  too, and neither connected.
+- The sandbox does not turn on auto-allow by itself: sandboxed commands still asked for permission in manual mode
+  (`autoAllowBashIfSandboxed` was not set).
+
+So the sandbox keeps the model's shell from the socket as Codex's does, if `allowUnsandboxedCommands` is `false`.
+Without that, whatever the person, a rule or a permission mode approves gets out.
+
+### What ordinary work breaks
+
+Run as one script in the sandbox, in a linked git worktree.
+
+| Work | Works? |
+|---|---|
+| `git status`, `git commit` (the shared `.git` is outside the worktree) | **yes** |
+| `cargo build -p ono` (dependencies already fetched) | **yes** |
+| writing to `$TMPDIR` | **yes** |
+| writing outside the folder | **no** |
+| `git ls-remote` over HTTPS, `curl` | **no** at first: the host is not on the sandbox's list, and the person is asked once the turn ends |
+| `ps` | **no** (`/bin/ps: Operation not permitted`) |
+| `pgrep` | **no** (`sysmond service not found`) |
+| binding a Unix socket, also under `$TMPDIR` | **no** |
+| `cargo test -p onod --lib caller::` | **no**: five tests fail, at least one of them where it waits for `pgrep` |
+
+So this repository's own tests of `onod` would not pass in that sandbox. An agent that works on it would have to be
+let out for them, which `allowUnsandboxedCommands: false` rules out unless the commands are excluded.
+
+**Not run:** `excludedCommands` (and whether the agent can add to it), `network.allowUnixSockets`, auto mode and
+`bypassPermissions`, a network host once it is allowed, `git` over SSH, `gh`, fetching crates, Linux, and a
+project's own settings beside the ones given in `--settings`.
