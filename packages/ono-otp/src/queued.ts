@@ -2,7 +2,7 @@
 // stored nowhere.
 import type { State, WaitsOn } from "./contract";
 import { recipient, submissionKey } from "#otp/draft";
-import { sessionStatus } from "#otp/queries";
+import { tabStatus } from "#otp/queries";
 import { waitsBehind } from "#otp/waiting";
 
 /**
@@ -34,6 +34,6 @@ export function waitsOn(state: State, agentId: string, requestId: string): Waits
   const hold = state.uncleared.find(({ key }) => key.session === session.id);
   if (hold) return { reason: "tab_held", hold: hold.state };
   if (state.refusals.has(session.id)) return { reason: "composer" };
-  if (sessionStatus(session) === "starting") return { reason: "starting" };
+  if (tabStatus(session) === "starting") return { reason: "starting" };
   return { reason: "nothing_known" };
 }

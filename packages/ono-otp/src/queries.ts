@@ -52,14 +52,17 @@ export type WorkerStatus = SessionStatus | NonNullable<Session["compute"]>;
 /** Without a setting of its project, and for a worker in none. */
 export const SILENT_AFTER_MINUTES = 30;
 
-/** The status that agents_list filters by. */
+/**
+ * The status that people see, and that agents_list filters by. What ono-otp decides goes by tabStatus and by `compute`, each
+ * for itself: until onod has carried a park out, the tab is there and can be in a turn.
+ */
 export function sessionStatus(session: Session): WorkerStatus {
   const status = tabStatus(session);
   if (status === "archived" || status === "unavailable" || status === "input_required") return status;
   return session.compute ?? status;
 }
 
-/** The original viewer only knows tab states until the rollout. */
+/** Of the tab alone. The original viewer only knows these until the rollout. */
 export function tabStatus(session: Session): SessionStatus {
   if (session.archived) return "archived";
   if (session.ended) return "unavailable";
@@ -79,7 +82,7 @@ export function tabStatus(session: Session): SessionStatus {
  * next delivery has shut the gate. That it was open is remembered by the silence.
  */
 export function isInTurn(worker: Session): boolean {
-  const status = sessionStatus(worker);
+  const status = tabStatus(worker);
   return status === "input_required" || (status === "working" && worker.silence !== null);
 }
 

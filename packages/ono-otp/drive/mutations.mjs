@@ -275,7 +275,7 @@ Object.assign(mutations, {
   a_hold_of_another_tab_is_said: ["queued", "state.uncleared.find(({ key }) => key.session === session.id)", "state.uncleared[0]"],
   a_composer_is_not_said: ["queued", 'if (state.refusals.has(session.id)) return { reason: "composer" };', ""],
   a_composer_of_another_tab_is_said: ["queued", "state.refusals.has(session.id)", "state.refusals.size > 0"],
-  a_new_tab_is_not_said: ["queued", 'if (sessionStatus(session) === "starting") return { reason: "starting" };', ""],
+  a_new_tab_is_not_said: ["queued", 'if (tabStatus(session) === "starting") return { reason: "starting" };', ""],
 });
 
 Object.assign(mutations, {
