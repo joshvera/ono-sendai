@@ -131,5 +131,24 @@ mod tests {
         assert!(xml.contains("<key>KeepAlive</key><true/>"));
         assert!(xml.contains("<key>RunAtLoad</key><true/>"));
         assert!(xml.contains("<string>dev.ono-sendai.recalld</string>"));
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::{
+                io::Write,
+                process::{Command, Stdio},
+            };
+            let mut lint = Command::new("/usr/bin/plutil")
+                .args(["-lint", "--", "-"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            lint.stdin
+                .take()
+                .unwrap()
+                .write_all(xml.as_bytes())
+                .unwrap();
+            assert!(lint.wait().unwrap().success());
+        }
     }
 }

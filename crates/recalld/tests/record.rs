@@ -106,3 +106,39 @@ fn incompatible_databases_are_untouched() {
         assert!(!dir.join("record.db-wal").exists());
     }
 }
+
+#[test]
+fn a_timestamp_change_does_not_hide_a_finished_results_names_after_restart() {
+    let home = Home::new();
+    let result = home.result("timestamp", "known.txt", named());
+    home.record().pass().unwrap();
+    std::fs::File::open(&result)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    home.claude("timestamp", &line(VALUE));
+    home.record().pass().unwrap();
+    assert_eq!(home.scalar("SELECT count(*) FROM source"), 2);
+    assert!(!home.text("claude-timestamp").contains(VALUE));
+}
+
+#[test]
+fn a_same_length_replacement_cannot_change_a_finished_result_or_add_names() {
+    let home = Home::new();
+    let first = "x".repeat(named().len());
+    home.result("replaced", "out.txt", &first);
+    home.record().pass().unwrap();
+    let result = home.result("replaced", "out.txt", named());
+    std::fs::File::open(&result)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
+    home.claude("replaced", &line(VALUE));
+    let mut record = home.record();
+    record.pass().unwrap();
+    record.pass().unwrap();
+    assert_eq!(
+        home.text("claude-replaced"),
+        format!("{first}\n{}", line(VALUE))
+    );
+}

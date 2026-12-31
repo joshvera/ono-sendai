@@ -65,24 +65,38 @@ fn a_killed_copy_reopens_at_exactly_the_first_uncommitted_line() {
 
 #[test]
 fn killing_after_cleanup_cannot_resurrect_a_secret_or_skip_the_new_line() {
-    for scenario in ["older", "part", "other"] {
+    for scenario in ["older", "part", "other", "file"] {
         let home = Home::new();
-        let path = home.claude("main", &format!("{VALUE}\n{}", "unchanged\n".repeat(5000)));
+        let first = format!("{VALUE}\n{}", "unchanged\n".repeat(5000));
+        let (session, path, before, after) = if scenario == "file" {
+            (
+                "codex-main",
+                home.codex("main", "first", &first),
+                5002,
+                5004,
+            )
+        } else {
+            ("claude-main", home.claude("main", &first), 5001, 5002)
+        };
         home.record().pass().unwrap();
         if scenario == "older" {
             old(&home);
         }
-        if scenario == "other" {
+        if scenario == "file" {
+            home.codex("main", "second", &format!("{}\n", named()));
+        } else if scenario == "other" {
             home.result("main", "long.txt", named());
         } else {
             append(&path, format!("{}\n", named()));
         }
         crash(&home, "clean");
-        assert_eq!(home.scalar("SELECT sum(lines) FROM source"), 5001);
-        assert!(!home.text("claude-main").contains(VALUE));
+        assert_eq!(home.scalar("SELECT sum(lines) FROM source"), before);
+        assert!(!home.text(session).contains(VALUE));
+        home.absent(VALUE);
         home.record().pass().unwrap();
-        assert_eq!(home.scalar("SELECT sum(lines) FROM source"), 5002);
-        assert!(!home.text("claude-main").contains(VALUE));
+        assert_eq!(home.scalar("SELECT sum(lines) FROM source"), after);
+        assert!(!home.text(session).contains(VALUE));
+        home.absent(VALUE);
     }
 }
 
@@ -154,6 +168,10 @@ fn a_reader_delays_both_maintenance_commands_and_neither_leaves_bytes() {
         let mut record = home.record();
         let reader = home.db();
         reader.execute_batch("BEGIN; SELECT * FROM part").unwrap();
+        // Check that the literal is observable in this small zstd frame,
+        // so checking every file again after the checkpoint is meaningful.
+        assert!(home.contains_bytes(VALUE));
+        assert!(home.contains_bytes("claude-sample"));
         let mut blocked = false;
         let mut progress = |r: &Record| {
             if r.status()?.progress.waiting_for_readers {

@@ -32,9 +32,13 @@ CREATE TABLE forgotten(hash BLOB PRIMARY KEY) WITHOUT ROWID;
 PRAGMA user_version=1;";
 
 pub(crate) fn private_directory(dir: &Path) -> Result<()> {
-    let meta = dir.symlink_metadata()?;
     // SAFETY: geteuid takes no arguments and cannot fail.
-    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+    owned_directory(dir, unsafe { libc::geteuid() })
+}
+
+fn owned_directory(dir: &Path, owner: u32) -> Result<()> {
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o077 != 0 {
         return Err(
             "recalld directory must be a private directory owned by this user (0700), not a link"
                 .into(),
@@ -165,4 +169,18 @@ pub(crate) fn open(directory: &Path) -> Result<(Connection, File)> {
         tx.commit()?;
     }
     Ok((db, lock))
+}
+
+#[test]
+fn a_private_directory_owned_by_another_user_is_refused() {
+    let home = crate::support::Home::new();
+    let dir = home.dir();
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    let owner = dir.symlink_metadata().unwrap().uid();
+    owned_directory(&dir, owner).unwrap();
+    assert!(owned_directory(&dir, owner.wrapping_add(1)).is_err());
 }

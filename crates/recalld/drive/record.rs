@@ -107,7 +107,7 @@ impl Store {
             "Store::starts" => w.reopen(),
             "Store::record_copy" => {
                 w.writer()?.pass()?;
-                self.known = w.home.scalar("SELECT count(*) FROM session") != 0;
+                self.known = w.writer()?.status()?.sessions != 0;
             }
             "Store::record_rewrite" => {
                 self.rewrites += 1;
@@ -194,12 +194,22 @@ impl Files {
                 // A step offers exactly one file. Source selection belongs to the writer.
                 let [f, _]: [usize; 2] = from_value(args)?;
                 let mut body = String::new();
+                let mut earlier = 0;
                 for line in &self.files[f - 1] {
+                    earlier = body.len();
                     body.push_str(&serde_json::to_string(line)?);
                     body.push('\n');
                 }
                 let path = w.home.codex("files", &format!("file{f}"), &body);
                 w.writer()?.pass()?;
+                // Rediscover a shorter copy beside the unchanged original.
+                // Neither the extra file nor another pass may add a source.
+                if earlier != 0 {
+                    let other = w.home.codex("files", "earlier", &body[..earlier]);
+                    w.writer()?.pass()?;
+                    w.writer()?.pass()?;
+                    fs::remove_file(other)?;
+                }
                 fs::remove_file(path)?;
             }
             _ => return Err(format!("unexpected files step {action}").into()),
@@ -309,15 +319,16 @@ impl Cleans {
     fn step(&mut self, w: &mut World, action: &str) -> Result<Json> {
         match action {
             "reset" => {
-                w.home.claude("clean", &format!("{VALUE}\n"));
+                w.home.result("clean", "first.txt", format!("{VALUE}\n"));
                 w.writer()?.pass()?;
                 old(&w.home);
             }
             "Cleans::late_name" => {
-                append(
-                    &w.home.0.join(".claude/projects/-work/clean.jsonl"),
-                    format!("{}\n", named()),
-                );
+                // The finished result is already in the record. A later
+                // rewrite cannot replace it or block the late name.
+                w.home
+                    .result("clean", "first.txt", "x".repeat(VALUE.len() + 1));
+                w.home.claude("clean", &format!("{}\n", named()));
                 w.writer()?.pass()?;
             }
             "Cleans::search_begins" => {
@@ -367,7 +378,7 @@ impl Cleans {
         if has_row {
             let mut rules = Vec::new();
             for row in db
-                .prepare("SELECT rules,lines FROM part ORDER BY first")?
+                .prepare("SELECT rules,lines FROM part ORDER BY source,first")?
                 .query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, usize>(1)?)))?
             {
                 let (rule, n) = row?;

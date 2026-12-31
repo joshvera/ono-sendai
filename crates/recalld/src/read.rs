@@ -21,6 +21,15 @@ pub(crate) struct Cursor {
     id: (u64, u64),
     reader: Option<Reader>,
     hash: Sha256,
+    // A later copy can be shorter than this file. Compare it without
+    // opening an unchanged transcript or retaining any of its text.
+    prefixes: Vec<[u8; 32]>,
+}
+
+impl Cursor {
+    pub fn begins_with(&self, pos: Position) -> bool {
+        pos.lines.checked_sub(1).and_then(|i| self.prefixes.get(i)) == Some(&pos.hash)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,6 +88,29 @@ impl Scan {
         at.is_some_and(|p| p.bytes == pos.bytes && p.hash == pos.hash)
     }
 
+    // A re-read can use a newer reader. Keep the original count through
+    // the stored cursor and count only the new suffix with this reader.
+    pub fn resume(&mut self, stored: Position) -> Result<()> {
+        let n = stored
+            .lines
+            .checked_sub(self.start.lines)
+            .ok_or("cursor ahead of record")?;
+        if n == 0 {
+            return Ok(());
+        }
+        let previous = self.ends.get(n - 1).ok_or("missing stored prefix")?.unknown;
+        if previous != stored.unknown {
+            for end in self.ends.iter_mut().skip(n - 1) {
+                end.unknown = stored
+                    .unknown
+                    .checked_add(end.unknown - previous)
+                    .ok_or("invalid unknown line count")?;
+            }
+            self.cursor.position.unknown = self.ends.last().ok_or("missing last line")?.unknown;
+        }
+        Ok(())
+    }
+
     fn line(&mut self, line: String, bytes: u64) {
         let pos = &mut self.cursor.position;
         if let Some(reader) = &mut self.cursor.reader {
@@ -90,6 +122,9 @@ impl Scan {
         pos.lines += 1;
         pos.bytes += bytes;
         pos.hash = self.cursor.hash.clone().finalize().into();
+        if self.cursor.reader.is_some() {
+            self.cursor.prefixes.push(pos.hash);
+        }
         self.ends.push(*pos);
     }
 }
@@ -100,7 +135,7 @@ fn gap(reason: &str, bytes: u64) -> String {
 
 fn long_result(
     scan: &mut Scan,
-    mut file: File,
+    mut file: &File,
     size: u64,
     poll: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
@@ -162,6 +197,17 @@ pub(crate) fn scan(
     probe: bool,
     poll: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Scan> {
+    // A cached file must still participate in choosing the longest copy.
+    if previous.as_ref().is_some_and(|c| c.stamp == input.stamp)
+        && let Some(cursor) = previous
+    {
+        return Ok(Scan {
+            start: cursor.position,
+            cursor,
+            ends: vec![],
+            text: String::new(),
+        });
+    }
     let mut file = input.open()?;
     let meta = file.metadata()?;
     let id = (meta.dev(), meta.ino());
@@ -186,6 +232,7 @@ pub(crate) fn scan(
                 Reader::new(input.harness, &input.path)
             },
             hash: Sha256::new(),
+            prefixes: vec![],
             position: Position::default(),
         },
     };
@@ -197,7 +244,10 @@ pub(crate) fn scan(
         text: String::new(),
     };
     if input.result.is_some() {
-        long_result(&mut scan, file, size, poll)?;
+        long_result(&mut scan, &file, size, poll)?;
+        if Stamp::of(&file.metadata()?) != input.stamp {
+            return Err("result changed during read".into());
+        }
         return Ok(scan);
     }
     if probe && scan.about(input).is_some() {

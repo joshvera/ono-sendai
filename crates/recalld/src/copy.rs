@@ -45,6 +45,13 @@ struct Group {
     changed: bool,
 }
 
+// A partially committed source has no settled file identity. This also
+// distinguishes a result that still needs to be resumed from a finished one.
+const INCOMPLETE: Stamp = Stamp {
+    size: 0,
+    mtime: i64::MIN,
+};
+
 struct Source {
     id: i64,
     name: String,
@@ -222,24 +229,23 @@ impl Record {
         // Retain both prefixes until we can tell which needs a new source.
         let multiple = group.inputs.iter().filter(|i| i.result.is_none()).count() > 1;
         for input in group.inputs {
-            let previous = memory.cursors.remove(&input.path);
-            if let Some(cursor) = previous.as_ref().filter(|c| c.stamp == input.stamp)
-                && sources
-                    .iter()
-                    .any(|s| s.path == input.path && s.position == cursor.position)
+            // Results are immutable once complete. A different length is
+            // conclusive. A change of path or time alone is not.
+            if let Some(file) = &input.result
+                && sources.iter().any(|s| {
+                    s.name == *file && s.stamp != INCOMPLETE && s.position.bytes != input.stamp.size
+                })
             {
-                if let Some(cursor) = previous {
-                    memory.cursors.insert(input.path, cursor);
-                }
+                self.skip(&input, false);
                 continue;
             }
-            let previous = previous.filter(|c| {
-                !multiple
+            let previous = memory.cursors.remove(&input.path).filter(|c| {
+                (!multiple || c.stamp == input.stamp)
                     && sources
                         .iter()
                         .any(|s| s.path == input.path && s.position == c.position)
             });
-            let scan = read::scan(&input, previous, false, &mut || poll(self, Point::Reading))?;
+            let mut scan = read::scan(&input, previous, false, &mut || poll(self, Point::Reading))?;
             let Some(about) = scan.about(&input) else {
                 return Err("session identity disappeared".into());
             };
@@ -252,11 +258,17 @@ impl Record {
             // First gather previously stored prefixes, then the new material
             // from every source. A result is always read as a whole.
             let old = matching(&sources, &input, &scan);
-            if let Some(stored) = old
-                && input.result.is_some()
-                && !scan.contains(stored.position)
-            {
-                return Err("long result was rewritten".into());
+            if let Some(stored) = old {
+                if input.result.is_some() && !scan.contains(stored.position) {
+                    if stored.stamp == INCOMPLETE {
+                        return Err("incomplete long result was rewritten".into());
+                    }
+                    // Equal length, different bytes. A replacement cannot
+                    // change either the record or the names we gather.
+                    self.skip(&input, false);
+                    continue;
+                }
+                scan.resume(stored.position)?;
             }
             let lines = old
                 .map_or(0, |s| s.position.lines)
@@ -303,7 +315,7 @@ impl Record {
             if p.input.result.is_none()
                 && batch[..index]
                     .iter()
-                    .any(|q| q.input.result.is_none() && q.scan.contains(p.scan.cursor.position))
+                    .any(|q| q.scan.cursor.begins_with(p.scan.cursor.position))
             {
                 duplicates.insert(p.input.path.clone());
             }
@@ -487,16 +499,7 @@ impl Record {
             if count == 0 && !finished {
                 return Err("source did not advance".into());
             }
-            // A partially committed file must never match the unchanged file
-            // shortcut, even on restart immediately after this transaction.
-            let stamp = if finished {
-                p.input.stamp
-            } else {
-                Stamp {
-                    size: 0,
-                    mtime: i64::MIN,
-                }
-            };
+            let stamp = if finished { p.input.stamp } else { INCOMPLETE };
             if tx.execute(
                 "UPDATE source SET lines=?,bytes=?,hash=?,unknown=?,path=?,size=?,mtime=?
                  WHERE id=? AND lines=? AND bytes=? AND hash=?",

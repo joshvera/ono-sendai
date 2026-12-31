@@ -79,14 +79,14 @@ impl Home {
     pub fn scalar(&self, sql: &str) -> i64 {
         self.db().query_row(sql, [], |r| r.get(0)).unwrap()
     }
-    pub fn absent(&self, marker: &str) {
-        for entry in fs::read_dir(self.dir()).unwrap() {
+    pub fn contains_bytes(&self, marker: &str) -> bool {
+        fs::read_dir(self.dir()).unwrap().any(|entry| {
             let bytes = fs::read(entry.unwrap().path()).unwrap();
-            assert!(
-                !bytes.windows(marker.len()).any(|w| w == marker.as_bytes()),
-                "retired bytes still on disk"
-            );
-        }
+            bytes.windows(marker.len()).any(|w| w == marker.as_bytes())
+        })
+    }
+    pub fn absent(&self, marker: &str) {
+        assert!(!self.contains_bytes(marker), "retired bytes still on disk");
     }
 }
 impl Drop for Home {

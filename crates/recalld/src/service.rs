@@ -248,17 +248,59 @@ pub fn ask(home: &Path, command: Request, start: impl FnOnce() -> Result<()>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn a_local_peer_can_ask_for_status_over_a_socket_pair() {
+
+    fn request(record: &mut Record, command: Request) -> Reply {
+        // No listener or service. Exercise a single real request on a pair
+        // of connected local descriptors owned by this test.
         let (mut client, server) = UnixStream::pair().unwrap();
-        serde_json::to_writer(&client, &Request::Status).unwrap();
+        serde_json::to_writer(&client, &command).unwrap();
         client.write_all(b"\n").unwrap();
-        let job = Job::read(server).unwrap();
-        assert!(matches!(job.request, Request::Status));
-        job.answer(Ok(Reply::Redacted(17)));
+        Job::read(server).unwrap().run(record);
+        serde_json::from_reader(client).unwrap()
+    }
+
+    #[test]
+    fn commands_reply_with_the_committed_record_state() {
+        use crate::support::{Home, old};
+        let home = Home::new();
+        let path = home.claude("pair", "first\n");
+        let mut record = home.record();
+        record.pass().unwrap();
+        old(&home);
+        assert!(matches!(request(&mut record, Request::Status),
+            Reply::Status(s) if s.sessions == 1 && s.older_rules == 1));
         assert!(matches!(
-            serde_json::from_reader(client).unwrap(),
-            Reply::Redacted(17)
+            request(&mut record, Request::Redact),
+            Reply::Redacted(0)
         ));
+        assert_eq!(home.scalar("SELECT count(*) FROM part WHERE rules=0"), 0);
+        assert!(matches!(
+            request(&mut record, Request::Forget("invalid".into())),
+            Reply::Failed(_)
+        ));
+        let session = "claude-pair".to_owned();
+        let Reply::Preview(family) = request(&mut record, Request::Preview(session.clone())) else {
+            panic!("expected a family preview");
+        };
+        assert!(family.recorded);
+        assert_eq!(family.names, std::slice::from_ref(&session));
+        assert_eq!(family.paths, [path.display().to_string()]);
+        assert_eq!(record.status().unwrap().sessions, 1);
+        assert!(matches!(
+            request(&mut record, Request::Forget(session)),
+            Reply::Forgotten
+        ));
+        assert_eq!(record.status().unwrap().sessions, 0);
+        home.absent("claude-pair");
+    }
+
+    #[test]
+    fn truncated_and_oversized_commands_never_become_jobs() {
+        for data in [b"\"Redact\"".to_vec(), vec![b'a'; 4096]] {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.write_all(&data).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            assert!(Job::read(server).is_err());
+        }
     }
 }

@@ -16,6 +16,7 @@ use std::{
     collections::HashMap,
     fs::File,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -33,6 +34,8 @@ pub struct Record {
     sessions: HashMap<String, copy::Memory>,
     skipped: HashMap<PathBuf, copy::Skipped>,
     progress: Progress,
+    opened: Instant,
+    initial_bytes: u64,
     pending_delete: bool,
     _lock: File,
 }
@@ -55,8 +58,20 @@ pub struct Status {
     pub older_rules: u64,
     pub unknown: u64,
     pub bytes: u64,
+    pub database_growth_bytes: u64,
+    pub uptime_seconds: u64,
     #[serde(flatten)]
     pub progress: Progress,
+}
+
+// Page count includes newly allocated pages that are still in the WAL.
+// A checkpoint alone must not look like new data, or negative growth.
+fn allocated(db: &Connection) -> rusqlite::Result<u64> {
+    db.query_row(
+        "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+        [],
+        |row| row.get(0),
+    )
 }
 
 impl Record {
@@ -64,6 +79,8 @@ impl Record {
         let directory = directory(home);
         let (db, lock) = db::open(&directory)?;
         let mut record = Self {
+            initial_bytes: allocated(&db)?,
+            opened: Instant::now(),
             db,
             pending_delete: false,
             _lock: lock,
@@ -101,7 +118,18 @@ impl Record {
             older_rules,
             unknown,
             bytes,
+            database_growth_bytes: allocated(&self.db)?.saturating_sub(self.initial_bytes),
+            uptime_seconds: self.opened.elapsed().as_secs(),
             progress: self.progress.clone(),
         })
     }
 }
+
+// Run the real writer with the same isolated homes as the integration tests.
+#[cfg(test)]
+extern crate self as recalld;
+#[cfg(test)]
+mod acceptance;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;

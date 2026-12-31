@@ -1,6 +1,6 @@
 # RFD 0015: `recalld`, a memory of past sessions on the machine
 
-- Status: Draft. Section 6 (wordings, hits of one session) and section 14 (a reranker) were changed after the reranker's test. A review of that asked for corrections, and they are made and not yet checked. The readers and the redactor of step 1 are written. Their review found that a session can be in several files at once and that `agy` names no folder, and sections 2 to 7 answer that. The review of step 2 asked for changes on 2026-12-31, two of them because a secret could stay in the record and because `forget` left something behind. They are made in sections 1 to 5, 7, 8, 10 and 11, and not reviewed again. Section 12 (projects and roles) was rewritten on 2026-12-31 after the user decided idea 8, and is accepted
+- Status: Draft. Section 6 (wordings, hits of one session) and section 14 (a reranker) were changed after the reranker's test. A review of that asked for corrections, and they are made and not yet checked. The readers and the redactor of step 1 are written. Their review found that a session can be in several files at once and that `agy` names no folder, and sections 2 to 7 answer that. The review of step 2 asked for changes on 2026-12-31, two of them because a secret could stay in the record and because `forget` left something behind. The revised design and model were accepted on re-review. The step 2 implementation awaits independent review. Section 12 (projects and roles) was rewritten on 2026-12-31 after the user decided idea 8, and is accepted
 - Date: 2026-12-30
 - Issue: [#103](https://github.com/joshvera/ono-sendai/issues/103)
 - Models: [`specs/recalld.spock`](../../specs/recalld.spock)
@@ -123,6 +123,8 @@ A path and an offset do not name a line for good (measurements: Codex compresses
 
 **If two files are there that go on with the same source** (a copy in another directory, not seen so far), the one with more lines is read. If they are the same, it is the one that `source` has already. The other one is remembered in memory as a second copy, so the path does not go back and forth. If they differ later, one of them no longer begins with the source's lines, and gets a source of its own, once.
 
+To recognize a shorter second copy without reopening an unchanged file, the writer keeps the SHA-256 of the prefix at each line of a cached transcript. This takes 32 bytes per line for the hashes. The writer drops them when the file disappears or the family is forgotten. They are never written to the database, which has only the hash at the stored position.
+
 So nobody has to know why there is another file, and names of files mean nothing. An earlier draft compared a file only with the last source of its session. Then each of two files would have been taken for a new version of the other, and every pass would have stored both once more.
 
 For `agy`, only `transcript_full.jsonl` is read, or `transcript.jsonl` if there is no full one. The `chunks` are copies of it.
@@ -164,7 +166,7 @@ A result that is too long for the transcript is in a file beside it, `projects/<
 | **A day like those of the last week**, 1.2 GB | **about 0.24 GB, or 90 GB in a year** |
 | The index of keywords for such a day, from about 0.21 GB of text | about 0.08 GB, or 30 GB in a year |
 
-"Nothing expires" has this price on a machine with this many agents. `recalld status` says how large the record is and how fast it grows. A database does not get smaller when something is forgotten. The room is used again.
+"Nothing expires" has this price on a machine with this many agents. `recalld status` reports the size on disk including the log, the growth in allocated database bytes since start and the elapsed seconds. Emptying the log does not affect the growth count. A database does not get smaller when something is forgotten. The room is used again.
 
 ## 3. Redaction
 
@@ -178,8 +180,8 @@ pub const RULES: u32;
 /// What one session has named as secret. In memory only, and without `Debug`.
 pub struct Secrets { … }
 impl Secrets {
-    pub fn gather_line(&mut self, line: &str);              // a line of JSON
-    pub fn gather_text(&mut self, text: &str);              // a whole long result
+    pub fn gather_line(&mut self, line: &str) -> bool;      // a line of JSON
+    pub fn gather_text(&mut self, text: &str) -> bool;      // a whole long result
     pub fn redact_line<'a>(&self, line: &'a str) -> Cow<'a, str>;
     pub fn redact_text<'a>(&self, text: &'a str) -> Cow<'a, str>;
     pub fn has_more(&self) -> bool;                         // more than are looked for
@@ -205,10 +207,10 @@ When a pass finds something new in a session, it does this:
 3. **Store the new lines**, one part for each job, redacted with all of that, and only up to where step 1 has read. Lines that came meanwhile wait for the next pass.
 
 - **So the order does not matter**, neither of files nor of parts nor of long results. If it is broken off, also between two parts, the next pass reads the files from the beginning, and finds the names again together with the lines that are not stored yet.
-- **If a job of a session fails**, as on a full disk, its secrets are dropped from memory, and the next pass begins with step 1 as after a restart. Else it would know the name already, take the stored lines for clean, and store the line that names it.
+- **If reading is interrupted or a job of a session fails**, as on a full disk, its secrets are dropped from memory, and the next pass begins with step 1 as after a restart. Else it would know the name already, take the stored lines for clean, and store the line that names it.
 - **All parts of a session have the same `rules`** when a line is added, so a part never has lines of two versions.
 - **The log is emptied after it** (section 7). If a search is running, a later pass tries again. Nobody was told that anything is done.
-- **It needs one thing more from `Secrets`:** `gather_line` and `gather_text` say whether there was a new one.
+- `gather_line` and `gather_text` return true when they add a secret to look for in other lines.
 
 **How often this matters**, counted in 2,185 transcripts of the measured Mac with 1.08 million lines, as if each line were stored as soon as it was written: 548 lines name a new secret, in 173 of the files, and at most 53 in one. **715 lines, in 46 files, have a secret that is named only later.** Without this rule they would keep it. Long results and sessions in several files were not counted.
 
@@ -519,7 +521,7 @@ Each of these was in an earlier draft. Without it there is less to build, and le
 
 ## 10. What the model checks
 
-[`specs/recalld.spock`](../../specs/recalld.spock) has 76 expectations.
+[`specs/recalld.spock`](../../specs/recalld.spock) has 80 expectations. Spock checks 14 models in full and finds 66 expected counterexamples. Four of the 14 are the record-only versions of `store`, `files`, `cleans` and `family` used by the step 2 drives.
 
 | Model | States | Checks |
 |---|--:|---|
@@ -569,7 +571,7 @@ Seven more rules are about `roles` (section 12). Fourteen models show that the i
 
 ## 11. Order of work
 
-By the project's rule each step lands with its drive, in `crates/recalld/drive/`, which replays the model against the real daemon with real files.
+Each step lands with a drive that replays the model against the implementation. For step 2, [the record drive](../../crates/recalld/drive/record.rs) writes invented files in a temporary home and calls the same writer as the daemon. A second SQLite connection checks the stored data. No service is started.
 
 ### Step 1: redactor and readers, in `ono-harnesses`
 

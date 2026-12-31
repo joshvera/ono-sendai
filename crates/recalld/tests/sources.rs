@@ -262,3 +262,170 @@ fn the_first_complete_parent_and_late_metadata_come_from_real_readers() {
     record.pass().unwrap();
     assert!(record.family("pi-pi-one").unwrap().recorded);
 }
+
+#[test]
+fn once_copied_a_rewritten_long_result_cannot_hold_up_the_pass() {
+    let home = Home::new();
+    let transcript = home.claude("main", "first\n");
+    home.result("main", "output.txt", "original");
+    home.record().pass().unwrap();
+    home.result("main", "output.txt", "rewritten result");
+    append(&transcript, "second\n");
+    let mut record = home.record();
+    record.pass().unwrap();
+    let text = home.text("claude-main");
+    assert!(text.contains("original\n") && text.contains("second\n"));
+    assert!(!text.contains("rewritten"));
+    record
+        .pass_with(&mut |_, at| {
+            assert_eq!(at, Point::Reading, "an immutable result should be settled");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_longer_duplicate_does_not_make_a_new_source_from_the_unchanged_file() {
+    let home = Home::new();
+    let original = home.codex("split", "first", "shared\n");
+    let mut record = home.record();
+    record.pass().unwrap();
+    let second = home.codex("split", "second", "shared\nextended\n");
+    record.pass().unwrap();
+    record.pass().unwrap();
+    assert_eq!(home.scalar("SELECT count(*) FROM source"), 1);
+    assert_eq!(home.text("codex-split").matches("shared\n").count(), 1);
+    drop(record);
+    home.record().pass().unwrap();
+    assert_eq!(home.scalar("SELECT count(*) FROM source"), 1);
+    append(&original, "other\n");
+    let mut record = home.record();
+    record.pass().unwrap();
+    assert_eq!(home.scalar("SELECT count(*) FROM source"), 2);
+    assert!(home.text("codex-split").contains("other\n"));
+    append(&second, "after\n");
+    record.pass().unwrap();
+    assert_eq!(home.text("codex-split").matches("after\n").count(), 1);
+}
+
+#[test]
+fn a_pass_never_records_a_partial_prefix_while_an_input_is_rewritten() {
+    for replacement in ["rewrite", "compress", "delete"] {
+        let home = Home::new();
+        let path = home.codex(
+            "active",
+            "in-progress",
+            &format!("{}\nbefore\n", "x".repeat(4 * 1024 * 1024)),
+        );
+        let mut record = home.record();
+        let mut reads = 0;
+        let pass = record.pass_with(&mut |_, at| {
+            if at == Point::Reading {
+                reads += 1;
+                // The first callback is discovery. The next is the 4 MiB read boundary.
+                if reads == 2 {
+                    match replacement {
+                        "rewrite" => {
+                            home.codex("active", "in-progress", "new version\n");
+                        }
+                        "compress" => {
+                            compress(&path);
+                        }
+                        _ => fs::remove_file(&path)?,
+                    }
+                }
+            }
+            Ok(())
+        });
+        assert!(reads >= 2);
+        if replacement == "rewrite" {
+            assert!(pass.is_err());
+            assert_eq!(home.scalar("SELECT count(*) FROM source"), 0);
+            record.pass().unwrap();
+            assert_eq!(
+                home.text("codex-active"),
+                format!("{}\nnew version\n", meta("active", None))
+            );
+        } else {
+            pass.unwrap();
+            record.pass().unwrap();
+            assert_eq!(home.scalar("SELECT count(*) FROM source"), 1);
+            assert_eq!(home.scalar("SELECT lines FROM source"), 3);
+        }
+    }
+}
+
+#[test]
+fn moving_an_older_source_keeps_the_original_unknown_count() {
+    let home = Home::new();
+    let input = home.codex("archived", "file", "raw\n");
+    home.record().pass().unwrap();
+    // A previous reader did not recognize the metadata line. The count
+    // describes the reader at the time each line was copied.
+    home.db()
+        .execute("UPDATE source SET unknown=1", [])
+        .unwrap();
+    let moved = input.with_file_name("elsewhere.jsonl");
+    fs::rename(&input, &moved).unwrap();
+    let mut record = home.record();
+    record.pass().unwrap();
+    assert_eq!(record.status().unwrap().unknown, 1);
+    append(&moved, "{\"type\":\"unrecognized\"}\n");
+    record.pass().unwrap();
+    assert_eq!(record.status().unwrap().unknown, 2);
+    assert_eq!(home.scalar("SELECT sum(lines) FROM source"), 3);
+}
+
+#[test]
+fn an_earlier_copy_that_appears_after_the_longer_file_is_still_a_duplicate() {
+    let home = Home::new();
+    home.codex("shared", "complete", "one\ntwo\n");
+    let mut record = home.record();
+    record.pass().unwrap();
+    home.codex("shared", "early", "one\n");
+    record.pass().unwrap();
+    assert_eq!(home.scalar("SELECT count(*) FROM source"), 1);
+    assert_eq!(home.text("codex-shared").matches("one\n").count(), 1);
+}
+
+#[test]
+fn a_long_result_that_grows_during_the_read_must_wait_until_it_is_finished() {
+    let home = Home::new();
+    let path = home.result("growing", "unfinished.txt", "before\n");
+    let mut record = home.record();
+    let mut reads = 0;
+    let result = record.pass_with(&mut |_, at| {
+        if at == Point::Reading {
+            reads += 1;
+            if reads == 2 {
+                append(&path, "after");
+            }
+        }
+        Ok(())
+    });
+    assert_eq!(reads, 2);
+    assert!(result.is_err());
+    assert_eq!(home.scalar("SELECT count(*) FROM source"), 0);
+    age(&path);
+    record.pass().unwrap();
+    assert_eq!(home.text("claude-growing"), "before\nafter\n");
+}
+
+#[test]
+fn an_interrupted_long_result_resumes_where_the_last_part_ended() {
+    let home = Home::new();
+    let data = format!("{}last\n", "entry\n".repeat(5_000));
+    home.result("partial", "output.txt", &data);
+    let mut record = home.record();
+    let result = record.pass_with(&mut |_, at| {
+        if at == Point::Stored {
+            return Err("stop after one part".into());
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(home.scalar("SELECT lines FROM source"), 5000);
+    drop(record);
+    home.record().pass().unwrap();
+    assert_eq!(home.text("claude-partial"), data);
+}
