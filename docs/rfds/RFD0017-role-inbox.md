@@ -96,12 +96,12 @@ RFD 0013 refuses Codex. The inbox needs it, since a role can be held by a Codex 
 
 **It does not tell a subagent or Codex's approval reviewer from the main agent.** A subagent has a server of its own that is also a child of the tab's Codex, so the check accepts it. What is needed:
 
-- `ono mcp` reads `thread_source` in Codex's turn metadata, and `onod` refuses every call that is not marked as the main thread's. **A call without the mark is refused too.** The mark can only refuse. What a call of the main agent really carries has to be probed first.
-- `report::whose` takes Codex, `onod` launches it with `--no-daemon`, and `env_vars` passes `ONO_SOCKET` to the server.
+- For a caller that `onod` has found to be Codex, and only for Codex: `ono mcp` passes on the **value** of `thread_source` in `x-codex-turn-metadata`, and `onod` refuses every call that is not marked as the main thread's. Today it passes on only the names of the keys. **A call without the mark is refused too.** The mark can only refuse. What a call of the main agent really carries has to be probed first.
+- `report::whose` takes Codex, `onod` launches it with `--no-daemon`, and `env_vars` passes `ONO_SOCKET` to the server. A Codex that runs in the shared background service stays refused, also if ono adopted it.
 
 The check finds a process and not an intent. A command that a shell of the agent `exec`s is a direct child of the agent, and passes. Such a call has no mark from Codex, so it is refused, unless somebody makes one up. That is outside of what this protects against (section 7).
 
-Not tried: a subagent, an adopted agent, npm's launcher where it has to keep `node` as the parent, and other versions of Codex. Until the mark is probed and checked, Codex stays refused.
+Not tried: a subagent, the model's own shell tool and what its sandbox lets through, a `codex` that this shell starts, a call that is abandoned by a time limit or by the end of the session, an adopted agent, npm's launcher where it has to keep `node` as the parent, Linux, remote hosts, and other versions of Codex. Until the mark is probed and checked, Codex stays refused.
 
 ## 4. The model
 
