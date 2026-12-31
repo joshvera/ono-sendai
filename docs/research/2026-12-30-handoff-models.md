@@ -87,7 +87,7 @@ Two additions. Both change what this crate promises about holds and starts, so *
 
 **1. Clear a proven start whose session ended while the prompt was unconfirmed.** Today it is held for good.
 
-- The reply has to prove that ono can no longer deliver **this very request to anybody**. That the named session has ended is not enough: a prompt to a role goes to whoever holds the role when it is delivered. The candidate is a second reply in `AboutPrompt`, `agents_get` of the start's own session, with an `agents_submission` that was asked for after it and still says `unconfirmed`. Whether the two prove that for every prompt has to be probed first.
+- The reply has to prove that ono can no longer deliver **this very request to anybody**. That the named session has ended is not enough: a prompt to a role goes to whoever holds the role when it is delivered. The candidate is a second reply in `AboutPrompt`, `agents_get` of the start's own session, with an `agents_submission` that was asked for after it and still says `unconfirmed`. Whether the two prove that for every prompt has to be probed first. **A model has shown since that they do not.** For a prompt to the orchestrator the same two answers come while ono can still deliver it to the next holder. They are enough only for delivery `turn`. See [`specs/handoff-unconfirmed-start.spock`](../../specs/handoff-unconfirmed-start.spock).
 - The work has to be proved as well: `ActionFact::Started`, bound to this attempt, with no evidence against it. A match in part does not count.
 - Only the hold goes. The outcome of the prompt stays `Unknown`, and the start stays unchanged.
 - A reply that is missing, too old, unreadable or "not found" keeps the hold.
