@@ -3,7 +3,8 @@
 Measured on 2026-12-29 on macOS with Claude Code 2.1.358 (and 2.1.357 for the version change), Rex 1.1.0-preview.4 (API
 revision 69) and Codex 0.180.0. It covers the unmeasured assumptions in findings H3, H4 and M1 of the review of
 the first version of `specs/idle-parking.spock`. Times are UTC. One run of each case, unless it says otherwise. **Section 6 and the part on
-transcripts in section 2 were added on 2026-12-30**, with a setup of their own. Section 7 is of the same day, from real transcripts.
+transcripts in section 2 were added on 2026-12-30**, with a setup of their own. Section 7 is of the same day, from real transcripts. So is section 8, with
+the rig of the end-to-end tests.
 
 **Everything ran apart from the user's setup:** a private Rex server, a private `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, and a
 stand-in model service on `127.0.0.1` that recorded each request. No real model answered, and `onod` and the ono daemon were not
@@ -556,6 +557,32 @@ the source `resume` in a pause, and the first reply after it shows what was read
 
 So these resumes sent the same beginning as before, and the hour of the cache went on. Few cases, and why one missed was not looked into.
 
+## 8. Crons of helpers, worktrees and the record of a process
+
+Measured on 2026-12-30 with Claude Code 2.1.358 and the rig of `crates/ono/tests/support`: a private Rex, a private onod, a dummy API
+key and a stand-in model that made the calls. One run of each case.
+
+**A cron that a helper made, in the main agent's `Stop`:**
+
+| Helper | What it can set | What the tab's own `Stop` lists, then and two turns later |
+|---|---|---|
+| `general-purpose` subagent | nothing: "No such tool available" | |
+| Agent of the user's own whose `tools` name `CronCreate` and `ScheduleWakeup` | nothing, the same | |
+| **`fork`** | a cron, a wakeup and a durable cron | the cron and the wakeup. The durable one is only in the file |
+| Teammate in the same process | a cron. Not a durable one, and it has no `ScheduleWakeup` | the cron. The teammate also stays in `background_tasks` for good |
+
+So the session's own `Stop` lists what a helper set, whichever turn it was in. `a_cron_that_a_subagent_made_in_an_earlier_turn_keeps_the_tab_open`
+in `crates/ono/tests/parking.rs` keeps watch over that.
+
+**After `EnterWorktree`** a durable cron still goes to `.claude/scheduled_tasks.json` of the folder that the tab was opened in. The transcript
+is renamed into another project's folder and is the same file (same inode). A resume finds it.
+
+**`sessions/<pid>.json`** has `pid`, `sessionId` and `startedAt` (ms), among others. `sessionId` follows `/clear`. After `block.close` the file was gone
+at once, 10.5 s before onod said `ended`. **After SIGKILL it stays**, so it counts only for a process that is no younger than the record.
+
+**A command such as `/effort low` shows in Rex as work**, for a moment and without a `Stop`. For onod that is a turn that left no word about
+schedules.
+
 ## What follows (inference, not measured)
 
 - **A park stops every schedule.** No process means nothing fires. A resume brings crons back, but only something else can cause
@@ -580,7 +607,7 @@ So these resumes sent the same beginning as before, and the hour of the cache we
 - Resuming after a real hour or day, a login change, and real models.
 - A real ⌘W in the app, and the size change of a split's neighbour there.
 - What the real app does about focus and input (section 5), and whether a close loses a draft left in the composer.
-- Crons past their expiry, crons of subagents or teammates, a durable cron taken up by another session in the same folder.
+- Crons past their expiry, a durable cron taken up by another session in the same folder.
 - Permission modes other than `acceptEdits`, and a directory added with "remember".
 - `agy` daemon jobs and Pi background processes: not run. Each needs a stand-in of its own, and the first version is to cover
   Claude Code only.

@@ -408,8 +408,13 @@ What is left between `onod` and `ono-otp` is one command and one feature. It was
 - Text that is typed between the second look and the close. Rex has no close with a condition. The gap is as short as for a paste.
 - The tab's place, its scrollback and a person's view of it. The new tab opens in the project's group.
 - Timers and plain `$.state` of a mod. Nothing shows them. A project that depends on one leaves the setting off.
-- A worker can be kept that could be parked: Esc cancels a wakeup, and the last `Stop` still lists it. A turn whose `Stop` came late has no entry, and neither has one that rested beside a job and ended without another `Stop`. One worker's durable cron keeps every worker in that folder open.
+- A worker can be kept that could be parked: Esc cancels a wakeup, and the last `Stop` still lists it. A turn whose `Stop` came late has no entry, and neither has one that rested beside a job and ended without another `Stop`. A command such as `/effort` looks like a turn without a `Stop`, so it keeps the tab open until the next turn, whatever it changed. One worker's durable cron keeps every worker in that folder open.
 - **An erase does not reach the older tabs.** Their records stay in `onod`, as those of every ended session do today.
+
+**Measured since** (probes, section 8):
+
+- **The `Stop` of the main agent lists a cron that a helper made in an earlier turn.** Of the subagents only a `fork` can make one, and a teammate can.
+- **After `EnterWorktree` a durable cron still goes to the folder that the tab was opened in,** which is the one that `onod` reads.
 
 **Open risks:**
 
@@ -418,8 +423,6 @@ What is left between `onod` and `ono-otp` is one command and one feature. It was
 - **No resume was measured with a real account,** and each case ran once, with simulated ages and sizes. Only the compaction at minute 54 was seen in a real hour and in the transcripts of a real account. What Claude Code asks about is set by its servers and can change on any day. If it asks after all, nothing is lost: the worker shows as `blocked`, and its prompt waits for a person.
 - **Four sources are not documented:** `precompact.json`, `scheduled_tasks.json`, `sessions/<pid>.json` and the transcript's entries. One that cannot be read stops a park. One that names things differently does not, so the third end-to-end test has to run for each new version of Claude Code.
 - **Another session can make a durable cron in the folder after the park.** A missed one can start a turn at the resume.
-- **Whether the `Stop` of the main agent lists a cron that a subagent or a teammate made was not measured.** A turn with subagents never counts as finished, so this is about one that an earlier turn's helper left. The third end-to-end test has the case, and lane 3 does not land before it is refused.
-- **`onod` reads the durable crons of the folder that the tab was opened in.** Whether Claude Code writes one anywhere else, for example after `EnterWorktree`, was not measured. A durable cron outlasts the close, so what is at stake is that it pauses.
 - **Only a `SessionStart` says that a person switched the tab to another conversation.** If that hook is lost, the entry stands, and the other conversation's crons pause. No wakeup is lost this way, since a resume drops them.
 - **A person can start `claude --resume` between `onod`'s check and the open.** Then two processes have the conversation.
 
