@@ -4,6 +4,7 @@ pub mod full;
 mod lines;
 mod record;
 mod redact;
+pub mod tab;
 mod wire;
 
 pub use wire::*;
