@@ -1,6 +1,6 @@
 # RFD 0017: a role's inbox
 
-- Status: Draft, for review. The rules were accepted by an independent critic of another model after four rounds. This text was reviewed, and tightened after that by a second design for the tools: a repeat compares the whole request, a result names the accepted offer, and `read` also reads one task. Those changes were not reviewed yet. There is no model yet, and nothing is built
+- Status: Draft, for review. The rules were accepted by an independent critic of another model after four rounds. This text was reviewed, and tightened after that by a second design for the tools: a repeat compares the whole request, a result names the accepted offer, and `read` also reads one task. Those changes were reviewed too. There is no model yet, and nothing is built
 - Date: 2026-12-30
 - Step 2 of [RFD 0016](RFD0016-handoffs.md). Builds on how a caller is identified in [RFD 0013](RFD0013-report-status.md)
 - Model: `specs/handoff-inbox.spock`, to be written from sections 2 and 4, and reviewed before any code
@@ -32,7 +32,7 @@ In this text, *Research* is the role that offers and *Eng* the role that the tas
 
 **1. Two places, one job each.**
 
-- The local Git store keeps the **text** of an entry, under its digest, in a ref of its own under `refs/ono-inbox/v1/`, outside the refs of `ono-handoff`. It is only ever created, and creating the same text again succeeds. It never leaves the machine.
+- The local Git store keeps the **text** of an entry, under its digest, in a ref of its own under `refs/ono-inbox/v1/<project>/`, outside the refs of `ono-handoff`. The project is in the name, since a read without a connection has nothing else that says whose a text is. It is only ever created, and creating the same text again succeeds. It never leaves the machine.
 - `ono-otp` keeps **which entries count, and in what order**: task, kind, digest of the text, the entries and challenges that it names, sender's session and role, operation ID, digest of the whole request. No text.
 - An entry that is only in Git does not count and holds nothing.
 
@@ -73,7 +73,7 @@ All but the challenge are written against the head, and all but the challenge an
 
 **An accepted task leaves that state only by a result**, also when Eng stops the work. It cannot be declined or closed. If Research wants it stopped, it says so in an amendment.
 
-**Challenges.** A challenge names the offer, accept, decline or result that it questions, which can be an older one, and is addressed to the role that wrote it. It does not move the head, so it never makes another's write stale. **It stays open until an offer, accept, decline or result of the addressed role names it as answered, or the task is closed.** A role can only answer challenges that are addressed to it. An ID that is unknown, named twice, or no longer open is refused. An entry that was written without knowing of a challenge does not answer it. A close has to name every open challenge, or it is refused and shows them. This is the only write that a challenge can hold up.
+**Challenges.** A challenge names the offer, accept, decline or result that it questions, which can be an older one, and is addressed to the role that wrote it. It does not move the head, so it never makes another's write stale. **It stays open until an offer, accept, decline or result of the addressed role names it as answered, or the task is closed.** A role can only answer challenges that are addressed to it. An ID that is unknown, named twice, or no longer open is refused. That is checked after rule 3, so repeating the request that closed a challenge gives the first receipt. An entry that was written without knowing of a challenge does not answer it. A close has to name every open challenge, or it is refused and shows them. This is the only write that a challenge can hold up.
 
 **What is open, and for whom.** `inbox` (read, any session of the project) lists by role:
 

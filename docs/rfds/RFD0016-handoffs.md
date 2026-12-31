@@ -1,6 +1,6 @@
 # RFD 0016: a role outlives its tab, and handoffs are the first step
 
-- Status: Draft, for review. The code of the first step is on `main` and was reviewed. This text was not. Nothing uses the crate live yet
+- Status: Draft, for review. The code of the first step is on `main` and was reviewed, and so was this text. Nothing uses the crate live yet
 - Date: 2026-12-30
 - Code: [`crates/ono-handoff`](../../crates/ono-handoff)
 - Models: [`specs/handoff-recovery.spock`](../../specs/handoff-recovery.spock), [`specs/handoff-answers.spock`](../../specs/handoff-answers.spock), [`specs/handoff-store.spock`](../../specs/handoff-store.spock)
@@ -131,7 +131,7 @@ How it was checked: three models with controls and witnesses, drives that replay
 
 ## 9. Amendment: when a record counts
 
-- Status: Proposed on 2026-12-30. An independent critic of another model agreed that the problem is real and has read three drafts. The first had to be changed in four points, the second in three, and the third in the wording of invariant (e). It found the rest of the third sound. The reviewer then found three more errors and nine places where the author of a model would have to guess. They are answered here, and not checked yet. There is no model and no code
+- Status: Proposed on 2026-12-30. An independent critic of another model agreed that the problem is real and has read three drafts. The first had to be changed in four points, the second in three, and the third in the wording of invariant (e). It found the rest of the third sound. The reviewer then found three more errors and nine places where the author of a model would have to guess. They are answered here, and the reviewer approved that. There is no model and no code
 
 ### The problem
 
@@ -153,8 +153,8 @@ The store checks the tip of a task, and not who holds its role. If ono checked t
    - The head has this operation and this request: the answer is yes, and nothing changes.
    - The head has this operation with another request: refused.
    - Otherwise the head has to be the record that the request continues, by revision and by digest of the record. The request has to name the head's owner, and this session has to hold that role. Then the new record is the head, with the same owner.
-   - If the head is another record, nothing changes, and `onod` begins again at step 2. Step 3 then says what became of the request: its receipt, or `Stale`.
    - For a first revision there must be no head, and the session has to hold the role that the record names. That role is the owner from then on.
+   - In every other case the head does not fit, also if a first revision finds a head or a later one finds none. Nothing changes, and `onod` begins again at step 2, **once**. Step 3 then says what became of the request: its receipt, or `Stale`. If the head does not fit a second time, the answer is "not verified".
 6. `publish` the stored request, and answer with the receipt.
 
 If an answer is lost anywhere, the caller sends the same request again, and it begins at step 1. If the head has moved on since, step 3 finds the record in the history.
@@ -218,7 +218,7 @@ ono can count the inbox entries that wait for the role, and the tasks with a rec
 
 A spec of its own, with `publish` as one step, since `specs/handoff-store.spock` has what is inside it. The step puts the record into the store, changes nothing and says `NotPublished`, or puts it there and the answer is lost (`Unsure`).
 
-- **State:** besides head, store, stored requests and sessions, what each reader and each writer has fetched of the head and what it has read of the store, in either order, commits that are under way, and whether there is a connection. Writers overlap at every step. A reader may give up at any time with "not verified", in place of a count of rounds. If `ono-otp` goes back, the head of a task becomes any earlier one that it had, or none. That a role goes back with it is the same as a move of the role. To see that the store is behind, to finish, and to publish are steps of their own.
+- **State:** besides head, store, stored requests and sessions, what each reader and each writer has fetched of the head and what it has read of the store, in either order, commits that are under way, and whether there is a connection. Writers overlap at every step. A reader may give up at any time with "not verified", in place of a count of rounds. If `ono-otp` goes back, the head of a task becomes any earlier one that it had, or none. That a role goes back with it is the same as a move of the role. In one run only one side goes back, the store or `ono-otp`: if both lose the same revision, nothing is left that could show it, and (d) and (e) do not cover that. To see that the store is behind, to finish, and to publish are steps of their own.
 - **Holds always:**
   - (a) No record was committed by a session that did not hold the owning role at that step. One that has ended or been archived holds none.
   - (b) Every committed record had a durable request.
