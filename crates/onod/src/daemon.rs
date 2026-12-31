@@ -427,13 +427,26 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
 
 /// The tab can be so new that onod does not know yet who runs in it.
 fn wait_for_tab(shared: &Shared, caller: &Caller) -> io::Result<()> {
+    wait_until_known(
+        || Ok(shared.engine()?.may_know_soon(caller)),
+        |left| shared.wait_for_change(left),
+    )
+}
+
+/// The wait of a hook for its tab, whoever goes on with the engine meanwhile.
+/// `wait_for_change` returns once something may have changed, and at the latest after the
+/// time that it is given.
+pub fn wait_until_known(
+    may_know_soon: impl Fn() -> io::Result<bool>,
+    wait_for_change: impl Fn(Duration) -> io::Result<()>,
+) -> io::Result<()> {
     let deadline = Instant::now() + UNKNOWN_TAB;
-    while shared.engine()?.may_know_soon(caller) {
+    while may_know_soon()? {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
-        shared.wait_for_change(left)?;
+        wait_for_change(left)?;
     }
     Ok(())
 }

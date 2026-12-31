@@ -936,6 +936,20 @@ test a_restart_forgets_the_stop {
     expect = diverges;
 }
 
+test a_hook_does_not_wait_for_its_tab {
+    model = steps;
+    mode = drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["steps", "a_hook_does_not_wait_for_its_tab"];
+    coverage = partial;
+    strategy = random;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = diverges;
+}
+
 test one_look_is_enough {
     model = closes;
     mode = drive;

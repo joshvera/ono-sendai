@@ -13,10 +13,11 @@ use ono_rex::{Change, RecordId, Report, Status};
 use onod::{
     caller::Caller,
     config::{Config, HarnessConfig},
+    daemon,
     decision::{Decisions, Restarts},
     delivery::{Place as TabPlace, Session},
     engine::{Action, Engine, HostCommand, Park, ParkStep, Settings},
-    ipc::{OpenTab, Placement},
+    ipc::{self, LastWord, OpenTab, Placement, Receiver},
     log::Log,
     names::Names,
     process::ProcessIdentity,
@@ -26,10 +27,14 @@ use rex_server::{OnClose, RexServer};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     ffi::OsString,
     fs,
     io::{self, BufRead, Write},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::{
+        fs::{DirBuilderExt, PermissionsExt},
+        net::UnixStream,
+    },
     path::{Path, PathBuf},
     sync::{
         OnceLock,
@@ -446,10 +451,28 @@ impl Driver {
         Ok(serde_json::to_vec(&payload)?)
     }
     fn hook(&mut self, event: &str, more: Value) -> Outcome<()> {
+        let (_hook, onod) = UnixStream::pair()?;
+        self.hear(&onod, event, more)
+    }
+    /// With the daemon's own wait and its own dispatch. Here nobody else goes on with the
+    /// engine during the wait, so this does, at the pace of the daemon's thread for Rex.
+    fn hear(&mut self, onod: &UnixStream, event: &str, more: Value) -> Outcome<()> {
         let payload = self.payload(event, more)?;
         let caller = Caller::of(self.own);
-        self.engine()?
-            .hook(&caller, Harness::Claude, event, &payload)?;
+        let engine = RefCell::new(self.engine()?);
+        daemon::wait_until_known(
+            || Ok(engine.borrow().may_know_soon(&caller)),
+            |left| {
+                let (queue, wait) = engine.borrow_mut().step()?;
+                match queue {
+                    Some(queue) => queue.wait(wait.min(left)),
+                    None => std::thread::sleep(wait.min(left)),
+                }
+                Ok(())
+            },
+        )?;
+        let (engine, mut said) = (engine.into_inner(), Receiver::new(onod));
+        daemon::hear(engine, &mut said, &caller, Harness::Claude, event, &payload)?;
         Ok(())
     }
     fn stop(&mut self, heard: Hearing, lists: Lists, beside: bool) -> Outcome<()> {
@@ -474,10 +497,9 @@ impl Driver {
                 (self.seen.spoken, self.seen.of_elsewhere) = (false, self.seen.elsewhere);
             }
             Hearing::TooLate => {
-                let payload = self.payload("Stop", more)?;
-                let caller = Caller::of(self.own);
-                self.engine()?
-                    .late_hook(&caller, Harness::Claude, "Stop", &payload)?;
+                let (hook, onod) = UnixStream::pair()?;
+                ipc::send(&hook, &LastWord::GaveUp)?;
+                self.hear(&onod, "Stop", more)?;
             }
         }
         Ok(())
@@ -509,15 +531,20 @@ impl Driver {
             session: "s".into(),
             action: Action::Park { after },
         };
-        let mut park = Park::new(after);
-        // As the daemon does it.
-        park.read_ahead(&self.engine()?.parts_of("s"));
         self.asked = Some(Asked {
             command,
-            park,
+            park: Park::new(after),
             after,
         });
         self.seen.stage = Some(Stage::Fresh);
+        self.read_ahead()
+    }
+    /// The daemon does so before every look. What the next steps change comes in between.
+    fn read_ahead(&mut self) -> Outcome<()> {
+        let parts = self.engine()?.parts_of("s");
+        if let Some(asked) = &mut self.asked {
+            asked.park.read_ahead(&parts);
+        }
         Ok(())
     }
     fn look(&mut self) -> Outcome<Answer> {
@@ -543,6 +570,7 @@ impl Driver {
         self.seen.spoke = self.session()?.sequence() != before;
         self.seen.stage = stage;
         self.asked = stage.map(|_| asked);
+        self.read_ahead()?;
         Ok(answer)
     }
 

@@ -397,6 +397,7 @@ const rules = {
   the_sequence_is_not_compared: ["parking", "if session.sequence() > park.after {", "if false {"],
   a_draft_is_closed: ["rest", "if !screen.is_empty_composer(harness) {", "if false {"],
   a_restart_forgets_the_stop: ["mod", "#[serde(default)]\n    clean_stop: Option<CleanStop>,", "#[serde(skip)]\n    clean_stop: Option<CleanStop>,"],
+  a_hook_does_not_wait_for_its_tab: ["daemon", "Instant::now() + UNKNOWN_TAB;", "Instant::now();"],
   one_look_is_enough: ["parking", "if park.stage == Stage::Fresh {", "if false {"],
   a_look_in_vain_counts_as_the_first: ["parking", "if self.stage == Stage::Looked {", "if false {"],
   a_close_is_repeated_blindly: ["parking", "if park.stage == Stage::Sent {", "if false {"],
