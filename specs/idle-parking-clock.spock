@@ -21,6 +21,7 @@ const TRIES_AGAIN: Bool;
 const LEAVES_A_REFUSED_TAB_ALONE: Bool;
 const ONE_AT_A_TIME: Bool;
 const OLDEST_FIRST: Bool;
+const KEEP_OVERDUE_ORDER: Bool;
 const NO_ALARM_FOR_THE_PAST: Bool;
 
 type Worker = 0..WORKERS;
@@ -152,7 +153,10 @@ impl Host {
     // Compact after a deadline disappears (ticks = 0), or as time passes (ticks = 1).
     // Clamping elapsed time would turn different old deadlines into ties.
     fn remaining(self, left: Left, ticks: Int) -> Left {
-        if left >= ticks {
+        if !KEEP_OVERDUE_ORDER {
+            // The old clock stopped counting at three ticks overdue.
+            if left == -3 { -3 } else { left - ticks }
+        } else if left >= ticks {
             left - ticks
         } else {
             let newer = {self.left(w) for w: Worker if left <= self.left(w) && self.left(w) < ticks};
@@ -377,6 +381,16 @@ impl Host {
         !self.skipped
     }
 
+    // The selection rule cannot see a deadline that has already turned into a false tie.
+    fn time_keeps_the_order(self) -> Bool {
+        let due = self.due();
+        all a in due {
+            all b in due {
+                self.left(a) >= self.left(b) || self.remaining(self.left(a), 1) < self.remaining(self.left(b), 1)
+            }
+        }
+    }
+
     // Nobody is asked to close a tab that has not been free for the whole delay, without a break. So whoever has read the result has that
     // long to send something.
     fn each_had_its_time(self) -> Bool {
@@ -429,12 +443,14 @@ model three_finished_workers {
     const LEAVES_A_REFUSED_TAB_ALONE = true;
     const ONE_AT_A_TIME = true;
     const OLDEST_FIRST = true;
+    const KEEP_OVERDUE_ORDER = true;
     const NO_ALARM_FOR_THE_PAST = true;
     init = Host::init;
     next = Host::next;
     invariants = [
         Host::one_tab_closes_at_a_time,
         Host::the_oldest_goes_first,
+        Host::time_keeps_the_order,
         Host::each_had_its_time,
         Host::a_refused_tab_is_left_alone,
         Host::nobody_is_overlooked,
@@ -501,6 +517,12 @@ model the_first_worker_skips_the_queue {
     ..three_finished_workers;
     const OLDEST_FIRST = false;
     expect = invariant(Host::the_oldest_goes_first);
+}
+
+model two_old_deadlines_become_a_tie {
+    ..three_finished_workers;
+    const KEEP_OVERDUE_ORDER = false;
+    expect = invariant(Host::time_keeps_the_order);
 }
 
 model an_alarm_spins {
