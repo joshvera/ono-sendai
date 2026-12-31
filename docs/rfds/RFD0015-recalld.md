@@ -62,10 +62,16 @@ agent ── MCP over stdio ── recalld mcp ── Unix socket ── recalld
   lock, recalld.sock
 ```
 
-Both databases are in WAL mode with `synchronous=FULL`, `fullfsync=ON` and `secure_delete=ON` from the first day. SQLite keeps only the first of these in the file, so each connection that writes sets the others again, and `foreign_keys=ON`. `user_version` is the version of the schema. `recalld` does not open a `record.db` with a newer one, and says so. If `index.db` is there and `record.db` is not, or if `record.db` is damaged, `recalld` does not start and says so. It never begins a new record in place of a lost one, since the tombstones would be lost with it.
+Both databases are in WAL mode with `synchronous=FULL`, `fullfsync=ON` and `secure_delete=ON` from the first day. SQLite keeps only the first of these in the file, so each connection that writes sets the others again, and `foreign_keys=ON`. If `index.db` is there and `record.db` is not, or if `record.db` is damaged, `recalld` does not start and says so. It never begins a new record in place of a lost one, since the tombstones would be lost with it.
+
+**`record.db` has a version of its schema from its first day**, in `user_version`, beginning with 1. It cannot be made again as the index can, so a later version has to know what it finds:
+
+- **An older version** is brought up to date at the start, before anything else, in one transaction together with the new number. A crash leaves the old one.
+- **A newer one**, or 0 in a file that has tables, is not opened. `recalld` says so and does not start.
+- The version is of the tables alone. `rules` in `part` is that of the redactor, and `user_version` in `index.db` has nothing to do with either.
 
 ```sql
--- record.db
+-- record.db. Its user_version is that of this schema
 session  (id, name UNIQUE, harness, parent, folder, repository, branch, started, more_secrets)
 source   (id, session REFERENCES session ON DELETE CASCADE, name, path, size, mtime, lines, bytes, hash,
           unknown, UNIQUE (session, name))
@@ -584,6 +590,7 @@ By the project's rule each step lands with its drive, in `crates/recalld/drive/`
   - a secret that is there before its name: in an earlier part, in a newer file of the same session, and in a part by older rules. Each also with `kill -9` and with a full disk between the cleaning and the copy
   - `forget` of a session that is still being written, of one that was never copied, of a subagent, and of an orphan. After it `recalld` has no secret of the family in memory
   - after a `redact` that changes one part of three, all three have the new `rules`
+  - a new `record.db` has version 1. One with a newer version, or with tables and no version, is not opened and not changed
   - a long result that is a link, a FIFO, not UTF-8 or too long, and a transcript that names `/etc/passwd` as its long result
   - a directory with mode `0750`, with another owner, and as a link. A harness's directory that is a link
   - a Codex file that is compressed or written anew while it is read, and a file that a person deletes during a pass
