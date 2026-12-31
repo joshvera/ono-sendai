@@ -3,7 +3,7 @@
 //! or not `ono` is still there.
 use crate::caller::Caller;
 use crate::{
-    daemon::{Shared, WORKER_ANSWERS, change, gone, wait_for_hello},
+    daemon::{Shared, WORKER_ANSWERS, change, first_look, gone, wait_for_hello},
     decision::MAX_WAIT_S,
     delivery::Unrest,
     engine::{Action, CloseOf, HostCommand, Next, Question, Refused, Restarted, Told, new_id},
@@ -18,8 +18,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Between the two looks before a tab is closed.
-const SECOND_LOOK: Duration = Duration::from_secs(1);
 const AGAIN: Duration = Duration::from_millis(500);
 /// Rex can keep a closed tab for a minute or two.
 const END_WITHIN: Duration = Duration::from_secs(180);
@@ -230,11 +228,8 @@ fn close(
         }
         if !rested {
             looked = true;
-            match change(shared, |engine| engine.unrest(session))? {
-                None => {
-                    rested = true;
-                    thread::sleep(SECOND_LOOK);
-                }
+            match first_look(shared, |engine| engine.unrest(session), Option::is_none)? {
+                None => rested = true,
                 Some(Unrest::Ended) => {
                     outcome.error = Some("it ended by itself".into());
                     return Ok(false);

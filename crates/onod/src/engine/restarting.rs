@@ -50,6 +50,22 @@ impl Engine {
         if session.ended() {
             return Some("it has ended".into());
         }
+        if self.is_being_parked(id) {
+            return Some("the worker is closing it, since its agent is finished".into());
+        }
+        if let Some(why) = self.lasting_refusal(session) {
+            return Some(why);
+        }
+        // A guard against closing the tab that one types in. The password is the gate.
+        let inside = match self.roots.get(id) {
+            Some(root) => caller::is_inside(caller, *root),
+            None => true,
+        };
+        inside.then(|| "run this from outside the session".into())
+    }
+
+    /// Why this machine could not open the session again after a close, whoever asks.
+    pub(super) fn lasting_refusal(&self, session: &Session) -> Option<String> {
         if session.by_hand().is_some() {
             return Some("it was started by hand, so ono does not know how to resume it".into());
         }
@@ -63,15 +79,7 @@ impl Engine {
             let cwd = place.cwd.display();
             return Some(format!("{cwd} is not a directory any more"));
         }
-        if let Some(why) = self.reopen_refusal_of(session) {
-            return Some(why);
-        }
-        // A guard against closing the tab that one types in. The password is the gate.
-        let inside = match self.roots.get(id) {
-            Some(root) => caller::is_inside(caller, *root),
-            None => true,
-        };
-        inside.then(|| "run this from outside the session".into())
+        self.reopen_refusal_of(session)
     }
 
     fn reopen_refusal_of(&self, session: &Session) -> Option<String> {

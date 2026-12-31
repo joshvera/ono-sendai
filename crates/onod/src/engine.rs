@@ -5,7 +5,7 @@ use crate::{
     clock::SystemClock,
     config::Config,
     decision::{Decisions, Restarts},
-    delivery::{Adoption, Clock, Conversation, Injection, Place, Session, Sighting, Slot},
+    delivery::{Adoption, Clock, Conversation, Injection, Part, Place, Session, Sighting, Slot},
     ipc::{self, DaemonStatus, OpenTab, Placement, SessionView, StrayTab},
     link::{self, Ask, Everywhere, Link, Listing, Opened, Purpose, Queue, Said, Target, View},
     log::Log,
@@ -47,9 +47,11 @@ use std::{
 mod adoption;
 pub(crate) use adoption::Adopted;
 mod deciding;
+mod parking;
 mod reporting;
 mod restarting;
 pub(crate) use deciding::{Question, Restarted, Told};
+pub use parking::{Park, ParkStep};
 pub(crate) use restarting::{CloseOf, Refused};
 
 const NOT_CONNECTED: &str = "Rex is not connected";
@@ -277,13 +279,21 @@ enum Call {
     Close {
         closer: Arc<link::Closer>,
         tab: TabId,
-        erase: bool,
+        goal: Goal,
     },
+}
+/// What a tab is closed for.
+#[derive(Clone, Copy)]
+enum Goal {
+    /// Success is on file, for when the command comes again.
+    Delete { erase: bool },
+    /// Nothing is kept of it: asked again, onod sees that the session has ended.
+    Park,
 }
 enum Answer {
     Open(Result<(Opened, Option<ProcessIdentity>), OpenError<io::Error>>),
     Close {
-        erase: bool,
+        goal: Goal,
         closed: Result<(), CloseError>,
     },
 }
@@ -309,8 +319,8 @@ impl Work {
                     (opened, root)
                 }))
             }
-            Call::Close { closer, tab, erase } => Answer::Close {
-                erase,
+            Call::Close { closer, tab, goal } => Answer::Close {
+                goal,
                 closed: closer.close(&tab),
             },
         };
@@ -374,6 +384,8 @@ pub struct Engine {
     questions: deciding::Questions,
     /// A restart is under way.
     restarting: bool,
+    /// The sessions that a park is at, each as often as there is one.
+    parking: Vec<String>,
     /// The approval that has started the last one.
     restart_spent: Option<String>,
     /// When to read a window's label again that Rex did not tell.
@@ -455,6 +467,7 @@ impl Engine {
             asks: adoption::Asks::default(),
             questions: deciding::Questions::default(),
             restarting: false,
+            parking: vec![],
             restart_spent: None,
             label_at: BTreeMap::new(),
             early_from: None,
@@ -1403,8 +1416,8 @@ impl Engine {
         let failed = |reason: String| done(request, session, HostResult::Failed { reason });
         let (call, opens) = match &command.action {
             Action::Refuse { reason } => return Ok(failed(reason.clone())),
-            // Nobody asks: this onod does not say that it knows `park`.
-            Action::Park { .. } => return Ok(failed("this onod cannot park a tab".into())),
+            // It takes two looks, so it is not begun here but with `Engine::park`.
+            Action::Park { .. } => return Ok(failed("a park is not one step".into())),
             Action::Open(open) => {
                 let Some(link) = &self.link else {
                     return Ok(failed(NOT_CONNECTED.into()));
@@ -1460,7 +1473,7 @@ impl Engine {
                     Call::Close {
                         closer: link.closer(),
                         tab,
-                        erase: *erase,
+                        goal: Goal::Delete { erase: *erase },
                     },
                     false,
                 )
@@ -1475,18 +1488,32 @@ impl Engine {
         let Some(link) = &self.link else {
             return Ok(failed(NOT_CONNECTED.into()));
         };
-        let work = Work {
-            request: request.clone(),
-            session: session.clone(),
-            driver: Arc::clone(link.driver()),
-            call,
-        };
+        let driver = Arc::clone(link.driver());
+        Ok(Next::Rex(self.send_off(command, driver, call, opens)))
+    }
+
+    /// The command waits for Rex from now on, until `complete`.
+    fn send_off(
+        &mut self,
+        command: &HostCommand,
+        driver: Arc<RexDriver>,
+        call: Call,
+        opens: bool,
+    ) -> Box<Work> {
+        let HostCommand {
+            request, session, ..
+        } = command;
         let running = Running {
             session: session.clone(),
             opens,
         };
         self.running.insert(request.clone(), running);
-        Ok(Next::Rex(Box::new(work)))
+        Box::new(Work {
+            request: request.clone(),
+            session: session.clone(),
+            driver,
+            call,
+        })
     }
 
     /// Takes in what Rex answered. Anything may have happened meanwhile. None if
@@ -1513,7 +1540,7 @@ impl Engine {
                 let result = self.opens.failed(&request, &session, error)?;
                 return Ok(result.map(|result| report(&request, &session, result)));
             }
-            Answer::Close { erase, closed } => {
+            Answer::Close { goal, closed } => {
                 // Up to Rex's answer.
                 self.pump()?;
                 let ended = !self.known(&session) || self.log.session(&session)?.ended();
@@ -1537,7 +1564,9 @@ impl Engine {
                         return Ok(Some(report(&request, &session, result)));
                     }
                 }
-                self.finish_delete(&request, &session, erase)?;
+                if let Goal::Delete { erase } = goal {
+                    self.finish_delete(&request, &session, erase)?;
+                }
                 return Ok(Some(report(&request, &session, HostResult::Ok)));
             }
         };
@@ -3581,7 +3610,7 @@ mod tests {
             ..
         } = closing;
         let answer = Answer::Close {
-            erase: false,
+            goal: Goal::Delete { erase: false },
             closed: Err(CloseError::Refused(io::Error::other("no"))),
         };
         let finished = Finished {
@@ -3608,18 +3637,33 @@ mod tests {
         assert_eq!(engine.deliver(&delivery).unwrap(), typing);
     }
 
-    /// It has an answer, or the worker would ask again on each connection.
+    /// With the screen and the answers of the real Rex. It was opened without hooks, so
+    /// nothing says that no wakeup is set.
     #[test]
     #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
-    fn a_park_is_refused_and_leaves_the_tab_open() {
+    fn a_park_that_is_refused_leaves_the_tab_open_and_says_no_event() {
         let (mut engine, _server, state) = connected();
         talker(&mut engine, &state);
-        let park = command("s", "p", Action::Park { after: 1 });
-        let Next::Done(HostReport::HostResult { result, .. }) = engine.begin(&park).unwrap() else {
-            panic!("no answer");
+        let before = engine.log.session("s").unwrap().sequence();
+        let command = command("s", "p", Action::Park { after: before });
+        let mut park = Park::new(before);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let report = loop {
+            assert!(Instant::now() < deadline, "no answer");
+            match engine.park(&command, &mut park).unwrap() {
+                ParkStep::Done(report) => break report,
+                ParkStep::Later => thread::sleep(Duration::from_millis(10)),
+                ParkStep::Second | ParkStep::Rex(_) => panic!("nothing spoke against it"),
+            }
+        };
+        let HostReport::HostResult { result, .. } = report else {
+            panic!("{report:?}");
         };
         assert!(matches!(result, HostResult::Failed { .. }), "{result:?}");
-        assert!(!engine.log.session("s").unwrap().ended());
+        let session = engine.log.session("s").unwrap();
+        assert!(!session.ended() && !session.closing());
+        assert_eq!(session.sequence(), before);
+        assert_eq!(tab_count(&engine), 1);
     }
 
     /// Closes wait for each other, and until then Rex still shows the tab as open.
@@ -3675,7 +3719,7 @@ mod tests {
                 session,
                 driver: Arc::clone(&driver),
                 answer: Answer::Close {
-                    erase: false,
+                    goal: Goal::Delete { erase: false },
                     closed,
                 },
             };

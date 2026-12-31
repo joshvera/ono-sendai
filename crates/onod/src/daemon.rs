@@ -24,6 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod park;
 mod restart;
 
 /// How long a hook waits for its tab to become known. It still has to be
@@ -559,6 +560,9 @@ pub(crate) fn carry_out(
     command: &HostCommand,
     wanted: impl Fn() -> bool,
 ) -> io::Result<Option<HostReport>> {
+    if let Action::Park { after } = command.action {
+        return park::carry_out(shared, command, after, wanted);
+    }
     loop {
         let next = change(shared, |engine| {
             if wanted() {
@@ -577,6 +581,23 @@ pub(crate) fn carry_out(
             }
         }
     }
+}
+
+/// Between the two looks before a tab is closed.
+const SECOND_LOOK: Duration = Duration::from_secs(1);
+
+/// Takes a look at a tab. If that is the first of two, and it has `found_nothing`, the time for
+/// the second one has come when this returns.
+fn first_look<T>(
+    shared: &Shared,
+    look: impl FnOnce(&mut Engine) -> io::Result<T>,
+    found_nothing: impl FnOnce(&T) -> bool,
+) -> io::Result<T> {
+    let found = change(shared, look)?;
+    if found_nothing(&found) {
+        thread::sleep(SECOND_LOOK);
+    }
+    Ok(found)
 }
 
 /// An error here is about the disk, so the daemon cannot go on with it.

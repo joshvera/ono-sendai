@@ -50,7 +50,7 @@ pub fn tab_in(home: u8) -> TabId {
     TabId(format!("session:{home}/block:b"))
 }
 /// What an agent draws around the text in its composer, as Rex tells of it.
-fn drawn(harness: Harness, above: &str, text: &str, hint: bool) -> String {
+pub fn drawn(harness: Harness, above: &str, text: &str, hint: bool) -> String {
     let rule = "─".repeat(40);
     let (sign, empty) = match harness {
         Harness::Claude if hint => (

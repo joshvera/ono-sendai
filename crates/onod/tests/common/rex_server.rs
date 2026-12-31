@@ -28,9 +28,26 @@ enum Hold {
     Held,
 }
 
+/// What it does when it is told to close the tab.
+#[derive(Clone, Copy, PartialEq)]
+pub enum OnClose {
+    Closes,
+    ClosesSilently,
+    Refuses,
+    /// The tab has just left, and nobody knows where to.
+    LosesIt,
+    /// The connection ends, and the tab stays.
+    SaysNothing,
+}
+
 struct State {
     root: u32,
     record: Value,
+    has_tab: bool,
+    is_mute: bool,
+    screen: String,
+    on_close: OnClose,
+    closes: usize,
     events: Vec<Value>,
     hold: Hold,
     stops: bool,
@@ -40,6 +57,20 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+}
+impl State {
+    /// An event of the tab's session.
+    fn tell(&mut self, name: &str, mut payload: Value) {
+        payload["block_id"] = json!("block:s");
+        payload["creator_name"] = json!(TERMINAL);
+        self.events.push(json!({"type":"session_event","payload":{
+            "session_id":"session:s","event":{"type":name,"payload":payload}
+        }}));
+    }
+    fn lose_the_tab(&mut self) {
+        self.has_tab = false;
+        self.tell("block_closed", json!({}));
+    }
 }
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
@@ -69,6 +100,11 @@ impl RexServer {
             state: Mutex::new(State {
                 root,
                 record: record("idle", 0),
+                has_tab: true,
+                is_mute: false,
+                screen: String::new(),
+                on_close: OnClose::Closes,
+                closes: 0,
                 events: vec![],
                 hold: Hold::No,
                 stops: false,
@@ -104,15 +140,54 @@ impl RexServer {
     }
 
     pub fn says(&self, state: &str) {
+        self.says_of_claude(state, "");
+    }
+    /// With the words that Claude Code has beside its state.
+    pub fn says_of_claude(&self, state: &str, msg: &str) {
         let mut own = self.shared.state();
-        let record = record(state, own.events.len() + 1);
+        let mut record = record(state, own.events.len() + 1);
+        if !msg.is_empty() {
+            record["effective_app"] = json!("claude-code");
+            record["msg"] = json!(msg);
+        }
         own.record = record.clone();
-        own.events.push(json!({"type":"session_event","payload":{
-            "session_id":"session:s","event":{"type":"block_event","payload":{
-                "block_id":"block:s","creator_name":TERMINAL,"name":"program_status_changed",
-                "payload":{"record":record}
-            }}
-        }}));
+        let payload = json!({"name":"program_status_changed","payload":{"record":record}});
+        own.tell("block_event", payload);
+    }
+
+    /// What is on the tab's screen from now on.
+    pub fn shows(&self, screen: String) {
+        self.shared.state().screen = screen;
+    }
+    /// Whether it refuses to say what the agent does.
+    pub fn is_mute(&self, is_mute: bool) {
+        self.shared.state().is_mute = is_mute;
+    }
+    pub fn on_close(&self, what: OnClose) {
+        self.shared.state().on_close = what;
+    }
+    /// How often it was told to close the tab.
+    pub fn closes(&self) -> usize {
+        self.shared.state().closes
+    }
+    pub fn tab_leaves(&self) {
+        self.shared.state().lose_the_tab();
+    }
+    pub fn tab_returns(&self) {
+        let mut own = self.shared.state();
+        own.has_tab = true;
+        own.tell("block_created", json!({}));
+    }
+    /// It says so of a tab that it has let go of, too.
+    pub fn program_ends(&self) {
+        let payload = json!({"name":"child_exited","payload":{"exit_code":0,"error":null}});
+        self.shared.state().tell("block_event", payload);
+    }
+    /// Ends every connection. The next one is served.
+    pub fn cut(&self) {
+        for stream in self.shared.state().open.drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 
     /// Keeps back the next answer about what the agent does.
@@ -192,7 +267,15 @@ fn serve(stream: UnixStream, shared: &Shared) -> tungstenite::Result<()> {
         let answer = answer(shared, method);
         // An answer includes every event that came before it.
         tell(&mut socket, shared, before, &mut told)?;
-        let answer = json!({"type":"response","id":asked["id"],"seq":told,"payload":answer});
+        let answer = match answer {
+            Answer::Is(answer) => {
+                json!({"type":"response","id":asked["id"],"seq":told,"payload":answer})
+            }
+            Answer::Error(code) => json!({"type":"response","id":asked["id"],"seq":told,
+                "payload":null,"error":{"code":code,"message":"no"}}),
+            // Its other handle, in `open`, would keep it.
+            Answer::None => return Ok(socket.get_ref().shutdown(Shutdown::Both)?),
+        };
         socket.send(Message::text(answer.to_string()))?;
     }
 }
@@ -212,14 +295,43 @@ fn tell(
     Ok(())
 }
 
-fn answer(shared: &Shared, method: &str) -> Value {
+enum Answer {
+    Is(Value),
+    Error(&'static str),
+    /// The connection ends instead.
+    None,
+}
+
+fn answer(shared: &Shared, method: &str) -> Answer {
     let mut state = shared.state();
-    match method {
+    Answer::Is(match method {
         "server.status" => json!({"instance_id":"private"}),
         "session.attach_all" => json!({"sessions":[{"session_id":"session:s","label":"test"}]}),
         "session.attach" => json!({"view":{"session_id":"session:s","revision":1}}),
+        "session.list_blocks" if !state.has_tab => json!({"blocks":[]}),
         "session.list_blocks" => {
             json!({"blocks":[{"block_id":"block:s","creator_name":TERMINAL}]})
+        }
+        "block.close" => {
+            state.closes += 1;
+            match state.on_close {
+                _ if !state.has_tab => return Answer::Error("not_found"),
+                OnClose::Closes => state.lose_the_tab(),
+                OnClose::ClosesSilently => {
+                    state.lose_the_tab();
+                    return Answer::None;
+                }
+                OnClose::Refuses => return Answer::Error("internal"),
+                OnClose::LosesIt => {
+                    state.lose_the_tab();
+                    return Answer::Error("not_found");
+                }
+                OnClose::SaysNothing => return Answer::None,
+            }
+            json!({})
+        }
+        "com.superlogical.terminal.program_status" if state.is_mute => {
+            return Answer::Error("internal");
         }
         "com.superlogical.terminal.process" => json!({"child":{"pid":state.root}}),
         "com.superlogical.terminal.program_status" => {
@@ -232,9 +344,9 @@ fn answer(shared: &Shared, method: &str) -> Value {
             }
             json!({"records":[state.record]})
         }
-        "com.superlogical.terminal.format" => json!({"content":""}),
+        "com.superlogical.terminal.format" => json!({"content":state.screen}),
         other => panic!("unexpected Rex call {other}"),
-    }
+    })
 }
 
 /// What onod's log says of the tab.
