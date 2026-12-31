@@ -80,11 +80,11 @@ So a task that is not closed is always on one role's list. Hints go to the role 
 **Accepting and the handoff record.** The order is fixed: first `handoff_accept`, then a record of [RFD 0016](RFD0016-handoffs.md) for the same task that names the accepted offer in its evidence. The inbox says **who took the task up, and which version**. That record says what is being done, and `decision` still leads to the project's own decision.
 
 - `handoff_accept` permits no start. A start needs the record, and whatever the project asks for.
-- If Eng is replaced between the two, the new holder finds the task accepted, with no record, and writes one. Nothing was started then.
+- If Eng is replaced between the two, the new holder finds the task accepted, with no record. **That does not prove that nothing was started.** It first asks the project and ono what is known of the task, writes a record, and holds the task if that leaves a question open. Where a project still keeps starts elsewhere, that place counts.
 - The inbox never reads the records, and `ono-handoff` never reads the inbox. A task on both lists is no contradiction: one is about the agreement, the other about the work.
 - Delivery and reading accept nothing.
 
-**5. Reads.** `handoff_open` takes the order from `ono-otp` and the text from the store. Without a connection writes are refused, and a read shows the local texts marked "not verified, may be incomplete". Nobody may conclude from it that nothing is open. A text that is missing or does not match its digest is shown as damaged and concerns that task only.
+**5. Reads.** `handoff_open` lists, and `handoff_read` gives the whole text of one entry by its digest, to any session of the project. So a worker or a reviewer can read exactly the version that it was given. `handoff_open` takes the order from `ono-otp` and the text from the store. Without a connection writes are refused, and a read shows the local texts marked "not verified, may be incomplete". Nobody may conclude from it that nothing is open. A text that is missing or does not match its digest is shown as damaged and concerns that task only.
 
 **6. Hints.** One "your inbox changed" for each role, merged, with no text of an entry. A lost one loses nothing, because every start, transfer and normal wake reads the inbox first. It must never go to `unresolved`, where a person has to settle it.
 
@@ -133,7 +133,7 @@ Then the real `ono-otp`, `onod` and store are driven with the steps that the mod
 - **5 · Amendment.** Research amends while Eng writes a result. The result is refused as stale, then written on the new head, naming the older entry it worked on. A challenge in between disturbs nobody, and is still open afterwards.
 - **6 · Vacant role, lost hint, no connection.** Offers are found later. Offline reads are marked.
 - **7 · Damaged text.** One text is gone. That task says so, the others go on.
-- **8 · Accepted.** Eng accepts and is replaced before there is a handoff record. The new holder finds the task and writes one. Research amends. The new holder sees that a newer version waits, cannot decline, and accepts it or returns a result. Research closes. At no step is the task on nobody's list.
+- **8 · Accepted.** Eng accepts and is replaced before there is a handoff record. The new holder finds the task, looks for a start that is not on record, and writes one. If it cannot rule out a start, the task is held. Research amends. The new holder sees that a newer version waits, cannot decline, and accepts it or returns a result. Research closes. At no step is the task on nobody's list.
 
 ## 6. Considered and dropped
 
