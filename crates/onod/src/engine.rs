@@ -6,7 +6,10 @@ use crate::{
     config::Config,
     decision::{Decisions, Restarts},
     delivery::{Adoption, Clock, Conversation, Injection, Part, Place, Session, Sighting, Slot},
-    handoff::adapter::ProjectAdapters,
+    handoff::{
+        adapter::ProjectAdapters,
+        writer::{self, OpenedBy},
+    },
     ipc::{self, DaemonStatus, OpenTab, Placement, SessionView, StrayTab},
     link::{self, Ask, Everywhere, Link, Listing, Opened, Purpose, Queue, Said, Target, View},
     log::Log,
@@ -131,6 +134,8 @@ pub struct HostCommand {
 #[derive(Debug, Clone)]
 pub enum Action {
     Open(Box<OpenTab>),
+    /// Local `ono open --resume` gives no right to inherit a thread's origin.
+    OpenByHand(Box<OpenTab>),
     Delete {
         erase: bool,
     },
@@ -248,6 +253,7 @@ struct Found {
 
 /// What to ask of Rex for an open.
 struct Opening {
+    resumed_thread: Option<String>,
     target: Target,
     launch: Launch,
     /// Whether the agent can report, or why not if that is worth a note.
@@ -1227,6 +1233,7 @@ impl Engine {
             self.label_at.remove(id);
             self.seen.remove(id);
             self.roots.remove(id);
+            self.log.remember(id, |s| s.words = Default::default())?;
             self.ties.retain(|_, session| session != id);
             self.gone.remove(id);
             self.left.remove(id);
@@ -1423,7 +1430,7 @@ impl Engine {
             Action::Refuse { reason } => return Ok(failed(reason.clone())),
             // It takes two looks, so it is not begun here but with `Engine::park`.
             Action::Park { .. } => return Ok(failed("a park is not one step".into())),
-            Action::Open(open) => {
+            Action::Open(open) | Action::OpenByHand(open) => {
                 let Some(link) = &self.link else {
                     return Ok(failed(NOT_CONNECTED.into()));
                 };
@@ -1433,8 +1440,20 @@ impl Engine {
                         target,
                         launch,
                         report_tool,
+                        resumed_thread,
                     }) => {
+                        let by = if matches!(command.action, Action::OpenByHand(_)) {
+                            OpenedBy::Person
+                        } else {
+                            OpenedBy::Worker
+                        };
+                        let inherited = open
+                            .resumed_from
+                            .as_deref()
+                            .zip(resumed_thread.as_deref())
+                            .and_then(|(old, thread)| writer::inherit(&self.log, by, old, thread));
                         let plan = Plan {
+                            inherited,
                             key: launch.key.clone(),
                             sent_ms: self.clock.since_boot_ms(),
                             instance,
@@ -1589,30 +1608,8 @@ impl Engine {
         driver: &Arc<RexDriver>,
     ) -> io::Result<()> {
         let plan = self.opens.plan(request).ok_or(io::ErrorKind::NotFound)?;
-        let Plan {
-            harness,
-            cwd,
-            config_dir,
-            resumed_from,
-            label,
-            opened_as,
-            effort_only,
-            start,
-            report_tool,
-            ..
-        } = plan.clone();
-        let place = Place {
-            tab: opened.tab.0.clone(),
-            cwd,
-            config_dir: Some(config_dir),
-            resumed_from,
-            by_hand: None,
-            effort_only,
-            report_tool,
-        };
-        let names = Names::opened(label, opened_as == OpenedAs::Split);
         self.log
-            .place(session, harness, &self.boot, place, names, start)?;
+            .place_planned(session, &self.boot, opened.tab.0.clone(), plan.clone())?;
         self.note_bad(session, false)?;
         if let Some((label, taken)) = self.early_names.remove(session) {
             self.name(session, label, taken)?;
@@ -1738,6 +1735,7 @@ impl Engine {
             },
         };
         Ok(Ok(Opening {
+            resumed_thread: resumed.map(|c| c.id),
             target,
             launch,
             report_tool: reporter.map(drop),
@@ -1845,6 +1843,21 @@ impl Engine {
         }
     }
 
+    /// Resolve and consume the sign while the caller's tab is still current.
+    pub fn writer(
+        &mut self,
+        caller: &Caller,
+        write: ono_harnesses::handoff::Write,
+    ) -> io::Result<Result<writer::Writer, writer::Refused>> {
+        writer::check(
+            &mut self.log,
+            &self.roots,
+            caller,
+            write,
+            self.clock.since_boot_ms(),
+        )
+    }
+
     /// A hook that `ono hook` passed on. A refused one changes nothing.
     pub fn hook(
         &mut self,
@@ -1892,6 +1905,19 @@ impl Engine {
         if self.log.session(&id)?.harness() != harness {
             self.refuse(harness, event, &format!("session {id} runs another agent"));
             return nothing;
+        }
+        if let Some(note) = ono_harnesses::handoff::Note::parse(harness, event, payload) {
+            writer::hear(
+                &mut self.log,
+                &self.roots,
+                caller,
+                note,
+                self.clock.since_boot_ms(),
+            )?;
+            if harness == Harness::Claude {
+                // This PreToolUse concerns only a handoff write.
+                return nothing;
+            }
         }
         let parsed = match self.adapters.get(harness).parse(event, payload) {
             Ok(parsed) => parsed,
@@ -2420,6 +2446,69 @@ mod tests {
             token: text("token-of-the-first-link-0123456789")
                 .try_into()
                 .unwrap(),
+        }
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn only_a_managed_reopen_inherits_the_thread_that_was_launched() {
+        use ono_harnesses::handoff::{Sign, Tool, Write};
+        let (mut engine, _server, state) = connected();
+        let process = ProcessIdentity::of(std::process::id()).unwrap();
+        let caller = Caller::of(process);
+        for (tab, source, manual) in [
+            ("first", "startup", false),
+            ("next", "resume", false),
+            ("manual", "resume", true),
+        ] {
+            let Action::Open(mut open) = sleeper(&state) else {
+                unreachable!()
+            };
+            open.harness = Harness::Codex;
+            if source == "resume" {
+                open.resumed_from = Some("first".into());
+            }
+            let action = if manual {
+                Action::OpenByHand(open)
+            } else {
+                Action::Open(open)
+            };
+            let opened = work(&mut engine, &command(tab, tab, action)).run();
+            engine.complete(opened).unwrap();
+            engine.roots.insert(tab.into(), process.parent().unwrap());
+            let body = serde_json::json!({
+                "hook_event_name": "SessionStart", "session_id": "blue", "source": source,
+            });
+            engine
+                .hook(
+                    &caller,
+                    Harness::Codex,
+                    "SessionStart",
+                    &serde_json::to_vec(&body).unwrap(),
+                )
+                .unwrap();
+            let write = Write {
+                tool: Tool::Record,
+                sign: Sign::Codex {
+                    thread_id: "blue".into(),
+                },
+            };
+            let result = engine.writer(&caller, write).unwrap();
+            if manual {
+                assert_eq!(result, Err(writer::Refused::NoSign));
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    writer::Writer {
+                        session: tab.into(),
+                        first: "first".into(),
+                        conversation: "blue".into(),
+                        tool: Tool::Record,
+                    }
+                );
+            }
+            engine.log.leave(tab).unwrap();
+            engine.retire(tab).unwrap();
         }
     }
 

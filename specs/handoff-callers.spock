@@ -1,0 +1,498 @@
+// RFD 0017 section 3. Each action is one call with a short history. Vary
+// the two observations of a Claude ID independently, and cross every Codex
+// origin with every route to a call. Here means that the guard returned the
+// right tool, tab, first session and conversation. No write is issued here.
+type Word = | Silent | Main | Subagent | Indirect | Unnamed
+type Change =
+    | Nothing | Again | DifferentId | DifferentTool | DifferentTab | Expires
+    | Onod | Replacement | End | Unmanaged | Elsewhere | Copied | MissingFirst | Below | Pi
+type Birth = | Startup | Forked | Missed | Child | Grandchild
+type Route = | Stay | Switch | Return | Reopen | Successor | ByHand | Unrelated | OtherOrigin
+type Mark = | User | AnotherThread | Assistant | Absent | NoSource | NoThread | NotObject
+
+type Fault = | NoWord | SubFirst | SubLast | IndirectWord | NoConversation | Used | OtherId | OtherTool | OtherTab
+    | Time | Boot | Process | Ended | Agent | Background | Copy | Gap | Script | Harness
+    | IndirectStart | SubStart | OnlyStart | WrongThread | NotUser | Fork | Resume | Share | Local | Whole | Lost | Trust
+    | Args | AssumesUser | Fallback | Bare
+const BROKEN: Set<Fault>;
+
+type Reply = | Denied | Here | WrongIdentity
+struct Calls { reply: Reply, #allowed: Bool }
+
+impl Calls {
+    action init() -> Calls { Calls { reply: Denied, #allowed: false } }
+
+    // A refusal is good for the same interval as a word. Neither a second
+    // hook nor the order of the two can turn a subagent's call into a main one.
+    action words(self, before: Word, after: Word) -> Calls {
+        let seen = {before, after};
+        let yes = Main in seen || Indirect in seen && IndirectWord in BROKEN
+            || Unnamed in seen && NoConversation in BROKEN || NoWord in BROKEN;
+        let veto = before == Subagent && !(SubFirst in BROKEN)
+            || after == Subagent && !(SubLast in BROKEN);
+        Calls { reply: if yes && !veto { Here } else { Denied }, #allowed: Main in seen && !(Subagent in seen) }
+    }
+
+    // A good word followed by a change, or a call for a different tuple.
+    // Again also repeats the hook. A spent ID cannot be rearmed.
+    action use_word(self, change: Change) -> Calls {
+        let kept = match change {
+            Nothing => true, Again => Used in BROKEN,
+            DifferentId => OtherId in BROKEN, DifferentTool => OtherTool in BROKEN,
+            DifferentTab => OtherTab in BROKEN, Expires => Time in BROKEN,
+            Onod => Boot in BROKEN, Replacement => Process in BROKEN,
+            End => Ended in BROKEN, Unmanaged => Agent in BROKEN,
+            Elsewhere => Background in BROKEN, Copied => Copy in BROKEN,
+            MissingFirst => Gap in BROKEN, Below => Script in BROKEN, Pi => Harness in BROKEN,
+        };
+        Calls { reply: if kept { Here } else { Denied }, #allowed: change == Nothing }
+    }
+
+    // Only the verified startup of this thread in this tab establishes it.
+    // Switching away sends only a prompt. Return and Reopen come back by
+    // prompt, the latter after a daemon restart. OtherOrigin resumes another
+    // conversation on a successor and then switches back to the original.
+    action codex(self, birth: Birth, route: Route) -> Calls {
+        let known = birth == Startup || birth == Forked && Fork in BROKEN
+            || birth == Child && SubStart in BROKEN || birth == Grandchild && IndirectStart in BROKEN
+            || Trust in BROKEN;
+        let carries = match route {
+            Stay => known, Switch => known && OnlyStart in BROKEN,
+            Return => known, Reopen => known && !(Lost in BROKEN),
+            Successor => known || Resume in BROKEN,
+            ByHand => known && Local in BROKEN, Unrelated => known && Share in BROKEN,
+            OtherOrigin => known && Whole in BROKEN,
+        };
+        Calls { reply: if carries { Here } else { Denied }, #allowed: birth == Startup && route in {Stay, Return, Reopen, Successor} }
+    }
+
+    action caller(self, mark: Mark) -> Calls {
+        Calls {
+            reply: if mark == User || mark == AnotherThread && WrongThread in BROKEN
+                || mark == Assistant && NotUser in BROKEN
+                || mark == Absent && Args in BROKEN
+                || mark == NoSource && AssumesUser in BROKEN
+                || mark == NoThread && Fallback in BROKEN
+                || mark == NotObject && Bare in BROKEN { Here } else { Denied },
+            #allowed: mark == User,
+        }
+    }
+
+    action next(self) -> Calls {
+        any {
+            any a: Word { any b: Word { self.words(a, b) } },
+            any c: Change { self.use_word(c) },
+            any b: Birth { any r: Route { self.codex(b, r) } },
+            any m: Mark { self.caller(m) },
+        }
+    }
+    fn only_the_main_caller(self) -> Bool { self.reply == if self.#allowed { Here } else { Denied } }
+}
+
+model callers {
+    const BROKEN = {};
+    init = Calls::init;
+    next = Calls::next;
+    invariants = [Calls::only_the_main_caller];
+}
+
+model without_a_word {
+    ..callers;
+    const BROKEN = {NoWord};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model main_overrules_subagent {
+    ..callers;
+    const BROKEN = {SubFirst};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model first_word_wins {
+    ..callers;
+    const BROKEN = {SubLast};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model a_script_can_vouch {
+    ..callers;
+    const BROKEN = {IndirectWord};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model no_hook_conversation {
+    ..callers;
+    const BROKEN = {NoConversation};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model a_second_call {
+    ..callers;
+    const BROKEN = {Used};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model another_tool_use {
+    ..callers;
+    const BROKEN = {OtherId};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model another_tool {
+    ..callers;
+    const BROKEN = {OtherTool};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model another_tab {
+    ..callers;
+    const BROKEN = {OtherTab};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model no_deadline {
+    ..callers;
+    const BROKEN = {Time};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model words_survive_restart {
+    ..callers;
+    const BROKEN = {Boot};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model new_root_keeps_word {
+    ..callers;
+    const BROKEN = {Process};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model ended_can_write {
+    ..callers;
+    const BROKEN = {Ended};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model unmanaged_can_write {
+    ..callers;
+    const BROKEN = {Agent};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model background_can_write {
+    ..callers;
+    const BROKEN = {Background};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model copy_can_write {
+    ..callers;
+    const BROKEN = {Copy};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model unknown_first_can_write {
+    ..callers;
+    const BROKEN = {Gap};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model a_script_can_call {
+    ..callers;
+    const BROKEN = {Script};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model wrong_harness_can_write {
+    ..callers;
+    const BROKEN = {Harness};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model a_script_can_start {
+    ..callers;
+    const BROKEN = {IndirectStart};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model a_subagent_can_start {
+    ..callers;
+    const BROKEN = {SubStart};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model start_alone_counts {
+    ..callers;
+    const BROKEN = {OnlyStart};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model session_instead_of_thread {
+    ..callers;
+    const BROKEN = {WrongThread};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model non_user_thread {
+    ..callers;
+    const BROKEN = {NotUser};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model forgets_a_fork {
+    ..callers;
+    const BROKEN = {Fork};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model all_resumes_are_good {
+    ..callers;
+    const BROKEN = {Resume};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model shares_origins {
+    ..callers;
+    const BROKEN = {Share};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model manual_resume_inherits {
+    ..callers;
+    const BROKEN = {Local};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model inherits_other_origins {
+    ..callers;
+    const BROKEN = {Whole};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model loses_known_origin {
+    ..callers;
+    const BROKEN = {Lost};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model takes_an_unknown_thread {
+    ..callers;
+    const BROKEN = {Trust};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model takes_the_mark_from_arguments {
+    ..callers;
+    const BROKEN = {Args};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model assumes_user_without_source {
+    ..callers;
+    const BROKEN = {AssumesUser};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model falls_back_to_session_id {
+    ..callers;
+    const BROKEN = {Fallback};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+model a_string_is_a_turn {
+    ..callers;
+    const BROKEN = {Bare};
+    expect = invariant(Calls::only_the_main_caller);
+}
+
+test callers_drive {
+    model = callers;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "handoff_callers"];
+    coverage = strict;
+    seeds = 24;
+    steps = 32;
+    shrink = false;
+    expect = ok;
+}
+
+test without_a_word {
+    ..callers_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_callers", "without_a_word"];
+    expect = diverges;
+}
+
+test main_overrules_subagent {
+    ..without_a_word;
+    args = ["handoff_callers", "main_overrules_subagent"];
+}
+
+test first_word_wins {
+    ..without_a_word;
+    args = ["handoff_callers", "first_word_wins"];
+}
+
+test a_script_can_vouch {
+    ..without_a_word;
+    args = ["handoff_callers", "a_script_can_vouch"];
+}
+
+test no_hook_conversation {
+    ..without_a_word;
+    args = ["handoff_callers", "no_hook_conversation"];
+}
+
+test a_second_call {
+    ..without_a_word;
+    args = ["handoff_callers", "a_second_call"];
+}
+
+test another_tool_use {
+    ..without_a_word;
+    args = ["handoff_callers", "another_tool_use"];
+}
+
+test another_tool {
+    ..without_a_word;
+    args = ["handoff_callers", "another_tool"];
+}
+
+test another_tab {
+    ..without_a_word;
+    args = ["handoff_callers", "another_tab"];
+}
+
+test no_deadline {
+    ..without_a_word;
+    args = ["handoff_callers", "no_deadline"];
+}
+
+test words_survive_restart {
+    ..without_a_word;
+    args = ["handoff_callers", "words_survive_restart"];
+}
+
+test new_root_keeps_word {
+    ..without_a_word;
+    args = ["handoff_callers", "new_root_keeps_word"];
+}
+
+test ended_can_write {
+    ..without_a_word;
+    args = ["handoff_callers", "ended_can_write"];
+}
+
+test unmanaged_can_write {
+    ..without_a_word;
+    args = ["handoff_callers", "unmanaged_can_write"];
+}
+
+test background_can_write {
+    ..without_a_word;
+    args = ["handoff_callers", "background_can_write"];
+}
+
+test copy_can_write {
+    ..without_a_word;
+    args = ["handoff_callers", "copy_can_write"];
+}
+
+test unknown_first_can_write {
+    ..without_a_word;
+    args = ["handoff_callers", "unknown_first_can_write"];
+}
+
+test a_script_can_call {
+    ..without_a_word;
+    args = ["handoff_callers", "a_script_can_call"];
+}
+
+test wrong_harness_can_write {
+    ..without_a_word;
+    args = ["handoff_callers", "wrong_harness_can_write"];
+}
+
+test a_script_can_start {
+    ..without_a_word;
+    args = ["handoff_callers", "a_script_can_start"];
+}
+
+test a_subagent_can_start {
+    ..without_a_word;
+    args = ["handoff_callers", "a_subagent_can_start"];
+}
+
+test start_alone_counts {
+    ..without_a_word;
+    args = ["handoff_callers", "start_alone_counts"];
+}
+
+test session_instead_of_thread {
+    ..without_a_word;
+    args = ["handoff_callers", "session_instead_of_thread"];
+}
+
+test non_user_thread {
+    ..without_a_word;
+    args = ["handoff_callers", "non_user_thread"];
+}
+
+test forgets_a_fork {
+    ..without_a_word;
+    args = ["handoff_callers", "forgets_a_fork"];
+}
+
+test all_resumes_are_good {
+    ..without_a_word;
+    args = ["handoff_callers", "all_resumes_are_good"];
+}
+
+test shares_origins {
+    ..without_a_word;
+    args = ["handoff_callers", "shares_origins"];
+}
+
+test manual_resume_inherits {
+    ..without_a_word;
+    args = ["handoff_callers", "manual_resume_inherits"];
+}
+
+test inherits_other_origins {
+    ..without_a_word;
+    args = ["handoff_callers", "inherits_other_origins"];
+}
+
+test loses_known_origin {
+    ..without_a_word;
+    args = ["handoff_callers", "loses_known_origin"];
+}
+
+test takes_an_unknown_thread {
+    ..without_a_word;
+    args = ["handoff_callers", "takes_an_unknown_thread"];
+}
+
+test takes_the_mark_from_arguments {
+    ..without_a_word;
+    args = ["handoff_callers", "takes_the_mark_from_arguments"];
+}
+
+test assumes_user_without_source {
+    ..without_a_word;
+    args = ["handoff_callers", "assumes_user_without_source"];
+}
+
+test falls_back_to_session_id {
+    ..without_a_word;
+    args = ["handoff_callers", "falls_back_to_session_id"];
+}
+
+test a_string_is_a_turn {
+    ..without_a_word;
+    args = ["handoff_callers", "a_string_is_a_turn"];
+}

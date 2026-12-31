@@ -6,6 +6,7 @@
 pub mod adapter;
 pub mod project;
 mod view;
+pub mod writer;
 
 pub use view::*;
 

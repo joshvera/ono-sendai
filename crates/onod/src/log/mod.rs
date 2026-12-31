@@ -99,6 +99,33 @@ impl Log {
         }
         self.publish(Session::new(id, harness, boot).placed(place, names, start))
     }
+    /// Publish a managed open and its inherited origin in one checkpoint.
+    pub fn place_planned(
+        &mut self,
+        id: &str,
+        boot: &str,
+        tab: String,
+        plan: crate::requests::Plan,
+    ) -> io::Result<()> {
+        if self.sessions.contains_key(id) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let place = Place {
+            tab,
+            cwd: plan.cwd,
+            config_dir: Some(plan.config_dir),
+            resumed_from: plan.resumed_from,
+            by_hand: None,
+            effort_only: plan.effort_only,
+            report_tool: plan.report_tool,
+        };
+        let names = Names::opened(plan.label, plan.opened_as == ono_rex::OpenedAs::Split);
+        let mut session = Session::new(id, plan.harness, boot).placed(place, names, plan.start);
+        if let Some(origin) = plan.inherited {
+            session.threads.inherit(origin);
+        }
+        self.publish(session)
+    }
     /// Keep the session until it has ended and the worker has all its events.
     pub fn erase(&mut self, id: &str) -> io::Result<()> {
         self.update(id, |s| {

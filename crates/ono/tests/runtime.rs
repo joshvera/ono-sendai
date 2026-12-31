@@ -562,6 +562,7 @@ fn lost_open(rig: &mut Rig, session: &str) {
         cwd: rig.file(""),
         config_dir: rig.config(),
         resumed_from: None,
+        inherited: None,
         label: None,
         key: "key".into(),
         opened_as: ono_rex::OpenedAs::Tab,

@@ -7,16 +7,13 @@
 //! abandoned never counts for the turn after it, and nothing is sent a second time from here.
 use crate::{Outcome, args::Args, config::State};
 use ono_handoff::names::Scope;
-use ono_harnesses::{event::ReportState, report};
+use ono_harnesses::{event::ReportState, handoff::Call, report};
 use onod::{
     handoff::{self, Known, KnownOf, adapter::Limits},
     ipc::{self, Receiver, Request, Response},
     report::{MOST, Mark, Summary},
 };
-use serde::{
-    Deserialize, Serialize,
-    de::{DeserializeOwned, IgnoredAny},
-};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -344,15 +341,6 @@ struct Initialize {
 struct Cancelled {
     #[serde(rename = "requestId")]
     id: RequestId,
-}
-#[derive(Deserialize)]
-struct Call {
-    name: String,
-    #[serde(default)]
-    arguments: Value,
-    /// What the harness has put beside the call. Only which marks there are counts.
-    #[serde(rename = "_meta")]
-    meta: Option<BTreeMap<String, IgnoredAny>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

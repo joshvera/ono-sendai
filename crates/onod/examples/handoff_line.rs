@@ -95,6 +95,7 @@ impl Driver {
             cwd: self.dir.0.clone(),
             config_dir: self.dir.0.clone(),
             resumed_from: Some(before.into()),
+            inherited: None,
             label: None,
             key: format!("open-{id}"),
             opened_as: OpenedAs::Tab,

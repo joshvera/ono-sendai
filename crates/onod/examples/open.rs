@@ -400,6 +400,7 @@ impl Driver {
                     cwd: "/".into(),
                     config_dir: "/".into(),
                     resumed_from: None,
+                    inherited: None,
                     label: None,
                     key: format!("key-{}", self.round),
                     opened_as: OpenedAs::Split,

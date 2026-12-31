@@ -24,6 +24,8 @@ pub struct Plan {
     pub cwd: PathBuf,
     pub config_dir: PathBuf,
     pub resumed_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited: Option<crate::handoff::writer::Inherited>,
     /// What the agent was called then.
     pub label: Option<String>,
     // The rest tells what became of the open if Rex does not answer.
@@ -156,6 +158,7 @@ mod tests {
             cwd: "/".into(),
             config_dir: "/".into(),
             resumed_from: None,
+            inherited: None,
             label: None,
             key: "key".into(),
             opened_as: OpenedAs::Tab,
@@ -188,6 +191,7 @@ mod tests {
             cwd: state.clone(),
             config_dir: state.clone(),
             resumed_from: Some("other".into()),
+            inherited: None,
             label: Some("Fix login".into()),
             key: "key".into(),
             opened_as: OpenedAs::Split,

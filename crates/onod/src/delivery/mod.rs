@@ -297,6 +297,14 @@ pub struct Session {
     place: Option<Place>,
     #[serde(default)]
     conversation: Option<Conversation>,
+    /// Only the hooks from the tab's own process can establish a writer.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::handoff::writer::Threads::empty"
+    )]
+    pub(crate) threads: crate::handoff::writer::Threads,
+    #[serde(skip)]
+    pub(crate) words: crate::handoff::writer::Words,
     /// The process of Claude Code's daemon in which the conversation goes on, once a prompt
     /// from onod has proved it.
     #[serde(default)]
@@ -473,6 +481,8 @@ impl Session {
             harness,
             place: None,
             conversation: None,
+            threads: Default::default(),
+            words: Default::default(),
             background: None,
             elsewhere: false,
             moved: None,

@@ -400,6 +400,7 @@ mod tests {
             cwd: state.clone(),
             config_dir: state.clone(),
             resumed_from: None,
+            inherited: None,
             label: None,
             key: "key".into(),
             opened_as: OpenedAs::Tab,

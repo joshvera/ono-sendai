@@ -46,6 +46,8 @@ const files = {
   parking: "crates/onod/src/engine/parking.rs",
   // What an agent reads of its project's tasks.
   handoff: "crates/onod/src/handoff.rs",
+  writer: "crates/onod/src/handoff/writer.rs",
+  signs: "crates/ono-harnesses/src/handoff.rs",
   handoffView: "crates/onod/src/handoff/view.rs",
   handoffProject: "crates/onod/src/handoff/project.rs",
   adapter: "crates/onod/src/handoff/adapter.rs",
@@ -62,6 +64,42 @@ const files = {
 };
 // [module, unique expression, replacement]
 const rules = {
+  // The writing caller of specs/handoff-callers.spock.
+  takes_the_mark_from_arguments: ["signs", "let meta = self.meta.as_ref()?;", "let supplied: BTreeMap<String, Value> = serde_json::from_value(self.arguments.clone()).unwrap_or_default(); let meta = self.meta.as_ref().unwrap_or(&supplied);"],
+  assumes_user_without_source: ["signs", "turn.get(\"thread_source\")?.as_str()? == \"user\"", "turn.get(\"thread_source\").is_none_or(|source| source == \"user\")"],
+  falls_back_to_session_id: ["signs", "id(turn.get(\"thread_id\")?)?", "id(turn.get(\"thread_id\").or_else(|| turn.get(\"session_id\"))?)?"],
+  a_string_is_a_turn: ["signs", "(None, Some(turn)) if turn.get(\"thread_source\")?", "(None, Some(turn)) if turn.is_string() => Sign::Codex { thread_id: id(turn)? }, (None, Some(turn)) if turn.get(\"thread_source\")?"],
+  without_a_word: ["writer", "            found\n", "            found.or_else(|| log.session(tab).ok()?.conversation().map(|c| c.id.clone()))\n"],
+  main_overrules_subagent: ["writer", "word.grant = None;", "word.grant = grant.clone();"],
+  first_word_wins: ["writer", "if word.grant != grant {", "if false {"],
+  a_script_can_vouch: ["writer", "caller::started_by(caller, roots) else {\n        return Ok(());", "caller::started_by(caller, roots).or_else(|e| match note { Note::Claude { .. } => caller::session_of(caller, roots), _ => Err(e) }) else { return Ok(());"],
+  no_hook_conversation: ["signs", "id(input.get(\"session_id\")?)?", "id(input.get(\"session_id\")?).unwrap_or_default()"],
+  a_second_call: ["writer", "word.grant.take()", "word.grant.clone()"],
+  another_tool_use: ["writer", "words.get_mut(&tool_use_id)", "words.values_mut().next()"],
+  another_tool: ["writer", "&& tool == write.tool", "&& true"],
+  another_tab: ["writer", "let mut found = None;", "let mut found = None; let tab = log.sessions().find(|s| s.words.0.contains_key(&tool_use_id)).map(|s| s.id().to_owned()).unwrap_or_else(|| tab.to_owned()); let tab = tab.as_str();"],
+  no_deadline: ["writer", "now < word.until", "now <= word.until"],
+  words_survive_restart: ["mod", "#[serde(skip)]\n    pub(crate) words:", "#[serde(default)]\n    pub(crate) words:"],
+  new_root_keeps_word: ["writer", "word.root == root && now", "now"],
+  ended_can_write: ["writer", "!session.ended()\n        && session.is_managed()", "session.is_managed()"],
+  unmanaged_can_write: ["writer", "&& session.is_managed()", ""],
+  background_can_write: ["writer", "&& !session.goes_on_elsewhere()", ""],
+  copy_can_write: ["writer", "&& session.copy().is_none()", ""],
+  unknown_first_can_write: ["writer", "log.first_session(tab)? else", "log.first_session(tab)?.or(Some(tab.into())) else"],
+  a_script_can_call: ["writer", "caller::started_by(caller, roots) else {\n        return Ok(Err(Refused::NoTab));", "caller::session_of(caller, roots) else { return Ok(Err(Refused::NoTab));"],
+  wrong_harness_can_write: ["writer", "        _ => None,\n    };", "        _ => Some(tab.to_owned()),\n    };"],
+  a_script_can_start: ["writer", "caller::started_by(caller, roots) else {\n        return Ok(());", "caller::started_by(caller, roots).or_else(|e| match note { Note::Codex { .. } => caller::session_of(caller, roots), _ => Err(e) }) else { return Ok(());"],
+  a_subagent_can_start: ["signs", "Harness::Codex if !subagent =>", "Harness::Codex =>"],
+  start_alone_counts: ["writer", "s.threads.observe(thread, event);", "if event != ThreadEvent::Prompt { s.threads.observe(thread, event); }"],
+  session_instead_of_thread: ["signs", "id(turn.get(\"thread_id\")?)?", "id(turn.get(\"session_id\")?)?"],
+  non_user_thread: ["signs", "turn.get(\"thread_source\")?.as_str()? == \"user\"", "turn.get(\"thread_source\")?.is_string()"],
+  forgets_a_fork: ["writer", "self.origins.insert(thread.clone(), Origin::Fork);", "self.origins.insert(thread.clone(), Origin::Startup);"],
+  all_resumes_are_good: ["writer", "ThreadEvent::Resume | ThreadEvent::Prompt => {}", "ThreadEvent::Resume => {self.origins.insert(thread.clone(), Origin::Startup);}, ThreadEvent::Prompt => {}"],
+  shares_origins: ["writer", "session.threads.allows(&thread_id)", "log.sessions().any(|s| s.threads.allows(&thread_id))"],
+  manual_resume_inherits: ["writer", "by == OpenedBy::Person || ", ""],
+  inherits_other_origins: ["log", "if let Some(origin) = plan.inherited {", "if let Some(old) = session.place().and_then(|p| p.resumed_from.as_ref()).and_then(|id| self.sessions.get(id)) { session.threads = old.threads.clone(); } else if let Some(origin) = plan.inherited {"],
+  loses_known_origin: ["mod", "#[serde(\n        default,\n        skip_serializing_if = \"crate::handoff::writer::Threads::empty\"\n    )]", "#[serde(skip)]"],
+  takes_an_unknown_thread: ["writer", "self.origins.get(thread) == Some(&Origin::Startup)", "self.origins.get(thread) != Some(&Origin::Fork)"],
   // The first session of a line, from specs/handoff-line.spock. The three paths
   // meet in forget: erased, timed out after the last ack, refused with events left.
   no_note_on_erase: ["line", "if let Some(first) = first {", "if let Some(first) = first.filter(|_| !self.sessions[id].erasable()) {"],
@@ -598,7 +636,7 @@ if (moduleName === "control") {
   tree(rex + "/src").forEach(path => copy(path));
   manifest = withRex(manifest);
 }
-if (["table", "kinds", "control", "agy", "claude", "context", "tool", "tab", "parked"].includes(moduleName)) {
+if (["table", "kinds", "control", "agy", "claude", "context", "tool", "tab", "parked", "signs"].includes(moduleName)) {
   const table = "crates/ono-harnesses";
   const harnesses = absolute(read(table + "/Cargo.toml"));
   put(table + "/Cargo.toml", (moduleName === "control" ? withRex(harnesses) : harnesses)
@@ -638,6 +676,8 @@ if (isOfOno) {
   copy("crates/onod/examples/handoff_adapter/asking.rs");
   copy("crates/onod/examples/handoff_adapter/runs.rs");
   copy("crates/onod/tests/common/adapters.rs");
+} else if (model === "handoff_callers") {
+  copy("crates/onod/examples/handoff_callers.rs", "crates/onod/examples/" + example + ".rs");
 } else if (model === "handoff_line") {
   copy("crates/onod/examples/handoff_line.rs", "crates/onod/examples/" + example + ".rs");
 } else if (["handoff_reads", "a_prompt_is_out", "a_revision_is_lost"].includes(model)) {

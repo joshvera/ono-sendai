@@ -43,6 +43,7 @@ export const drives = [
   "specs/failure-causes.spock",
   "specs/handoff-adapter.spock",
   "specs/handoff-answers.spock",
+  "specs/handoff-callers.spock",
   "specs/handoff-entries.spock",
   "specs/handoff-line.spock",
   "specs/handoff-lookups.spock",
@@ -91,7 +92,12 @@ const largeSpecs = [
 ];
 
 // Each takes so long that nothing else fits beside it under the job's time limit.
-const aloneDrives = ["crates/onod/drive/agy-start.spock", "crates/onod/drive/park.spock", "crates/onod/drive/report-status.spock"];
+const aloneDrives = [
+  "crates/onod/drive/agy-start.spock",
+  "crates/onod/drive/park.spock",
+  "crates/onod/drive/report-status.spock",
+  "specs/handoff-callers.spock",
+];
 
 const RUST_DRIVE_SHARDS = 3;
 // With three shards, handoff-adapter and settle shared a job that hit 30 minutes.
@@ -124,7 +130,7 @@ function driveShards(files) {
   const alone = files.filter(file => aloneDrives.includes(file));
   const rust = files.filter(file => rustDrives.includes(file) && !aloneDrives.includes(file));
   const slow = files.filter(file => slowSpecDrives.includes(file));
-  const rest = files.filter(file => !rustDrives.includes(file) && !slowSpecDrives.includes(file));
+  const rest = files.filter(file => !aloneDrives.includes(file) && !rustDrives.includes(file) && !slowSpecDrives.includes(file));
   return [
     ...alone.map(file => ({ name: basename(file, ".spock"), files: file })),
     ...groupShards(rust, "rust", RUST_DRIVE_SHARDS),

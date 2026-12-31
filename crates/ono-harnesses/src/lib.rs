@@ -6,6 +6,7 @@ mod composer;
 mod context;
 pub mod event;
 pub mod failure;
+pub mod handoff;
 pub mod history;
 mod hook;
 pub mod install;
