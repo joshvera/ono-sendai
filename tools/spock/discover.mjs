@@ -25,11 +25,13 @@ const slowSpecDrives = [
   "specs/heavy-switch.spock",
   "specs/host-watch.spock",
   "specs/pr-bundles.spock",
+  "specs/pr-watch.spock",
   "specs/report-tool.spock",
   "specs/rex-answers.spock",
   "specs/run-watch.spock",
   "specs/settle.spock",
   "specs/waiting-prompts.spock",
+  "specs/wake-batching.spock",
 ];
 export const drives = [
   ...find("tools/spock/drive/*.spock"),
@@ -69,14 +71,27 @@ export const drives = [
 ];
 
 export const specs = find("specs/**/*.spock");
-// These take minutes each. All others together take about three.
-const largeSpecs = ["specs/delivery.spock", "specs/handoff-answers.spock", "specs/handoff-record-commit.spock", "specs/handoff-recovery.spock", "specs/handoff-store.spock", "specs/ono-otp.spock", "specs/pr-bundles.spock", "specs/role-timer.spock", "specs/waiting-prompts.spock"];
+// Give the largest checks their own runners.
+const largeSpecs = [
+  "specs/delivery.spock",
+  "specs/handoff-answers.spock",
+  "specs/handoff-inbox.spock",
+  "specs/handoff-record-commit.spock",
+  "specs/handoff-recovery.spock",
+  "specs/handoff-store.spock",
+  "specs/ono-otp.spock",
+  "specs/pr-bundles.spock",
+  "specs/role-timer.spock",
+  "specs/waiting-prompts.spock",
+];
 
 // Each takes so long that nothing else fits beside it under the job's time limit.
 const aloneDrives = ["crates/onod/drive/agy-start.spock", "crates/onod/drive/park.spock", "crates/onod/drive/report-status.spock"];
 
 const RUST_DRIVE_SHARDS = 3;
-const SLOW_SPEC_DRIVE_SHARDS = 3;
+// With three shards, handoff-adapter and settle shared a job that hit 30 minutes.
+const SLOW_SPEC_DRIVE_SHARDS = 5;
+const OTHER_SPEC_SHARDS = 2;
 
 /** Split `files` into at most `count` balanced shards using round-robin. */
 function groupShards(files, prefix, count) {
@@ -87,7 +102,7 @@ function groupShards(files, prefix, count) {
     .map((group, index) => ({ name: `${prefix}-${index + 1}`, files: group.join(" ") }));
 }
 
-/** One shard for each file in `alone`, and one named `rest` for the others. */
+/** Even without the inbox the remaining specs can take 17 of the 20 minutes. */
 function shards(files, alone) {
   const rest = files.filter(file => !alone.includes(file));
   return [
@@ -95,7 +110,7 @@ function shards(files, alone) {
       name: file.startsWith("crates/") ? `${file.split("/")[1]}-${basename(file, ".spock")}` : basename(file, ".spock"),
       files: file,
     })),
-    ...(rest.length ? [{ name: "rest", files: rest.join(" ") }] : []),
+    ...groupShards(rest, "rest", OTHER_SPEC_SHARDS),
   ];
 }
 

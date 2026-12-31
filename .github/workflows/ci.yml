@@ -47,7 +47,8 @@ jobs:
     name: spock-specs (${{ matrix.shard.name }})
     needs: discover
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The inbox can take about 16 minutes on a slower runner.
+    timeout-minutes: ${{ matrix.shard.name == 'handoff-inbox' && 30 || 20 }}
     strategy:
       fail-fast: false
       matrix:
