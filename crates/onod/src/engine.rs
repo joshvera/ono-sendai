@@ -23,6 +23,7 @@ use ono_harnesses::{
     Agy, Claude, Codex, HarnessAdapter, HarnessError, Hook, LaunchRequest, Moment,
     ORCHESTRATOR_AUTOCOMPACT_TOKENS, Pi, Start,
     event::*,
+    parked,
     report::{self, Lacks},
     trust::TrustedWorkspace,
 };
@@ -1761,6 +1762,24 @@ impl Engine {
         }
         let conversation = background::latest(said)
             .ok_or_else(|| format!("session {old} never had a conversation"))?;
+        if open.harness == Harness::Claude {
+            // A person can have resumed it by hand. Two would write to one transcript.
+            let started = |pid| ProcessIdentity::of(pid).map(|process| process.started / 1000);
+            match parked::running(&open.config_dir, &conversation.id, started) {
+                Ok(None) => {}
+                Ok(Some(pid)) => {
+                    return Err(format!(
+                        "its conversation is open in another Claude Code (pid {pid}): end that \
+                         one first"
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "cannot tell whether its conversation is open elsewhere: {e}"
+                    ));
+                }
+            }
+        }
         Ok(Some(conversation))
     }
 
