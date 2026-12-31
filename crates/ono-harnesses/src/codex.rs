@@ -323,10 +323,14 @@ impl HarnessAdapter for Codex {
         &self,
         hook: &Hook,
         assignment: &Assignment,
+        report_tool: Option<&str>,
     ) -> Result<Vec<u8>, HarnessError> {
         // Codex moves long text to a file by itself.
         hook.takes_context()?;
-        Ok(hook::additional_context(hook, assignment_text(assignment)))
+        Ok(hook::additional_context(
+            hook,
+            assignment_text(assignment, report_tool),
+        ))
     }
 
     fn conversation_id<'a>(&self, hook: &'a Hook) -> &'a str {

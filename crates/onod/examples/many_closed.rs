@@ -132,6 +132,7 @@ impl Driver {
                 resumed_from: None,
                 by_hand: None,
                 effort_only: false,
+                report_tool: false,
             };
             log.place(name, Harness::Pi, "boot", place, Names::default(), None)?;
             log.reconcile(name, "boot", &mut One(&mut rex, name), &time)?;

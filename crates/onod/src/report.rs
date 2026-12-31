@@ -94,6 +94,9 @@ impl fmt::Display for Refused {
 /// The session that a report is for. Any process can reach the socket and say anything, and
 /// nested agents and scripts run in the same tab. So it has to be the tab's root process
 /// itself that has started the caller, and nothing the caller says makes it anybody's.
+///
+/// That tells the tab and not who in it wanted the report: a command that takes the place of
+/// the agent's shell (`exec`) is the agent's own child too, and can leave out any mark.
 pub fn whose<'a>(
     log: &Log,
     roots: &'a Roots,

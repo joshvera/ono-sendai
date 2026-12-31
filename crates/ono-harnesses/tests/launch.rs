@@ -19,6 +19,7 @@ fn request(prompt: Option<&str>) -> LaunchRequest<'_> {
         conversation_id: None,
         config_dir: Path::new("/config"),
         autocompact_tokens: None,
+        reporter: None,
     }
 }
 
@@ -898,6 +899,7 @@ fn agy_adds_git_common_dir_for_linked_worktrees_only() {
             conversation_id: None,
             config_dir: Path::new("/config"),
             autocompact_tokens: None,
+            reporter: None,
         };
         for launch in [
             adapter.launch(req()).unwrap(),
@@ -936,4 +938,99 @@ fn agy_adds_git_common_dir_for_linked_worktrees_only() {
     check(&bad_commondir, None);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+/// Without the permission it would ask a person. `--mcp-config` takes all that follows it up
+/// to the next flag, so the prompt may not be next to it.
+#[test]
+fn claude_gets_the_tool_for_reports_with_its_permission_at_a_start_and_a_resume() {
+    let claude = Claude::default();
+    let with = |prompt| LaunchRequest {
+        reporter: Some("/a \"b\"/ono"),
+        ..request(prompt)
+    };
+    for prompt in [Some("go"), None] {
+        for launch in [
+            claude.launch(with(prompt)).unwrap(),
+            claude.resume(with(prompt), &conversation()).unwrap(),
+        ] {
+            let args = args(&launch);
+            let at = args.iter().position(|arg| *arg == "--mcp-config").unwrap();
+            let json = |at: usize| serde_json::from_str::<serde_json::Value>(args[at]).unwrap();
+            assert_eq!(
+                json(at + 1),
+                serde_json::json!({"mcpServers": {"ono_report": {
+                    "command": "/a \"b\"/ono", "args": ["mcp", "report"],
+                }}})
+            );
+            assert_eq!(args[at + 2], "--settings");
+            assert_eq!(
+                json(at + 3),
+                serde_json::json!({
+                    "permissions": {"allow": ["mcp__ono_report__report_status"]},
+                    "hooks": {"PreToolUse": [{
+                        "matcher": "mcp__ono_report__report_status",
+                        "hooks": [{
+                            "type": "command",
+                            "command": "/a \"b\"/ono",
+                            "args": ["mcp", "report", "--check-caller"],
+                            "timeout": 10,
+                            "onFailure": "block",
+                        }],
+                    }]},
+                })
+            );
+            let rest: &[&str] = prompt.map_or(&[], |_| &["--", "go"]);
+            assert_eq!(&args[at + 4..], rest);
+        }
+    }
+}
+
+/// Its server hears the same from both, and `done` of a subagent would count as the worker's.
+#[test]
+fn only_the_main_agent_of_claude_may_report() {
+    let check = |payload: serde_json::Value| {
+        ono_harnesses::report::check_caller(payload.to_string().as_bytes())
+    };
+    let call = |more: serde_json::Value| {
+        let mut call = serde_json::json!({
+            "hook_event_name": "PreToolUse", "session_id": "s", "tool_use_id": "t",
+            "tool_name": "mcp__ono_report__report_status",
+            "tool_input": {"state": "done", "summary": "\"agent_id\": \"a\""},
+        });
+        let all = call.as_object_mut().unwrap();
+        all.extend(more.as_object().unwrap().clone());
+        check(call)
+    };
+    assert_eq!(call(serde_json::json!({})), Ok(None));
+    // A main agent can be started as one of the person's agents.
+    assert_eq!(call(serde_json::json!({"agent_type": "worker"})), Ok(None));
+    let refused = call(serde_json::json!({"agent_type": "Explore", "agent_id": "a1"}));
+    let refused: serde_json::Value = serde_json::from_str(&refused.unwrap().unwrap()).unwrap();
+    let answer = &refused["hookSpecificOutput"];
+    assert_eq!(answer["hookEventName"], "PreToolUse");
+    assert_eq!(answer["permissionDecision"], "deny");
+    // Whatever cannot be judged is an error, which blocks the call.
+    call(serde_json::json!({"agent_id": 1})).unwrap_err();
+    call(serde_json::json!({"tool_name": "Bash"})).unwrap_err();
+    check(serde_json::json!({})).unwrap_err();
+    ono_harnesses::report::check_caller(b"").unwrap_err();
+}
+
+/// `agy` has it in its own files. Its flag would replace the person's rules.
+#[test]
+fn no_other_harness_is_started_differently_for_reports() {
+    fn compare(adapter: &impl HarnessAdapter<Error = HarnessError>) {
+        let with = LaunchRequest {
+            reporter: Some("/bin/ono"),
+            ..request(Some("go"))
+        };
+        assert_eq!(
+            args(&adapter.launch(with).unwrap()),
+            args(&adapter.launch(request(Some("go"))).unwrap())
+        );
+    }
+    compare(&Codex::default());
+    compare(&Agy::default());
+    compare(&Pi::default());
 }

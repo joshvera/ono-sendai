@@ -3,7 +3,7 @@
 //! Until cutover Axo owns the default directories, so they are refused unless
 //! `allow_default(true)` is set. Only ono's own entries are ever changed, and a
 //! file that cannot be understood is left alone.
-use crate::{codex, event::Harness};
+use crate::{codex, event::Harness, report, trust::pretty};
 use serde_json::{Map, Value, json};
 use std::{
     fmt,
@@ -124,7 +124,8 @@ impl Installer {
     }
 
     /// Adds or updates ono's hooks and returns the file they are in.
-    /// `config_dir` is the same directory that a launch is given.
+    /// `config_dir` is the same directory that a launch is given. `agy` also gets the tool
+    /// with which it reports, and the permission to use it.
     pub fn install(&self, harness: Harness, config_dir: &Path) -> Result<PathBuf, InstallError> {
         self.apply(harness, config_dir, true)
     }
@@ -140,7 +141,7 @@ impl Installer {
         config_dir: &Path,
         enabled: bool,
     ) -> Result<PathBuf, InstallError> {
-        let path = self.target(harness, config_dir)?;
+        let path = self.target(config_dir, file(harness))?;
         let before = read(&path)?;
         if harness == Harness::Pi {
             return self.apply_extension(path, before, enabled);
@@ -151,27 +152,39 @@ impl Installer {
             Harness::Agy => self.edit_agy(&path, &mut new, enabled)?,
             _ => self.edit_groups(&path, &mut new, harness, enabled)?,
         }
-        // An unchanged file is not rewritten, whatever its formatting.
-        if new != old {
-            let mut text = serde_json::to_string_pretty(&Value::Object(new)).map_err(|error| {
-                InstallError::Unexpected {
-                    path: path.clone(),
-                    reason: error.to_string(),
-                }
-            })?;
-            text.push('\n');
-            replace(&path, before.as_deref(), &text)?;
+        let mut edits = vec![Edit::of(&path, before, old, new)?];
+        if harness == Harness::Agy {
+            edits.extend(self.agy_reports(config_dir, enabled)?);
         }
+        // The server is the last to come and the first to go.
+        if !enabled {
+            edits.reverse();
+        }
+        // Only now, so that one file that cannot be understood leaves all as they are.
+        edits.iter().try_for_each(Edit::write)?;
         Ok(path)
+    }
+
+    /// The permission, and then the server.
+    fn agy_reports(&self, home: &Path, enabled: bool) -> Result<Vec<Edit>, InstallError> {
+        let edit = |relative: &str| {
+            let path = self.target(home, relative)?;
+            let before = read(&path)?;
+            let old = parse(&path, before.as_deref())?;
+            let mut new = old.clone();
+            report::edit_agy(relative, &path, &mut new, &self.ono, enabled)?;
+            Edit::of(&path, before, old, new)
+        };
+        report::AGY_FILES.into_iter().map(edit).collect()
     }
 
     /// The file to change, with links resolved, so that writing neither
     /// replaces a link nor reaches a default directory through one.
-    fn target(&self, harness: Harness, config_dir: &Path) -> Result<PathBuf, InstallError> {
+    fn target(&self, config_dir: &Path, relative: &str) -> Result<PathBuf, InstallError> {
         if !config_dir.is_absolute() {
             return Err(InstallError::ConfigDirNotAbsolute(config_dir.to_owned()));
         }
-        let target = resolve(&config_dir.join(file(harness)))?;
+        let target = resolve(&config_dir.join(relative))?;
         if !self.allow_default {
             for (harness, root) in [
                 (Harness::Claude, ".claude"),
@@ -359,6 +372,32 @@ impl Installer {
             })?;
         }
         Ok(path)
+    }
+}
+
+/// What to write into one file.
+struct Edit {
+    path: PathBuf,
+    before: Option<String>,
+    /// None if nothing changes: such a file is not rewritten, whatever its formatting.
+    text: Option<String>,
+}
+impl Edit {
+    fn of(
+        path: &Path,
+        before: Option<String>,
+        old: Map<String, Value>,
+        new: Map<String, Value>,
+    ) -> Result<Self, InstallError> {
+        let text = (new != old).then(|| pretty(path, new)).transpose()?;
+        let path = path.to_owned();
+        Ok(Self { path, before, text })
+    }
+    fn write(&self) -> Result<(), InstallError> {
+        match &self.text {
+            Some(text) => replace(&self.path, self.before.as_deref(), text),
+            None => Ok(()),
+        }
     }
 }
 

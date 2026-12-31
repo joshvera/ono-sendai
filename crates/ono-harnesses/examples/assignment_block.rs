@@ -165,13 +165,16 @@ impl Text {
                 })
             }
             Block::New => {
-                let text = assignment_text(&Assignment {
-                    role: Role::Worker,
-                    project_id: Some("p1".into()),
-                    project_name: Some("Ono".into()),
-                    instructions: inside,
-                    revision: 7,
-                });
+                let text = assignment_text(
+                    &Assignment {
+                        role: Role::Worker,
+                        project_id: Some("p1".into()),
+                        project_name: Some("Ono".into()),
+                        instructions: inside,
+                        revision: 7,
+                    },
+                    Some("mcp__ono_report__report_status"),
+                );
                 let nonce = text.strip_prefix("<ono-assignment nonce=\"");
                 let nonce = nonce.and_then(|rest| rest.split_once('"'));
                 let nonce = nonce.ok_or("the block has no nonce")?.0.to_owned();

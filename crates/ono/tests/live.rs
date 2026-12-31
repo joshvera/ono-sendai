@@ -6,10 +6,10 @@
 mod support;
 
 use ono_harnesses::event::{
-    BusyState, DeliveryResult, EndReason, FailureCause, Harness, Lifecycle, Outcome, Role,
-    SubagentOutcome, Subagents,
+    BusyState, DeliveryResult, EndReason, Event, FailureCause, Harness, Lifecycle, Outcome,
+    ReportState, Role, SubagentOutcome, Subagents,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{fs, time::Duration};
 use support::{App, Rig, mail, until};
 
@@ -830,6 +830,122 @@ fn agy_resumes_with_a_launch_prompt_in_one_turn() {
     rig.turns(&id, 1);
     assert_eq!(told(&rig, &id), ["working", "completed", "ready"]);
     assert!(rig.in_request_of("Prompt two.", "Prompt one.") > 0);
+}
+
+const REPORT: &str = "mcp__ono_report__report_status";
+
+/// The model calls the tool in the turn of this prompt. Nobody is asked, though the person
+/// has allowed nothing.
+fn reports(rig: &Rig, id: &str, prompt: &str) {
+    let (state, summary) = (
+        ReportState::Blocked,
+        format!("Nothing works after {prompt}"),
+    );
+    // Claude Code names it among the tools that have to be fetched first.
+    let fetch = json!({"name": "ToolSearch", "arguments": {
+        "query": format!("select:{REPORT}"), "max_results": 1,
+    }});
+    let report = json!({"name": REPORT, "arguments": {"state": state, "summary": summary}});
+    rig.call_tool(&json!([[fetch], [report]]));
+    ask(rig, id, prompt);
+    let events = rig.events(id);
+    let ended = events.iter().rev().find_map(|e| match &e.event {
+        Lifecycle::TurnEnded { turn, .. } => Some(turn.clone()),
+        _ => None,
+    });
+    let turn = ended.expect("a turn that ended");
+    let expected = Lifecycle::Reported {
+        turn,
+        state,
+        summary,
+    };
+    assert!(
+        events.iter().any(|e| e.event == expected),
+        "{}\n{}",
+        rig.explain(id),
+        rig.screen(id)
+    );
+    let asks = |e: &Event| matches!(e.event, Lifecycle::Blocked { .. });
+    assert!(!events.iter().any(asks), "{events:?}");
+}
+
+#[test]
+#[ignore = "needs rex, node and the harness"]
+fn claude_reports_without_a_question_at_a_start_and_a_resume() {
+    let rig = Rig::start(Harness::Claude);
+    let file = rig.config().join("settings.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    settings["permissions"] = json!({"defaultMode": "default", "disableAutoMode": "disable"});
+    fs::write(&file, settings.to_string()).unwrap();
+
+    let old = rig.open();
+    rig.until_ready(&old);
+    rig.assign(&old, 1);
+    reports(&rig, &old, "Prompt one.");
+    assert_eq!(
+        rig.in_request_of("Prompt one.", &format!("call `{REPORT}` once")),
+        1
+    );
+    // An orchestrator is not asked for reports.
+    rig.assign_role(&old, 2, Role::Orchestrator);
+    ask(&rig, &old, "Prompt two.");
+    let last = rig.request_of("Prompt two.");
+    let block = &last[last.rfind("Role: orchestrator").unwrap()..];
+    assert!(!block.contains(&format!("call `{REPORT}` once")));
+
+    rig.signal(&old, "-HUP");
+    end(&rig, &old);
+    let id = rig.ono_ok(&["open", "--resume", &old]);
+    rig.pane(&id);
+    rig.until_ready(&id);
+    rig.assign(&id, 3);
+    reports(&rig, &id, "Prompt three.");
+}
+
+/// Its `done` would count as the worker's, whose tab may be closed for it.
+#[test]
+#[ignore = "needs rex, node and claude"]
+fn a_subagent_of_claude_cannot_report_for_the_worker() {
+    let rig = Rig::start(Harness::Claude);
+    rig.allow_jobs();
+    let id = rig.open();
+    rig.until_ready(&id);
+    rig.assign(&id, 1);
+    let subagent = json!({"name": "Agent", "arguments": {
+        "description": "side job", "prompt": "Work of the subagent.",
+        "subagent_type": "general-purpose", "run_in_background": false,
+    }});
+    let fetch = json!({"name": "ToolSearch", "arguments": {
+        "query": format!("select:{REPORT}"), "max_results": 1,
+    }, "without": "Start one."});
+    let report = json!({
+        "name": REPORT, "arguments": {"state": "done", "summary": "All done."},
+        "without": "Start one.",
+    });
+    rig.call_tool(&json!([[subagent], [fetch], [report]]));
+    ask(&rig, &id, "Start one.");
+    rig.wait(&id, "the refusal", || {
+        (rig.asked("Only the main agent reports. Do not try again") > 0).then_some(())
+    });
+    rig.until_status(&id, "done");
+    let events = rig.events(&id);
+    let is_report = |e: &Event| matches!(e.event, Lifecycle::Reported { .. });
+    assert!(!events.iter().any(is_report), "{events:?}");
+    // The worker itself still can.
+    reports(&rig, &id, "Prompt two.");
+}
+
+/// `ono hooks install` has given it the server and the permission.
+#[test]
+#[ignore = "needs rex, node and the harness"]
+fn agy_is_told_of_the_tool_by_its_own_name() {
+    let rig = Rig::start(Harness::Agy);
+    let id = rig.open();
+    rig.until_ready(&id);
+    rig.assign(&id, 1);
+    ask(&rig, &id, "Prompt one.");
+    let line = "call `ono_report/report_status` once";
+    assert_eq!(rig.in_request_of("Prompt one.", line), 1);
 }
 
 macro_rules! for_each_harness {

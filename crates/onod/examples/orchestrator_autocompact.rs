@@ -79,6 +79,7 @@ fn seed_ended_session(
         resumed_from: None,
         by_hand: None,
         effort_only: false,
+        report_tool: false,
     };
     log.place(id, harness, "boot", place, Names::default(), None)?;
     log.assign(id, assignment(role))?;
@@ -171,6 +172,7 @@ impl Rig {
             state: self.dir.clone(),
             rex: self.dir.join("no-rex.sock"),
             placeholder: vec![test.into()],
+            reporter: None,
             approvals: Approvals::at(self.dir.join("approval.json"), u32::MAX),
             decisions: Decisions::at(self.dir.join("settle.json"), u32::MAX),
             restarts: Restarts::at(self.dir.join("restart.json"), u32::MAX),
@@ -214,7 +216,7 @@ impl Rig {
             program: None,
             env: BTreeMap::new(),
         };
-        let launch = engine.opening_launch(&id, &open).unwrap().unwrap();
+        let (launch, _) = engine.opening_launch(&id, &open).unwrap().unwrap();
         let args: Vec<&str> = launch
             .args
             .iter()

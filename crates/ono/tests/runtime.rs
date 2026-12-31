@@ -568,6 +568,7 @@ fn lost_open(rig: &mut Rig, session: &str) {
         sent_ms: 0,
         instance: "an earlier one".into(),
         effort_only: false,
+        report_tool: false,
         start: None,
     };
     let mut requests = Requests::open(&state, &log).unwrap();

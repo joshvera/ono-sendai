@@ -301,6 +301,65 @@ fn hooks_install_default_and_remove_round_trip() {
     );
 }
 
+/// There will be a server for each job, so none is meant without its name.
+#[test]
+fn mcp_wants_the_name_of_a_server_that_there_is() {
+    let env = TempEnv::new();
+    for args in [
+        &["mcp"][..],
+        &["mcp", "ono_report"],
+        &["mcp", "--check-caller"],
+    ] {
+        let output = env.run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(output.stdout, b"", "{args:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("usage: ono mcp report"), "{error}");
+    }
+}
+
+/// An `agy` without them would stop at a question when it is done.
+#[test]
+fn hooks_status_says_whether_agy_can_report() {
+    let env = TempEnv::new();
+    let agys = env.home.join("agys");
+    let hooks = ["--harness", "agy", "--config-dir", agys.to_str().unwrap()];
+    let install = || {
+        let install = env.run(&[&["hooks", "install"][..], &hooks].concat());
+        assert!(install.status.success(), "{install:?}");
+    };
+    let status = |expected: &str| {
+        let status = env.run(&["hooks", "status"]);
+        let said = String::from_utf8(status.stdout).unwrap();
+        assert!(said.contains(expected), "{said}");
+        status.status.success()
+    };
+    let settings = agys.join(".gemini/antigravity-cli/settings.json");
+    let allowed = || {
+        let text = fs::read_to_string(&settings).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["permissions"]["allow"].clone()
+    };
+
+    install();
+    assert!(status("agy: can report"));
+    fs::write(
+        &settings,
+        json!({"permissions": {"allow": ["command(ls)"]}}).to_string(),
+    )
+    .unwrap();
+    assert!(!status("agy: cannot report how a turn went, since `mcp("));
+    install();
+    assert!(status("agy: can report"));
+    assert_eq!(
+        allowed(),
+        json!(["command(ls)", "mcp(ono_report/report_status)"])
+    );
+
+    let remove = env.run(&["hooks", "remove", "--harness", "agy"]);
+    assert!(remove.status.success(), "{remove:?}");
+    assert_eq!(allowed(), json!(["command(ls)"]));
+}
+
 fn line(said: &str, start: &str) -> String {
     let found = said.lines().find(|line| line.trim().starts_with(start));
     found

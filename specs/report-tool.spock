@@ -1,0 +1,498 @@
+// Who gets the tool with which an agent reports how a turn went, and who is told of it (RFD 0013, section 5).
+//
+// The agent has the tool if its process was started with the server, and can use it without a question if it was started
+// with the permission. Both are facts about that process, and nothing changes them later. `onod` writes down at the start
+// whether it has both. The assignment names the tool if that mark is there, and only to a worker.
+//
+// - Claude Code gets both from `onod` on its command line.
+// - `agy` reads both from its own files, which `ono hooks install` has written and the person can change. So `onod` looks
+//   there before each start.
+// - Codex and Pi do not get it.
+//
+// An agent that a person started, or an `onod` from before the tool, has no mark, whatever it has: `agy` reads its files
+// for each of them.
+//
+// The server of Claude Code cannot tell whether a subagent calls, so `onod` would take the report for the worker's. Claude
+// Code tells only a hook. So `onod` starts it with one that refuses a subagent's call, and that lets no call through if it
+// fails. `agy` marks such a call, and `onod` refuses it (`report-status.spock`).
+//
+// What this leaves out: a Claude Code whose person or administrator has turned hooks off, whose subagents can report; a
+// subagent that writes the call by hand in a shell and does not use the tool; whether the harness accepts the server at all (a policy can forbid it), files that change between
+// the look of `onod` and the start, and whether the agent does what it is told.
+//
+// The tests at the end replay this against the real code: the files that the installer wrote, `Engine::opening_launch`
+// with the command line, the log over restarts of `onod`, the answer to a real hook and the text that `onod` types.
+
+type Kind = | Claude | Agy | Codex | Pi
+type Role = | Worker | Orchestrator
+type Began = | Nothing | Opened | ByHand | Before
+type Heard = | Silence | Untold | Told
+// The last call of the tool in Claude Code: whose it was, and whether it got to the server.
+type Call = | Never | AgentsTaken | AgentsRefused | SubagentsTaken | SubagentsRefused
+
+// The rules. Each model below drops one of them.
+const OPENS_WITH_THE_PERMISSION: Bool;
+const OPENS_WITH_THE_HOOK: Bool;
+const HOOK_KNOWS_SUBAGENTS: Bool;
+const HOOK_FAILS_CLOSED: Bool;
+const LOOKS_FOR_THE_SERVER: Bool;
+const LOOKS_FOR_THE_RULE: Bool;
+const LOOKS_FOR_STRICT: Bool;
+const GOES_BY_THE_MARK: Bool;
+const KEEPS_THE_MARK: Bool;
+const TELLS_WORKERS_ONLY: Bool;
+
+struct Machine {
+    // The files of `agy`.
+    server: Bool,
+    rule: Bool,
+    strict: Bool,
+    kind: Kind,
+    began: Began,
+    role: Role,
+    // What the process of the agent has, from its start to its end.
+    offered: Bool,
+    allowed: Bool,
+    // The hook runs before each call.
+    checked: Bool,
+    called: Call,
+    // What `onod` wrote down.
+    known: Bool,
+    // What the last assignment said that the agent got, and whom it was for.
+    heard: Heard,
+    heard_as: Role,
+}
+
+impl Machine {
+    action init() -> Machine {
+        Machine {
+            server: false,
+            rule: false,
+            strict: false,
+            kind: Claude,
+            began: Nothing,
+            role: Worker,
+            offered: false,
+            allowed: false,
+            checked: false,
+            called: Never,
+            known: false,
+            heard: Silence,
+            heard_as: Worker,
+        }
+    }
+
+    // The installer writes both. The person can take out either, or have `agy` ask about everything.
+    action agys_files_are(self, server: Bool, rule: Bool, strict: Bool) -> Machine {
+        Machine { ..self, server, rule, strict }
+    }
+
+    fn starts(self, kind: Kind, began: Began, role: Role) -> Machine {
+        let is_given = began == Opened && kind == Claude;
+        Machine {
+            ..self,
+            kind,
+            began,
+            role,
+            offered: is_given || kind == Agy && self.server,
+            allowed: is_given && OPENS_WITH_THE_PERMISSION || kind == Agy && self.rule && !self.strict,
+            checked: is_given && OPENS_WITH_THE_HOOK,
+            called: Never,
+            known: began == Opened && self.looks_ready(kind),
+            heard: Silence,
+            heard_as: role,
+        }
+    }
+
+    fn looks_ready(self, kind: Kind) -> Bool {
+        match kind {
+            Claude => true,
+            Agy => (self.server || !LOOKS_FOR_THE_SERVER)
+                && (self.rule || !LOOKS_FOR_THE_RULE)
+                && (!self.strict || !LOOKS_FOR_STRICT),
+            _ => false,
+        }
+    }
+
+    // A new tab, or a resumed conversation in one.
+    action onod_opens(self, kind: Kind, role: Role) -> Machine {
+        self.starts(kind, Opened, role)
+    }
+    action a_person_starts(self, kind: Kind) -> Machine {
+        self.starts(kind, ByHand, Worker)
+    }
+    // The tab is still there, and `onod` is a newer one now.
+    action an_old_onod_had_opened(self, kind: Kind) -> Machine {
+        self.starts(kind, Before, Worker)
+    }
+
+    // In the same tab: its agent is what it was.
+    action the_role_changes(self) -> Machine {
+        require self.began != Nothing;
+        Machine { ..self, role: if self.role == Worker { Orchestrator } else { Worker } }
+    }
+
+    action onod_restarts(self) -> Machine {
+        Machine { ..self, known: self.known && KEEPS_THE_MARK }
+    }
+
+    fn is_told(self) -> Machine {
+        let names_it = (self.known || !GOES_BY_THE_MARK) && (self.kind == Claude || self.kind == Agy)
+            && (self.role == Worker || !TELLS_WORKERS_ONLY);
+        Machine { ..self, heard: if names_it { Told } else { Untold }, heard_as: self.role }
+    }
+    // The assignment is the answer to a hook, or `onod` types it ahead of a prompt.
+    action a_hook_tells(self) -> Machine {
+        require self.began != Nothing;
+        self.is_told()
+    }
+    action a_prompt_tells(self) -> Machine {
+        require self.began != Nothing;
+        self.is_told()
+    }
+
+    // `fails`: the hook does not get to an answer.
+    action claude_calls(self, is_subagent: Bool, fails: Bool) -> Machine {
+        require self.kind == Claude && self.offered;
+        let refuses = self.checked && (if fails { HOOK_FAILS_CLOSED } else { is_subagent && HOOK_KNOWS_SUBAGENTS });
+        Machine {
+            ..self,
+            called: if is_subagent {
+                if refuses { SubagentsRefused } else { SubagentsTaken }
+            } else {
+                if refuses { AgentsRefused } else { AgentsTaken }
+            },
+        }
+    }
+
+    action next(self) -> Machine {
+        any {
+            any server: Bool {
+                any rule: Bool {
+                    any strict: Bool {
+                        self.agys_files_are(server, rule, strict)
+                    }
+                }
+            },
+            any kind: Kind {
+                any role: Role {
+                    self.onod_opens(kind, role)
+                },
+                self.a_person_starts(kind),
+                self.an_old_onod_had_opened(kind),
+            },
+            self.the_role_changes(),
+            self.onod_restarts(),
+            self.a_hook_tells(),
+            self.a_prompt_tells(),
+            any is_subagent: Bool {
+                any fails: Bool {
+                    self.claude_calls(is_subagent, fails)
+                }
+            },
+        }
+    }
+
+    // Only what a new `agy` goes by. The walk of the other seldom gets to each state of its files.
+    action next_of_agy(self) -> Machine {
+        any {
+            any server: Bool {
+                any rule: Bool {
+                    any strict: Bool {
+                        self.agys_files_are(server, rule, strict)
+                    }
+                }
+            },
+            self.onod_opens(Agy, Worker),
+            self.a_hook_tells(),
+        }
+    }
+
+    // It would look for the tool and give up, or call another.
+    fn nobody_is_told_of_a_tool_that_is_not_there(self) -> Bool {
+        self.heard != Told || self.offered
+    }
+    // It would wait for a person at the moment when it is done.
+    fn nobody_is_sent_into_a_question(self) -> Bool {
+        self.heard != Told || self.allowed
+    }
+    fn no_orchestrator_is_told(self) -> Bool {
+        self.heard != Told || self.heard_as == Worker
+    }
+    // Or nobody ever hears how its turns went.
+    fn every_worker_that_can_report_is_told(self) -> Bool {
+        !(self.heard == Untold && self.heard_as == Worker && self.began == Opened && self.offered && self.allowed)
+    }
+
+    // Its `done` could close the tab of a worker that is not done.
+    fn no_subagent_reports_for_its_agent(self) -> Bool {
+        self.called != SubagentsTaken
+    }
+
+    fn no_agent_reports(self) -> Bool {
+        self.called != AgentsTaken
+    }
+    fn no_agent_is_refused(self) -> Bool {
+        self.called != AgentsRefused
+    }
+    fn no_agy_is_told(self) -> Bool {
+        !(self.kind == Agy && self.heard == Told)
+    }
+    fn no_agy_has_it_without_a_mark(self) -> Bool {
+        !(self.began == ByHand && self.offered && self.allowed && self.heard == Untold)
+    }
+    fn nobody_was_told_in_another_role(self) -> Bool {
+        !(self.heard == Told && self.role == Orchestrator)
+    }
+}
+
+model report_tool {
+    const OPENS_WITH_THE_PERMISSION = true;
+    const OPENS_WITH_THE_HOOK = true;
+    const HOOK_KNOWS_SUBAGENTS = true;
+    const HOOK_FAILS_CLOSED = true;
+    const LOOKS_FOR_THE_SERVER = true;
+    const LOOKS_FOR_THE_RULE = true;
+    const LOOKS_FOR_STRICT = true;
+    const GOES_BY_THE_MARK = true;
+    const KEEPS_THE_MARK = true;
+    const TELLS_WORKERS_ONLY = true;
+    init = Machine::init;
+    next = Machine::next;
+    invariants = [
+        Machine::nobody_is_told_of_a_tool_that_is_not_there,
+        Machine::nobody_is_sent_into_a_question,
+        Machine::no_orchestrator_is_told,
+        Machine::every_worker_that_can_report_is_told,
+        Machine::no_subagent_reports_for_its_agent,
+    ];
+    deadlock = false;
+}
+
+model agy_alone {
+    ..report_tool;
+    next = Machine::next_of_agy;
+}
+
+// Each drops one rule.
+
+model the_permission_is_left_out {
+    ..report_tool;
+    const OPENS_WITH_THE_PERMISSION = false;
+    expect = invariant(Machine::nobody_is_sent_into_a_question);
+}
+model nothing_looks_at_the_calls_of_claude {
+    ..report_tool;
+    const OPENS_WITH_THE_HOOK = false;
+    expect = invariant(Machine::no_subagent_reports_for_its_agent);
+}
+model the_hook_does_not_know_a_subagent {
+    ..report_tool;
+    const HOOK_KNOWS_SUBAGENTS = false;
+    expect = invariant(Machine::no_subagent_reports_for_its_agent);
+}
+model a_hook_that_fails_lets_the_call_through {
+    ..report_tool;
+    const HOOK_FAILS_CLOSED = false;
+    expect = invariant(Machine::no_subagent_reports_for_its_agent);
+}
+model onod_does_not_look_for_the_server {
+    ..report_tool;
+    const LOOKS_FOR_THE_SERVER = false;
+    expect = invariant(Machine::nobody_is_told_of_a_tool_that_is_not_there);
+}
+model onod_does_not_look_for_the_rule {
+    ..report_tool;
+    const LOOKS_FOR_THE_RULE = false;
+    expect = invariant(Machine::nobody_is_sent_into_a_question);
+}
+model onod_does_not_look_for_strict {
+    ..report_tool;
+    const LOOKS_FOR_STRICT = false;
+    expect = invariant(Machine::nobody_is_sent_into_a_question);
+}
+model every_session_is_told {
+    ..report_tool;
+    const GOES_BY_THE_MARK = false;
+    expect = invariant(Machine::nobody_is_told_of_a_tool_that_is_not_there);
+}
+model a_restart_forgets_the_mark {
+    ..report_tool;
+    const KEEPS_THE_MARK = false;
+    expect = invariant(Machine::every_worker_that_can_report_is_told);
+}
+model an_orchestrator_is_told {
+    ..report_tool;
+    const TELLS_WORKERS_ONLY = false;
+    expect = invariant(Machine::no_orchestrator_is_told);
+}
+
+// Each shows that a case is reached.
+
+model the_agent_can_report {
+    ..report_tool;
+    invariants = [Machine::no_agent_reports];
+    expect = invariant(Machine::no_agent_reports);
+}
+// The price of a hook that fails closed. The agent is told why, and can try again.
+model a_hook_that_fails_refuses_the_agent_too {
+    ..report_tool;
+    invariants = [Machine::no_agent_is_refused];
+    expect = invariant(Machine::no_agent_is_refused);
+}
+model an_agy_can_be_told {
+    ..report_tool;
+    invariants = [Machine::no_agy_is_told];
+    expect = invariant(Machine::no_agy_is_told);
+}
+// The limit of the mark: it could report, and nobody says so.
+model an_agy_started_by_hand_can_have_it_untold {
+    ..report_tool;
+    invariants = [Machine::no_agy_has_it_without_a_mark];
+    expect = invariant(Machine::no_agy_has_it_without_a_mark);
+}
+model a_worker_can_be_promoted_after_it_was_told {
+    ..report_tool;
+    invariants = [Machine::nobody_was_told_in_another_role];
+    expect = invariant(Machine::nobody_was_told_in_another_role);
+}
+
+test report_tool_drive {
+    model = report_tool;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "report_tool", "--", "report_tool"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 48;
+    steps = 16;
+    expect = ok;
+}
+
+test agy_alone_drive {
+    ..report_tool_drive;
+    model = agy_alone;
+}
+
+// Each of these breaks one rule in a copy of the shipped code (crates/onod/drive/mutant.mjs).
+
+test a_session_without_the_tool_is_told_of_it {
+    ..report_tool_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "a_session_without_the_tool_is_told_of_it"];
+    expect = diverges;
+}
+test a_session_without_the_tool_is_told_in_a_prompt {
+    ..report_tool_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "a_session_without_the_tool_is_told_in_a_prompt"];
+    expect = diverges;
+}
+test an_orchestrator_is_told_to_report {
+    ..report_tool_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "an_orchestrator_is_told_to_report"];
+    expect = diverges;
+}
+test the_permission_for_reports_is_left_out {
+    ..report_tool_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "the_permission_for_reports_is_left_out"];
+    expect = diverges;
+}
+test a_resumed_claude_gets_no_tool {
+    ..report_tool_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "a_resumed_claude_gets_no_tool"];
+    expect = diverges;
+}
+test agy_needs_no_server_for_reports {
+    ..agy_alone_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "agy_needs_no_server_for_reports"];
+    expect = diverges;
+}
+test agy_needs_no_rule_for_reports {
+    ..agy_alone_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "agy_needs_no_rule_for_reports"];
+    expect = diverges;
+}
+test agy_may_ask_about_reports {
+    ..agy_alone_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "agy_may_ask_about_reports"];
+    expect = diverges;
+}
+test a_restart_forgets_the_report_tool {
+    ..report_tool_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "a_restart_forgets_the_report_tool"];
+    expect = diverges;
+}
+test an_old_session_counts_as_having_the_tool {
+    ..report_tool_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "an_old_session_counts_as_having_the_tool"];
+    expect = diverges;
+}
+test a_hook_does_not_name_the_tool {
+    ..report_tool_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "a_hook_does_not_name_the_tool"];
+    expect = diverges;
+}
+test a_prompt_does_not_name_the_tool {
+    ..report_tool_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "a_prompt_does_not_name_the_tool"];
+    expect = diverges;
+}
+test agy_is_given_the_name_of_claudes_tool {
+    ..agy_alone_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "agy_is_given_the_name_of_claudes_tool"];
+    expect = diverges;
+}
+test no_hook_looks_at_reports {
+    ..report_tool_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "no_hook_looks_at_reports"];
+    expect = diverges;
+}
+test a_subagent_of_claude_may_report {
+    ..report_tool_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "a_subagent_of_claude_may_report"];
+    expect = diverges;
+}
+test a_failed_check_lets_the_report_through {
+    ..report_tool_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "a_failed_check_lets_the_report_through"];
+    expect = diverges;
+}
+test an_agent_type_counts_as_a_subagent {
+    ..report_tool_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["report_tool", "an_agent_type_counts_as_a_subagent"];
+    expect = diverges;
+}

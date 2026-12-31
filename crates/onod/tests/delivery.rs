@@ -901,6 +901,7 @@ fn onod_log_tells_of_an_abandoned_attempt_and_of_its_late_hook() {
         state: state.0.clone(),
         rex: state.0.join("no-rex"),
         placeholder: vec!["onod".into()],
+        reporter: None,
         approvals: Approvals::at(state.0.join("approval.json"), u32::MAX),
         decisions: Decisions::at(state.0.join("settle.json"), u32::MAX),
         restarts: Restarts::at(state.0.join("restart.json"), u32::MAX),
@@ -1064,6 +1065,7 @@ fn codex_with_an_effort_and_no_model_to_go_on_with_is_not_closed() {
         resumed_from: None,
         by_hand: None,
         effort_only: true,
+        report_tool: false,
     };
     log.place("s", Harness::Codex, "boot", place, Names::default(), None)
         .unwrap();

@@ -145,6 +145,7 @@ fn a_marker_that_two_sessions_were_given_names_neither() {
     let place = Place {
         by_hand: agent(),
         effort_only: false,
+        report_tool: false,
         ..h.s().place().unwrap().clone()
     };
     h.log

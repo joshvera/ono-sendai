@@ -89,6 +89,7 @@ impl Machine {
             state: self.state(),
             rex: self.rex.clone(),
             placeholder: vec!["unused".into()],
+            reporter: None,
             approvals: Approvals::at(
                 self.dir.0.join("approval.json"),
                 fs::metadata(&self.dir.0).unwrap().uid(),

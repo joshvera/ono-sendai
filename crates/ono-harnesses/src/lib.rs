@@ -13,6 +13,7 @@ mod launch;
 pub mod mcp;
 pub mod parked;
 mod pi;
+pub mod report;
 mod status;
 pub mod trust;
 
@@ -56,6 +57,9 @@ pub struct LaunchRequest<'a> {
     pub config_dir: &'a Path,
     /// Per-session auto-compact threshold in tokens (set for orchestrators only).
     pub autocompact_tokens: Option<u64>,
+    /// The `ono` with which the agent reports how a turn went, if it gets that tool. Only
+    /// Claude Code takes it here. See `report::is_ready`.
+    pub reporter: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,6 +302,7 @@ pub trait HarnessAdapter {
         &self,
         hook: &Self::Hook,
         assignment: &Assignment,
+        report_tool: Option<&str>,
     ) -> Result<Vec<u8>, Self::Error>;
     fn conversation_id<'a>(&self, hook: &'a Self::Hook) -> &'a str;
     fn transcript_path(&self, hook: &Self::Hook) -> Option<PathBuf>;

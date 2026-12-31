@@ -338,13 +338,22 @@ impl Host {
     }
     /// Its tab has just been opened with this launch prompt.
     pub fn launched(h: Harness, prompt: Option<&str>) -> Self {
-        Self::placed(h, None, Start::for_launch(h, prompt))
+        Self::placed(h, None, Start::for_launch(h, prompt), false)
+    }
+    /// Whether it was started with the tool for its reports.
+    pub fn with_tool(h: Harness, report_tool: bool) -> Self {
+        Self::placed(h, None, None, report_tool)
     }
     /// `by_hand` is the agent, if a person started it.
     pub fn with_agent(h: Harness, by_hand: Option<ProcessIdentity>) -> Self {
-        Self::placed(h, by_hand, None)
+        Self::placed(h, by_hand, None, false)
     }
-    fn placed(h: Harness, by_hand: Option<ProcessIdentity>, start: Option<Start>) -> Self {
+    fn placed(
+        h: Harness,
+        by_hand: Option<ProcessIdentity>,
+        start: Option<Start>,
+        report_tool: bool,
+    ) -> Self {
         let dir = Directory::create();
         let mut log = Log::open(&dir.0).unwrap();
         let place = Place {
@@ -354,6 +363,7 @@ impl Host {
             resumed_from: None,
             by_hand,
             effort_only: false,
+            report_tool,
         };
         log.place("s", h, "boot", place, Names::default(), start)
             .unwrap();

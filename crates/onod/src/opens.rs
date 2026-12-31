@@ -400,6 +400,7 @@ mod tests {
             sent_ms: 0,
             instance: "rex".into(),
             effort_only: false,
+            report_tool: false,
             start: None,
         };
         opens.start("r", "s", plan).unwrap();

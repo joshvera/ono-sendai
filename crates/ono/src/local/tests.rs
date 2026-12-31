@@ -110,6 +110,7 @@ impl Computer {
             state: self.place.state.clone(),
             rex: self.root.join("no-rex.sock"),
             placeholder: vec!["/usr/bin/true".into()],
+            reporter: None,
             approvals: self.place.approvals.clone(),
             decisions: Decisions::at(self.root.join("etc/1.settle.json"), u32::MAX),
             restarts: Restarts::at(self.root.join("etc/1.restart.json"), u32::MAX),

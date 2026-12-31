@@ -29,6 +29,8 @@ fn settings(home: &std::path::Path) -> Result<Settings, String> {
         state,
         rex,
         placeholder,
+        // This program has no `mcp`. `ono daemon run` does.
+        reporter: None,
         approvals: Approvals::of_this_machine(),
         decisions: Decisions::of_this_machine(),
         restarts: Restarts::of_this_machine(),

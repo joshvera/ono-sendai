@@ -246,5 +246,6 @@ pub fn place(cwd: &Path) -> onod::delivery::Place {
         resumed_from: None,
         by_hand: None,
         effort_only: false,
+        report_tool: false,
     }
 }

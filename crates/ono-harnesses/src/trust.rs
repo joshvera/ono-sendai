@@ -17,6 +17,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Relative to the `HOME` that `agy` is given.
+pub(crate) const AGY_SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
 /// The harness, or a person's own tabs, can write the file at any time.
 const ATTEMPTS: u32 = 5;
 /// Git's own files here have one path in them.
@@ -87,7 +89,7 @@ impl TrustedWorkspace {
         let file = match harness {
             Harness::Claude => mcp::claude_file(config_dir, user_home)?,
             Harness::Codex => config_dir.join("config.toml"),
-            Harness::Agy => config_dir.join(".gemini/antigravity-cli/settings.json"),
+            Harness::Agy => config_dir.join(AGY_SETTINGS),
             Harness::Pi => return Ok(None),
         };
         let file = resolve(&file)?;
@@ -223,7 +225,7 @@ fn agy(path: &Path, before: Option<&str>, folder: &str) -> Result<Option<String>
     pretty(path, root).map(Some)
 }
 
-fn object<'a>(
+pub(crate) fn object<'a>(
     path: &Path,
     parent: &'a mut Map<String, Value>,
     key: &str,
@@ -235,7 +237,7 @@ fn object<'a>(
         .ok_or_else(|| unexpected(path, &format!("`{key}` is not an object")))
 }
 
-fn pretty(path: &Path, root: Map<String, Value>) -> Result<String, InstallError> {
+pub(crate) fn pretty(path: &Path, root: Map<String, Value>) -> Result<String, InstallError> {
     let text = serde_json::to_string_pretty(&Value::Object(root));
     text.map(|text| text + "\n")
         .map_err(|error| unexpected(path, &error.to_string()))

@@ -314,7 +314,7 @@ impl Log {
             && matches!(s.slot, Slot::Typing { .. });
         let full = s.types_in_full();
         if full && let Some(a) = &s.pasted {
-            text.push_str(&assignment_text(a));
+            text.push_str(&assignment_text(a, s.report_tool()));
             text.push('\n');
         }
         text.push_str(&d.text);

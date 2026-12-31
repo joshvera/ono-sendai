@@ -6,12 +6,15 @@ use crate::{
     event::{Assignment, Harness, Lifecycle},
     hook::{self, HarnessError, Hook, Origin},
     launch::{self, Command},
-    status,
+    report, status,
 };
 use ono_rex::Launch;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 /// Claude Code cuts longer hook context off.
 const CONTEXT_LIMIT: usize = 10_000;
@@ -90,7 +93,7 @@ impl Claude {
         let home = self.home.clone().or_else(std::env::home_dir);
         let is_default = home.is_some_and(|home| {
             let default = home.join(".claude");
-            let resolve = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+            let resolve = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
             resolve(request.config_dir) == resolve(&default)
         });
         if is_default {
@@ -99,6 +102,18 @@ impl Claude {
             command = command.env("CLAUDE_CONFIG_DIR", request.config_dir);
         }
         Ok(command)
+    }
+}
+
+impl Command {
+    /// `--mcp-config` takes all that follows it up to the next flag, so it is never the last.
+    fn reports(self, ono: Option<&str>) -> Self {
+        let Some(ono) = ono else {
+            return self;
+        };
+        let [servers, settings] = report::claude_arguments(ono);
+        self.option(servers.0, Some(&servers.1))
+            .option(settings.0, Some(&settings.1))
     }
 }
 
@@ -122,6 +137,7 @@ impl HarnessAdapter for Claude {
             .option("--model", request.model)
             .effort("--effort", request.effort)
             .option("--autocompact", autocompact.as_deref())
+            .reports(request.reporter)
             .prompt(request.prompt)
             .finish())
     }
@@ -138,6 +154,7 @@ impl HarnessAdapter for Claude {
             .option("--model", request.model)
             .effort("--effort", request.effort)
             .option("--autocompact", autocompact.as_deref())
+            .reports(request.reporter)
             .prompt(request.prompt)
             .finish())
     }
@@ -220,9 +237,10 @@ impl HarnessAdapter for Claude {
         &self,
         hook: &Hook,
         assignment: &Assignment,
+        report_tool: Option<&str>,
     ) -> Result<Vec<u8>, HarnessError> {
         hook.takes_context()?;
-        let text = assignment_text(assignment);
+        let text = assignment_text(assignment, report_tool);
         let length = text.encode_utf16().count();
         if length > CONTEXT_LIMIT {
             return Err(HarnessError::ContextTooLong {

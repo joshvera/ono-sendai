@@ -220,6 +220,7 @@ impl Peer {
                 resumed_from: None,
                 by_hand: None,
                 effort_only: false,
+                report_tool: false,
             };
             log.place(name, Harness::Codex, "boot", place, Names::default(), None)
                 .unwrap();
@@ -229,6 +230,7 @@ impl Peer {
             state: dir.0.clone(),
             rex: socket,
             placeholder: vec!["onod".into()],
+            reporter: None,
             approvals: Approvals::at(dir.0.join("approval.json"), u32::MAX),
             decisions: Decisions::at(dir.0.join("settle.json"), u32::MAX),
             restarts: Restarts::at(dir.0.join("restart.json"), u32::MAX),

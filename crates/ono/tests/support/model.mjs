@@ -3,7 +3,8 @@
 // each request it understands to the file it is given. While there is a file
 // `hold` beside that one, it gives no answer to requests with the text in that file.
 // A file `call` has a tool call for Codex, `{name, arguments}`, that is made once. For Claude
-// Code it can have a list of answers, each with the calls that are made together.
+// Code it can have a list of answers, each with the calls that are made together. One with
+// `without` waits for a request that lacks this text, such as a subagent's.
 // A file `answers` has a list of what to answer next instead: `usage`, `rate`, `drop`,
 // `cut` or `ok`. Each request takes the first one, and the last one stays.
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -145,7 +146,9 @@ function toolUses(id, body) {
   const planned = JSON.parse(readFileSync(call, "utf8"));
   const [next, ...rest] = Array.isArray(planned) ? planned : [[planned]];
   const isOffered = ({ name }) => (body.tools ?? []).some((tool) => tool.name === name);
-  if (!next.every(isOffered)) return [];
+  const request = JSON.stringify(body);
+  const isMeant = ({ without }) => !without || !request.includes(without);
+  if (!next.every((use) => isOffered(use) && isMeant(use))) return [];
   if (rest.length) writeFileSync(call, JSON.stringify(rest));
   else renameSync(call, `${call}.made`);
   return next.map(({ name, arguments: input }, at) => ({ type: "tool_use", id: `toolu_${id}_${at}`, name, input }));

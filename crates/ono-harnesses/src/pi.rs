@@ -149,13 +149,14 @@ impl HarnessAdapter for Pi {
         &self,
         hook: &Hook,
         assignment: &Assignment,
+        report_tool: Option<&str>,
     ) -> Result<Vec<u8>, HarnessError> {
         hook.takes_context()?;
         // A message, not `systemPrompt`, so that the cached prefix stays valid.
         Ok(json!({
             "message": {
                 "customType": "ono-assignment",
-                "content": assignment_text(assignment),
+                "content": assignment_text(assignment, report_tool),
                 "display": true,
             }
         })

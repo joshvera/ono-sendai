@@ -35,6 +35,9 @@ const files = {
   outgoing: "crates/onod/src/worker/outgoing.rs",
   table: "crates/ono-harnesses/src/status.rs",
   kinds: "crates/ono-harnesses/src/lib.rs",
+  claude: "crates/ono-harnesses/src/claude.rs",
+  context: "crates/ono-harnesses/src/context.rs",
+  tool: "crates/ono-harnesses/src/report.rs",
 };
 // [module, unique expression, replacement]
 const rules = {
@@ -74,6 +77,24 @@ const rules = {
   an_old_worker_hears_the_report: ["outgoing", 'Lifecycle::Reported { .. } if !self.tells_reports => Some("onod/reported"),', ""],
   // As for a stop. But only a prompt that `agy` has sent makes its agent call.
   a_starting_agy_cannot_report: ["reported", "if s.may_work_for_another() {", "if s.may_work_for_another() || s.start.is_some() {"],
+  // Who gets the tool for that, and who is told of it.
+  a_session_without_the_tool_is_told_of_it: ["engine", ".context(&parsed.hook, assignment, session.report_tool())", ".context(&parsed.hook, assignment, report::tool(harness))"],
+  a_session_without_the_tool_is_told_in_a_prompt: ["input", "assignment_text(a, s.report_tool())", "assignment_text(a, ono_harnesses::report::tool(s.harness))"],
+  an_orchestrator_is_told_to_report: ["context", "let (Role::Worker, Some(tool)) = (role, tool) else {", "let (_, Some(tool)) = (role, tool) else {"],
+  the_permission_for_reports_is_left_out: ["claude", ".option(settings.0, Some(&settings.1))", ""],
+  a_resumed_claude_gets_no_tool: ["claude", 'Ok(self\n            .command(&request)?\n            .option("--resume"', 'let request = LaunchRequest { reporter: None, ..request };\n        Ok(self\n            .command(&request)?\n            .option("--resume"'],
+  agy_needs_no_server_for_reports: ["tool", "Harness::Agy => agy_is_ready(config_dir, ono),", "Harness::Agy => match agy_is_ready(config_dir, ono) { Err(Lacks::Server(_)) => Ok(()), other => other },"],
+  agy_needs_no_rule_for_reports: ["tool", "if !is_allowed || has(", "if has("],
+  agy_may_ask_about_reports: ["tool", 'Some("strict")', 'Some("never")'],
+  a_restart_forgets_the_report_tool: ["mod", "#[serde(default)]\n    pub report_tool: bool", "#[serde(skip)]\n    pub report_tool: bool"],
+  an_old_session_counts_as_having_the_tool: ["mod", "#[serde(default)]\n    pub report_tool: bool,\n}", '#[serde(default = "had_it")]\n    pub report_tool: bool,\n}\nfn had_it() -> bool {\n    true\n}'],
+  a_hook_does_not_name_the_tool: ["engine", ".context(&parsed.hook, assignment, session.report_tool())", ".context(&parsed.hook, assignment, None)"],
+  a_prompt_does_not_name_the_tool: ["input", "assignment_text(a, s.report_tool())", "assignment_text(a, None)"],
+  agy_is_given_the_name_of_claudes_tool: ["tool", "Harness::Agy => Some(AGY_TOOL),", "Harness::Agy => Some(CLAUDE_TOOL),"],
+  no_hook_looks_at_reports: ["tool", '"hooks": {"PreToolUse": [{"matcher": CLAUDE_TOOL, "hooks": [check]}]},', '"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [check]}]},'],
+  a_subagent_of_claude_may_report: ["tool", "Ok(call.agent_id.map(|_| refusal.to_string()))", "Ok(call.agent_id.and_then(|_| None))"],
+  a_failed_check_lets_the_report_through: ["tool", '"onFailure": "block"', '"onFailure": "continue"'],
+  an_agent_type_counts_as_a_subagent: ["tool", "    agent_id: Option<String>,\n", '    #[serde(rename = "agent_type")]\n    agent_id: Option<String>,\n'],
   // The effect of a late or lost Rex answer.
   close_breaks_the_link: ["engine", 'self.note(&format!("no answer closing {session}: {e}"));', "self.disconnect(&e)?;"],
   no_answer_means_failure: ["engine", "Err(CloseError::Unanswered(e)) => {", "Err(CloseError::Unanswered(e)) => { return Ok(Some(report(&request, &session, HostResult::Failed { reason: e.to_string() })));"],
@@ -399,7 +420,7 @@ if (moduleName === "control") {
   tree(rex + "/src").forEach(path => copy(path));
   manifest = withRex(manifest);
 }
-if (["table", "kinds", "control", "agy"].includes(moduleName)) {
+if (["table", "kinds", "control", "agy", "claude", "context", "tool"].includes(moduleName)) {
   const table = "crates/ono-harnesses";
   const harnesses = absolute(read(table + "/Cargo.toml"));
   put(table + "/Cargo.toml", (moduleName === "control" ? withRex(harnesses) : harnesses)
@@ -423,7 +444,7 @@ if (isOfOno) {
   copy("crates/onod/examples/report_status.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/machine.rs");
   copy("crates/onod/tests/common/rex_server.rs");
-} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing", "orchestrator_autocompact", "ws_backpressure"].includes(model) ? model : model === "launch_policy" ? "orchestrator_autocompact" : ["agy_start", "agy_waits", "agy_answers_late", "agy_asks", "a_start_without_a_prompt", "another_harness"].includes(model) ? "agy_start" : model === "beside_shells" ? "resting" : ["heard", "shared", "shared_same"].includes(model) ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
+} else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing", "orchestrator_autocompact", "report_tool", "ws_backpressure"].includes(model) ? model : model === "launch_policy" ? "orchestrator_autocompact" : ["agy_start", "agy_waits", "agy_answers_late", "agy_asks", "a_start_without_a_prompt", "another_harness"].includes(model) ? "agy_start" : model === "beside_shells" ? "resting" : ["heard", "shared", "shared_same"].includes(model) ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",

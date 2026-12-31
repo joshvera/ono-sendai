@@ -369,7 +369,9 @@ impl Binding {
 
     // ─── Properties ──────────────────────────────────────────────────────────
 
-    // No other agent speaks for a session, no script, and nothing that is left in the tab. Claude Code does not tell whether a subagent calls.
+    // No other agent speaks for a session, no script below the agent's shell, and nothing that is left in the tab. A command that
+    // takes the place of that shell (`exec`) cannot be told from the agent's own server, so here it is `TheAgent`. Claude Code does not tell whether a subagent calls. Its hook refuses such a call before it
+    // is made (`report-tool.spock`), which this leaves out.
     fn a_report_is_its_agents(self) -> Bool {
         match self.logged {
             None => true,
@@ -445,7 +447,8 @@ impl Binding {
         }
     }
 
-    // Limits: with Claude Code the worker answers for its subagents, also for one that an earlier turn has started.
+    // Limits: with Claude Code the worker answers for its subagents, also for one that an earlier turn has started. Only where
+    // its hooks are turned off (`report-tool.spock`).
     fn no_subagent_is_taken_for_its_agent(self) -> Bool {
         match self.logged {
             None => true,

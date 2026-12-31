@@ -406,6 +406,7 @@ impl Driver {
                     sent_ms: self.always,
                     instance: self.rex.borrow().instance().into(),
                     effort_only: false,
+                    report_tool: false,
                     start: None,
                 };
                 self.sent_ms = self.always;

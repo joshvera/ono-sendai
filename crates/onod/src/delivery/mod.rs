@@ -240,6 +240,10 @@ pub struct Place {
     /// transcript names the model.
     #[serde(default)]
     pub effort_only: bool,
+    /// Whether it was started with the tool for its reports and may use it without asking
+    /// anybody. False in files from before, whose agents have no such tool.
+    #[serde(default)]
+    pub report_tool: bool,
 }
 /// Who follows an agent that a person started (RFD 0003, section 1). It says nothing of
 /// one that onod opened.
@@ -611,6 +615,13 @@ impl Session {
     }
     pub fn conversation(&self) -> Option<&Conversation> {
         self.conversation.as_ref()
+    }
+    /// The name of the tool with which the agent can report how its turn went.
+    pub fn report_tool(&self) -> Option<&'static str> {
+        self.place
+            .as_ref()
+            .filter(|place| place.report_tool)
+            .and_then(|_| ono_harnesses::report::tool(self.harness))
     }
     /// What the worker says it is, and for which project.
     pub fn assignment(&self) -> Option<&Assignment> {

@@ -449,6 +449,7 @@ impl Rig {
             state: self.root.0.join("state"),
             rex: self.rex.clone(),
             placeholder: vec![ONO.into(), "placeholder".into()],
+            reporter: Some(ONO.into()),
             approvals: Approvals::at(
                 self.root.0.join("approval.json"),
                 fs::metadata(&self.root.0).unwrap().uid(),

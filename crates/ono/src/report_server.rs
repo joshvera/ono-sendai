@@ -1,11 +1,11 @@
-//! `ono mcp`, the stdio MCP server with the one tool `report_status` (RFD 0013). A harness
-//! starts it beside its agent, and it lives as long as that.
+//! `ono mcp report`, the stdio MCP server `ono_report` with the one tool `report_status` (RFD
+//! 0013). A harness starts it beside its agent, and it lives as long as that.
 //!
 //! It decides nothing: onod finds out who calls and of which turn. Each call has a connection
 //! of its own, whose end tells onod that nobody waits for it any more. So a call that was
 //! abandoned never counts for the turn after it, and nothing is sent a second time from here.
 use crate::{Outcome, args::Args, config::State};
-use ono_harnesses::event::ReportState;
+use ono_harnesses::{event::ReportState, report};
 use onod::{
     ipc::{self, Receiver, Request, Response},
     report::{MOST, Mark, Summary},
@@ -26,11 +26,15 @@ use std::{
 };
 
 const USAGE: &str = "\
-usage: ono mcp
+usage: ono mcp report [--check-caller]
 
-The MCP server through which an agent reports how its turn went. A harness starts
-it for its agent and talks to it over standard input and output. It is not for
-people: onod takes reports only from the agent of a tab.";
+The MCP server ono_report, through which an agent reports how its turn went. A
+harness starts it for its agent and talks to it over standard input and output. It
+is not for people: onod takes a report only from what the agent of a tab has started
+itself, and as that agent's.
+
+With --check-caller it answers a hook of Claude Code before such a report, and
+refuses it to subagents that use the tool.";
 
 /// The newest first. Which one is spoken makes no difference to what is said here.
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -41,11 +45,12 @@ const LONGEST: u64 = ipc::MAX_MESSAGE / 2;
 const TOOL: &str = "report_status";
 const DESCRIPTION: &str = "\
 Tell whoever supervises you how your current turn went. Call it at the end of the turn, before \
-your last message. `done`: what you were asked for is finished. `blocked`: you cannot go on \
+your last message. `done`: your part of the task is finished, and you need nothing more from \
+your tab: no job that still runs, no answer that you wait for. `blocked`: you cannot go on \
 until somebody helps or decides. `failed`: you tried, and it did not work. The summary is one \
-line of at most 300 characters that says what matters most. It ends nothing and nobody answers \
-it. A later report in the same turn replaces the earlier one. Only the main agent reports: \
-never call this as a subagent.";
+line of at most 300 characters that says what matters most. Nobody answers it. A later report \
+in the same turn replaces the earlier one. Only the main agent reports: never call this as a \
+subagent.";
 
 // JSON-RPC's own numbers.
 const PARSE_ERROR: i32 = -32700;
@@ -53,9 +58,53 @@ const INVALID_REQUEST: i32 = -32600;
 const METHOD_NOT_FOUND: i32 = -32601;
 const INVALID_PARAMS: i32 = -32602;
 
+/// Each job has a small server of its own, so that an agent gets no more tools than it needs.
+/// They differ only in what is here and in what `Server::call` does.
+#[derive(Debug, Clone, Copy)]
+enum Tools {
+    Report,
+}
+impl Tools {
+    /// `word` stands in the files of harnesses, so it stays what it is.
+    fn named(word: &str) -> Option<Self> {
+        match word {
+            "report" => Some(Self::Report),
+            _ => None,
+        }
+    }
+    fn server(self) -> &'static str {
+        match self {
+            Self::Report => report::SERVER,
+        }
+    }
+    fn list(self) -> Value {
+        match self {
+            Self::Report => json!([{
+                "name": TOOL,
+                "description": DESCRIPTION,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "state": {"type": "string", "enum": ["done", "blocked", "failed"]},
+                        "summary": {"type": "string", "description": "At most 300 characters"},
+                    },
+                    "required": ["state", "summary"],
+                    "additionalProperties": false,
+                },
+            }]),
+        }
+    }
+}
+
 pub fn run(mut args: Args) -> Outcome {
     if args.help(USAGE) {
         return Ok(ExitCode::SUCCESS);
+    }
+    let word = args.next_word();
+    let tools = word.as_deref().and_then(Tools::named).ok_or(USAGE)?;
+    if args.flag(report::CHECK_CALLER) {
+        args.done()?;
+        return check_caller();
     }
     // Only a hint about where to ask. onod checks who is asking.
     let socket = match std::env::var_os(ipc::SOCKET_VARIABLE).filter(|v| !v.is_empty()) {
@@ -64,6 +113,7 @@ pub fn run(mut args: Args) -> Outcome {
     };
     args.done()?;
     let server = Arc::new(Server {
+        tools,
         socket,
         output: Mutex::new(io::stdout()),
         calls: Mutex::new(Calls::default()),
@@ -71,6 +121,17 @@ pub fn run(mut args: Args) -> Outcome {
     let heard = listen(&server);
     server.calls().waiting.iter_mut().for_each(Waiting::cancel);
     heard.map_err(|e| format!("standard input: {e}"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Any failure blocks the call.
+fn check_caller() -> Outcome {
+    let mut payload = Vec::new();
+    let mut input = io::stdin().take(LONGEST);
+    input.read_to_end(&mut payload).map_err(|e| e.to_string())?;
+    if let Some(refusal) = report::check_caller(&payload)? {
+        println!("{refusal}");
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -234,6 +295,7 @@ impl Calls {
 }
 
 struct Server {
+    tools: Tools,
     socket: PathBuf,
     /// Whoever needs both takes this one first. The harness can be slow to read, and until it
     /// has, the calls can still be cancelled.
@@ -275,7 +337,7 @@ impl Server {
         match (message.id, message.method.as_deref()) {
             (Some(id), Some("tools/call")) => self.call(id, message.params),
             (Some(id), Some(method)) => {
-                let outcome = answer(method, message.params);
+                let outcome = answer(self.tools, method, message.params);
                 self.say(Some(&id), outcome);
             }
             (None, Some("notifications/cancelled")) => {
@@ -295,10 +357,16 @@ impl Server {
                 return self.say(Some(&id), Said::error(INVALID_PARAMS, error.to_string()));
             }
         };
-        if call.name != TOOL {
-            let unknown = format!("there is no tool {}", call.name);
-            return self.say(Some(&id), Said::error(INVALID_PARAMS, unknown));
+        match (self.tools, call.name.as_str()) {
+            (Tools::Report, TOOL) => self.report(id, call),
+            (_, unknown) => {
+                let unknown = format!("there is no tool {unknown}");
+                self.say(Some(&id), Said::error(INVALID_PARAMS, unknown));
+            }
         }
+    }
+
+    fn report(self: &Arc<Self>, id: RequestId, call: Call) {
         let report: Report = match serde_json::from_value(call.arguments) {
             Ok(report) => report,
             Err(error) => return self.say(Some(&id), Said::refused(error)),
@@ -383,7 +451,7 @@ fn write(output: &mut io::Stdout, id: Option<&RequestId>, outcome: Said) {
     let _ = output.write_all(&line).and_then(|()| output.flush());
 }
 
-fn answer(method: &str, params: Value) -> Said {
+fn answer(tools: Tools, method: &str, params: Value) -> Said {
     match method {
         "initialize" => {
             let asked = serde_json::from_value(params).map(|Initialize { version }| version);
@@ -394,23 +462,11 @@ fn answer(method: &str, params: Value) -> Said {
             Said::Result(json!({
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "ono", "version": env!("CARGO_PKG_VERSION")},
+                "serverInfo": {"name": tools.server(), "version": env!("CARGO_PKG_VERSION")},
             }))
         }
         "ping" => Said::Result(json!({})),
-        "tools/list" => Said::Result(json!({"tools": [{
-            "name": TOOL,
-            "description": DESCRIPTION,
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "state": {"type": "string", "enum": ["done", "blocked", "failed"]},
-                    "summary": {"type": "string", "description": "At most 300 characters"},
-                },
-                "required": ["state", "summary"],
-                "additionalProperties": false,
-            },
-        }]})),
+        "tools/list" => Said::Result(json!({"tools": tools.list()})),
         // Some harnesses ask for `server/discover` first, and go on after this.
         other => Said::error(METHOD_NOT_FOUND, format!("there is no method {other}")),
     }

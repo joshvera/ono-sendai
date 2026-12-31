@@ -21,7 +21,10 @@ use crate::{
 };
 use ono_harnesses::{
     Agy, Claude, Codex, HarnessAdapter, HarnessError, Hook, LaunchRequest, Moment,
-    ORCHESTRATOR_AUTOCOMPACT_TOKENS, Pi, Start, event::*, trust::TrustedWorkspace,
+    ORCHESTRATOR_AUTOCOMPACT_TOKENS, Pi, Start,
+    event::*,
+    report::{self, Lacks},
+    trust::TrustedWorkspace,
 };
 use ono_rex::{
     Change, CloseError, Launch, MuxDriver, OpenError, OpenedAs, Program, RexDriver, TabId,
@@ -67,6 +70,9 @@ pub struct Settings {
     pub rex: PathBuf,
     /// The command that runs `placeholder::run`.
     pub placeholder: Vec<OsString>,
+    /// The `ono` whose `mcp` an agent starts to report how its turn went. Without one no
+    /// agent gets the tool.
+    pub reporter: Option<PathBuf>,
     /// Which link to a worker a person has approved.
     pub approvals: Approvals,
     /// Which decision about a prompt a person has approved.
@@ -161,7 +167,12 @@ trait HarnessAdapterObject {
         resumed: Option<&ono_harnesses::Conversation>,
     ) -> Result<Launch, HarnessError>;
     fn parse(&self, event: &str, payload: &[u8]) -> Result<Parsed, HarnessError>;
-    fn context(&self, hook: &Hook, assignment: &Assignment) -> Result<Vec<u8>, HarnessError>;
+    fn context(
+        &self,
+        hook: &Hook,
+        assignment: &Assignment,
+        report_tool: Option<&str>,
+    ) -> Result<Vec<u8>, HarnessError>;
 }
 struct Parsed {
     moment: Moment,
@@ -194,8 +205,13 @@ impl<A: HarnessAdapter<Error = HarnessError, Hook = Hook>> HarnessAdapterObject 
             hook,
         })
     }
-    fn context(&self, hook: &Hook, assignment: &Assignment) -> Result<Vec<u8>, HarnessError> {
-        self.project_context(hook, assignment)
+    fn context(
+        &self,
+        hook: &Hook,
+        assignment: &Assignment,
+        report_tool: Option<&str>,
+    ) -> Result<Vec<u8>, HarnessError> {
+        self.project_context(hook, assignment, report_tool)
     }
 }
 
@@ -220,6 +236,14 @@ struct Found {
     /// The first read of each tab with an agent that no session knows, by block.
     strangers: Vec<(String, Opened)>,
     listing: Listing,
+}
+
+/// What to ask of Rex for an open.
+struct Opening {
+    target: Target,
+    launch: Launch,
+    /// Whether the agent can report, or why not if that is worth a note.
+    report_tool: Result<(), Option<Lacks>>,
 }
 
 struct Running {
@@ -726,6 +750,7 @@ impl Engine {
             resumed_from: None,
             by_hand: Some(agent),
             effort_only: false,
+            report_tool: false,
         };
         self.log
             .place(&id, harness, &self.boot, place, Names::default(), None)?;
@@ -1385,7 +1410,11 @@ impl Engine {
                 };
                 let instance = link.instance().to_owned();
                 match self.opening(session, open)? {
-                    Ok((target, launch)) => {
+                    Ok(Opening {
+                        target,
+                        launch,
+                        report_tool,
+                    }) => {
                         let plan = Plan {
                             key: launch.key.clone(),
                             sent_ms: self.clock.since_boot_ms(),
@@ -1401,9 +1430,13 @@ impl Engine {
                             label: open.label.clone(),
                             effort_only: open.effort.is_some() && open.model.is_none(),
                             start: Start::for_launch(open.harness, open.prompt.as_deref()),
+                            report_tool: report_tool.is_ok(),
                         };
                         self.opens.start(request, session, plan)?;
                         self.answer_trust(open);
+                        if let Err(Some(why)) = report_tool {
+                            self.note(&format!("session {session} cannot report: {why}"));
+                        }
                         (Call::Open { target, launch }, true)
                     }
                     Err(reason) => {
@@ -1530,6 +1563,7 @@ impl Engine {
             opened_as,
             effort_only,
             start,
+            report_tool,
             ..
         } = plan.clone();
         let place = Place {
@@ -1539,6 +1573,7 @@ impl Engine {
             resumed_from,
             by_hand: None,
             effort_only,
+            report_tool,
         };
         let names = Names::opened(label, opened_as == OpenedAs::Split);
         self.log
@@ -1576,14 +1611,30 @@ impl Engine {
         self.opens.finish(request, session, &HostResult::Ok)
     }
 
-    /// The launch command that `opening` produces for `open`, without opening a tab.
-    pub fn opening_launch(&self, id: &str, open: &OpenTab) -> io::Result<Result<Launch, String>> {
+    /// The launch command that `opening` produces for `open`, without opening a tab, and
+    /// whether the agent would have the tool with which it reports.
+    pub fn opening_launch(
+        &self,
+        id: &str,
+        open: &OpenTab,
+    ) -> io::Result<Result<(Launch, bool), String>> {
         self.opening(id, open)
-            .map(|result| result.map(|(_, launch)| launch))
+            .map(|result| result.map(|opening| (opening.launch, opening.report_tool.is_ok())))
+    }
+
+    /// The `ono` for the agent's reports, if it can use the tool without a question. The
+    /// error says why not, if that is worth a note.
+    fn reporter(&self, open: &OpenTab) -> Result<&str, Option<Lacks>> {
+        let ono = self.settings.reporter.as_deref().ok_or(None)?;
+        match report::is_ready(open.harness, &open.config_dir, ono) {
+            Ok(()) => ono.to_str().ok_or(None),
+            Err(Lacks::NotForThisHarness) => Err(None),
+            Err(why) => Err(Some(why)),
+        }
     }
 
     /// What to ask of Rex, or why nothing can be.
-    fn opening(&self, id: &str, open: &OpenTab) -> io::Result<Result<(Target, Launch), String>> {
+    fn opening(&self, id: &str, open: &OpenTab) -> io::Result<Result<Opening, String>> {
         let failed = |reason: String| Ok(Err(reason));
         if self.known(id) {
             return failed(format!("session {id} exists already"));
@@ -1608,6 +1659,7 @@ impl Engine {
         let role = self.early.get(id).map(|a| a.role).or(open.role);
         let autocompact_tokens =
             (role == Some(Role::Orchestrator)).then_some(ORCHESTRATOR_AUTOCOMPACT_TOKENS);
+        let reporter = self.reporter(open);
         let request = LaunchRequest {
             cwd: &open.cwd,
             prompt: open.prompt.as_deref(),
@@ -1616,6 +1668,7 @@ impl Engine {
             conversation_id: chosen.as_deref(),
             config_dir: &open.config_dir,
             autocompact_tokens,
+            reporter: reporter.as_ref().ok().copied(),
         };
         let adapter = self.adapters.get(open.harness);
         let mut launch = match adapter.start(request, resumed.as_ref()) {
@@ -1649,7 +1702,11 @@ impl Engine {
                 _ => return failed(format!("there is no open session {other}")),
             },
         };
-        Ok(Ok((target, launch)))
+        Ok(Ok(Opening {
+            target,
+            launch,
+            report_tool: reporter.map(drop),
+        }))
     }
 
     /// Spares the person the harness's question about the folder, if they trust it. If
@@ -1848,7 +1905,7 @@ impl Engine {
         let added = self
             .adapters
             .get(harness)
-            .context(&parsed.hook, assignment)
+            .context(&parsed.hook, assignment, session.report_tool())
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
         let injection = session.injection(assignment);
         match added {
@@ -2262,6 +2319,7 @@ mod tests {
             state: state.to_owned(),
             rex: rex.to_owned(),
             placeholder: std::iter::once(test.into()).chain(args).collect(),
+            reporter: None,
             approvals: Approvals::at(state.join("approval.json"), u32::MAX),
             decisions: Decisions::at(state.join("settle.json"), u32::MAX),
             restarts: Restarts::at(state.join("restart.json"), u32::MAX),
@@ -2388,6 +2446,47 @@ mod tests {
         let log = open("broken", &trusted);
         assert!(log.contains("trusted as trusted: "), "{log}");
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{ not json");
+    }
+
+    /// `specs/report-tool.spock` has the rules. This is the way from the launch to the log.
+    #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+    fn a_session_keeps_whether_its_agent_was_started_with_the_tool_for_reports() {
+        let (mut engine, _server, state) = connected();
+        let ono = state.join("ono");
+        let mut open = |session: &str, harness, reporter: Option<&Path>| {
+            engine.settings.reporter = reporter.map(Path::to_owned);
+            let Action::Open(mut open) = sleeper(&state) else {
+                unreachable!();
+            };
+            open.harness = harness;
+            let finished = work(&mut engine, &command(session, session, Action::Open(open))).run();
+            engine.complete(finished).unwrap();
+            engine.log.session(session).unwrap().report_tool()
+        };
+        assert_eq!(open("without", Harness::Claude, None), None);
+        assert_eq!(
+            open("claude", Harness::Claude, Some(&ono)),
+            report::tool(Harness::Claude)
+        );
+        assert_eq!(open("codex", Harness::Codex, Some(&ono)), None);
+        assert_eq!(open("agy", Harness::Agy, Some(&ono)), None);
+        let installer = ono_harnesses::install::Installer::new(&ono, Path::new("/nowhere"));
+        installer.unwrap().install(Harness::Agy, &state).unwrap();
+        assert_eq!(
+            open("ready", Harness::Agy, Some(&ono)),
+            report::tool(Harness::Agy)
+        );
+        // Only for the one that could have it, and for whom something is missing.
+        let log = std::fs::read_to_string(state.join("onod.log")).unwrap();
+        let notes: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("cannot report"))
+            .collect();
+        assert!(
+            matches!(notes[..], [one] if one.contains("session agy ")),
+            "{log}"
+        );
     }
 
     #[test]
@@ -3792,7 +3891,7 @@ mod tests {
         engine
             .assign("s_promote", assignment(Role::Orchestrator))
             .unwrap();
-        let (_, launch) = engine
+        let Opening { launch, .. } = engine
             .opening(
                 "s_promote",
                 &open_tab(Harness::Claude, Some(Role::Worker), None),
@@ -3804,7 +3903,7 @@ mod tests {
 
         // `demote_before_open`: Open.role = Orchestrator, self.early = Worker -> omitted / stripped.
         engine.assign("s_demote", assignment(Role::Worker)).unwrap();
-        let (_, launch) = engine
+        let Opening { launch, .. } = engine
             .opening(
                 "s_demote",
                 &open_tab(Harness::Agy, Some(Role::Orchestrator), None),
@@ -3823,7 +3922,7 @@ mod tests {
         );
 
         // `Open.role` fallback when `self.early` is absent.
-        let (_, launch) = engine
+        let Opening { launch, .. } = engine
             .opening(
                 "s_wire",
                 &open_tab(Harness::Pi, Some(Role::Orchestrator), None),
@@ -3839,7 +3938,7 @@ mod tests {
         );
 
         // `Open.role = None` and `self.early = None` -> fails closed to None and strips env.
-        let (_, launch) = engine
+        let Opening { launch, .. } = engine
             .opening("s_none", &open_tab(Harness::Pi, None, None))
             .unwrap()
             .unwrap();
@@ -3863,6 +3962,7 @@ mod tests {
             resumed_from: None,
             by_hand: None,
             effort_only: false,
+            report_tool: false,
         };
         engine
             .log
@@ -3904,7 +4004,7 @@ mod tests {
             .unwrap();
         assert!(engine.log.session("s_old").unwrap().ended());
         for wire_role in [None, Some(Role::Worker)] {
-            let (_, launch) = engine
+            let Opening { launch, .. } = engine
                 .opening(
                     "s_wake",
                     &open_tab(Harness::Claude, wire_role, Some("s_old")),

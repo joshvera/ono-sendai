@@ -40,6 +40,9 @@ pub struct Plan {
     /// Whether `agy` was given a launch prompt, which is not kept itself.
     #[serde(default)]
     pub start: Option<Start>,
+    /// See `Place::report_tool`.
+    #[serde(default)]
+    pub report_tool: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,12 +162,16 @@ mod tests {
             sent_ms: 1,
             instance: "rex".into(),
             effort_only: false,
+            report_tool: false,
             start: Some(Start::Prompted),
         };
         let mut stored = serde_json::to_value(&plan).unwrap();
         let read = |stored: &serde_json::Value| serde_json::from_value::<Plan>(stored.clone());
         assert_eq!(read(&stored).unwrap(), plan);
-        stored.as_object_mut().unwrap().remove("start").unwrap();
+        let fields = stored.as_object_mut().unwrap();
+        fields.remove("start").unwrap();
+        // Its agent was started without the tool.
+        fields.remove("report_tool").unwrap();
         let start = None;
         assert_eq!(read(&stored).unwrap(), Plan { start, ..plan });
     }
@@ -187,6 +194,7 @@ mod tests {
             sent_ms: 1,
             instance: "rex".into(),
             effort_only: false,
+            report_tool: false,
             start: None,
         };
         requests.start("stored", "s", plan.clone()).unwrap();

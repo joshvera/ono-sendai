@@ -177,7 +177,8 @@ pub fn session_of<'a>(caller: &Caller, roots: &'a Roots) -> Result<&'a str, Refu
 
 /// The session whose tab's root process itself has started `caller`. A hook can come from
 /// anywhere below the tab's agent, but whatever stands in between can be another agent or a
-/// script. A pid alone is not enough: a later process can have it.
+/// script. A pid alone is not enough: a later process can have it. A command that has taken
+/// the place of the agent's shell (`exec`) passes, and cannot be told from a server.
 pub fn started_by<'a>(caller: &Caller, roots: &'a Roots) -> Result<&'a str, Refusal> {
     let Caller(chain) = caller;
     if chain.is_empty() {

@@ -1,4 +1,4 @@
-//! `ono mcp` as a harness runs it: against an onod that a test scripts, and at the end
+//! `ono mcp report` as a harness runs it: against an onod that a test scripts, and at the end
 //! against the real one, below an agent that has a tab in Rex.
 #![cfg(unix)]
 mod support;
@@ -30,7 +30,7 @@ use support::{ONO, Rig};
 const LIMIT: Duration = Duration::from_secs(10);
 const SUMMARY: &str = "No write access to the release bucket.";
 
-/// `ono mcp`, and the socket where it looks for onod.
+/// `ono mcp report`, and the socket where it looks for onod.
 struct Mcp {
     child: Child,
     input: Option<ChildStdin>,
@@ -62,7 +62,7 @@ impl Mcp {
         let onod = UnixListener::bind(&socket).unwrap();
         onod.set_nonblocking(true).unwrap();
         let mut child = Command::new(ONO)
-            .arg("mcp")
+            .args(["mcp", "report"])
             .env("ONO_SOCKET", &socket)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -196,6 +196,7 @@ fn a_harness_finds_the_one_tool_whichever_way_it_begins() {
         let result = &mcp.ask(id, "initialize", params)["result"];
         assert_eq!(result["protocolVersion"], spoken);
         assert_eq!(result["capabilities"], json!({"tools": {}}));
+        assert_eq!(result["serverInfo"]["name"], "ono_report");
     }
     mcp.say(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     assert_eq!(mcp.ask(4, "ping", Value::Null)["result"], json!({}));
@@ -470,12 +471,12 @@ fn an_onod_that_hangs_up_or_is_not_there_is_named() {
 
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
-fn an_agent_in_a_tab_reports_and_a_script_of_its_own_does_not() {
+fn an_agent_in_a_tab_reports_and_a_script_below_a_shell_does_not() {
     let rig = Rig::scripted();
     let id = rig.open();
     rig.until_ready(&id);
     // onod has told the tab where it listens.
-    let server = format!("{ONO} mcp");
+    let server = format!("{ONO} mcp report");
     let script = rig.file("server");
     fs::write(&script, format!("#!/bin/sh\n{server}\n:\n")).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -523,4 +524,13 @@ fn an_agent_in_a_tab_reports_and_a_script_of_its_own_does_not() {
         summary: SUMMARY.into(),
     };
     assert_eq!(reported(), [expected]);
+
+    // A limit, and no rule: what takes the place of its shell cannot be told from the
+    // harness's own server (RFD 0013, section 1).
+    fs::write(&script, format!("#!/bin/sh\nexec {server}\n")).unwrap();
+    rig.say(&id, &format!("REPORT {}", script.display()));
+    let result = &answers(3)[2]["result"];
+    assert_eq!(result["isError"], false, "{result}");
+    ended(3);
+    assert_eq!(reported().len(), 2);
 }

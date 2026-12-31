@@ -1443,13 +1443,16 @@ fn recorded_rewinds_are_found_at_their_lines() {
 /// `onod` types it ahead of the message, between the lines that mark a delivery.
 #[test]
 fn an_assignment_ahead_of_a_prompt_is_not_the_persons() {
-    let block = assignment_text(&Assignment {
-        role: Role::Worker,
-        project_id: Some("p1".into()),
-        project_name: Some("Box".into()),
-        instructions: "Be quick.".into(),
-        revision: 3,
-    });
+    let block = assignment_text(
+        &Assignment {
+            role: Role::Worker,
+            project_id: Some("p1".into()),
+            project_name: Some("Box".into()),
+            instructions: "Be quick.".into(),
+            revision: 3,
+        },
+        Some("mcp__ono_report__report_status"),
+    );
     let marked = |inside: &str| format!("[ono 0123456789ab]\n{inside}\n[/ono 0123456789ab]");
     let typed = marked(&format!("{block}\nLook"));
     for harness in HARNESSES {

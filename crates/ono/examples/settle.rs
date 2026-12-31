@@ -237,6 +237,7 @@ impl Rig {
             state: state.clone(),
             rex: root.join("no-rex.sock"),
             placeholder: vec!["unused".into()],
+            reporter: None,
             approvals: Approvals::at(approval, owner),
             decisions: Decisions::at(file.clone(), owner),
             restarts: Restarts::at(etc.join("restart.json"), owner),

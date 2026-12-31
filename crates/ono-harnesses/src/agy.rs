@@ -345,12 +345,13 @@ impl HarnessAdapter for Agy {
         &self,
         hook: &Hook,
         assignment: &Assignment,
+        report_tool: Option<&str>,
     ) -> Result<Vec<u8>, HarnessError> {
         hook.takes_context()?;
         // Any other key, such as `additionalContext`, voids the whole answer.
         Ok(json!({
             "injectSteps": [
-                { "systemMessage": { "systemMessage": assignment_text(assignment) } }
+                { "systemMessage": { "systemMessage": assignment_text(assignment, report_tool) } }
             ]
         })
         .to_string()

@@ -7,6 +7,7 @@ use crate::{
 use ono_harnesses::{
     event::Harness,
     install::{Installer, has_hooks},
+    report,
 };
 use onod::config::{self as names, Config, HarnessConfig};
 use std::{fs, path::Path, process::ExitCode};
@@ -18,7 +19,10 @@ usage: ono hooks install --harness NAME (--config-dir DIR | --default)
 
 NAME is claude, codex, agy or pi. DIR is what the agent will run with: its
 CLAUDE_CONFIG_DIR or CODEX_HOME, or a whole HOME for agy and pi. Pass --default
-only after stopping Axo so ono can install hooks in the default directory.";
+only after stopping Axo so ono can install hooks in the default directory.
+
+For agy, install also adds the tool with which a worker reports how a turn went,
+and the one permission to use it. Every agy with that HOME gets both.";
 
 pub fn run(mut args: Args) -> Outcome {
     if args.help(USAGE) {
@@ -98,7 +102,8 @@ fn installer() -> Result<Installer, String> {
     Installer::new(&ono, &config::home()?).map_err(|e| e.to_string())
 }
 
-/// A line for each configured harness, and whether its hooks are in place.
+/// Lines for each configured harness, and whether its hooks are in place. `agy` also needs
+/// two entries of its own to report how a turn went. Claude Code gets that from onod.
 pub fn check(config: &Config) -> Vec<(String, bool)> {
     if config.harnesses.is_empty() {
         return vec![("no hooks are installed".into(), false)];
@@ -106,14 +111,33 @@ pub fn check(config: &Config) -> Vec<(String, bool)> {
     config
         .harnesses
         .iter()
-        .map(|(name, entry)| {
+        .flat_map(|(name, entry)| {
             let file = entry.hooks.display();
-            match find(&entry.hooks, name) {
+            let hooks = match find(&entry.hooks, name) {
                 Ok(()) => (format!("{name}: hooks are in {file}"), true),
                 Err(problem) => (format!("{name}: {problem} in {file}"), false),
-            }
+            };
+            std::iter::once(hooks).chain(can_report(name, entry))
         })
         .collect()
+}
+
+fn can_report(name: &str, entry: &HarnessConfig) -> Option<(String, bool)> {
+    if names::harness(name) != Ok(Harness::Agy) {
+        return None;
+    }
+    let ready = std::env::current_exe()
+        .map_err(|e| e.to_string())
+        .and_then(|ono| {
+            report::is_ready(Harness::Agy, &entry.config_dir, &ono).map_err(|e| e.to_string())
+        });
+    Some(match ready {
+        Ok(()) => (format!("{name}: can report how a turn went"), true),
+        Err(why) => (
+            format!("{name}: cannot report how a turn went, since {why}: see `ono hooks install`"),
+            false,
+        ),
+    })
 }
 
 fn find(file: &Path, name: &str) -> Result<(), String> {

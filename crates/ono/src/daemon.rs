@@ -42,6 +42,7 @@ pub fn run(mut args: Args) -> Outcome {
                 state: state.0,
                 rex,
                 placeholder: own_placeholder().map_err(|e| e.to_string())?,
+                reporter: Some(std::env::current_exe().map_err(|e| e.to_string())?),
                 approvals: Approvals::of_this_machine(),
                 decisions: Decisions::of_this_machine(),
                 restarts: Restarts::of_this_machine(),

@@ -1,6 +1,7 @@
 use ono_harnesses::{
     event::Harness,
     install::{InstallError, Installer},
+    report::{Lacks, is_ready},
 };
 use serde_json::{Value, json};
 use std::{
@@ -455,4 +456,150 @@ fn a_path_with_spaces_and_quotes_survives_the_shell() {
         String::from_utf8(output.stdout).unwrap(),
         "hook --harness claude --event SessionStart\n"
     );
+}
+
+const AGY_SERVERS: &str = ".gemini/config/mcp_config.json";
+const AGY_SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
+const RULE: &str = "mcp(ono_report/report_status)";
+
+impl Fixture {
+    fn is_ready(&self) -> Result<(), Lacks> {
+        is_ready(Harness::Agy, &self.config, Path::new(ONO))
+    }
+}
+
+#[test]
+fn agy_gets_the_server_and_the_permission_beside_the_persons_own() {
+    let fixture = Fixture::new();
+    let servers = json!({"mcpServers": {"ono": {"serverUrl": "https://ono.test/mcp"}}});
+    let settings = json!({
+        "trustedWorkspaces": ["/work"],
+        "permissions": {"allow": ["command(ls)"], "deny": ["command(rm)"]},
+    });
+    let servers_file = fixture.write(AGY_SERVERS, &servers.to_string());
+    let settings_file = fixture.write(AGY_SETTINGS, &settings.to_string());
+    let installer = fixture.installer();
+    assert!(matches!(fixture.is_ready(), Err(Lacks::Server(_))));
+    // Twice, since an update runs it again.
+    for _ in 0..2 {
+        installer.install(Harness::Agy, &fixture.config).unwrap();
+        let mut expected = servers.clone();
+        expected["mcpServers"]["ono_report"] = json!({"command": ONO, "args": ["mcp", "report"]});
+        assert_eq!(read(&servers_file), expected);
+        let mut expected = settings.clone();
+        expected["permissions"]["allow"] = json!(["command(ls)", RULE]);
+        assert_eq!(read(&settings_file), expected);
+        fixture.is_ready().unwrap();
+    }
+    installer.uninstall(Harness::Agy, &fixture.config).unwrap();
+    assert_eq!(read(&servers_file), servers);
+    assert_eq!(read(&settings_file), settings);
+}
+
+/// Otherwise `agy` could have the server without the permission, and ask.
+#[test]
+fn one_file_of_agys_that_cannot_be_changed_leaves_all_as_they_are() {
+    let other =
+        r#"{"mcpServers":{"ono_report":{"command":"/theirs/report","args":["mcp","report"]}}}"#;
+    for (file, text) in [
+        (AGY_SETTINGS, "{ not json"),
+        (AGY_SETTINGS, r#"{"permissions":{"allow":"all"}}"#),
+        (AGY_SERVERS, r#"{"mcpServers":[]}"#),
+        (AGY_SERVERS, other),
+    ] {
+        let fixture = Fixture::new();
+        let path = fixture.write(file, text);
+        let installer = fixture.installer();
+        assert!(installer.install(Harness::Agy, &fixture.config).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        for untouched in [".gemini/config/hooks.json", AGY_SERVERS, AGY_SETTINGS] {
+            assert!(untouched == file || !fixture.config.join(untouched).exists());
+        }
+        assert!(fixture.is_ready().is_err(), "{text}");
+    }
+}
+
+#[test]
+fn an_agy_that_would_ask_or_run_something_else_is_not_ready() {
+    type Fits = fn(&Lacks) -> bool;
+    let cases: [(&str, &str, Value, Fits); 10] = [
+        (AGY_SERVERS, "/mcpServers/ono_report", json!(null), |why| {
+            matches!(why, Lacks::OtherServer(_))
+        }),
+        (
+            AGY_SERVERS,
+            "/mcpServers/ono_report/command",
+            json!("/old/ono"),
+            |why| matches!(why, Lacks::OtherServer(_)),
+        ),
+        (
+            AGY_SERVERS,
+            "/mcpServers/ono_report/args",
+            json!(["hook"]),
+            |why| matches!(why, Lacks::OtherServer(_)),
+        ),
+        (AGY_SETTINGS, "/permissions/allow", json!([]), |why| {
+            matches!(why, Lacks::Permission(_))
+        }),
+        (AGY_SETTINGS, "/permissions/deny", json!([RULE]), |why| {
+            matches!(why, Lacks::Permission(_))
+        }),
+        (AGY_SETTINGS, "/permissions/ask", json!(["mcp(*)"]), |why| {
+            matches!(why, Lacks::Permission(_))
+        }),
+        (
+            AGY_SETTINGS,
+            "/permissions/deny",
+            json!(["mcp(ono_report/*)"]),
+            |why| matches!(why, Lacks::Permission(_)),
+        ),
+        (
+            AGY_SETTINGS,
+            "/permissions/ask",
+            json!(["mcp(ono_*)"]),
+            |why| matches!(why, Lacks::Permission(_)),
+        ),
+        (AGY_SETTINGS, "/toolPermission", json!("strict"), |why| {
+            matches!(why, Lacks::AsksAlways(_))
+        }),
+        (
+            AGY_SERVERS,
+            "/mcpServers/ono_report/disabled",
+            json!(true),
+            |why| matches!(why, Lacks::ServerIsOff(_)),
+        ),
+    ];
+    for (file, at, value, fits) in cases {
+        let fixture = Fixture::new();
+        fixture.write(
+            AGY_SETTINGS,
+            r#"{"permissions":{"deny":["mcp(ono/x)"],"ask":[]}}"#,
+        );
+        let installer = fixture.installer();
+        installer.install(Harness::Agy, &fixture.config).unwrap();
+        fixture.is_ready().unwrap();
+        let path = fixture.config.join(file);
+        let mut changed = read(&path);
+        let (parent, key) = at.rsplit_once('/').unwrap();
+        changed.pointer_mut(parent).unwrap()[key] = value;
+        fs::write(&path, changed.to_string()).unwrap();
+        let why = fixture.is_ready().unwrap_err();
+        assert!(fits(&why), "{at}: {why}");
+    }
+}
+
+/// The person has turned it off, and an update of ono does not turn it on.
+#[test]
+fn an_update_changes_only_the_program_of_agys_server() {
+    let fixture = Fixture::new();
+    let old = json!({"command": "/old/ono", "args": ["mcp", "report"], "disabled": true});
+    let path = fixture.write(
+        AGY_SERVERS,
+        &json!({"mcpServers": {"ono_report": old}}).to_string(),
+    );
+    let installer = fixture.installer();
+    installer.install(Harness::Agy, &fixture.config).unwrap();
+    let expected = json!({"command": ONO, "args": ["mcp", "report"], "disabled": true});
+    assert_eq!(read(&path)["mcpServers"]["ono_report"], expected);
+    assert!(matches!(fixture.is_ready(), Err(Lacks::ServerIsOff(_))));
 }

@@ -279,6 +279,7 @@ fn started(host: &Host) -> io::Result<(Engine, Directory)> {
         state: state.0.clone(),
         rex: state.0.join("no-rex"),
         placeholder: vec!["onod".into()],
+        reporter: None,
         approvals: Approvals::at(state.0.join("approval.json"), u32::MAX),
         decisions: Decisions::at(state.0.join("settle.json"), u32::MAX),
         restarts: Restarts::at(state.0.join("restart.json"), u32::MAX),
