@@ -22,6 +22,7 @@ const files = {
   admin: "crates/onod/src/admin.rs",
   decision: "crates/onod/src/decision.rs",
   deciding: "crates/onod/src/engine/deciding.rs",
+  adoption: "crates/onod/src/engine/adoption.rs",
   daemon: "crates/onod/src/daemon.rs",
   connection: "crates/onod/src/worker/connection.rs",
   worker: "crates/onod/src/worker/mod.rs",
@@ -476,6 +477,8 @@ const rules = {
   a_lost_tie_is_forgotten: ["tie","self.elsewhere |= self.background.take().is_some();","self.background = None;"],
   an_open_session_gets_the_note: ["background","let [session] = candidates[..] else {","let open: Vec<_> = candidates.iter().copied().filter(|s| !s.ended()).collect();\n    let candidates = if open.is_empty() { candidates } else { open };\n    let [session] = candidates[..] else {"],
   // crates/ono/drive/settle.mjs
+  hello_takes_one_millisecond: ["adoption", "const HELLO_MS: u64 = 2_000;", "const HELLO_MS: u64 = 1;"],
+  hello_gets_an_extra_millisecond: ["adoption", "const HELLO_MS: u64 = 2_000;", "const HELLO_MS: u64 = 2_001;"],
   no_approval_is_needed: ["deciding", "approved.map(Question::Decide)", "Some(Question::Decide(approved.unwrap_or_else(|| Decision { message: settle.message.clone(), session: settle.session.clone(), attempt: settle.attempt.clone(), action: settle.action, seen: 0 })))"],
   anybody_can_write_the_approval: ["admin", "!found.is_file() || !is_only_of(self.owner, &found)", "!found.is_file() || found.uid() != self.owner"],
   any_message_is_approved: ["decision", "(found.settle() == *settle).then_some(found)", "{ let mine = Decision { message: settle.message.clone(), ..found }; (mine.settle() == *settle).then_some(mine) }"],

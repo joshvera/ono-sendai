@@ -1241,6 +1241,29 @@ impl State {
         }
     }
 
+    // One loss, a silent connection, then a request that must still be waiting
+    // one millisecond before the deadline. Only its last millisecond remains.
+    action driven_at_the_deadline(self) -> State {
+        any {
+            self.connection_breaks(),
+            self.connects(Older),
+            self.waiting_for_the_hello(),
+        }
+    }
+
+    action waiting_for_the_hello(self) -> State {
+        require self.link == Greeting(Older);
+        any {
+            self.ono_settle(Builder, Read, false),
+            self.with_a_waiter(),
+        }
+    }
+
+    action with_a_waiter(self) -> State {
+        require self.place_of_run() == Some(Waits);
+        any { self.hello_is_late(), }
+    }
+
     action driven_by_a_new_worker(self) -> State {
         require self.link == Up(New);
         any {
@@ -1497,6 +1520,11 @@ model driven_with_an_older_worker {
     ..settle;
     const SENDS_AT_ONCE = true;
     next = State::driven_to_an_older_worker;
+}
+
+model hello_deadline {
+    ..driven_with_an_older_worker;
+    next = State::driven_at_the_deadline;
 }
 
 model driven_beside_an_agent {
@@ -1757,6 +1785,27 @@ test older_worker_drive {
     seeds = 12;
     steps = 16;
     disabled_every = 0;
+}
+
+test hello_deadline_drive {
+    ..older_worker_drive;
+    model = hello_deadline;
+    seeds = 1;
+    steps = 4;
+}
+
+test hello_takes_one_millisecond {
+    ..hello_deadline_drive;
+    args = ["driven_with_an_older_worker", "hello_takes_one_millisecond"];
+    shrink = false;
+    expect = diverges;
+}
+
+test hello_gets_an_extra_millisecond {
+    ..hello_deadline_drive;
+    args = ["driven_with_an_older_worker", "hello_gets_an_extra_millisecond"];
+    shrink = false;
+    expect = diverges;
 }
 
 test agent_drive {

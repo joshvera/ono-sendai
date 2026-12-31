@@ -176,9 +176,11 @@ fn daemon() -> Result<ExitCode, Failure> {
                 })? {
                     thread::sleep(Duration::from_millis(1));
                 }
+                // Leave one millisecond for a request waiting on the greeting.
+                rig.clock.advance_ms(1_999);
                 say(&json!({"run": runs, "type": "ready"}));
             }
-            Order::Late => rig.clock.advance_ms(2_000),
+            Order::Late => rig.clock.advance_ms(1),
             Order::Break => rig.gate.break_off(),
             Order::Tell { text } => rig.gate.tell(text),
             Order::Ask { settle } => rig.ask(settle),
@@ -252,6 +254,8 @@ impl Rig {
         });
         let file = etc.join("settle.json");
         let clock = WorkerClock::paused();
+        // Start away from zero so an absolute deadline fails.
+        clock.advance_ms(10_000);
         let daemon = Daemon::start_with_clock(
             Settings {
                 state: state.clone(),
