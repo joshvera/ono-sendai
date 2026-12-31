@@ -82,7 +82,7 @@ erasing(memory PRIMARY KEY)
 
 - **An old version is refused**, and the answer has the present text. So nobody overwrites what they have not read. For the same reason an answer that shows a memory without its detail says that there is one, and leaves the version out: the agent has to `open` it first.
 - **Two that say the same take two calls:** first correct the one that stays, so that it has all, then retire the other with `instead`. If the agent stops in between, there is a double, and nothing is lost. The one named by `instead` must be another one, active, in the version that the agent has read, and of the same scope or for everywhere.
-- **Whoever retires a memory that stands in the place of others is told so:** the answer names those whose `instead` leads to it, and their facts, unless the retired one has an `instead` itself. Another agent may have put them there after this one read it. It can bring them back, since all of them are only retired, and none by a person. So no command of a person takes an `instead`, apart from `promote`.
+- **Whoever retires or corrects a memory that stands in the place of others is told so:** the answer names those whose `instead` leads to it, with their lines, unless the memory is retired with an `instead` itself. Another agent may have put them there after this one read it, and a correction can drop their fact as well. `recalld` cannot tell whether it did, so each correction of such a memory names them. It can bring them back, since all of them are only retired, and none by a person. So no command of a person takes an `instead`, apart from `promote`.
 - **Similar memories are named in the answer** to a new one: up to three of the same scope that `words` ranks best for its line. It does not refuse, since only the agent can tell whether they say the same.
 - **What a person retired, and what holds everywhere, an agent cannot change, retire or bring back.** The answer says so, and names the command for the person.
 - **An agent that hears "always, in all projects"** saves it for the repository, and tells the person the command that promotes it (section 6). One bad memory for everywhere would reach every project.
@@ -110,7 +110,7 @@ erasing(memory PRIMARY KEY)
 - **The filters `harness`, `folder`, `since`, `until` and `kinds` are about sessions.** If one is set, the answer has passages only, and says so.
 - **A passage that a memory came from names it:** `from: [{"id": "m41", "state": "active"}]`, or with `"state": "retired"` and the `reason`. Without this, `search` would bring an old fact back without a word.
   - It goes by the exact line in `source`, of any version: a memory that was corrected came from an older line too.
-  - If `instead` leads to another memory, also over several steps, the last one is named, whether active or retired.
+  - If `instead` leads to another memory, also over several steps, both are named: the one that came from the line, with its state and reason, and the last one, whether active or retired. The first may have dropped the fact before it was put behind the other, and then only its reasons say so.
   - It does not say whether the passage still holds. A correction can add to a fact or replace it, and `recalld` cannot tell which. The agent sees that there is a newer word on it, and where.
 - **If `memory.db` cannot be read, the passages still come.** `memories` is an error then and not an empty list, and it says that `from` is missing too.
 - **`memories` and `from` are read at one moment**, in one snapshot of `memory.db`. Else an answer could show a memory as active and name it as retired.
@@ -192,16 +192,16 @@ An agent gets the task, with `search`, `open` and `remember`, and no other right
 
 ## 8. What the model checks
 
-An agent that did not write this text wrote the models from it. All 68 end as expected with Spock v0.18.0: 16 are checked in full, the others leave out a rule, read the text in another way, or show that an interesting case happens.
+An agent that did not write this text wrote the models from it. All 71 end as expected with Spock v0.18.0: 16 are checked in full, the others leave out a rule, read the text in another way, or show that an interesting case happens.
 
 | Model | States | Checks |
 |---|--:|---|
 | **[`specs/memories.spock`](../../specs/memories.spock)** | | |
 | `rights` | 77,847 | Two agents, a person and two memories: who may change what, and what they must have read |
-| `two_memories` | 164,231 | The same two over 4 versions, with a second terminal of the person |
-| `three_memories` | 577,533 | Chains of `instead`, with edits, `restore`, `promote` and erasing |
-| `scopes` | 963,017 | Three memories in two repositories and everywhere |
-| `rights_for_longer`, `two_memories_for_longer`, `three_memories_for_longer` | 241,909, 2,900,008 and 1,883,811 | The same with longer histories, since an earlier model stopped one version short of a lost fact. They found nothing new |
+| `two_memories` | 264,315 | The same two over 4 versions, with a second terminal of the person |
+| `three_memories` | 936,229 | Chains of `instead`, with edits, `restore`, `promote` and erasing |
+| `scopes` | 1,784,957 | Three memories in two repositories and everywhere |
+| `rights_for_longer`, `two_memories_for_longer`, `three_memories_for_longer` | 241,909, 5,765,899 and 3,700,431 | The same with longer histories, since an earlier model stopped one version short of a lost fact. They found nothing new |
 | **[`specs/memories-erasing.spock`](../../specs/memories-erasing.spock)** | | |
 | `wipes`, `wipes_end` | 104,556 and 148,839 | `erase` and `redact` beside `remember` and two running answers, with `recalld` ending at any moment, and that both come to an end |
 | `forgets` | 109 | Forgetting a session that memories came from, and that may still run |
@@ -218,9 +218,10 @@ An agent that did not write this text wrote the models from it. All 68 end as ex
 | Only a person saves for everywhere | an agent's text reaches every project |
 | What a person retired is closed to agents | it comes back |
 | `instead` names an active one that covers the scope, in the version that was read | the fact is gone |
-| `from` goes to the end of the chain | it names a memory that does not have the fact |
+| `from` goes to the end of the chain, and names the first one too | it names a memory that does not have the fact, or never had it |
 | A command works its list out again | an agent puts another memory behind the one that is retired, and its fact goes without a word |
 | Erasing names those that lead to it over several steps | the same |
+| Whoever corrects a memory is told who stands behind it | a fact is dropped that another agent had just put there |
 | All answers are waited for, and new ones held back | the text is in an answer after "done" |
 | `erasing` is on the disk until the log is empty | after a restart nobody goes on |
 | `redact` always empties the log, and leaves out nothing | it says "done", and the text is still there |

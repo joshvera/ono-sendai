@@ -533,6 +533,14 @@ impl Chains {
         self.written(i, self.facts(i) | self.facts(from), false)
     }
 
+    // It takes out what turned out to be wrong, or what does not belong there. It has read the text, so it gives up this fact, if
+    // this memory now stands for it.
+    action an_agent_drops(self, i: Id, fact: Id) -> Chains {
+        require self.is_open_to_agents(i) && fact in self.facts(i);
+        let now = self.with(i, self.facts(i) - {fact}, Present { active: true, instead: None, by_a_person: false });
+        Chains { ..now, wanted: if now.last_in_its_place(fact, 2) == i { now.wanted - {fact} } else { now.wanted } }
+    }
+
     // Whoever retires a memory without naming another gives up what its text says. The agent has read it. What another memory
     // still stands for is not given up with it.
     action an_agent_retires(self, i: Id) -> Chains {
@@ -692,6 +700,7 @@ impl Chains {
                 self.an_agent_retires(i),
                 any j: Id {
                     self.an_agent_corrects(i, j),
+                    self.an_agent_drops(i, j),
                     self.an_agent_puts_another_in_its_place(i, j),
                     self.a_person_puts_another_in_its_place(i, j),
                     self.a_person_promotes(i, j),
@@ -755,18 +764,50 @@ impl Chains {
         self.is_active(i) && !next.present[i].active && !next.present[i].by_a_person && next.present[i].instead == None
     }
 
-    // The answer names those whose `instead` led to it. Each fact that is gone with it is in one of them, which an agent may
-    // bring back.
+    fn an_agent_dropped_something(self, next: Chains, i: Id) -> Bool {
+        next.version(i) > self.version(i) && !next.present[i].by_a_person && !(self.facts(i) <= next.facts(i))
+    }
+
+    // Those whose `instead` led to it can be named in the answer. Each fact of others that is gone is in one of them, which an
+    // agent may bring back.
     fn an_agent_can_bring_back_what_it_hid(self, next: Chains) -> Bool {
         all i: Id {
-            self.an_agent_retires_it_for_nothing(next, i) ==> all fact in self.wanted {
-                fact == i || fact in next.wanted || exists j in self.led_to(i) {
+            self.an_agent_retires_it_for_nothing(next, i) || self.an_agent_dropped_something(next, i) ==> all fact in self.wanted {
+                fact == i || fact in next.wanted || next.found(fact) || exists j in self.led_to(i) {
                     next.is_there(j)
                     && next.scope[j] != Everywhere
                     && !next.present[j].by_a_person
                     && fact in next.facts(j)
                 }
             }
+        }
+    }
+
+    // Not a rule of the RFD, and at c945c70 the agent is not told so either.
+    fn an_agent_drops_no_other_memorys_fact(self, next: Chains) -> Bool {
+        all i: Id {
+            self.an_agent_dropped_something(next, i) ==> all j in self.led_to(i) { j in self.wanted ==> j in next.wanted }
+        }
+    }
+
+    // `from` names the last one in the place of the memory that a line came from. Whoever opens that one sees all its versions
+    // with their reasons.
+    fn an_old_line_names_one_that_is_there(self) -> Bool {
+        all i: Id { self.is_there(i) ==> self.is_there(self.last_in_its_place(i, 2)) }
+    }
+
+    // Not a rule of the RFD.
+    fn an_old_line_names_one_that_has_had_its_fact(self) -> Bool {
+        all i: Id {
+            let last = self.last_in_its_place(i, 2);
+            self.is_there(i) ==> exists v in 1..=self.version(last) { i in self.texts[last][v - 1] }
+        }
+    }
+
+    fn an_old_line_names_one_that_has_its_fact(self) -> Bool {
+        all i: Id {
+            let last = self.last_in_its_place(i, 2);
+            self.is_there(i) && self.is_active(last) ==> i in self.facts(last)
         }
     }
 
@@ -812,6 +853,7 @@ model two_memories {
         Chains::an_old_line_leads_to_what_became_of_it,
         Chains::no_chain_is_a_circle,
         Chains::nothing_names_an_erased_one,
+        Chains::an_old_line_names_one_that_is_there,
     ];
     step_properties = [Chains::an_agent_can_bring_back_what_it_hid];
 }
@@ -892,6 +934,30 @@ model a_replacement_has_changed_since_it_was_read {
     ..two_memories;
     const CHECKS_THE_VERSION_OF_THE_REPLACEMENT = false;
     expect = invariant(Chains::what_nobody_gave_up_is_found_where_it_was_saved);
+}
+
+model an_agent_drops_what_another_was_put_behind {
+    ..two_memories;
+    invariants = [];
+    step_properties = [Chains::an_agent_drops_no_other_memorys_fact];
+    expect = step_property(Chains::an_agent_drops_no_other_memorys_fact);
+}
+
+// Also allowed by the RFD: an active one is named, and its present text does not have the fact.
+model an_old_line_names_one_without_its_fact {
+    ..two_memories;
+    invariants = [Chains::an_old_line_names_one_that_has_its_fact];
+    step_properties = [];
+    expect = invariant(Chains::an_old_line_names_one_that_has_its_fact);
+}
+
+// The same if a memory drops its fact and is then put behind another one. The reason stands in the first, and only the last one
+// is named.
+model an_old_line_names_one_that_never_had_its_fact {
+    ..two_memories;
+    invariants = [Chains::an_old_line_names_one_that_has_had_its_fact];
+    step_properties = [];
+    expect = invariant(Chains::an_old_line_names_one_that_has_had_its_fact);
 }
 
 model a_person_puts_one_behind_another {
