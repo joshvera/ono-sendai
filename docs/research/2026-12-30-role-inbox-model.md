@@ -4,7 +4,7 @@ What [RFD 0017](../rfds/RFD0017-role-inbox.md) says of a role's inbox, as a mode
 
 - Date: 2026-12-30
 - [`specs/handoff-inbox.spock`](../../specs/handoff-inbox.spock). Its head has the first state, the steps, what a caller sees, the bounds and what is taken for granted
-- Written from sections 2, 4 and 5 of the RFD at `40545fc`, and compared with the code on `main` at `c95ed6c`
+- Follows sections 2, 4 and 5 of the RFD at `6b3513b`. Compared with the code on `main` at `c95ed6c`, which is the same at `6b3513b`
 
 **The rules hold within the bounds, with one exception: (c) is not true as it is worded.** Five more points of the RFD are open or have a price that it does not name. They are under "What the RFD has to say".
 
@@ -99,6 +99,8 @@ Three things that the implementation should know:
 - Everything beyond its bounds. It is finite, and proves nothing of more sessions, tasks or entries.
 - How `onod` tells processes apart, and all of the RFD's section 3. A caller is the agent itself or it is not.
 - Git, the bytes of a text, and that what is stored survives a failure of power.
+- The handoff record of RFD 0016, and whether work was started. `Accepted` says who took up which version, and nothing more. So `a_task_can_go_from_hand_to_hand` shows scenario 8 only as far as the inbox knows of it. That the new holder asks first, and holds the task if a question stays open, is not checked here.
+- `handoff_read`, which gives one entry to any session of the project.
 - A second slow call. `ono-otp` takes one input after the other, so a slow call can only notice what was committed before it.
 - The same task name in two projects. A call has to name the project. If `ono-otp` took the project from the session, a repeat after the session was moved would be a new offer in the other one.
 - How many entries are kept, and that anything ever happens.

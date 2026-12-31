@@ -29,6 +29,8 @@
 //
 // Not here: how `onod` tells processes apart (`TheCaller`), the bytes of a text and of a digest, Git, and how many entries are kept.
 // A call is for a task of a named project. No model says that anything ever happens.
+// The handoff record of RFD 0016 is not here either, nor whether work was started. `Accepted` says who took up which version, and
+// nothing more. What a new holder has to find out before a start is not checked by any model.
 
 // ─── Bounds ──────────────────────────────────────────────────────────────────
 
@@ -196,7 +198,7 @@ type Told =
     | Refused(Why)
 
 type Step =
-// Nobody works on it. It can be made again.
+// The call is with nobody. It can be made again.
     | Rests
     | Stored
     // Only without `CHECKS_AND_COMMITS_IN_ONE_STEP`.
@@ -1593,7 +1595,8 @@ impl Inbox {
         )
     }
 
-    // Scenario 8. A accepted, the role went to B, Research amended, B returned a result for the first version, and Research closed.
+    // Scenario 8, as far as the inbox knows of it. A accepted, the role went to B, Research amended, B returned a result for the
+    // first version, and Research closed.
     fn no_task_goes_from_hand_to_hand(self) -> Bool {
         let book = self.books[One];
         !(
