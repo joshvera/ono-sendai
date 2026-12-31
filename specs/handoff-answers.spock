@@ -54,12 +54,14 @@ const QUESTIONS: Int;
 const LINES: Int;
 // Rules of the crate.
 const NOT_ANSWERED_IS_KEPT_APART: Bool;
-const HOLDS_A_REFUSAL_WITHOUT_AN_ANSWER: Bool;
-const AN_EMPTY_LIST_CLEARS_A_REFUSAL: Bool;
-// Not in the RFD: see `a_failure_can_let_a_contradiction_go`.
-const HOLDS_A_TAKEN_ONE_WITHOUT_AN_ANSWER: Bool;
+// Prompts that ono's word alone lets go, though the project has not answered.
+const LET_GO_WITHOUT_AN_ANSWER: Set<Told>;
+const HOLDS_WHAT_CAME_TOO_EARLY: Bool;
+const NO_EVIDENCE_LETS_A_PROMPT_GO: Bool;
 // Rules of `onod`.
 const ASKS_ONLY_LATER: Bool;
+// One "no evidence" with the times of the question, in place of an empty list.
+const AN_EMPTY_LIST_GETS_ITS_TIMES: Bool;
 const IDS_CANNOT_BE_GUESSED: Bool;
 const CHECKS_THE_ID: Bool;
 const A_FAILURE_ENDS_THE_RUN: Bool;
@@ -1034,8 +1036,8 @@ type Outcome =
     | NotAnswered
     // "Unknown", of a content or of the work.
     | CalledUnknown
-    // `Why::Unread`, or unknown for the same reason.
-    | CameTooEarly
+    // `Why::Unread`, or unknown for the same reason. It proves nothing. What it said is kept for the control.
+    | CameTooEarly(Reading)
     | Found(Reading)
 
 struct Finding {
@@ -1078,25 +1080,27 @@ const READINGS: Set<Reading> = {ContentIs(Matches), ContentIs(Differs), ContentI
     Has(pieces) for pieces in {ItRan, ItNeverCan}.subsets()
 } | {StillOpen, AllOver};
 
-// `is_clear`, for a start by a prompt that ono will not deliver any more.
+// `is_clear` after an answer that counts, for a start by a prompt that ono will not deliver any more. As the crate has it today.
+fn goes_by(told: Told, pieces: Set<Piece>) -> Bool {
+    match told {
+        TurnedAway => !(ItRan in pieces) && (pieces != {} || NO_EVIDENCE_LETS_A_PROMPT_GO),
+        TakenUp => pieces != {ItRan, ItNeverCan} && (pieces != {} || NO_EVIDENCE_LETS_A_PROMPT_GO),
+        CalledOff => pieces.len() == 1,
+    }
+}
+
+// Before that, nothing is let go.
 fn is_let_go(told: Told, outcome: Outcome) -> Bool {
     match outcome {
         Found(reading) => match reading {
-            Has(pieces) => match told {
-                TurnedAway => !(ItRan in pieces)
-                && (pieces != {} || AN_EMPTY_LIST_CLEARS_A_REFUSAL),
-                TakenUp => pieces != {ItRan, ItNeverCan},
-                CalledOff => pieces.len() == 1,
-            },
+            Has(pieces) => goes_by(told, pieces),
             _ => false,
         },
-        NotAnswered => match told {
-            TurnedAway => !HOLDS_A_REFUSAL_WITHOUT_AN_ANSWER,
-            TakenUp => !HOLDS_A_TAKEN_ONE_WITHOUT_AN_ANSWER,
-            CalledOff => false,
+        NotAnswered => told in LET_GO_WITHOUT_AN_ANSWER,
+        CameTooEarly(reading) => match reading {
+            Has(pieces) => !HOLDS_WHAT_CAME_TOO_EARLY && told != CalledOff && goes_by(told, pieces),
+            _ => false,
         },
-        // As the crate has it today.
-        CameTooEarly => told != CalledOff,
         CalledUnknown => false,
     }
 }
@@ -1253,15 +1257,22 @@ impl Asking {
         self.fails(EarlyEnd)
     }
 
-    // Before it asks the next question. If it does not look then, it takes the line for the next answer.
-    action onod_sees_a_line_that_nobody_asked_for(self) -> Asking {
-        require self.asked == None && self.pipe != [] && !self.is_done();
-        self.fails(AnotherId)
+    // What the crate makes of an answer that `onod` hands on.
+    fn weighed(reading: Reading, span: Span) -> Outcome {
+        if counts(span, 0) || reading == Has({}) && !AN_EMPTY_LIST_GETS_ITS_TIMES {
+            Found(reading)
+        } else {
+            CameTooEarly(reading)
+        }
     }
 
-    // What the crate makes of an answer that `onod` hands on. An empty list has no time, so nothing can be too early about it.
-    fn weighed(reading: Reading, span: Span) -> Outcome {
-        if counts(span, 0) || reading == Has({}) { Found(reading) } else { CameTooEarly }
+    // An empty list without times gets that of the record, as today.
+    fn span_of(reading: Reading, span: Span) -> Span {
+        if reading == Has({}) && !AN_EMPTY_LIST_GETS_ITS_TIMES {
+            Span { asked: 0, answered: 0 }
+        } else {
+            span
+        }
     }
 
     fn settled(self, outcome: Outcome, span: Span, line: Option<Line>) -> Asking {
@@ -1292,7 +1303,7 @@ impl Asking {
             asked: if NOTES_THE_TIME_BEFORE_IT_ASKS { asked } else { self.clock },
             answered: if NOTES_THE_TIME_AFTER_THE_ANSWER { self.clock } else { asked },
         };
-        self.settled(Asking::weighed(reading, span), span, Some(line))
+        self.settled(Asking::weighed(reading, span), Asking::span_of(reading, span), Some(line))
     }
 
     fn is_told_unknown(self, line: Line, asked: Time) -> Asking {
@@ -1308,7 +1319,7 @@ impl Asking {
     }
 
     fn unanswered() -> Outcome {
-        if NOT_ANSWERED_IS_KEPT_APART { NotAnswered } else { CameTooEarly }
+        if NOT_ANSWERED_IS_KEPT_APART { NotAnswered } else { CameTooEarly(Has({})) }
     }
 
     // What is left is not answered either.
@@ -1373,7 +1384,6 @@ impl Asking {
             self.onod_reads_a_line(),
             self.onod_gives_up(),
             self.onod_sees_the_end(),
-            self.onod_sees_a_line_that_nobody_asked_for(),
         }
     }
 
@@ -1410,25 +1420,46 @@ impl Asking {
         self.all_found(fn(n: Nth, f: Finding) { Asking::is_fact(f) ==> Asking::is_answer_to(f, n) })
     }
 
-    // (a) ono's word that an agent took it is enough without the project. The other two need its answer.
+    // (a) Whatever ono says of the prompt.
     fn no_start_is_let_go_without_an_answer(self) -> Bool {
         self.all_found(
             fn(n: Nth, f: Finding) {
                 self.subjects[n] == AStart
-                && self.told[n] != TakenUp
                 && is_let_go(self.told[n], f.outcome)
-                ==> Asking::is_answer_to(f, n)
+                ==> Asking::is_answer_to(f, n) && f.span.asked > 0
             }
         )
     }
 
-    fn an_empty_list_lets_a_refusal_go(self) -> Bool {
+    // The same for all of a task, which always has texts: each content matches, each start is let go, and one of those was not
+    // answered.
+    fn no_task_is_free_beside_a_failure(self) -> Bool {
+        let has_a_text = exists n: Nth {
+            self.subjects[n] == AContent
+        };
+        let is_free = has_a_text
+        && self.is_done()
+        && all n: Nth {
+            match self.found[n] {
+                Some(f) => match self.subjects[n] {
+                    AContent => f.outcome == Found(ContentIs(Matches)),
+                    AStart => is_let_go(self.told[n], f.outcome),
+                    TheWork => false,
+                },
+                None => false,
+            }
+        };
+        is_free ==> self.all_found(fn(n: Nth, f: Finding) { Asking::has_a_reading(f) })
+    }
+
+    // A project that has looked and found nothing holds no prompt that was taken or refused.
+    fn no_evidence_lets_a_prompt_go(self) -> Bool {
         self.all_found(
             fn(n: Nth, f: Finding) {
                 self.subjects[n] == AStart
-                && self.told[n] == TurnedAway
+                && self.told[n] != CalledOff
                 && f.outcome == Found(Has({}))
-                ==> is_let_go(TurnedAway, f.outcome)
+                ==> is_let_go(self.told[n], f.outcome)
             }
         )
     }
@@ -1468,9 +1499,38 @@ impl Asking {
         self.all_found(fn(n: Nth, f: Finding) { Asking::is_fact(f) ==> f.span.asked > 0 })
     }
 
-    // And "not answered" never turns into "nobody asked in time".
     fn no_answer_is_dropped_by_the_crate(self) -> Bool {
-        self.all_found(fn(n: Nth, f: Finding) { f.outcome != CameTooEarly })
+        self.all_found(
+            fn(n: Nth, f: Finding) {
+                Asking::has_a_reading(f) ==> !Asking::is_too_early(f)
+            }
+        )
+    }
+
+    // (a) Otherwise the tools name the wrong reason. It lets nothing go: see `unread_holds_as_well`.
+    fn what_was_not_answered_is_called_so(self) -> Bool {
+        self.all_found(
+            fn(n: Nth, f: Finding) {
+                Asking::is_too_early(f) ==> Asking::has_a_reading(f)
+            }
+        )
+    }
+
+    fn is_too_early(f: Finding) -> Bool {
+        match f.outcome {
+            CameTooEarly(reading) => true,
+            _ => false,
+        }
+    }
+
+    fn has_a_reading(f: Finding) -> Bool {
+        match f.comes_from {
+            Some(line) => match line.said {
+                Says(reading) => true,
+                _ => false,
+            },
+            None => false,
+        }
     }
 
     fn only_a_failure_ends_a_run(self) -> Bool {
@@ -1479,40 +1539,6 @@ impl Asking {
 
     fn a_failure_ends_the_run(self) -> Bool {
         self.has_failed ==> self.is_ended
-    }
-
-    // Not in the RFD. Whatever holds a start if the project answers does so if it does not.
-    fn a_failure_lets_nothing_go(self) -> Bool {
-        self.all_found(
-            fn(n: Nth, f: Finding) {
-                self.subjects[n] == AStart
-                && f.outcome == NotAnswered
-                && is_let_go(self.told[n], NotAnswered)
-                ==> all pieces in {ItRan, ItNeverCan}.subsets() {
-                    is_let_go(self.told[n], Found(Has(pieces)))
-                }
-            }
-        )
-    }
-
-    // The same for all of a task, which always has texts: each content matches, each start is let go, and one of those was not answered.
-    fn no_task_is_free_beside_a_failure(self) -> Bool {
-        let has_a_text = exists n: Nth {
-            self.subjects[n] == AContent
-        };
-        let is_free = has_a_text
-        && self.is_done()
-        && all n: Nth {
-            match self.found[n] {
-                Some(f) => match self.subjects[n] {
-                    AContent => f.outcome == Found(ContentIs(Matches)),
-                    AStart => is_let_go(self.told[n], f.outcome),
-                    TheWork => false,
-                },
-                None => false,
-            }
-        };
-        is_free ==> self.all_found(fn(n: Nth, f: Finding) { f.outcome != NotAnswered })
     }
 
     // Witnesses.
@@ -1536,6 +1562,13 @@ impl Asking {
                 )
             }
         )
+    }
+
+    // The price of the rule.
+    fn no_unknown_holds_a_taken_one(self) -> Bool {
+        all n: Nth {
+            self.subjects[n] == AStart && self.told[n] == TakenUp ==> !self.said_unknown(n)
+        }
     }
 
     fn no_task_leaves(self) -> Bool {
@@ -1621,10 +1654,11 @@ model who_has_the_role {
     const QUESTIONS = 2;
     const LINES = 2;
     const NOT_ANSWERED_IS_KEPT_APART = true;
-    const HOLDS_A_REFUSAL_WITHOUT_AN_ANSWER = true;
-    const AN_EMPTY_LIST_CLEARS_A_REFUSAL = true;
-    const HOLDS_A_TAKEN_ONE_WITHOUT_AN_ANSWER = false;
+    const LET_GO_WITHOUT_AN_ANSWER = {};
+    const HOLDS_WHAT_CAME_TOO_EARLY = true;
+    const NO_EVIDENCE_LETS_A_PROMPT_GO = true;
     const ASKS_ONLY_LATER = true;
+    const AN_EMPTY_LIST_GETS_ITS_TIMES = true;
     const IDS_CANNOT_BE_GUESSED = true;
     const CHECKS_THE_ID = true;
     const A_FAILURE_ENDS_THE_RUN = true;
@@ -1674,12 +1708,14 @@ model asking {
     invariants = [
         Asking::every_fact_is_the_answer_to_its_question,
         Asking::no_start_is_let_go_without_an_answer,
-        Asking::an_empty_list_lets_a_refusal_go,
+        Asking::no_task_is_free_beside_a_failure,
+        Asking::no_evidence_lets_a_prompt_go,
         Asking::a_task_leaves_only_if_it_is_called_over,
         Asking::what_comes_too_late_counts_for_nothing,
         Asking::every_fact_has_the_time_of_its_look,
         Asking::nothing_counts_from_the_millisecond_of_the_record,
         Asking::no_answer_is_dropped_by_the_crate,
+        Asking::what_was_not_answered_is_called_so,
         Asking::only_a_failure_ends_a_run,
         Asking::a_failure_ends_the_run,
     ];
@@ -1689,17 +1725,6 @@ model asking_three_questions {
     ..asking;
     const END = 2;
     const QUESTIONS = 3;
-}
-
-// Not in the RFD: a prompt that an agent took is held as well, as long as the project was not asked.
-model asking_and_holding_what_was_taken {
-    ..asking;
-    const HOLDS_A_TAKEN_ONE_WITHOUT_AN_ANSWER = true;
-    invariants = [
-        Asking::a_failure_lets_nothing_go,
-        Asking::no_task_is_free_beside_a_failure,
-        Asking::no_start_is_let_go_without_an_answer,
-    ];
 }
 
 // Only for the drive.
@@ -1860,25 +1885,94 @@ model takes_unknown_for_no_evidence {
     expect = invariant(Asking::no_start_is_let_go_without_an_answer);
 }
 
+model lets_a_refusal_go_without_an_answer {
+    ..asking;
+    const LET_GO_WITHOUT_AN_ANSWER = {TurnedAway};
+    invariants = [Asking::no_start_is_let_go_without_an_answer];
+    expect = invariant(Asking::no_start_is_let_go_without_an_answer);
+}
+
+// As the crate does today.
+model lets_a_taken_one_go_without_an_answer {
+    ..asking;
+    const LET_GO_WITHOUT_AN_ANSWER = {TakenUp};
+    invariants = [Asking::no_start_is_let_go_without_an_answer];
+    expect = invariant(Asking::no_start_is_let_go_without_an_answer);
+}
+
+// The project has vouched for the texts, and then its program fails. A contradiction would hold the task, and nobody sees it.
+model a_failure_frees_a_task {
+    ..asking;
+    const LET_GO_WITHOUT_AN_ANSWER = {TakenUp};
+    invariants = [Asking::no_task_is_free_beside_a_failure];
+    expect = invariant(Asking::no_task_is_free_beside_a_failure);
+}
+
+// As the crate does today. `onod` never asks too early, but a project that links the crate can.
+model lets_go_by_an_answer_that_is_too_early {
+    ..asking;
+    const HOLDS_WHAT_CAME_TOO_EARLY = false;
+    const ASKS_ONLY_LATER = false;
+    invariants = [Asking::no_start_is_let_go_without_an_answer];
+    expect = invariant(Asking::no_start_is_let_go_without_an_answer);
+}
+
+model no_evidence_holds_a_prompt {
+    ..asking;
+    const NO_EVIDENCE_LETS_A_PROMPT_GO = false;
+    invariants = [Asking::no_evidence_lets_a_prompt_go];
+    expect = invariant(Asking::no_evidence_lets_a_prompt_go);
+}
+
 model not_answered_becomes_unread {
     ..asking;
     const NOT_ANSWERED_IS_KEPT_APART = false;
+    invariants = [Asking::what_was_not_answered_is_called_so];
+    expect = invariant(Asking::what_was_not_answered_is_called_so);
+}
+
+// Both hold, so this fault alone lets nothing go.
+model unread_holds_as_well {
+    ..asking;
+    const NOT_ANSWERED_IS_KEPT_APART = false;
+    invariants = [
+        Asking::no_start_is_let_go_without_an_answer,
+        Asking::no_task_is_free_beside_a_failure,
+    ];
+}
+
+model not_answered_becomes_unread_and_is_let_go {
+    ..asking;
+    const NOT_ANSWERED_IS_KEPT_APART = false;
+    const HOLDS_WHAT_CAME_TOO_EARLY = false;
     invariants = [Asking::no_start_is_let_go_without_an_answer];
     expect = invariant(Asking::no_start_is_let_go_without_an_answer);
 }
 
-model lets_a_refusal_go_without_an_answer {
+model hands_on_an_empty_list {
     ..asking;
-    const HOLDS_A_REFUSAL_WITHOUT_AN_ANSWER = false;
+    const AN_EMPTY_LIST_GETS_ITS_TIMES = false;
+    invariants = [Asking::every_fact_has_the_time_of_its_look];
+    expect = invariant(Asking::every_fact_has_the_time_of_its_look);
+}
+
+// It has no time, so the crate cannot drop it.
+model an_empty_list_counts_from_that_millisecond {
+    ..asking;
+    const AN_EMPTY_LIST_GETS_ITS_TIMES = false;
+    const ASKS_ONLY_LATER = false;
     invariants = [Asking::no_start_is_let_go_without_an_answer];
     expect = invariant(Asking::no_start_is_let_go_without_an_answer);
 }
 
-model an_empty_list_holds_a_refusal {
+// With its times it is dropped like any other answer that is too early, and holds.
+model an_empty_list_that_is_too_early_lets_nothing_go {
     ..asking;
-    const AN_EMPTY_LIST_CLEARS_A_REFUSAL = false;
-    invariants = [Asking::an_empty_list_lets_a_refusal_go];
-    expect = invariant(Asking::an_empty_list_lets_a_refusal_go);
+    const ASKS_ONLY_LATER = false;
+    invariants = [
+        Asking::no_start_is_let_go_without_an_answer,
+        Asking::nothing_counts_from_the_millisecond_of_the_record,
+    ];
 }
 
 model takes_any_line_for_the_answer {
@@ -1966,14 +2060,6 @@ model asks_in_the_millisecond_of_the_record {
     expect = invariant(Asking::no_answer_is_dropped_by_the_crate);
 }
 
-// The crate drops what was asked for too early, and an empty list has no time. So only `onod` can see to it.
-model an_empty_list_counts_from_that_millisecond {
-    ..asking;
-    const ASKS_ONLY_LATER = false;
-    invariants = [Asking::nothing_counts_from_the_millisecond_of_the_record];
-    expect = invariant(Asking::nothing_counts_from_the_millisecond_of_the_record);
-}
-
 // Witnesses.
 model a_later_look_can_say_the_same {
     ..several_looks;
@@ -2017,19 +2103,6 @@ model a_later_moment_can_be_known {
     expect = invariant(Look::nothing_is_known_of_a_later_moment);
 }
 
-// ono says that an agent took it, and the project has evidence for both. That holds the start, until the program fails.
-model a_failure_can_let_a_contradiction_go {
-    ..asking;
-    invariants = [Asking::a_failure_lets_nothing_go];
-    expect = invariant(Asking::a_failure_lets_nothing_go);
-}
-
-model a_task_can_be_free_beside_a_failure {
-    ..asking;
-    invariants = [Asking::no_task_is_free_beside_a_failure];
-    expect = invariant(Asking::no_task_is_free_beside_a_failure);
-}
-
 model a_refusal_can_be_let_go {
     ..asking;
     invariants = [Asking::no_refusal_is_let_go];
@@ -2040,6 +2113,12 @@ model a_refusal_can_wait_for_an_answer {
     ..asking;
     invariants = [Asking::no_refusal_waits_for_an_answer];
     expect = invariant(Asking::no_refusal_waits_for_an_answer);
+}
+
+model an_unknown_can_hold_a_taken_prompt {
+    ..asking;
+    invariants = [Asking::no_unknown_holds_a_taken_one];
+    expect = invariant(Asking::no_unknown_holds_a_taken_one);
 }
 
 model a_task_can_leave {

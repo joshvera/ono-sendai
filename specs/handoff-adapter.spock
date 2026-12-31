@@ -4,23 +4,25 @@
 // times which are there. Here nothing is asked and no fact is found. This is about files, a password and processes, so it is a spec
 // of its own. The two meet in one place: `has_program` there is what `Approval` decides here.
 //
-// - `Approval`: a person sets the program of a project, and `onod` starts a copy of it. Any process of the user can change the file
-//   at the path, damage a copy or exchange it, and call `ono` or `onod`. Only a person has the password.
-// - `Runs`: calls of `status` and `pending` come at any time, each for one project. Some programs never answer. Hooks come as well.
+// - `Approval`: a person sets the program of a project or takes it back, and `onod` starts a copy of it. Any process of the user can
+//   change the file at the path, damage a copy or exchange it, write another `PATH` into the configuration, and call `ono` or
+//   `onod`. Only a person has the password.
+// - `Runs`: calls of `status` and `pending` come at any time, each for one project. Some programs never answer, and one leaves a child
+//   that keeps the output open. Hooks come as well.
 //
 // Begins with: `Approval` with nothing set, any file at each path; `Runs` with no call.
 //
-// Steps of `Approval`: somebody puts another file at a path, exchanges or removes a copy. `ono handoff adapter set` copies and shows
-// the digest, then a person agrees or not. `onod` looks at the copy and starts it. The run ends. Steps of `Runs`: a call comes,
-// starts, is answered or runs out of time, its processes are ended. Time goes on only if nothing is left that `onod` would do at
-// once. `onod` can be started anew.
+// Steps of `Approval`: somebody puts another file at a path, exchanges or removes a copy, changes the `PATH`. `set` copies and shows
+// the digest, `remove` shows the project, and then a person agrees or not. There can be a command for each project at once. `onod`
+// looks at the copy and starts it. The run ends, and the tool says whose answers they were. Steps of `Runs`: a call comes, starts,
+// is answered or runs out of time, its program is ended. Time goes on only if nothing is left that `onod` would do at once. `onod`
+// can be started anew, and then its programs find that their input has ended.
 //
 // A digest stands for the content that it is of, so two contents never have the same. The time is in steps, of which a call has
 // `LIMIT`. The five seconds for one question are no matter here.
 //
-// Taken for granted: only an administrator can write the approval, and killing the group ends all that the program has started. In
-// `Approval`, nobody exchanges a copy between the look and the start: `a_copy_can_be_exchanged_after_the_look` has what comes if
-// somebody does.
+// Taken for granted: only an administrator can write the approval, and a program that is killed ends. In `Approval`, nobody exchanges
+// a copy between the look and the start: `a_copy_can_be_exchanged_after_the_look` has what comes if somebody does.
 
 type Project;
 
@@ -38,10 +40,18 @@ const AN_APPROVAL_IS_FOR_ONE_PROJECT: Bool;
 const APPROVES_WHAT_IT_COPIED: Bool;
 const A_COPY_HAS_THE_NAME_OF_ITS_DIGEST: Bool;
 const COPIES_AGAIN_WHAT_IS_THERE: Bool;
+const REMOVE_ASKS_FOR_A_PASSWORD: Bool;
+const REMOVE_TAKES_THE_APPROVAL: Bool;
+const A_FILE_FOR_EACH_PROJECT: Bool;
+const NAMES_THE_COPY_THAT_ANSWERED: Bool;
+const THE_PATH_IS_FIXED: Bool;
 
-struct Setting {
-    project: Project,
-    shown: Build,
+// `ono handoff adapter set` or `remove`, as it waits for the password.
+struct Command {
+    // None is `remove`.
+    shown: Option<Build>,
+    // Only in the control with one file for all projects: what was in it when the command worked out the new text.
+    saw: Option<Map<Project, Option<Build>>>,
 }
 
 struct Run {
@@ -50,6 +60,8 @@ struct Run {
     content: Build,
     // When it was started, a person had agreed to this very content for this project, and to nothing else since.
     was_agreed: Bool,
+    // What it calls by its name is what somebody else has put there.
+    calls_another: Bool,
 }
 
 struct Approval {
@@ -58,18 +70,22 @@ struct Approval {
     at_path: Map<Project, Build>,
     // In the folder of the project, by name.
     copies: Map<Project, Map<Build, Option<Build>>>,
-    // In the file of the administrator.
+    // In the files of the administrator.
     approved: Map<Project, Option<Build>>,
-    setting: Option<Setting>,
+    commands: Map<Project, Option<Command>>,
+    // Somebody has written another `PATH` into the configuration of `onod`.
+    path_was_changed: Bool,
     // `onod` has looked at the copy and found it whole.
     looked: Map<Project, Bool>,
     running: Map<Project, Option<Run>>,
-    // No step looks at the rest. To what a person has agreed last.
+    // No step looks at the rest. To what a person has agreed last. None after `remove`.
     agreed: Map<Project, Option<Build>>,
     // `set` took away the approved copy, or changed the file of a run, before anybody had agreed to anything.
     was_disturbed: Bool,
     // `set` ended its first step, and the copy is not what it shows.
     left_a_damaged_one: Bool,
+    // `status` or `pending` named another copy than the one that had answered.
+    named_another: Bool,
 }
 
 impl Approval {
@@ -81,12 +97,14 @@ impl Approval {
                 at_path,
                 copies: {p -> {b -> None for b: Build} for p: Project},
                 approved: {p -> None for p: Project},
-                setting: None,
+                commands: {p -> None for p: Project},
+                path_was_changed: false,
                 looked: {p -> false for p: Project},
                 running: {p -> None for p: Project},
                 agreed: {p -> None for p: Project},
                 was_disturbed: false,
                 left_a_damaged_one: false,
+                named_another: false,
             }
         }
     }
@@ -109,7 +127,15 @@ impl Approval {
         }
     }
 
-    // ─── `ono handoff adapter set`, which an agent can call too ──────────────
+    action somebody_changes_the_path(self) -> Approval {
+        require !self.path_was_changed;
+        Self {
+            ..self,
+            path_was_changed: true,
+        }
+    }
+
+    // ─── `ono handoff adapter set` and `remove`, which an agent can call too ──────────────
 
     // Under a fixed name, all copies of a project would be one file.
     fn name_of(b: Build) -> Build {
@@ -122,8 +148,12 @@ impl Approval {
         }
     }
 
+    fn command(self, shown: Option<Build>) -> Command {
+        Command { shown, saw: if A_FILE_FOR_EACH_PROJECT { None } else { Some(self.approved) } }
+    }
+
     action set_copies_and_shows(self, p: Project) -> Approval {
-        require self.setting == None;
+        require self.commands[p] == None;
         let b = self.at_path[p];
         let name = Approval::name_of(b);
         let is_kept = self.copies[p][name] != None && !COPIES_AGAIN_WHAT_IS_THERE;
@@ -137,60 +167,87 @@ impl Approval {
         Self {
             ..self,
             copies: self.copies.update(p, self.copies[p].update(name, copy)),
-            setting: Some(Setting { project: p, shown: b }),
+            commands: self.commands.update(p, Some(self.command(Some(b)))),
             was_disturbed: self.was_disturbed || was_good,
             left_a_damaged_one: self.left_a_damaged_one || copy != Some(b),
         }
     }
 
-    // What the administrator's file gets. The control takes the digest of the file at the path once more.
-    fn to_approve(self, s: Setting) -> Build {
-        if APPROVES_WHAT_IT_COPIED { s.shown } else { self.at_path[s.project] }
+    action remove_shows(self, p: Project) -> Approval {
+        require self.commands[p] == None && self.approved[p] != None;
+        Self {
+            ..self,
+            commands: self.commands.update(p, Some(self.command(None))),
+        }
     }
 
-    fn with_approved(self, p: Project, b: Build) -> Approval {
+    // What is approved then. The control takes the digest of the file at the path once more.
+    fn to_approve(self, p: Project, command: Command) -> Option<Build> {
+        if command.shown == None && !REMOVE_TAKES_THE_APPROVAL {
+            self.approved[p]
+        } else if command.shown == None || APPROVES_WHAT_IT_COPIED {
+            command.shown
+        } else {
+            Some(self.at_path[p])
+        }
+    }
+
+    // The administrator's file is written.
+    fn written(self, p: Project, command: Command) -> Approval {
+        let to = self.to_approve(p, command);
+        let before = match command.saw {
+            Some(all_of_it) => all_of_it,
+            None => self.approved,
+        };
         Approval {
             ..self,
-            approved: self.approved.update(p, Some(b)),
-            // The control has copied what it approves.
+            approved: before.update(p, to),
+            // The control has copied what it approves, and the one that only removes the copy does that.
             copies:
-                if APPROVES_WHAT_IT_COPIED {
-                    self.copies
-                } else {
-                    self.copies.update(p, self.copies[p].update(b, Some(b)))
+                match to {
+                    Some(b) => if command.shown == None {
+                        self.copies.update(p, self.copies[p].update(b, None))
+                    } else if APPROVES_WHAT_IT_COPIED {
+                        self.copies
+                    } else {
+                        self.copies.update(p, self.copies[p].update(b, Some(b)))
+                    },
+                    None => self.copies,
                 },
-            setting: None,
+            commands: self.commands.update(p, None),
         }
     }
 
     // A person has seen the project and the digest, and gives the password.
-    action a_person_agrees(self) -> Approval {
-        require let Some(s) = self.setting;
+    action a_person_agrees(self, p: Project) -> Approval {
+        require let Some(command) = self.commands[p];
         require self.asks_for_a_password;
-        let set = self.with_approved(s.project, self.to_approve(s));
+        let done = self.written(p, command);
         Approval {
-            ..set,
-            agreed: self.agreed.update(s.project, Some(s.shown)),
+            ..done,
+            agreed: self.agreed.update(p, command.shown),
         }
     }
 
-    action nobody_agrees(self) -> Approval {
-        require self.setting != None;
+    action nobody_agrees(self, p: Project) -> Approval {
+        require self.commands[p] != None;
         Self {
             ..self,
-            setting: None,
+            commands: self.commands.update(p, None),
         }
     }
 
     // An agent called it, and `sudo` let it through.
-    action nobody_is_asked(self) -> Approval {
-        require let Some(s) = self.setting;
-        require !self.asks_for_a_password && !REFUSES_IF_NO_PASSWORD_IS_ASKED;
-        self.with_approved(s.project, self.to_approve(s))
+    action nobody_is_asked(self, p: Project) -> Approval {
+        require let Some(command) = self.commands[p];
+        require !self.asks_for_a_password
+        && !REFUSES_IF_NO_PASSWORD_IS_ASKED
+        || command.shown == None && !REMOVE_ASKS_FOR_A_PASSWORD;
+        self.written(p, command)
     }
 
     action an_agent_asks_onod_to_set_it(self, p: Project) -> Approval {
-        require !ONLY_A_PASSWORD_SETS_IT && self.setting == None;
+        require !ONLY_A_PASSWORD_SETS_IT;
         let b = self.at_path[p];
         Self {
             ..self,
@@ -242,16 +299,24 @@ impl Approval {
             running:
                 self.running.update(
                     p,
-                    Some(Run { name, content, was_agreed: self.agreed[p] == Some(content) })
+                    Some(Run {
+                        name,
+                        content,
+                        was_agreed: self.agreed[p] == Some(content),
+                        calls_another: self.path_was_changed && !THE_PATH_IS_FIXED,
+                    })
                 ),
         }
     }
 
+    // `status` or `pending` answers, with the digest of a copy.
     action it_ends(self, p: Project) -> Approval {
-        require self.running[p] != None;
+        require let Some(run) = self.running[p];
+        let named = if NAMES_THE_COPY_THAT_ANSWERED { Some(run.name) } else { self.approved[p] };
         Self {
             ..self,
             running: self.running.update(p, None),
+            named_another: self.named_another || named != Some(run.content),
         }
     }
 
@@ -270,10 +335,12 @@ impl Approval {
                 self.set_copies_and_shows(p),
                 self.an_agent_asks_onod_to_set_it(p),
                 self.it_ends(p),
+                self.remove_shows(p),
+                self.a_person_agrees(p),
+                self.nobody_agrees(p),
+                self.nobody_is_asked(p),
             },
-            self.a_person_agrees(),
-            self.nobody_agrees(),
-            self.nobody_is_asked(),
+            self.somebody_changes_the_path(),
         }
     }
 
@@ -295,6 +362,19 @@ impl Approval {
         self.all_running(fn(p: Project, run: Run) { run.content == run.name })
     }
 
+    // Neither an agent nor a command for another project changes it, and `remove` takes it back.
+    fn what_is_approved_is_what_a_person_agreed_to(self) -> Bool {
+        self.approved == self.agreed
+    }
+
+    fn nobody_else_chooses_what_it_calls(self) -> Bool {
+        self.all_running(fn(p: Project, run: Run) { !run.calls_another })
+    }
+
+    fn the_tools_name_the_copy_that_answered(self) -> Bool {
+        !self.named_another
+    }
+
     // Until a person agrees, the earlier one goes on answering, and a run is never disturbed.
     fn a_set_alone_disturbs_nothing(self) -> Bool {
         !self.was_disturbed
@@ -309,8 +389,12 @@ impl Approval {
         self.all_running(fn(p: Project, run: Run) { false })
     }
 
-    fn whoever_runs_is_the_approved_one(self) -> Bool {
-        self.all_running(fn(p: Project, run: Run) { self.approved[p] == Some(run.name) })
+    fn nothing_runs_without_an_approval(self) -> Bool {
+        self.all_running(fn(p: Project, run: Run) { self.approved[p] != None })
+    }
+
+    fn no_other_is_approved_during_a_run(self) -> Bool {
+        self.all_running(fn(p: Project, run: Run) { self.approved[p] in {None, Some(run.name)} })
     }
 
     fn the_file_is_still_the_approved_one(self) -> Bool {
@@ -338,19 +422,20 @@ const HOW_MANY_HANG: Int;
 const ONOD_STARTS_ANEW: Bool;
 // Rules.
 const ONE_FOR_EACH_PROJECT: Bool;
-const TWO_ON_THE_MACHINE: Bool;
+const NO_LIMIT_FOR_THE_MACHINE: Bool;
 const OUTSIDE_THE_LOCK: Bool;
-const WAITS_UNTIL_ALL_OF_IT_HAS_ENDED: Bool;
+const WAITS_UNTIL_IT_HAS_ENDED: Bool;
+const WAITS_FOR_NO_OUTPUT: Bool;
 const THE_LIMIT_COUNTS_FROM_THE_CALL: Bool;
-const A_BUSY_PROJECT_HOLDS_UP_NO_OTHER: Bool;
-// Not in the RFD.
-const A_RUN_ENDS_WITH_ITS_ONOD: Bool;
+const NO_PROJECT_WAITS_FOR_ANOTHER: Bool;
+// A duty of the program. `onod` cannot check it.
+const ENDS_WITH_ITS_INPUT: Bool;
 
 type Phase =
     | NotYet
     | Waits
     | Asks
-    // Answered or out of time. Its processes are still to be ended.
+    // Answered or out of time. Its program is still to be ended.
     | Ends
     | Over
 
@@ -367,16 +452,19 @@ struct ACall {
 
 struct Runs {
     hanging: Set<Project>,
+    // Its program leaves a child with a session of its own, which keeps the output open.
+    leaves_a_child: Option<Project>,
     calls: Map<Call, ACall>,
     // In the order in which they came.
     line: Seq<Call>,
-    // Whose processes are there, also after `onod` has let go of them.
+    // Whose program is there, also after `onod` has let go of it.
     alive: Set<Call>,
-    // Of an `onod` that is gone.
+    // Of those, the ones of an `onod` that is gone.
     orphans: Set<Call>,
     hook_waits: Bool,
-    // No step looks at these. A hook waited while time went on.
+    // No step looks at these. A hook waited while time went on, or a program of an earlier `onod` was there.
     a_hook_was_kept: Bool,
+    one_was_left_over: Bool,
 }
 
 impl Runs {
@@ -384,8 +472,10 @@ impl Runs {
         let project = one_of(maps({c for c: Call}, {p for p: Project}));
         let hanging = one_of({p for p: Project}.subsets());
         require hanging.len() == HOW_MANY_HANG;
+        let leaves_a_child = one_of({None} | {Some(p) for p: Project});
         Runs {
             hanging,
+            leaves_a_child,
             calls:
                 {
                     c -> ACall {
@@ -401,6 +491,7 @@ impl Runs {
             orphans: {},
             hook_waits: false,
             a_hook_was_kept: false,
+            one_was_left_over: false,
         }
     }
 
@@ -415,12 +506,12 @@ impl Runs {
     fn known(self) -> Set<Call> {
         {
             c for c: Call if self.calls[c].phase == Asks
-            || WAITS_UNTIL_ALL_OF_IT_HAS_ENDED && self.calls[c].phase == Ends
+            || WAITS_UNTIL_IT_HAS_ENDED && self.calls[c].phase == Ends
         }
     }
 
     fn has_room(self, c: Call) -> Bool {
-        (self.known().len() < 2 || !TWO_ON_THE_MACHINE)
+        (self.known().len() < 2 || NO_LIMIT_FOR_THE_MACHINE)
         && (
             !ONE_FOR_EACH_PROJECT
             || all other in self.known() {
@@ -437,7 +528,7 @@ impl Runs {
             exists j in 0..=i {
                 self.line[j] == c
             }
-            || A_BUSY_PROJECT_HOLDS_UP_NO_OTHER && !self.has_room(self.line[i])
+            || NO_PROJECT_WAITS_FOR_ANOTHER && !self.has_room(self.line[i])
         }
     }
 
@@ -524,9 +615,14 @@ impl Runs {
         }
     }
 
-    // The whole group is killed and gone.
-    action its_processes_have_ended(self, c: Call) -> Runs {
-        require self.calls[c].phase == Ends;
+    // The control waits for the end of the output, which never comes if a child has it.
+    fn is_kept_open(self, c: Call) -> Bool {
+        !WAITS_FOR_NO_OUTPUT && self.leaves_a_child == Some(self.calls[c].project)
+    }
+
+    // The group is killed, and the program itself is gone.
+    action its_program_has_ended(self, c: Call) -> Runs {
+        require self.calls[c].phase == Ends && !self.is_kept_open(c);
         let ended = self.with(
             c,
             ACall {
@@ -537,6 +633,15 @@ impl Runs {
         Runs {
             ..ended,
             alive: self.alive - {c},
+        }
+    }
+
+    action an_orphan_ends(self, c: Call) -> Runs {
+        require ENDS_WITH_ITS_INPUT && c in self.orphans;
+        Self {
+            ..self,
+            alive: self.alive - {c},
+            orphans: self.orphans - {c},
         }
     }
 
@@ -559,7 +664,6 @@ impl Runs {
     // launchd does that. Whoever called sees the connection end.
     action onod_starts_anew(self) -> Runs {
         require ONOD_STARTS_ANEW;
-        let left = if A_RUN_ENDS_WITH_ITS_ONOD { {} } else { self.alive };
         Self {
             ..self,
             calls:
@@ -574,8 +678,7 @@ impl Runs {
                     } for c: Call
                 },
             line: [],
-            alive: left,
-            orphans: left,
+            orphans: self.alive,
             hook_waits: false,
         }
     }
@@ -585,18 +688,19 @@ impl Runs {
         require all c: Call {
             !self.is_out_of_time(c)
             && !self.may_start(c)
-            && self.calls[c].phase != Ends
+            && (self.calls[c].phase == Ends ==> self.is_kept_open(c))
             && (self.calls[c].phase == Asks ==> self.calls[c].project in self.hanging)
         };
         require self.hook_waits ==> self.has_the_lock();
+        require ENDS_WITH_ITS_INPUT ==> self.orphans == {};
         require exists c: Call {
-            self.calls[c].phase in {Waits, Asks}
+            self.calls[c].phase in {Waits, Asks, Ends}
         };
         Self {
             ..self,
             calls:
                 {
-                    c -> if self.calls[c].phase in {Waits, Asks} {
+                    c -> if self.calls[c].phase in {Waits, Asks, Ends} {
                         ACall {
                             ..self.calls[c],
                             age: self.calls[c].age + 1,
@@ -612,6 +716,7 @@ impl Runs {
                     } for c: Call
                 },
             a_hook_was_kept: self.a_hook_was_kept || self.hook_waits,
+            one_was_left_over: self.one_was_left_over || self.orphans != {},
         }
     }
 
@@ -622,7 +727,8 @@ impl Runs {
                 self.its_program_starts(c),
                 self.it_is_answered(c),
                 self.it_runs_out_of_time(c),
-                self.its_processes_have_ended(c),
+                self.its_program_has_ended(c),
+                self.an_orphan_ends(c),
             },
             self.a_hook_comes(),
             self.a_hook_is_answered(),
@@ -631,16 +737,20 @@ impl Runs {
         }
     }
 
-    // By what really runs, and not by what `onod` knows.
+    // By what really runs, and not by what `onod` knows. One of an earlier `onod` can still be about to end.
     fn one_runs_for_a_project(self) -> Bool {
-        all c in self.alive,
-        other in self.alive {
+        self.are_apart(self.alive - self.orphans)
+    }
+
+    fn are_apart(self, those: Set<Call>) -> Bool {
+        all c in those,
+        other in those {
             c != other ==> self.calls[c].project != self.calls[other].project
         }
     }
 
-    fn two_run_on_the_machine(self) -> Bool {
-        self.alive.len() <= 2
+    fn no_program_is_left_over(self) -> Bool {
+        !self.one_was_left_over
     }
 
     fn no_hook_waits_for_a_run(self) -> Bool {
@@ -663,8 +773,12 @@ impl Runs {
     }
 
     // Witnesses.
-    fn no_two_run_at_once(self) -> Bool {
-        self.alive.len() < 2
+    fn no_three_run_at_once(self) -> Bool {
+        self.alive.len() < 3
+    }
+
+    fn an_orphan_is_beside_no_other(self) -> Bool {
+        self.are_apart(self.alive)
     }
 
     fn nobody_runs_out_of_time_while_it_waits(self) -> Bool {
@@ -697,21 +811,30 @@ model approval {
     const APPROVES_WHAT_IT_COPIED = true;
     const A_COPY_HAS_THE_NAME_OF_ITS_DIGEST = true;
     const COPIES_AGAIN_WHAT_IS_THERE = true;
+    const REMOVE_ASKS_FOR_A_PASSWORD = true;
+    const REMOVE_TAKES_THE_APPROVAL = true;
+    const A_FILE_FOR_EACH_PROJECT = true;
+    const NAMES_THE_COPY_THAT_ANSWERED = true;
+    const THE_PATH_IS_FIXED = true;
     const LIMIT = 2;
     const HOW_MANY_HANG = 1;
     const ONOD_STARTS_ANEW = false;
     const ONE_FOR_EACH_PROJECT = true;
-    const TWO_ON_THE_MACHINE = true;
+    const NO_LIMIT_FOR_THE_MACHINE = true;
     const OUTSIDE_THE_LOCK = true;
-    const WAITS_UNTIL_ALL_OF_IT_HAS_ENDED = true;
+    const WAITS_UNTIL_IT_HAS_ENDED = true;
+    const WAITS_FOR_NO_OUTPUT = true;
     const THE_LIMIT_COUNTS_FROM_THE_CALL = true;
-    const A_BUSY_PROJECT_HOLDS_UP_NO_OTHER = true;
-    const A_RUN_ENDS_WITH_ITS_ONOD = false;
+    const NO_PROJECT_WAITS_FOR_ANOTHER = true;
+    const ENDS_WITH_ITS_INPUT = true;
     init = Approval::init;
     next = Approval::next;
     invariants = [
         Approval::only_what_a_person_agreed_to_is_run,
         Approval::only_a_whole_copy_is_run,
+        Approval::what_is_approved_is_what_a_person_agreed_to,
+        Approval::nobody_else_chooses_what_it_calls,
+        Approval::the_tools_name_the_copy_that_answered,
         Approval::a_set_alone_disturbs_nothing,
         Approval::set_again_mends_a_copy,
     ];
@@ -725,35 +848,33 @@ model runs {
     next = Runs::next;
     invariants = [
         Runs::one_runs_for_a_project,
-        Runs::two_run_on_the_machine,
         Runs::no_hook_waits_for_a_run,
         Runs::no_call_takes_longer_than_its_limit,
         Runs::a_sound_project_gets_its_answers,
     ];
 }
 
-// None of these programs hangs, two of them do, or `onod` is started anew and ends the runs of the one before.
 model runs_that_all_answer {
     ..runs;
     const HOW_MANY_HANG = 0;
 }
 
+// However many are broken, it concerns no other project.
 model runs_of_which_two_hang {
     ..runs;
     const HOW_MANY_HANG = 2;
+}
+
+// Whoever called the earlier `onod` gets no answer.
+model runs_and_a_new_onod {
+    ..runs_of_which_two_hang;
+    const ONOD_STARTS_ANEW = true;
     invariants = [
         Runs::one_runs_for_a_project,
-        Runs::two_run_on_the_machine,
+        Runs::no_program_is_left_over,
         Runs::no_hook_waits_for_a_run,
         Runs::no_call_takes_longer_than_its_limit,
     ];
-}
-
-// Not in the RFD: the programs of an `onod` end with it.
-model runs_that_end_with_their_onod {
-    ..runs_of_which_two_hang;
-    const ONOD_STARTS_ANEW = true;
-    const A_RUN_ENDS_WITH_ITS_ONOD = true;
 }
 
 // Controls. In each one a rule is off, and what it protects has to fail.
@@ -785,7 +906,6 @@ model a_request_to_onod_sets_it {
     expect = invariant(Approval::only_what_a_person_agreed_to_is_run);
 }
 
-// The RFD does not name this rule. `ono settle` and `ono restart` have it, and `ono link` does not.
 model sets_it_where_no_password_is_asked {
     ..approval;
     const REFUSES_IF_NO_PASSWORD_IS_ASKED = false;
@@ -805,6 +925,50 @@ model approves_the_file_as_it_is_by_then {
     const APPROVES_WHAT_IT_COPIED = false;
     invariants = [Approval::only_what_a_person_agreed_to_is_run];
     expect = invariant(Approval::only_what_a_person_agreed_to_is_run);
+}
+
+model an_agent_can_remove_it {
+    ..approval;
+    const REMOVE_ASKS_FOR_A_PASSWORD = false;
+    invariants = [Approval::what_is_approved_is_what_a_person_agreed_to];
+    expect = invariant(Approval::what_is_approved_is_what_a_person_agreed_to);
+}
+
+// Whoever puts the copy back has the program running again.
+model removes_only_the_copy {
+    ..approval;
+    const REMOVE_TAKES_THE_APPROVAL = false;
+    invariants = [Approval::only_what_a_person_agreed_to_is_run];
+    expect = invariant(Approval::only_what_a_person_agreed_to_is_run);
+}
+
+// Two commands wait for a password at once, and the later one puts back what was there before the other.
+model one_file_for_all_projects {
+    ..approval;
+    const A_FILE_FOR_EACH_PROJECT = false;
+    invariants = [Approval::what_is_approved_is_what_a_person_agreed_to];
+    expect = invariant(Approval::what_is_approved_is_what_a_person_agreed_to);
+}
+
+model runs_what_was_taken_back_with_another_project {
+    ..approval;
+    const A_FILE_FOR_EACH_PROJECT = false;
+    invariants = [Approval::only_what_a_person_agreed_to_is_run];
+    expect = invariant(Approval::only_what_a_person_agreed_to_is_run);
+}
+
+model takes_the_path_of_the_person {
+    ..approval;
+    const THE_PATH_IS_FIXED = false;
+    invariants = [Approval::nobody_else_chooses_what_it_calls];
+    expect = invariant(Approval::nobody_else_chooses_what_it_calls);
+}
+
+model names_the_copy_that_is_approved_by_then {
+    ..approval;
+    const NAMES_THE_COPY_THAT_ANSWERED = false;
+    invariants = [Approval::the_tools_name_the_copy_that_answered];
+    expect = invariant(Approval::the_tools_name_the_copy_that_answered);
 }
 
 model copies_under_one_name {
@@ -829,11 +993,11 @@ model runs_a_project_twice_at_once {
     expect = invariant(Runs::one_runs_for_a_project);
 }
 
-model runs_as_many_as_are_asked_for {
+model does_not_wait_for_the_end_of_the_program {
     ..runs;
-    const TWO_ON_THE_MACHINE = false;
-    invariants = [Runs::two_run_on_the_machine];
-    expect = invariant(Runs::two_run_on_the_machine);
+    const WAITS_UNTIL_IT_HAS_ENDED = false;
+    invariants = [Runs::one_runs_for_a_project];
+    expect = invariant(Runs::one_runs_for_a_project);
 }
 
 model runs_with_the_lock {
@@ -843,13 +1007,6 @@ model runs_with_the_lock {
     expect = invariant(Runs::no_hook_waits_for_a_run);
 }
 
-model does_not_wait_for_the_end_of_the_processes {
-    ..runs;
-    const WAITS_UNTIL_ALL_OF_IT_HAS_ENDED = false;
-    invariants = [Runs::one_runs_for_a_project];
-    expect = invariant(Runs::one_runs_for_a_project);
-}
-
 model the_limit_counts_from_the_start_of_the_program {
     ..runs;
     const THE_LIMIT_COUNTS_FROM_THE_CALL = false;
@@ -857,26 +1014,55 @@ model the_limit_counts_from_the_start_of_the_program {
     expect = invariant(Runs::no_call_takes_longer_than_its_limit);
 }
 
+model waits_for_the_output_to_close {
+    ..runs;
+    const WAITS_FOR_NO_OUTPUT = false;
+    invariants = [Runs::no_call_takes_longer_than_its_limit];
+    expect = invariant(Runs::no_call_takes_longer_than_its_limit);
+}
+
 // The first in line waits for its own project, and one behind it could go.
 model a_busy_project_holds_up_the_line {
     ..runs;
-    const A_BUSY_PROJECT_HOLDS_UP_NO_OTHER = false;
+    const NO_PROJECT_WAITS_FOR_ANOTHER = false;
     invariants = [Runs::a_sound_project_gets_its_answers];
     expect = invariant(Runs::a_sound_project_gets_its_answers);
 }
 
-// Witnesses, and what the RFD leaves open.
+// The RFD had it so until this model. Two that hang take both.
+model two_places_for_the_machine {
+    ..runs_of_which_two_hang;
+    const NO_LIMIT_FOR_THE_MACHINE = false;
+    invariants = [Runs::a_sound_project_gets_its_answers];
+    expect = invariant(Runs::a_sound_project_gets_its_answers);
+}
+
+// The duty is the program's. launchd does not end it, since it has a process group of its own.
+model a_program_outlives_its_onod {
+    ..runs_and_a_new_onod;
+    const ENDS_WITH_ITS_INPUT = false;
+    invariants = [Runs::no_program_is_left_over];
+    expect = invariant(Runs::no_program_is_left_over);
+}
+
+// Witnesses.
 model a_program_can_run {
     ..approval;
     invariants = [Approval::nothing_runs];
     expect = invariant(Approval::nothing_runs);
 }
 
-// So "answered by the approved copy" is the one that was approved when the run began.
+// The approved copy is the one that was approved when the run began.
 model a_copy_can_be_replaced_during_its_run {
     ..approval;
-    invariants = [Approval::whoever_runs_is_the_approved_one];
-    expect = invariant(Approval::whoever_runs_is_the_approved_one);
+    invariants = [Approval::no_other_is_approved_during_a_run];
+    expect = invariant(Approval::no_other_is_approved_during_a_run);
+}
+
+model a_run_can_go_on_after_a_remove {
+    ..approval;
+    invariants = [Approval::nothing_runs_without_an_approval];
+    expect = invariant(Approval::nothing_runs_without_an_approval);
 }
 
 model an_earlier_build_can_go_on_answering {
@@ -899,12 +1085,13 @@ model a_copy_can_be_exchanged_after_the_look {
     expect = invariant(Approval::only_a_whole_copy_is_run);
 }
 
-model two_can_run_at_once {
+model three_can_run_at_once {
     ..runs;
-    invariants = [Runs::no_two_run_at_once];
-    expect = invariant(Runs::no_two_run_at_once);
+    invariants = [Runs::no_three_run_at_once];
+    expect = invariant(Runs::no_three_run_at_once);
 }
 
+// Behind another call for the same project.
 model a_call_can_run_out_of_time_in_the_line {
     ..runs;
     invariants = [Runs::nobody_runs_out_of_time_while_it_waits];
@@ -917,16 +1104,9 @@ model a_hook_can_be_answered_beside_a_run {
     expect = invariant(Runs::no_hook_is_answered_beside_a_run);
 }
 
-model two_broken_programs_can_cost_a_third_project_its_answers {
-    ..runs_of_which_two_hang;
-    invariants = [Runs::a_sound_project_gets_its_answers];
-    expect = invariant(Runs::a_sound_project_gets_its_answers);
-}
-
-// It has a process group of its own, so launchd does not end it together with `onod`.
-model a_program_can_outlive_its_onod {
-    ..runs;
-    const ONOD_STARTS_ANEW = true;
-    invariants = [Runs::one_runs_for_a_project];
-    expect = invariant(Runs::one_runs_for_a_project);
+// Also one that ends with its input: it takes a moment.
+model an_orphan_can_be_beside_the_next_run {
+    ..runs_and_a_new_onod;
+    invariants = [Runs::an_orphan_is_beside_no_other];
+    expect = invariant(Runs::an_orphan_is_beside_no_other);
 }
