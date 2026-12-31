@@ -302,7 +302,7 @@ impl Rig {
                 };
             }
         }
-        "ok"
+        "took"
     }
 }
 
@@ -320,7 +320,7 @@ fn main() -> io::Result<()> {
             Request::Reset => {
                 let next = Rig::new();
                 let reply = Reply {
-                    outcome: "ok",
+                    outcome: "took",
                     state: View {
                         emitted: next.view.emitted,
                         env_stripped: next.view.env_stripped,

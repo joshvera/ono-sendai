@@ -105,7 +105,7 @@ async function makeRig() {
         }
         case "PiGuard::settle_compact": {
           const dropped = Boolean(args[0]);
-          if (pending === null) return "ok";
+          if (pending === null) return "took";
           const current = pending;
           pending = null;
           if (dropped) {
@@ -202,7 +202,7 @@ async function makeRig() {
           break;
         }
         case "PiGuard::stale_callback": {
-          if (staleQueue.length === 0) return "ok";
+          if (staleQueue.length === 0) return "took";
           const old = staleQueue.shift();
           old.onComplete?.({});
           old.onError?.(new Error("stale"));
@@ -223,7 +223,7 @@ async function makeRig() {
         default:
           return "refused";
       }
-      return "ok";
+      return "took";
     },
   };
 }
@@ -236,7 +236,7 @@ for await (const line of rl) {
   if (req.op === "reset") {
     rig?.cleanup();
     rig = await makeRig();
-    process.stdout.write(JSON.stringify({ outcome: "ok", state: rig.view() }) + "\n");
+    process.stdout.write(JSON.stringify({ outcome: "took", state: rig.view() }) + "\n");
   } else if (req.op === "step") {
     const outcome = await rig.step(req.action, req.args);
     process.stdout.write(JSON.stringify({ outcome, state: rig.view() }) + "\n");
