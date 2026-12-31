@@ -27,7 +27,11 @@ Agents that the worker opens get the PATH of the shell that this is run in.
 Agents' transcripts can be read through the worker unless you turn that off. This
 says who can read them, and how to change it.";
 
-pub fn run(mut args: Args) -> Outcome {
+pub fn run(args: Args) -> Outcome {
+    run_with(args, &Approvals::of_this_machine())
+}
+
+pub(crate) fn run_with(mut args: Args, approvals: &Approvals) -> Outcome {
     if args.help(USAGE) {
         return Ok(ExitCode::SUCCESS);
     }
@@ -54,13 +58,7 @@ pub fn run(mut args: Args) -> Outcome {
         host: HostName::try_from(host)?,
         token: token()?,
     };
-    let message = store(
-        &state,
-        link,
-        no_sudo,
-        &Approvals::of_this_machine(),
-        admin::sudo_asks()?,
-    )?;
+    let message = store(&state, link, no_sudo, approvals, admin::sudo_asks()?)?;
     println!("{message}");
     Ok(ExitCode::SUCCESS)
 }

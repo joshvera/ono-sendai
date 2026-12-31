@@ -1,0 +1,88 @@
+// One fresh state directory per invocation. "asks" is the machine's policy.
+// "probed" records the policy check and "asked" the actual approval request.
+const CHECKS_PASSWORD: Bool;
+
+struct Link {
+    asks: Bool,
+    earlier: Bool,
+    no_sudo: Bool,
+    probed: Bool,
+    asked: Bool,
+    approved: Bool,
+    refused: Bool,
+    printed: Bool,
+    stored: Bool,
+    configured: Bool,
+}
+
+impl Link {
+    action init() -> Link {
+        Link { asks: false, earlier: false, no_sudo: false, probed: false, asked: false,
+               approved: false, refused: false, printed: false, stored: false, configured: false, }
+    }
+
+    fn attempt(self, asks: Bool, earlier: Bool, no_sudo: Bool) -> Link {
+        let allowed = asks || !CHECKS_PASSWORD;
+        let asked = allowed && !earlier && !no_sudo;
+        Link { asks: asks, earlier: earlier, no_sudo: no_sudo, probed: true, asked: asked,
+               approved: earlier || asked, refused: !allowed, printed: allowed && !earlier && no_sudo,
+               stored: allowed, configured: allowed, }
+    }
+
+    action ask(self) -> Link { self.attempt(true, false, false) }
+    action print(self) -> Link { self.attempt(true, false, true) }
+    action reuse(self) -> Link { self.attempt(true, true, false) }
+    action passwordless_ask(self) -> Link { self.attempt(false, false, false) }
+    action passwordless_print(self) -> Link { self.attempt(false, false, true) }
+    action passwordless_reuse(self) -> Link { self.attempt(false, true, false) }
+
+    action next(self) -> Link {
+        any {
+            self.ask(), self.print(), self.reuse(),
+            self.passwordless_ask(), self.passwordless_print(), self.passwordless_reuse(),
+        }
+    }
+
+    fn no_link_without_a_password(self) -> Bool {
+        self.asks || (!self.asked && !self.printed && !self.stored && !self.configured
+            && self.approved == self.earlier && (!self.probed || self.refused))
+    }
+
+    fn approval_is_needed_only_once(self) -> Bool {
+        !self.asks || (self.probed && !self.refused && self.stored && self.configured
+            && self.asked == (!self.earlier && !self.no_sudo)
+            && self.printed == (!self.earlier && self.no_sudo)
+            && self.approved == (self.earlier || self.asked))
+    }
+}
+
+model link_approval {
+    const CHECKS_PASSWORD = true;
+    init = Link::init;
+    next = Link::next;
+    invariants = [Link::no_link_without_a_password, Link::approval_is_needed_only_once];
+}
+
+model link_skips_the_password_check {
+    ..link_approval;
+    const CHECKS_PASSWORD = false;
+    expect = invariant(Link::no_link_without_a_password);
+}
+
+test link_with_and_without_a_password {
+    model = link_approval;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "ono", "--example", "link_approval"];
+    seeds = 8;
+    steps = 8;
+    coverage = strict;
+    expect = ok;
+}
+
+test link_treats_every_machine_as_protected {
+    ..link_with_and_without_a_password;
+    args = ["run", "-q", "--locked", "-p", "ono", "--example", "link_approval", "--", "--always-asks"];
+    expect = diverges;
+}
