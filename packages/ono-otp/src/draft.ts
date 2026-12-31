@@ -88,10 +88,16 @@ export class Draft {
 
   session(id: string, patch: Partial<Session>): void {
     const old = this.next.sessions.get(id);
-    if (old && patch.archived !== undefined && old.archived !== patch.archived) {
+    if (!old) return;
+    if (patch.archived !== undefined && old.archived !== patch.archived) {
       this.next.revision = this.before.revision + 1;
     }
-    if (old) this.next.sessions = new Map(this.next.sessions).set(id, { ...old, ...patch });
+    const updated = { ...old, ...patch };
+    // Clearing an optional field must leave it absent, as it will be after a reload from JSON.
+    for (const [field, value] of Object.entries(patch)) {
+      if (value === undefined) Reflect.deleteProperty(updated, field);
+    }
+    this.next.sessions = new Map(this.next.sessions).set(id, updated);
   }
 
   project(id: string, patch: Partial<Project>): void {

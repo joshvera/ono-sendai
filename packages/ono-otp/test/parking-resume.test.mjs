@@ -8,6 +8,7 @@ const { answer, change, end, features, finish, parked, parking, pending, project
 const { tabOf, tabsOf } = await import("#otp/tabs");
 const { agents, sessionStatus } = await import("#otp/queries");
 const { AccountOtp } = await import("../../ono-worker/src/otp.ts");
+const { decode, encode } = await import("../../ono-worker/src/store.ts");
 
 const wake = a => a.run("agents_wake", { agentId: a.worker });
 const remove = (a, mode = "archive") => a.command({ name: "agents_delete", args: { agentId: a.worker, mode } });
@@ -29,6 +30,28 @@ const again = a => {
   a.pass(5);
   end(a);
 };
+
+test("the stored worker survives a refusal, park and resume with exactly the same fields", () => {
+  const a = parking();
+  const reload = () => {
+    const restored = decode(encode(a.state));
+    assert.deepEqual(restored, a.state);
+    a.state = restored;
+  };
+  reload();
+  answer(a, pending(a, "agents_park"), "busy");
+  reload();
+  a.pass(60);
+  answer(a, pending(a, "agents_park"));
+  end(a);
+  reload();
+  wake(a);
+  reload();
+  answer(a, opening(a));
+  ready(a);
+  reload();
+  assert.equal(sessionStatus(worker(a)), "idle");
+});
 
 for (const [phase, start] of Object.entries({ parking, parked, resuming })) {
   const isParked = phase === "parked";
