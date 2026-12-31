@@ -1402,7 +1402,7 @@ const RESULTS_ARE_GATHERED: Bool;
 const SAYS_THAT_THERE_ARE_MORE: Bool;
 
 type Value =
-    // One begins like a port and contains & and =. The other looks like a call.
+    // One begins like a port and contains /, @, & and =. The other looks like a call.
     | Marked
     | Random
     // `correct-horse-battery-staple`
@@ -1754,6 +1754,14 @@ test shipped_a_port_is_not_a_password {
     runtime = node;
     entry = "crates/ono-harnesses/drive/mutant.mjs";
     args = ["a_port_is_not_a_password"];
+    expect = diverges;
+}
+
+test shipped_the_first_at_ends_a_password {
+    ..session_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["the_first_at_ends_a_password"];
     expect = diverges;
 }
 

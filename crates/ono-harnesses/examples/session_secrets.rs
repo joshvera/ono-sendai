@@ -33,7 +33,7 @@ impl Value {
 
     fn text(self) -> &'static str {
         match self {
-            Self::Marked => "2026/Tr0ub4dor&xyz=1a2B3c4D",
+            Self::Marked => "2026/Tr0ub4dor@part&xyz=1a2B3c4D",
             Self::Random => "k[9M2p4Q8w1](x2)",
             Self::Phrase => "correct-horse-battery-staple",
             Self::Word => "swordfishes",

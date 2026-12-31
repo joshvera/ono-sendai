@@ -52,6 +52,7 @@ const rules = {
   a_placeholder_is_for_all: ["known", "(!is_usual(secret)\n            && ", "("],
   a_cache_key_is_skipped: ["redact", "if marks.is_empty() || text.len() < SHORTEST {", 'if marks.is_empty() || text.len() < SHORTEST || text.starts_with("cache key:") {'],
   a_port_is_not_a_password: ["more", "if text[to..].starts_with('@')", "if !password.split('/').next().is_some_and(|s| s.parse::<u16>().is_ok()) && text[to..].starts_with('@')"],
+  the_first_at_ends_a_password: ["more", ".rsplit_once('@')", ".split_once('@')"],
   a_call_is_not_a_credential: ["line", "if marks.is_empty() || text.len() < SHORTEST {", "if marks.is_empty() || text.len() < SHORTEST || text.ends_with(')') {"],
   fields_have_no_name: ["line", "let Some(name) = self.name.map(end_of_name) else {", "let Some(name) = self.name.map(end_of_name).filter(|_| false) else {"],
   names_are_not_read: ["line", "                    if is_name {\n                        name = Some(raw);\n                    }", "                    if is_name {\n                        name = Some(raw);\n                        continue;\n                    }"],

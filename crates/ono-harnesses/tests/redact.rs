@@ -373,6 +373,50 @@ fn a_slash_in_a_url_password_is_not_a_length_or_port_limit() {
 }
 
 #[test]
+fn a_slash_and_at_signs_can_both_be_in_a_url_password() {
+    for value in [
+        "2026/@MyS3cr3tP4ss",
+        "a1B2/c3@d4E5f6G7",
+        "a1B2@c3/d4E5f6G7",
+        "a1B2/c3d4@@e5/F6@",
+    ] {
+        hides_and_remembers("text", "postgres://u:", value, "@db.test/x", "url-password");
+        let mut secrets = Secrets::new();
+        let url = format!("https://user:{value}@api.test/x");
+        secrets.gather_text(&url);
+        assert_eq!(
+            secrets.redact_text(&url),
+            "https://user:[REDACTED:url-password]@api.test/x"
+        );
+        assert_eq!(secrets.redact_text(value), "[REDACTED:url-password]");
+    }
+}
+
+#[test]
+fn a_later_at_sign_does_not_clear_shorter_passwords_in_the_same_run() {
+    let mut secrets = Secrets::new();
+    secrets.gather_text("https://u:a1B2/c3d4@one.test/x,https://v:e5F6/g7h8@two.test/y");
+    for value in ["a1B2/c3d4", "e5F6/g7h8"] {
+        assert_eq!(secrets.redact_text(value), "[REDACTED:url-password]");
+    }
+}
+
+#[test]
+fn a_redacted_username_does_not_teach_the_session_half_a_label() {
+    for label in ["[REDACTED:named-secret]", "[REDACTED:url-password]"] {
+        let login = json!({"text":format!("postgres://{label}@db.test/x")}).to_string();
+        let other = json!({"text":format!("secret: {label}")}).to_string();
+        assert_eq!(lines(&[login, other.clone()])[1], other);
+    }
+    // Only the exact fragment of a label is harmless. A password can
+    // begin that way and continue beyond the closing bracket.
+    let value = "named-secret]a1B2c3d4";
+    let mut secrets = Secrets::new();
+    secrets.gather_text(&format!("postgres://[REDACTED:{value}@db.test/x"));
+    assert!(!secrets.redact_text(value).contains("a1B2c3d4"));
+}
+
+#[test]
 fn a_colon_in_a_redacted_username_does_not_expose_a_password_or_split_a_label() {
     let user = "[REDACTED:named-secret]";
     for login in [user.to_owned(), format!("{user}:[REDACTED:url-password]")] {

@@ -28,7 +28,7 @@ use std::{
 
 /// The version of the rules. Each change of a rule raises it, so that it is known what was
 /// redacted by older ones.
-pub const RULES: u32 = 4;
+pub const RULES: u32 = 5;
 
 /// Letters and digits, and these as well.
 struct Token {
@@ -180,6 +180,12 @@ struct Span {
     named: bool,
 }
 
+impl Span {
+    fn covers(&self, text: &str) -> bool {
+        self.from == 0 && self.to == text.len()
+    }
+}
+
 /// How many different secrets are also taken out where nothing else marks them: those of a
 /// session everywhere in it, and those of a text in that text.
 const MOST: usize = 1_000;
@@ -233,7 +239,12 @@ impl Secrets {
             .more
             .iter()
             .chain(&marked.old)
-            .filter(|span| span.named);
+            .filter(|span| span.named)
+            // A URL username can be a label. Keep main's same-text
+            // echoes, but never teach the session just the label's tail.
+            .filter(|s| {
+                !text[..s.from].ends_with(LABEL) || !is_label(&text[s.from - LABEL.len()..s.to])
+            });
         let mut whole = HashMap::new();
         for span in named.clone() {
             let to = whole.entry(span.from).or_insert(span.to);
@@ -304,6 +315,9 @@ impl Secrets {
 
     fn spans(&self, text: &str, marked: Marked) -> Vec<Span> {
         let mut spans = with_echoes(text, marked);
+        if spans.first().is_some_and(|span| span.covers(text)) {
+            return spans;
+        }
         let known = self.known.find(text);
         if !known.is_empty() {
             spans.extend(known);
@@ -426,6 +440,11 @@ fn marked(text: &str) -> Marked {
 fn with_echoes(text: &str, Marked { old, more }: Marked) -> Vec<Span> {
     if old.is_empty() && more.is_empty() {
         return vec![];
+    }
+    // Gathering uses every interpretation. When writing a whole field,
+    // no echo can extend its cover. Keep the first rule as in merged().
+    if let Some(span) = old.iter().chain(&more).find(|span| span.covers(text)) {
+        return vec![*span];
     }
     let mut known = Known::default();
     for (found, is_old) in [(&old, true), (&more, false)] {
@@ -1300,6 +1319,25 @@ mod tests {
         }
     }
 
+    // The timing test below exercises this with a megabyte of fields.
+    // Keep one interval per fully hidden string even when the session and
+    // the string itself also find copies inside it.
+    #[test]
+    fn a_fully_hidden_field_needs_only_one_span() {
+        let input = r#"{"private-key":"private-key","password":"a1B2c3d4"}"#;
+        let mut secrets = Secrets::new();
+        secrets.gather_line(input);
+        for value in line::strings(input).unwrap().skip(1).step_by(2) {
+            let text = value.text();
+            let spans = secrets.spans(&text, value.marked(&text));
+            assert!(
+                matches!(spans.as_slice(), [span] if span.from == 0 && span.to == text.len()),
+                "redundant spans for a fully covered field: {spans:?}"
+            );
+        }
+        assert_eq!(secrets.redact_text("a1B2c3d4"), "[REDACTED:named-secret]");
+    }
+
     /// What a rule looks for, again and again, may take at most 20 times as long as ordinary
     /// text of the same length: 4 MB as a text, and 1 MB in a line of JSON as one string, as
     /// many, and as fields. It is compared with 20 times the ordinary text, so that a busy
@@ -1348,6 +1386,7 @@ mod tests {
             "://",
             "a://b:c/",
             "a://b:c@",
+            "a://b:c/@d@",
             "cookie",
             "cookie: a=b; ",
             "curl -b a=b ",

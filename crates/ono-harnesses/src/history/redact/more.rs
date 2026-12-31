@@ -349,6 +349,7 @@ fn rests(text: &str, urls: &Urls, found: &[Span], spans: &mut Vec<Span>) {
 fn url_passwords(text: &str, spans: &mut Vec<Span>) {
     let mut last = LastRun::default();
     let mut done = 0;
+    let mut examined = 0;
     for (at, sign) in text.match_indices("://") {
         if at < done {
             continue;
@@ -365,9 +366,24 @@ fn url_passwords(text: &str, spans: &mut Vec<Span>) {
         // Multiple schemes can precede the same @. Never rescan their common tail.
         let to = last.end(from, |from| run(text, from, |b| is_part(b) && b != b'@'));
         let password = &text[from..to];
-        if text[to..].starts_with('@') && password.contains('/') && !is_label(password) {
-            done = to;
-            url_login(&text[begin..to], begin, spans);
+        if text[to..].starts_with('@') {
+            // The first @ can be in the password. Keep the shorter reading
+            // for repeats, including a second login in this same run.
+            if password.contains('/') && !is_label(password) {
+                done = to;
+                url_login(&text[begin..to], begin, spans);
+            }
+            // Look back from the end just once per run. Otherwise a chain
+            // of adjacent URLs would search the same suffix at every @.
+            if to >= examined {
+                examined = run(text, to, is_part);
+                if let Some((longer, _)) = text[from..examined].rsplit_once('@')
+                    && longer.len() > password.len()
+                    && longer.contains('/')
+                {
+                    url_login(&text[begin..from + longer.len()], begin, spans);
+                }
+            }
         }
     }
 }

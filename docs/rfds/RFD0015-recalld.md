@@ -193,14 +193,15 @@ Each row is a test in `crates/ono-harnesses`.
 | A quote or line break in a JSON token | the token or its end could stay | the decoded string gives the end, including in `Authorization` with or without a scheme |
 | A JSON credential shaped like a lookup or a template | a value such as `k[9M2p4Q8w1](x2)` could stay | the decoded field supplies the bounds, even for `key` or `token` |
 | A URL password beginning with digits | a guess about the host could expose it | a dotted username and a number followed by `/`, `?` or `#` still allow a password |
+| A URL password with both `/` and `@` | the first `@` could leave the end visible | hide through the last possible separator and also look for repeats of the shorter reading |
 | A message in `password_hint` that begins with a token | taken out to the end | the token goes and the message stays |
-| A label from before | a label could exempt other bytes | an exact replacement label stands for a value already removed. The bytes beside it can still be a secret |
+| A label from before | a label could exempt other bytes | an exact replacement label stands for a value already removed. A URL username like `[REDACTED:named-secret]` does not teach other lines the suffix `named-secret]`. The bytes beside it can still be a secret |
 
 ### Accepted over-redactions
 
 When two readings are possible, hide the possible credential. These examples are invented.
 
-- In `https://git.test:8443/org/repo/commit@main`, the port and the path up to the `@` can go. Queries, fragments, email addresses, package scopes and IPv6 literals have the same ambiguity.
+- In `https://git.test:8443/org/repo/commit@main`, the port and the path up to the `@` can go. Queries, fragments, email addresses, package scopes and IPv6 literals have the same ambiguity. In `https://u:a1B2/c3d4@db.test/path@main`, the host and path up to the last `@` can go too.
 - In `{"key":"items[0].getValue(42)"}`, the lookup goes. In `password=get(password=a1B2c3d4)` the outer call can go too. In a credential field the same applies to `$DB_PASSWORD`, `<your password>`, a description such as `Required`, and ordinary words.
 - A build identifier after `cache key`, a public key, and a token after an earlier label such as `[REDACTED:named-secret]: a1B2c3d4` can go. A tab inside an authorization value can cost it the apparent scheme too. A replacement label can itself name a value on a later pass, so redacting an old record again can remove more text.
 - In `password=$base?password=swordfishes&page=2`, the final field can go too. In `postgres://[REDACTED:named-secret]:a1B2/c3d4@db.test`, the colon in the label makes the whole login ambiguous. The old label and even the host can go with the password.
@@ -227,6 +228,8 @@ A release build, 4 MB of the same text, on a busy machine:
 **The test:** 4 MB of each rule's beginning take at most 20 times as long as ordinary text of the same length, in a release build. So does 1 MB of each in a line of JSON, as one string, as many, and as fields. Ordinary text has words such as "key" and "session", or hardly any rule would look at it.
 
 One more test loads 1,000 secrets that begin with the same 64 bytes, then repeats those bytes for 1 MiB. It also tries 1,000 phrases that end together inside a word. Each search has to finish within the time for 20 times as much ordinary text.
+
+If a rule already covers the whole string, the writer skips looking for repeats inside it. Gathering still considers every match for use on other lines.
 
 Aho-Corasick looks for the secrets in one pass, including overlapping matches. The session builds the search table on first use and reuses it until it learns another secret. If the longest match fails a word boundary check, the table gives at most two alternatives, the longest suffix that starts a word and the longest that needs no word boundaries.
 
@@ -477,7 +480,7 @@ Each of these was in an earlier draft. Without it there is less to build, and le
 | `store` | 8,216 | One transcript in one file: the harness writes, deletes, compresses and rewrites it, while `recalld` copies, indexes, crashes, fills its index again line by line, and forgets |
 | `files` | 197,128 | A session in up to three files that are all there, after rewinds as in Codex. One of them can be written anew. They are copied and indexed in any order |
 | `cleans` | 784 | A secret that one line names and another repeats: new rules, `redact`, `forget`, a new index, restarts, a search that is still running or lets go between two wordings, and what a deletion leaves in the logs |
-| `session` | 2,699,764 | Step 1: what a session has named as secret, in up to three lines and long results, with restarts and a limit. A drive replays it against `Secrets`, and against 12 copies with one fault each |
+| `session` | 2,816,296 | Step 1: what a session has named as secret, in up to three lines and long results, with restarts and a limit. A drive replays it against `Secrets`, and against 15 copies with one fault each |
 | `family` | 178 | A session, its subagent and the subagent's own. Files come and go, and the first is forgotten |
 | `reads` | 85,931 | Two searches while files grow, in their scope and beyond it |
 | `two_readers` | 1,753,018 | Two daemons at once, which the lock prevents |

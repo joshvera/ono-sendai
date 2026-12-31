@@ -191,5 +191,12 @@ pub fn corpus() -> Vec<Input> {
         })
         .collect();
     cases.extend(raw);
+    // A label need not teach the whole session its suffix. Main still
+    // covers a stand-alone copy of it in the very same text.
+    for rule in ["named-secret", "url-password", "authorization"] {
+        cases.push(Input::Text(format!(
+            "https://[REDACTED:{rule}]@db.test/x echo {rule}]"
+        )));
+    }
     cases
 }
