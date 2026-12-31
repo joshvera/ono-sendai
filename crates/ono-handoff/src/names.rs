@@ -1,6 +1,7 @@
 //! Names and numbers that were checked once, when they came in.
 
 use std::fmt;
+use std::io::{self, ErrorKind, Read};
 use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
@@ -194,6 +195,20 @@ impl Digest {
     /// Of these bytes.
     pub fn of(bytes: &[u8]) -> Self {
         Self(hex(&Sha256::digest(bytes)))
+    }
+
+    /// Of all that is left to read there. None of it is kept, however much that is.
+    pub fn of_all(mut from: impl Read) -> io::Result<Self> {
+        let mut sum = Sha256::new();
+        let mut part = [0; 64 * 1024];
+        loop {
+            match from.read(&mut part) {
+                Ok(0) => return Ok(Self(hex(&sum.finalize()))),
+                Ok(count) => sum.update(&part[..count]),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 

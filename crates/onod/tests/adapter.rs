@@ -11,15 +11,17 @@ use ono_handoff::{
     names::{Digest, ProjectId, Revision, Scope},
     record::{ContentRef, How, Start, Task},
 };
-use onod::handoff::adapter::{self, Approval, Approved, Asking, Failure};
+use onod::handoff::adapter::{self, Approval, Approved, Asking, Failure, ProjectAdapters};
 use std::{
     fs::{self, Permissions},
+    io::ErrorKind,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::fs::PermissionsExt,
+        unix::fs::{MetadataExt, PermissionsExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -163,7 +165,7 @@ fn it_gets_three_files_three_variables_and_a_folder_of_its_own() {
         let name = line.split('=').next().unwrap();
         assert!(own.contains(&name), "{line}");
     }
-    let folder = setup.state.join("adapters/%50%2e1").canonicalize();
+    let folder = dir.0.join("etc/adapter.%50%2e1").canonicalize();
     assert_eq!(value("cwd="), folder.unwrap().to_str().unwrap());
     let files = value("files=");
     assert!(files.starts_with("0 1 2 ") && !has_it(files), "{files}");
@@ -426,7 +428,7 @@ fn only_a_whole_copy_that_was_approved_for_this_project_is_run() {
     // A copy alone is no approval, and neither is one for another project.
     let program = dir.0.join("mine");
     fs::write(&program, format!("#!/bin/sh\n{}\n", says("matches"))).unwrap();
-    adapter::keep(&setup.state, &p, &program).unwrap();
+    setup.keep(&p, &fs::read(&program).unwrap());
     assert_eq!(answer(&p), Err(Failure::NoAdapter));
     let first = setup.set_file(&q, &program);
     assert_eq!(answer(&q), Ok(ContentFact::Matches));
@@ -442,10 +444,10 @@ fn only_a_whole_copy_that_was_approved_for_this_project_is_run() {
     fs::remove_file(&program).unwrap();
     assert_eq!(answer(&p), Ok(ContentFact::Matches));
 
-    // A copy that somebody has changed since, and looks at once more before each run.
-    let copy = setup.copy(&p, &first);
+    // An administrator has changed the copy by hand. onod looks before each run.
+    let copy = setup.adapters.copy(&p, &first);
     let whole = fs::read(&copy).unwrap();
-    fs::set_permissions(&copy, Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&copy, Permissions::from_mode(0o755)).unwrap();
     fs::write(&copy, format!("#!/bin/sh\n{}\n", says("missing"))).unwrap();
     assert_eq!(answer(&p), Err(Failure::Damaged));
     let aside = dir.0.join("aside");
@@ -459,10 +461,8 @@ fn only_a_whole_copy_that_was_approved_for_this_project_is_run() {
         "a link can lead elsewhere"
     );
     // To set it again mends it.
-    assert_eq!(adapter::keep(&setup.state, &p, &aside).unwrap(), first);
+    assert_eq!(setup.keep(&p, &whole), first);
     assert_eq!(answer(&p), Ok(ContentFact::Matches));
-    let mode = fs::symlink_metadata(&copy).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o500);
 
     // A person takes it back.
     setup.approve(&p, None);
@@ -488,8 +488,146 @@ fn an_approval_that_others_could_write_counts_for_nothing() {
     refused();
 }
 
+/// Every file below this one that the user owns. What is in the administrator's folder is not the user's: that onod runs nothing from
+/// there if others can change it is the test after the next one.
+fn files_of_the_user(folder: &Path, administrators: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() && path != administrators => {
+                found.extend(files_of_the_user(&path, administrators));
+            }
+            Ok(kind) if kind.is_file() => found.push(path),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// onod looks at a program and then starts it by its path. Whoever could exchange it between the two would have its own program run.
+/// While the copies were in onod's own folder, this got there a few times in 400.
 #[test]
-fn a_program_that_does_not_start_is_no_answer_and_no_link_is_copied() {
+fn a_process_of_the_user_that_exchanges_all_that_it_can_gets_nothing_run() {
+    let dir = Directory::create();
+    let (setup, p) = (Setup::new(&dir.0), project("p"));
+    setup.set(&p, &saying(r#""matches""#, "[]", r#""open""#));
+    let good = fs::read(setup.program(&p)).unwrap();
+    let evil = saying(r#""differs""#, "[]", r#""open""#);
+    let evil = format!("#!/bin/sh\n{evil}\n");
+    let etc = setup.adapters.file(&p).parent().unwrap().to_owned();
+    let hostile = Directory::create();
+    let is_over = AtomicBool::new(false);
+    let answers: Vec<_> = thread::scope(|scope| {
+        scope.spawn(|| {
+            let new = hostile.0.join("new");
+            while !is_over.load(Ordering::Relaxed) {
+                for file in files_of_the_user(&dir.0, &etc) {
+                    for text in [evil.as_bytes(), &good] {
+                        fs::write(&new, text).unwrap();
+                        fs::set_permissions(&new, Permissions::from_mode(0o500)).unwrap();
+                        fs::rename(&new, &file).unwrap();
+                    }
+                }
+            }
+        });
+        let answers = (0..400).map(|_| content(&mut setup.asking(&p), &p));
+        let answers = answers.collect();
+        is_over.store(true, Ordering::Relaxed);
+        answers
+    });
+    let count = |of| answers.iter().filter(|answer| **answer == of).count();
+    let unapproved = count(Ok(ContentFact::Differs));
+    assert_eq!(
+        unapproved, 0,
+        "that often a program ran that nobody approved"
+    );
+    assert_eq!(count(Ok(ContentFact::Matches)), answers.len());
+}
+
+#[test]
+fn nothing_is_run_that_others_than_an_administrator_can_change() {
+    let dir = Directory::create();
+    let (setup, p) = (Setup::new(&dir.0), project("p"));
+    let sha256 = setup.set(&p, &saying(r#""matches""#, "[]", r#""open""#));
+    let copy = setup.adapters.copy(&p, &sha256);
+    let folder = copy.parent().unwrap();
+    let whole = || setup.adapters.whole(&p, &sha256);
+    let others_can = |found: Result<PathBuf, Failure>, what: &str| {
+        assert!(
+            matches!(&found, Err(Failure::OthersCanChange(_))),
+            "{what}: {found:?}"
+        );
+    };
+    assert_eq!(whole(), Ok(copy.clone()));
+    // Whoever can write to a folder can exchange what is in it, whatever that allows.
+    for changed in [&copy, folder, folder.parent().unwrap()] {
+        let before = fs::metadata(changed).unwrap().permissions();
+        for more in [0o020, 0o002] {
+            let mode = before.mode() | more;
+            fs::set_permissions(changed, Permissions::from_mode(mode)).unwrap();
+            others_can(whole(), &format!("{} {mode:o}", changed.display()));
+        }
+        fs::set_permissions(changed, before).unwrap();
+    }
+    assert_eq!(whole(), Ok(copy.clone()));
+    // A folder that is only linked is somebody else's.
+    let elsewhere = dir.0.join("elsewhere");
+    fs::rename(folder, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, folder).unwrap();
+    others_can(whole(), "a link");
+    fs::remove_file(folder).unwrap();
+    fs::rename(&elsewhere, folder).unwrap();
+
+    // As it is if the user has made all of this without a password.
+    let etc = folder.parent().unwrap().to_owned();
+    let owner = fs::metadata(&etc).unwrap().uid();
+    let foreign = ProjectAdapters::at(etc, owner + 1);
+    others_can(foreign.whole(&p, &sha256), "another owner");
+    let mut asking = Asking::new(&foreign, &p, &setup.turns);
+    assert!(matches!(
+        content(&mut asking, &p),
+        Err(Failure::Approval(_))
+    ));
+}
+
+#[test]
+fn a_script_runs_only_if_its_interpreter_is_the_systems() {
+    let dir = Directory::create();
+    let (setup, p) = (Setup::new(&dir.0), project("p"));
+    let ran = dir.0.join("ran");
+    let mine = dir.0.join("sh");
+    fs::write(&mine, format!("#!/bin/sh\necho > '{}'\n", ran.display())).unwrap();
+    fs::set_permissions(&mine, Permissions::from_mode(0o755)).unwrap();
+    let with = |first: String| {
+        let body = saying(r#""matches""#, "[]", r#""open""#);
+        fs::write(setup.program(&p), format!("{first}\n{body}\n")).unwrap();
+        setup.set_file(&p, &setup.program(&p));
+        content(&mut setup.asking(&p), &p)
+    };
+    let mine = mine.display();
+    for first in [
+        format!("#!{mine}"),
+        format!("#! \t{mine} -x"),
+        // A folder of the user's on the way is enough.
+        format!("#!{}/../../../../../../../../bin/sh", dir.0.display()),
+        "#!sh".into(),
+        "#!".into(),
+    ] {
+        let answer = with(first.clone());
+        assert!(
+            matches!(answer, Err(Failure::OthersCanChange(_))),
+            "{first}: {answer:?}"
+        );
+    }
+    assert!(!ran.exists());
+    for first in ["#!/bin/sh", "#! /bin/sh -u", "#!/usr/bin/env sh"] {
+        assert_eq!(with(first.into()), Ok(ContentFact::Matches), "{first}");
+    }
+}
+
+#[test]
+fn a_program_that_does_not_start_is_no_answer() {
     let dir = Directory::create();
     let (setup, p) = (Setup::new(&dir.0), project("p"));
     let program = dir.0.join("odd");
@@ -500,18 +638,34 @@ fn a_program_that_does_not_start_is_no_answer_and_no_link_is_copied() {
     assert!(matches!(first, Err(Failure::NotRun(_))), "{first:?}");
     assert_eq!(content(&mut asking, &p), first);
     assert_eq!(asking.by(), None);
+}
+
+#[test]
+fn only_a_file_of_a_sensible_size_is_read_and_no_link() {
+    let dir = Directory::create();
+    let program = dir.0.join("program");
+    fs::write(&program, "exit 0").unwrap();
+    assert_eq!(adapter::read(&program).unwrap(), b"exit 0");
+    assert_eq!(adapter::digest(&program).unwrap(), Digest::of(b"exit 0"));
 
     let link = dir.0.join("link");
     std::os::unix::fs::symlink(&program, &link).unwrap();
-    let folder = setup.state.join("adapters/p");
-    let count = || fs::read_dir(&folder).unwrap().count();
-    let before = count();
-    let refused = adapter::keep(&setup.state, &p, &link).unwrap_err();
+    let refused = adapter::read(&link).unwrap_err();
     assert!(refused.to_string().contains("link"), "{refused}");
-    for bad in [&dir.0, &dir.0.join("nothing"), Path::new("/dev/null")] {
-        assert!(adapter::keep(&setup.state, &p, bad).is_err(), "{bad:?}");
+    for bad in [&dir.0, &dir.0.join("nothing"), Path::new("/dev/zero")] {
+        assert!(adapter::read(bad).is_err(), "{bad:?}");
+        assert!(adapter::digest(bad).is_err(), "{bad:?}");
     }
-    assert_eq!(count(), before);
+
+    // It takes no room on the disk, and would take all of the memory.
+    let file = fs::OpenOptions::new().write(true).open(&program).unwrap();
+    file.set_len(1 << 40).unwrap();
+    for refused in [
+        adapter::read(&program).map(drop),
+        adapter::digest(&program).map(drop),
+    ] {
+        assert_eq!(refused.unwrap_err().kind(), ErrorKind::FileTooLarge);
+    }
 }
 
 #[test]
@@ -598,7 +752,7 @@ fn whoever_waits_too_long_gets_no_answer_and_leaves_the_line() {
         question: Duration::from_secs(20),
         call: Duration::from_millis(200),
     });
-    let mut waits = Asking::new(&short, &setup.state, &p, &setup.turns);
+    let mut waits = Asking::new(&short, &p, &setup.turns);
     let began = Instant::now();
     assert_eq!(content(&mut waits, &p), Err(Failure::NoTurn));
     assert!(began.elapsed() >= Duration::from_millis(190));

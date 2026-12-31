@@ -1,11 +1,17 @@
 //! A project's adapter: the program that a person has set for it, and that says what only the project knows (RFD 0016, section 10). The
 //! rules are `Approval` and `Runs` in `specs/handoff-adapter.spock`, and `Asking` in `specs/handoff-answers.spock`.
 //!
-//! `ono handoff adapter set` copies the program into onod's own directory, and has an administrator write down its digest. onod runs
-//! that copy and nothing else, once for each call of `status` or `pending`. No request to onod sets one.
+//! With `ono handoff adapter set` an administrator keeps a copy of the program, in a folder that only root can write to, and writes down
+//! its digest. onod runs that copy and nothing else, once for each call of `status` or `pending`. No request to onod sets one.
+//!
+//! onod can only start a program by its path, some time after it has looked at the file. So the look protects nobody from whoever can
+//! exchange the file in between. What does is the owner of the folder.
 mod program;
 
-use crate::{admin::AdminFile, engine::new_id};
+use crate::{
+    admin::{AdminFile, is_foreign, is_of_the_system, only_of},
+    engine::new_id,
+};
 use ono_handoff::{
     adapter::{NoAnswer, Question, answer_to, asked},
     names::{Digest, ProjectId},
@@ -14,10 +20,11 @@ use program::Program;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
+    ffi::OsStr,
     fmt,
-    fs::{self, DirBuilder, OpenOptions},
-    io::{self, ErrorKind, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    fs::OpenOptions,
+    io::{self, ErrorKind, Read},
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Condvar, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
@@ -25,6 +32,9 @@ use std::{
 
 /// The system's own folders. The person's `PATH` is in a file that any process of the user can write.
 const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Of a program, in bytes. onod reads all of it before each run.
+pub const LARGEST: u64 = 128 * 1024 * 1024;
 
 /// How long an answer may take, and how long all of a call may, from its beginning.
 #[derive(Debug, Clone, Copy)]
@@ -88,6 +98,13 @@ impl ProjectAdapters {
         Self { limits, ..self }
     }
 
+    fn owner(&self) -> u32 {
+        match self.place {
+            Place::ThisMachine => 0,
+            Place::In { owner, .. } => owner,
+        }
+    }
+
     fn admin_file(&self, project: &ProjectId) -> AdminFile {
         // Such a name has no dot, so this is never the file of another project or of something else.
         let name = project.as_file_name();
@@ -113,78 +130,127 @@ impl ProjectAdapters {
             Err(error) => Err(error),
         }
     }
+
+    /// The folder with the copies of this project's adapters, beside its approval. They run there, and nobody but an administrator can
+    /// put anything beside them, such as a library that a program would load.
+    fn folder(&self, project: &ProjectId) -> PathBuf {
+        self.file(project).with_extension("")
+    }
+
+    /// Where an administrator keeps the copy with this digest.
+    pub fn copy(&self, project: &ProjectId, sha256: &Digest) -> PathBuf {
+        self.folder(project).join(sha256.as_str())
+    }
+
+    /// The copy, if it is what was approved, and stays so until it has started: nobody but an administrator can change it, its folder,
+    /// or the program that reads it if it is a script.
+    pub fn whole(&self, project: &ProjectId, sha256: &Digest) -> Result<PathBuf, Failure> {
+        let copy = self.copy(project, sha256);
+        let unusable = |error: io::Error| match error.kind() {
+            ErrorKind::NotFound => Failure::Gone,
+            _ if is_foreign(&error) => {
+                Failure::OthersCanChange("onod's copy of the project's adapter".into())
+            }
+            _ => Failure::Damaged,
+        };
+        // Whoever can write to this one can exchange the whole folder.
+        let approvals = self.file(project);
+        let approvals = approvals.parent().ok_or(Failure::Gone)?;
+        only_of(self.owner(), approvals).map_err(unusable)?;
+        let mut file = AdminFile::at(copy.clone(), self.owner())
+            .open()
+            .map_err(unusable)?;
+        let mut start = vec![];
+        let read = file.by_ref().take(FIRST_LINE).read_to_end(&mut start);
+        read.map_err(unusable)?;
+        let found = digest_of(start.chain(file)).map_err(unusable)?;
+        if found != *sha256 {
+            return Err(Failure::Damaged);
+        }
+        check_interpreter(&start)?;
+        Ok(copy)
+    }
 }
 
-// ─── The copies ──────────────────────────────────────────────────────────────
+// ─── The programs ────────────────────────────────────────────────────────────
 
-/// The folder with the copies of this project's adapters. It is where they run.
-fn folder(state: &Path, project: &ProjectId) -> PathBuf {
-    state.join("adapters").join(project.as_file_name())
+/// The system looks no further for the program that a script names.
+const FIRST_LINE: u64 = 512;
+
+/// A script is only what its interpreter reads. If others can exchange that one, they choose what runs.
+///
+/// This is about the program that the system starts, and no more. What this loads or calls by itself is up to whoever wrote it.
+pub fn check_interpreter(program: &[u8]) -> Result<(), Failure> {
+    let Some(line) = program.strip_prefix(b"#!") else {
+        return Ok(());
+    };
+    let line = line.split(|byte| *byte == b'\n').next().unwrap_or(line);
+    let mut words = line.split(u8::is_ascii_whitespace);
+    let name = words.find(|word| !word.is_empty()).unwrap_or_default();
+    match is_of_the_system(Path::new(OsStr::from_bytes(name))) {
+        Ok(true) => Ok(()),
+        // Nor can others put one there. The start of the program says so.
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(false) | Err(_) => {
+            let name = String::from_utf8_lossy(name);
+            let what = format!("{}, which runs the project's adapter", name.escape_debug());
+            Err(Failure::OthersCanChange(what))
+        }
+    }
 }
 
-/// The copy with this digest.
-pub fn copy(state: &Path, project: &ProjectId, sha256: &Digest) -> PathBuf {
-    folder(state, project).join(sha256.as_str())
-}
-
-/// What is in this file, if it is one and no link.
-fn read(path: &Path) -> io::Result<Vec<u8>> {
-    let mut file = OpenOptions::new()
+/// Opens a program of a person's, if it is a file and no link. Whoever owns it can change it at any time.
+fn open(path: &Path) -> io::Result<impl Read> {
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
+        .open(path);
+    let file = file.map_err(|error| match error.raw_os_error() {
+        Some(libc::ELOOP) => io::Error::other("it is a link. Name the file itself"),
+        _ => error,
+    })?;
+    let found = file.metadata()?;
+    if !found.is_file() {
         return Err(io::Error::other("it is not a regular file"));
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    // It can still grow, so whoever reads it counts for itself.
+    if found.len() > LARGEST {
+        return Err(too_large());
+    }
+    Ok(file)
+}
+
+/// What is in this file. For whoever has it approved, and reads it only this once.
+pub fn read(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![];
+    open(path)?.take(LARGEST + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LARGEST {
+        return Err(too_large());
+    }
     Ok(bytes)
 }
 
 /// The digest of what is in this file now. For whoever compares it with an approval.
 pub fn digest(path: &Path) -> io::Result<Digest> {
-    Ok(Digest::of(&read(path)?))
+    digest_of(open(path)?)
 }
 
-/// Copies the program for this project, also over a damaged copy, and returns its digest. That approves nothing. A copy that was
-/// approved before has another name, or is the same.
-pub fn keep(state: &Path, project: &ProjectId, program: &Path) -> io::Result<Digest> {
-    let bytes = read(program).map_err(|error| match error.raw_os_error() {
-        Some(libc::ELOOP) => io::Error::other("it is a link. Name the file itself"),
-        _ => error,
-    })?;
-    let digest = Digest::of(&bytes);
-    let folder = folder(state, project);
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&folder)?;
-    let new = folder.join(format!(".new.{}", new_id()?));
-    let written = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o500)
-            .open(&new)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&new, copy(state, project, &digest))
-    })();
-    if written.is_err() {
-        // It has no name that anybody looks for.
-        let _ = fs::remove_file(&new);
+/// It keeps nothing of what it reads, and does not read on for ever.
+fn digest_of(program: impl Read) -> io::Result<Digest> {
+    let mut program = program.take(LARGEST + 1);
+    let digest = Digest::of_all(&mut program)?;
+    if program.limit() == 0 {
+        return Err(too_large());
     }
-    written.map(|()| digest)
+    Ok(digest)
 }
 
-/// Whether the copy is there and is what was approved.
-pub fn check(state: &Path, project: &ProjectId, sha256: &Digest) -> Result<(), Failure> {
-    match digest(&copy(state, project, sha256)) {
-        Ok(found) if found == *sha256 => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Err(Failure::Gone),
-        Ok(_) | Err(_) => Err(Failure::Damaged),
-    }
+fn too_large() -> io::Error {
+    let most = LARGEST / 1024 / 1024;
+    io::Error::new(
+        ErrorKind::FileTooLarge,
+        format!("it is larger than {most} MB"),
+    )
 }
 
 // ─── One at a time ───────────────────────────────────────────────────────────
@@ -272,6 +338,8 @@ pub enum Failure {
     Approval(String),
     Gone,
     Damaged,
+    /// This, which would run, is not only an administrator's.
+    OthersCanChange(String),
     NotRun(String),
     /// Others had the adapter all the time.
     NoTurn,
@@ -313,6 +381,12 @@ impl fmt::Display for Failure {
             Self::Damaged => {
                 "onod's copy of the project's adapter is damaged, and a person has to set it again"
             }
+            Self::OthersCanChange(what) => {
+                return write!(
+                    f,
+                    "others than an administrator can change {what}, so it is not run"
+                );
+            }
             Self::NotRun(why) => {
                 return write!(f, "the project's adapter cannot be run: {why}");
             }
@@ -344,7 +418,6 @@ impl From<NoAnswer> for Failure {
 /// [`end`](Self::end), after the first failure, or as this is dropped.
 pub struct Asking<'a> {
     adapters: &'a ProjectAdapters,
-    state: &'a Path,
     project: &'a ProjectId,
     turns: &'a Turns,
     until: Instant,
@@ -366,15 +439,9 @@ enum Run<'a> {
 
 impl<'a> Asking<'a> {
     /// Its time counts from now on.
-    pub fn new(
-        adapters: &'a ProjectAdapters,
-        state: &'a Path,
-        project: &'a ProjectId,
-        turns: &'a Turns,
-    ) -> Self {
+    pub fn new(adapters: &'a ProjectAdapters, project: &'a ProjectId, turns: &'a Turns) -> Self {
         Self {
             adapters,
-            state,
             project,
             turns,
             until: Instant::now() + adapters.limits.call,
@@ -392,9 +459,12 @@ impl<'a> Asking<'a> {
     /// For onod's log: why the run failed, and the end of what the adapter wrote to its error output.
     pub fn notes(&self) -> Vec<String> {
         let failure = match &self.run {
-            // That is no failure of anybody.
-            Run::NotYet | Run::On { .. } | Run::Done | Run::Failed(Failure::NoAdapter) => None,
-            Run::Failed(why) => Some(why.cause().to_string()),
+            Run::NotYet | Run::On { .. } | Run::Done => None,
+            Run::Failed(why) => match why.cause() {
+                // That is no failure of anybody.
+                Failure::NoAdapter => None,
+                cause => Some(cause.to_string()),
+            },
         };
         let aside = String::from_utf8_lossy(&self.aside);
         let aside = aside.trim();
@@ -435,9 +505,8 @@ impl<'a> Asking<'a> {
         let approved = self.adapters.approved(self.project);
         let approved = approved.map_err(|error| Failure::Approval(error.to_string()))?;
         let approved = approved.ok_or(Failure::NoAdapter)?;
-        // Before each run, and not only as it is set: any process of the user can change the copy.
-        check(self.state, self.project, &approved.sha256)?;
-        let copy = copy(self.state, self.project, &approved.sha256);
+        // Before each run, and not only as it is set: an administrator can have changed something by hand.
+        let copy = self.adapters.whole(self.project, &approved.sha256)?;
         let program = Program::start(&copy).map_err(|error| Failure::NotRun(error.to_string()))?;
         self.by = Some(approved);
         Ok((program, turn))

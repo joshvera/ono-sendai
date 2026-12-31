@@ -2,10 +2,11 @@
 //! has to be the person's own decision is in one of these (RFD 0001, section 6).
 use serde::de::DeserializeOwned;
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Read},
+    collections::VecDeque,
+    fs::{self, File, Metadata, OpenOptions},
+    io::{self, ErrorKind, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 /// Where such a file is, and whose it has to be.
@@ -34,26 +35,110 @@ impl AdminFile {
 
     /// `PermissionDenied` if anyone else could have written it.
     pub fn read<T: DeserializeOwned>(&self) -> io::Result<T> {
-        let foreign = || {
-            let message = "not only an administrator can write to it or its directory";
-            io::Error::new(io::ErrorKind::PermissionDenied, message)
-        };
+        let mut text = String::new();
+        self.open()?.read_to_string(&mut text)?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// The same. Whatever is read of it, nobody else can change that later either, nor put another file in its place.
+    pub fn open(&self) -> io::Result<File> {
         // Whoever can write to the directory can put another file there.
-        let directory = self.file.parent().ok_or(io::ErrorKind::NotFound)?;
-        let found = fs::symlink_metadata(directory)?;
-        if !found.is_dir() || found.uid() != self.owner || found.mode() & 0o022 != 0 {
-            return Err(foreign());
-        }
-        let mut file = OpenOptions::new()
+        only_of(self.owner, self.file.parent().ok_or(ErrorKind::NotFound)?)?;
+        let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&self.file)?;
         let found = file.metadata()?;
-        if !found.is_file() || found.uid() != self.owner || found.mode() & 0o022 != 0 {
+        if !found.is_file() || !is_only_of(self.owner, &found) {
             return Err(foreign());
         }
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
-        Ok(serde_json::from_str(&text)?)
+        Ok(file)
+    }
+}
+
+fn is_only_of(owner: u32, found: &Metadata) -> bool {
+    found.uid() == owner && found.mode() & 0o022 == 0
+}
+
+fn foreign() -> io::Error {
+    let message = "not only an administrator can write to it or its directory";
+    io::Error::new(ErrorKind::PermissionDenied, message)
+}
+/// And not that this user may not read it, which is an error with a number.
+pub fn is_foreign(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::PermissionDenied && error.raw_os_error().is_none()
+}
+
+/// An error unless this is a directory, and no link to one, where only its owner can put, take away or rename anything.
+pub fn only_of(owner: u32, directory: &Path) -> io::Result<()> {
+    let found = fs::symlink_metadata(directory)?;
+    if found.is_dir() && is_only_of(owner, &found) {
+        return Ok(());
+    }
+    Err(foreign())
+}
+
+/// Of more links than this the system follows none either.
+const MOST_LINKS: usize = 32;
+
+/// Whether only root can change what this path leads to: the file, each directory on the way, and each link.
+pub fn is_of_the_system(path: &Path) -> io::Result<bool> {
+    if !path.is_absolute() {
+        return Ok(false);
+    }
+    let parts = |path: &Path| -> VecDeque<PathBuf> {
+        let parts = path.components();
+        parts.map(|part| part.as_os_str().into()).collect()
+    };
+    let mut left = parts(path);
+    let mut at = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = left.pop_front() {
+        if part.components().next() == Some(Component::ParentDir) {
+            at.pop();
+            continue;
+        }
+        // From the root again, if that is what the part is.
+        let there = at.join(&part);
+        let found = fs::symlink_metadata(&there)?;
+        if found.is_symlink() {
+            // Its own mode means nothing. Whoever could exchange it would need the directory, which was looked at already.
+            links += 1;
+            if found.uid() != 0 || links > MOST_LINKS {
+                return Ok(false);
+            }
+            let mut to = parts(&fs::read_link(&there)?);
+            to.append(&mut left);
+            left = to;
+        } else if is_only_of(0, &found) {
+            at = there;
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{env, os::unix::fs::symlink, process};
+
+    #[test]
+    fn only_what_root_alone_can_change_is_of_the_system() {
+        let is_of = |path: &str| is_of_the_system(Path::new(path)).unwrap();
+        for path in ["/", "/bin/sh", "/usr/bin/env", "/usr/bin/../bin/env"] {
+            assert!(is_of(path), "{path}");
+        }
+        assert!(!is_of("bin/sh"));
+        let missing = is_of_the_system(Path::new("/no/such/shell")).unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::NotFound);
+
+        // A link of the user's leads to root's file only until the user changes it.
+        let link = env::temp_dir().join(format!("onod-system-{}", process::id()));
+        symlink("/bin/sh", &link).unwrap();
+        let found = is_of_the_system(&link);
+        fs::remove_file(&link).unwrap();
+        assert!(!found.unwrap());
     }
 }

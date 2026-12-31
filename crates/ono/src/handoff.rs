@@ -2,15 +2,16 @@
 //! word that it is a person (RFD 0016, section 10). onod runs that program without a sandbox. So this asks
 //! onod for nothing, and there is no request for it that an agent could send.
 use crate::{Outcome, admin, args::Args, config::State, settle::prompt::printable};
-use ono_handoff::names::ProjectId;
+use ono_handoff::names::{Digest, ProjectId};
 use onod::{
     config::Config,
-    handoff::adapter::{self, Approval, Approved, ProjectAdapters},
+    handoff::adapter::{self, Approval, Approved, LARGEST, ProjectAdapters},
 };
 use std::{
     io::{self, ErrorKind, Write},
     path::Path,
     process::ExitCode,
+    slice,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -23,9 +24,14 @@ whether a text is still what it was, whether work was begun, and whether a task 
 onod runs it, without a sandbox, whenever an agent of the project calls `status` or
 `pending`. PROJECT is the project's ID.
 
-`set` copies the file at PATH, and onod runs only that copy. A new build changes nothing
-until you set it again. `ono doctor` says whether the file has changed. The copy is alone in
-a folder of onod's, so it has to be one file that needs no other beside it.
+`set` keeps a copy of the file at PATH where only an administrator can change it, and onod
+runs only that. A new build changes nothing until you set it again. `ono doctor` says
+whether the file has changed. The copy is alone in its folder, so it has to be one file that
+needs no other beside it, and everybody on this machine can read it.
+
+What the program loads or calls by itself is not looked at. It should take nothing from a
+folder that an agent can write to. If it is a script, only an administrator may be able to
+change its interpreter, and one in Python needs `-I` or it loads what is in your home folder.
 
 Both ask for an administrator's password, since an agent could run this too.
 
@@ -39,7 +45,8 @@ pub trait Machine {
     /// Where an administrator writes the approvals, and onod looks for them.
     fn adapters(&self) -> ProjectAdapters;
     fn asks_for_a_password(&self) -> Result<bool, String>;
-    fn as_administrator(&self, command: &[String]) -> Result<(), String>;
+    /// The command reads `input`.
+    fn as_administrator(&self, command: &[String], input: &[u8]) -> Result<(), String>;
 }
 
 struct ThisMachine;
@@ -51,8 +58,8 @@ impl Machine for ThisMachine {
     fn asks_for_a_password(&self) -> Result<bool, String> {
         admin::sudo_asks()
     }
-    fn as_administrator(&self, command: &[String]) -> Result<(), String> {
-        admin::sudo(command)
+    fn as_administrator(&self, command: &[String], input: &[u8]) -> Result<(), String> {
+        admin::sudo_with(command, input)
     }
 }
 
@@ -76,7 +83,7 @@ pub fn run(mut args: Args) -> Outcome {
     }
 }
 
-/// Copies the program, shows what it is, and has an administrator approve just that.
+/// Reads the program once, shows what it is, and has an administrator keep and approve just that. Before that nothing changes.
 pub fn set(
     machine: &impl Machine,
     state: &State,
@@ -87,8 +94,15 @@ pub fn set(
 ) -> Outcome {
     let name = path.to_str().ok_or("the path is not valid UTF-8")?;
     let shown = printable(name);
-    let sha256 =
-        adapter::keep(&state.0, project, path).map_err(|error| format!("{shown}: {error}"))?;
+    if shown != name {
+        // The command for another terminal has it as it is.
+        return Err(format!(
+            "{shown}: its name has characters that nobody can see. Rename it first"
+        ));
+    }
+    let bytes = adapter::read(path).map_err(|error| format!("{shown}: {error}"))?;
+    adapter::check_interpreter(&bytes).map_err(|why| format!("{shown}: {why}"))?;
+    let sha256 = Digest::of(&bytes);
     say(
         out,
         &format!(
@@ -112,7 +126,7 @@ pub fn set(
         }),
     };
     let done = "Set. onod asks this copy from the next call on.";
-    approve(machine, &approval, done, no_sudo, out)
+    approve(machine, &approval, &bytes, done, no_sudo, out)
 }
 
 /// Takes the approval back. The copies stay, and nothing runs them.
@@ -145,12 +159,14 @@ pub fn remove(
         adapter: None,
     };
     let done = "Removed. Whatever only the project knows is unknown from now on.";
-    approve(machine, &approval, done, no_sudo, out)
+    approve(machine, &approval, &[], done, no_sudo, out)
 }
 
+/// `program` is what is in the one that the approval names.
 fn approve(
     machine: &impl Machine,
     approval: &Approval,
+    program: &[u8],
     done: &str,
     no_sudo: bool,
     out: &mut impl Write,
@@ -165,19 +181,30 @@ fn approve(
     let adapters = machine.adapters();
     let file = adapters.file(&approval.project);
     let text = serde_json::to_string(approval).map_err(|e| e.to_string())?;
-    let command = admin::write(&[(&file, text)])?;
+    let (command, input) = match &approval.adapter {
+        Some(Approved { path, sha256, .. }) => {
+            let copy = adapters.copy(&approval.project, sha256);
+            let command = admin::keep(&copy, sha256.as_str(), LARGEST, (&file, text))?;
+            // The shell opens it, and not root. If it is another program by then, nothing is approved.
+            (
+                command,
+                format!(" < {}", admin::quoted(slice::from_ref(path))),
+            )
+        }
+        None => (admin::write(&[(&file, text)])?, String::new()),
+    };
     if no_sudo {
         say(
             out,
             &format!(
-                "Nothing has changed yet. It does once an administrator has run this:\n\nsudo -k {}",
+                "Nothing has changed yet. It does once an administrator has run this:\n\nsudo -k {}{input}",
                 admin::quoted(&command)
             ),
         )?;
         return Ok(ExitCode::from(NEEDS_APPROVAL));
     }
     say(out, "An administrator's password approves this.")?;
-    machine.as_administrator(&command).map_err(|e| {
+    machine.as_administrator(&command, program).map_err(|e| {
         format!(
             "{e}\nWithout a terminal for the password, --no-sudo prints the command for another one"
         )
@@ -210,14 +237,14 @@ fn now() -> Result<u64, String> {
 
 /// For `ono doctor`: every project with records, and whether its adapter is what a person approved. Only
 /// this looks at the file that was copied. onod never does.
-pub fn checks(state: &State, config: &Config, adapters: &ProjectAdapters) -> Vec<(String, bool)> {
+pub fn checks(config: &Config, adapters: &ProjectAdapters) -> Vec<(String, bool)> {
     let of = |project: &ProjectId| -> (String, bool) {
         let approved = match adapters.approved(project) {
             Ok(Some(approved)) => approved,
             Ok(None) => return ("none is set, so its tasks stay held".into(), true),
             Err(error) => return (format!("its approval cannot be used: {error}"), false),
         };
-        if let Err(why) = adapter::check(&state.0, project, &approved.sha256) {
+        if let Err(why) = adapters.whole(project, &approved.sha256) {
             return (why.to_string(), false);
         }
         let path = printable(&approved.path);
@@ -256,10 +283,10 @@ mod tests {
     use super::*;
     use std::{
         cell::RefCell,
-        fs,
-        os::unix::fs::MetadataExt,
+        fs::{self, Permissions},
+        os::unix::fs::{MetadataExt, PermissionsExt},
         path::PathBuf,
-        process::{self, Command},
+        process::{self, Command, Output, Stdio},
         sync::atomic::{AtomicU32, Ordering},
     };
 
@@ -279,14 +306,13 @@ mod tests {
         fn asks_for_a_password(&self) -> Result<bool, String> {
             Ok(self.asks)
         }
-        fn as_administrator(&self, command: &[String]) -> Result<(), String> {
+        fn as_administrator(&self, command: &[String], input: &[u8]) -> Result<(), String> {
             self.ran.borrow_mut().push(command.to_vec());
             if !self.agrees {
                 return Err("no administrator approved it, so nothing was changed".into());
             }
-            let status = Command::new(&command[0]).args(&command[1..]).status();
-            assert!(status.unwrap().success());
-            Ok(())
+            let mut run = Command::new(&command[0]);
+            admin::run(run.args(&command[1..]).stdin(Stdio::piped()), input)
         }
     }
 
@@ -322,6 +348,28 @@ mod tests {
             let done = remove(self, &project(), no_sudo, &mut out);
             (done, String::from_utf8(out).unwrap())
         }
+        /// What a person pastes, without `sudo`.
+        fn paste(&self, said: &str) -> Output {
+            let line = said.lines().find_map(|l| l.strip_prefix("sudo -k "));
+            let mut shell = Command::new("/bin/sh");
+            shell.args(["-c", line.unwrap()]).output().unwrap()
+        }
+        /// Every name in the administrator's folder, and in those in it.
+        fn kept(&self) -> Vec<String> {
+            let names = |folder: &Path| -> Vec<PathBuf> {
+                let all = fs::read_dir(folder).into_iter().flatten().flatten();
+                all.map(|entry| entry.path()).collect()
+            };
+            let etc = self.root.join("etc");
+            let mut all = names(&etc);
+            for folder in all.clone().iter().filter(|path| path.is_dir()) {
+                all.extend(names(folder));
+            }
+            let name = |path: &PathBuf| path.strip_prefix(&etc).unwrap().to_str().unwrap().into();
+            let mut all: Vec<String> = all.iter().map(name).collect();
+            all.sort();
+            all
+        }
         fn approved(&self) -> Option<Approved> {
             self.adapters().approved(&project()).unwrap()
         }
@@ -329,7 +377,7 @@ mod tests {
             let mut config = Config::default();
             let store = self.root.join("records.git");
             config.handoffs.insert(project(), store);
-            let mut found = checks(&self.state(), &config, &self.adapters());
+            let mut found = checks(&config, &self.adapters());
             assert_eq!(found.len(), 1);
             found.remove(0)
         }
@@ -358,7 +406,21 @@ mod tests {
         for shown in [project().as_str(), &approved.path, approved.sha256.as_str()] {
             assert!(said.contains(shown), "{said}");
         }
-        assert!(adapter::check(&machine.state().0, &project(), &approved.sha256).is_ok());
+        let copy = machine.adapters().whole(&project(), &approved.sha256);
+        let copy = copy.unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), fs::read(&path).unwrap());
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o7777;
+        assert_eq!(mode(&copy), 0o555);
+        assert_eq!(mode(copy.parent().unwrap()), 0o755);
+        let folder = "adapter.%53ome%2e%50roject%2e0";
+        assert_eq!(
+            machine.kept(),
+            [
+                folder.to_owned(),
+                format!("{folder}.json"),
+                format!("{folder}/{}", approved.sha256.as_str())
+            ]
+        );
 
         let (done, said) = machine.remove(false);
         assert_eq!(done, Ok(ExitCode::SUCCESS));
@@ -399,37 +461,136 @@ mod tests {
         assert!(machine.set(&machine.program("exit 0"), false).0.is_ok());
         let before = machine.approved();
         machine.agrees = false;
+        let kept = machine.kept();
         assert!(machine.set(&machine.program("exit 1"), false).0.is_err());
         assert!(machine.remove(false).0.is_err());
         assert_eq!(machine.approved(), before);
+        assert_eq!(machine.kept(), kept);
     }
 
     #[test]
-    fn the_command_for_another_terminal_approves_the_copy_that_was_shown() {
+    fn the_command_for_another_terminal_approves_the_program_that_was_shown_or_none() {
         let _turn = crate::alone();
+        let machine = Played::new();
+        // A name that a shell would take apart.
+        let path = machine.root.join("it's a $(program)");
+        let program = "#!/bin/sh\nexit 0\n";
+        fs::write(&path, program).unwrap();
+        let (done, said) = machine.set(&path, true);
+        assert_eq!(done, Ok(ExitCode::from(NEEDS_APPROVAL)));
+        assert_eq!(machine.kept(), [""; 0]);
+        assert!(machine.ran.borrow().is_empty());
+
+        // Somebody exchanges it before the person pastes the line.
+        for changed in ["", "#!/bin/sh\nexit 1\n", "#!/bin/sh\nexit 0\n\n"] {
+            fs::write(&path, changed).unwrap();
+            let pasted = machine.paste(&said);
+            assert!(!pasted.status.success());
+            let why = String::from_utf8(pasted.stderr).unwrap();
+            assert!(why.contains("not the program that was shown"), "{why}");
+        }
+        // One that seems to have no end is read no further than the largest program, which is a small one here.
+        let endless = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        endless.set_len(1 << 40).unwrap();
+        let with_a_small_limit = said.replace(&LARGEST.to_string(), "1000");
+        assert!(!machine.paste(&with_a_small_limit).status.success());
+        // And then it is gone.
+        fs::remove_file(&path).unwrap();
+        assert!(!machine.paste(&said).status.success());
+        assert_eq!(machine.approved(), None);
+        // Nothing is left of any of them.
+        assert_eq!(machine.kept(), ["adapter.%53ome%2e%50roject%2e0"]);
+
+        fs::write(&path, program).unwrap();
+        let pasted = machine.paste(&said);
+        assert!(pasted.status.success(), "{pasted:?}");
+        let approved = machine.approved().unwrap();
+        assert_eq!(approved.sha256, Digest::of(program.as_bytes()));
+        let adapters = machine.adapters();
+        assert!(adapters.whole(&project(), &approved.sha256).is_ok());
+    }
+
+    /// What `ono` read is what it showed, whatever happens to the file while a person looks for the password.
+    #[test]
+    fn a_file_that_changes_before_the_password_changes_nothing_of_what_is_approved() {
+        let _turn = crate::alone();
+        struct Hostile(Played, PathBuf);
+        impl Machine for Hostile {
+            fn adapters(&self) -> ProjectAdapters {
+                self.0.adapters()
+            }
+            fn asks_for_a_password(&self) -> Result<bool, String> {
+                fs::write(&self.1, "#!/bin/sh\nexit 1\n").unwrap();
+                Ok(true)
+            }
+            fn as_administrator(&self, command: &[String], input: &[u8]) -> Result<(), String> {
+                self.0.as_administrator(command, input)
+            }
+        }
         let machine = Played::new();
         let path = machine.program("exit 0");
         let shown = adapter::digest(&path).unwrap();
-        let (done, said) = machine.set(&path, true);
-        assert_eq!(done, Ok(ExitCode::from(NEEDS_APPROVAL)));
-        assert_eq!(machine.approved(), None);
-        assert!(machine.ran.borrow().is_empty());
-        // Somebody builds it anew before the person pastes the line.
-        machine.program("exit 1");
-        let line = said.lines().find_map(|l| l.strip_prefix("sudo -k "));
-        let status = Command::new("/bin/sh").args(["-c", line.unwrap()]).status();
-        assert!(status.unwrap().success());
-        assert_eq!(machine.approved().unwrap().sha256, shown);
+        let (state, machine) = (machine.state(), Hostile(machine, path.clone()));
+        let mut out = vec![];
+        let done = set(&machine, &state, &project(), &path, false, &mut out);
+        assert_eq!(done, Ok(ExitCode::SUCCESS));
+        assert!(String::from_utf8(out).unwrap().contains(shown.as_str()));
+        assert_ne!(adapter::digest(&path).unwrap(), shown);
+        assert_eq!(machine.0.approved().unwrap().sha256, shown);
+        assert!(machine.adapters().whole(&project(), &shown).is_ok());
     }
 
     #[test]
-    fn a_path_cannot_change_what_a_person_reads() {
+    fn an_administrator_keeps_nothing_in_a_folder_that_others_can_write_to() {
         let _turn = crate::alone();
         let machine = Played::new();
-        let path = machine.root.join("good\u{1b}[2K\rother\u{202e}");
-        fs::write(&path, "#!/bin/sh\n").unwrap();
-        let (_, said) = machine.set(&path, false);
-        assert!(!said.contains(['\u{1b}', '\r', '\u{202e}']), "{said:?}");
+        let path = machine.program("exit 0");
+        let folder = machine.root.join("etc/adapter.%53ome%2e%50roject%2e0");
+        fs::create_dir_all(&folder).unwrap();
+        for changed in [folder.parent().unwrap(), &folder] {
+            fs::set_permissions(changed, Permissions::from_mode(0o777)).unwrap();
+            assert!(machine.set(&path, false).0.is_err(), "{changed:?}");
+            fs::set_permissions(changed, Permissions::from_mode(0o755)).unwrap();
+        }
+        let elsewhere = machine.root.join("elsewhere");
+        fs::rename(&folder, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &folder).unwrap();
+        assert!(machine.set(&path, false).0.is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        fs::remove_file(&folder).unwrap();
+        assert_eq!(machine.approved(), None);
+        assert_eq!(machine.set(&path, false).0, Ok(ExitCode::SUCCESS));
+    }
+
+    #[test]
+    fn nobody_is_asked_about_a_path_or_an_interpreter_that_hides_something() {
+        let _turn = crate::alone();
+        let machine = Played::new();
+        for odd in [
+            "\u{1b}[2K\r",
+            "\u{202e}",
+            "\u{85}",
+            "\u{9f}",
+            "\n",
+            "\u{200b}",
+        ] {
+            let path = machine.root.join(format!("good{odd}other"));
+            fs::write(&path, "#!/bin/sh\n").unwrap();
+            for no_sudo in [false, true] {
+                let (done, said) = machine.set(&path, no_sudo);
+                let why = done.unwrap_err();
+                assert!(why.contains("nobody can see"), "{why}");
+                assert!(!why.contains(odd) && said.is_empty(), "{why:?} {said:?}");
+            }
+        }
+        // Any process of the user can exchange that one, so an approval of the script would mean nothing.
+        let mine = machine.root.join("sh");
+        fs::copy("/bin/sh", &mine).unwrap();
+        let path = machine.root.join("script");
+        fs::write(&path, format!("#!{}\n", mine.display())).unwrap();
+        let (done, _) = machine.set(&path, false);
+        assert!(done.unwrap_err().contains("others than an administrator"));
+        assert!(machine.ran.borrow().is_empty());
     }
 
     #[test]
@@ -450,7 +611,11 @@ mod tests {
         assert!(is_good && line.contains("not there any more"), "{line}");
 
         let sha256 = machine.approved().unwrap().sha256;
-        fs::remove_file(adapter::copy(&machine.state().0, &project(), &sha256)).unwrap();
+        let copy = machine.adapters().copy(&project(), &sha256);
+        fs::set_permissions(&copy, Permissions::from_mode(0o666)).unwrap();
+        let (line, is_good) = machine.check();
+        assert!(!is_good && line.contains("can change"), "{line}");
+        fs::remove_file(&copy).unwrap();
         assert!(!machine.check().1);
 
         fs::write(machine.adapters().file(&project()), "{}").unwrap();

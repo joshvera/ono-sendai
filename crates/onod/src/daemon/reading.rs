@@ -67,7 +67,7 @@ pub(super) fn read<T>(
         adapters,
         ..
     } = &reader;
-    let mut adapter = Asking::new(adapters, state, project, &shared.turns);
+    let mut adapter = Asking::new(adapters, project, &shared.turns);
     let found = handoff::open(state, project)
         .and_then(|store| read(&store, project, &mut worker, &mut adapter));
     adapter.end();

@@ -1,7 +1,7 @@
 //! Adapters of projects, for tests: real programs, and approvals that this user writes in place of an administrator.
 #![allow(dead_code)]
 use ono_handoff::names::{Digest, ProjectId};
-use onod::handoff::adapter::{self, Approval, Approved, Asking, Limits, ProjectAdapters, Turns};
+use onod::handoff::adapter::{Approval, Approved, Asking, Limits, ProjectAdapters, Turns};
 use std::{
     fs::{self, Permissions},
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -21,7 +21,6 @@ pub const LONG: Limits = Limits {
 /// One onod's directory and the administrator's.
 pub struct Setup {
     pub root: PathBuf,
-    pub state: PathBuf,
     pub adapters: ProjectAdapters,
     pub turns: Turns,
 }
@@ -34,7 +33,6 @@ impl Setup {
         let owner = fs::metadata(&etc).unwrap().uid();
         Self {
             root: root.to_owned(),
-            state: root.join("state"),
             adapters: ProjectAdapters::at(etc, owner).with_limits(LONG),
             turns: Turns::default(),
         }
@@ -49,10 +47,10 @@ impl Setup {
     }
 
     pub fn asking<'a>(&'a self, project: &'a ProjectId) -> Asking<'a> {
-        Asking::new(&self.adapters, &self.state, project, &self.turns)
+        Asking::new(&self.adapters, project, &self.turns)
     }
 
-    /// Where a person has the program, before `ono handoff adapter set` copies it.
+    /// Where a person has the program, before `ono handoff adapter set` keeps a copy of it.
     pub fn program(&self, project: &ProjectId) -> PathBuf {
         self.root
             .join(format!("program-{}", project.as_file_name()))
@@ -65,7 +63,7 @@ impl Setup {
         self.set_file(project, &program)
     }
     pub fn set_file(&self, project: &ProjectId, program: &Path) -> Digest {
-        let sha256 = adapter::keep(&self.state, project, program).unwrap();
+        let sha256 = self.keep(project, &fs::read(program).unwrap());
         self.approve(
             project,
             Some(Approved {
@@ -74,6 +72,19 @@ impl Setup {
                 at: APPROVED_AT,
             }),
         );
+        sha256
+    }
+    /// What an administrator does before the approval. The command for that is in `crates/ono`.
+    pub fn keep(&self, project: &ProjectId, program: &[u8]) -> Digest {
+        let sha256 = Digest::of(program);
+        let copy = self.adapters.copy(project, &sha256);
+        let folder = copy.parent().unwrap();
+        fs::create_dir_all(folder).unwrap();
+        fs::set_permissions(folder, Permissions::from_mode(0o755)).unwrap();
+        let new = folder.join(".new");
+        fs::write(&new, program).unwrap();
+        fs::set_permissions(&new, Permissions::from_mode(0o555)).unwrap();
+        fs::rename(&new, copy).unwrap();
         sha256
     }
     pub fn approve(&self, project: &ProjectId, adapter: Option<Approved>) {
@@ -85,9 +96,6 @@ impl Setup {
         let file = self.adapters.file(project);
         fs::write(&file, serde_json::to_vec(&approval).unwrap()).unwrap();
         fs::set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
-    }
-    pub fn copy(&self, project: &ProjectId, sha256: &Digest) -> PathBuf {
-        adapter::copy(&self.state, project, sha256)
     }
 }
 

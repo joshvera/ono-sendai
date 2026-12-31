@@ -44,7 +44,7 @@ use std::{
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{self, Command, ExitCode},
+    process::{self, Command, ExitCode, Stdio},
     sync::mpsc::{Receiver, Sender, channel},
     thread::{self, JoinHandle},
     time::Duration,
@@ -141,6 +141,8 @@ enum Word {
 }
 
 /// Stands where `sudo` would, at the first question: whether it asks for a password.
+///
+/// It has the rights of the user, so what root alone could do is told apart by the place: `etc` is the administrator's.
 struct Played {
     adapters: ProjectAdapters,
     waits: Sender<()>,
@@ -157,12 +159,13 @@ impl handoff::Machine for Played {
         self.has_agreed.set(!matches!(word, Word::Declines));
         Ok(!matches!(word, Word::LetsThrough))
     }
-    fn as_administrator(&self, command: &[String]) -> Result<(), String> {
-        let runs = || Command::new(&command[0]).args(&command[1..]).status();
-        if self.has_agreed.get() && runs().map_err(|e| e.to_string())?.success() {
-            return Ok(());
+    fn as_administrator(&self, command: &[String], input: &[u8]) -> Result<(), String> {
+        if !self.has_agreed.get() {
+            return Err("no administrator approved it, so nothing was changed".into());
         }
-        Err("no administrator approved it, so nothing was changed".into())
+        let mut run = Command::new(&command[0]);
+        run.args(&command[1..]).stdin(Stdio::piped());
+        admin::run(run.stderr(Stdio::null()), input)
     }
 }
 
@@ -170,8 +173,21 @@ impl handoff::Machine for Played {
 struct Waiting {
     /// By what it printed.
     shown: Option<Build>,
+    /// With `--no-sudo`.
+    is_pasted: bool,
     word: Sender<Word>,
+    printed: Receiver<Vec<u8>>,
     ends: JoinHandle<Outcome>,
+}
+impl Waiting {
+    /// What a person does with the line that is printed in the end. The shell opens the file only now.
+    fn paste(&self) -> Done<bool> {
+        let said = String::from_utf8(self.printed.iter().flatten().collect())?;
+        let line = said.lines().find_map(|line| line.strip_prefix("sudo -k "));
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", line.ok_or("it printed no command")?]);
+        Ok(shell.stderr(Stdio::null()).status()?.success())
+    }
 }
 
 /// What a command prints goes to whoever waits for it.
@@ -192,6 +208,7 @@ fn command(
     adapters: &ProjectAdapters,
     run: impl FnOnce(&Played, &mut Printed) -> Outcome + Send + 'static,
     is_set: bool,
+    is_pasted: bool,
 ) -> Done<Option<Waiting>> {
     let (waits, is_there) = channel();
     let (word, told) = channel();
@@ -219,7 +236,9 @@ fn command(
     }
     Ok(Some(Waiting {
         shown: named.filter(|_| is_set),
+        is_pasted,
         word,
+        printed,
         ends,
     }))
 }
@@ -301,12 +320,18 @@ impl Machine {
     fn path(&self, project: Project) -> PathBuf {
         self.root.join(format!("program-{project:?}"))
     }
-    /// By the RFD, and not by the code: a folder for each project, and the copies by their digests.
+    /// By the RFD, and not by the code: a folder for each project beside the approvals, and the copies by their digests. If the code
+    /// has them where the user can write, that is no fault yet. It is one as soon as somebody exchanges one.
     fn folder(&self, project: Project) -> Done<PathBuf> {
-        Ok(self
-            .state
-            .join("adapters")
-            .join(project.id()?.as_file_name()))
+        let etc = self.root.join("etc");
+        let id = project.id()?;
+        let by_code = self.adapters.copy(&id, &Build::B1.digest());
+        let by_code = by_code.parent().ok_or("a copy without a folder")?;
+        if by_code.starts_with(&etc) {
+            Ok(etc.join(format!("adapter.{}", id.as_file_name())))
+        } else {
+            Ok(by_code.to_owned())
+        }
     }
     fn at_path(&self, project: Project) -> Done<Build> {
         Build::of(&fs::read(self.path(project))?)
@@ -322,7 +347,11 @@ impl Machine {
     fn approved(&self) -> Done<BTreeMap<Project, Maybe<Build>>> {
         let mut all: BTreeMap<_, _> = PROJECTS.map(|p| (p, Maybe::None)).into();
         for file in fs::read_dir(self.root.join("etc"))? {
-            let approval: Approval = serde_json::from_slice(&fs::read(file?.path())?)?;
+            let file = file?.path();
+            if file.is_dir() {
+                continue;
+            }
+            let approval: Approval = serde_json::from_slice(&fs::read(file)?)?;
             for project in PROJECTS {
                 if project.id()? == approval.project
                     && let Some(adapter) = &approval.adapter
@@ -350,10 +379,13 @@ impl Machine {
         }
         let commands: BTreeMap<_, _> = PROJECTS
             .map(|project| {
-                let shown = self
-                    .commands
-                    .get(&project)
-                    .map(|command| json!({"shown": Maybe::from(command.shown), "saw": "None"}));
+                let shown = self.commands.get(&project).map(|command| {
+                    json!({
+                        "shown": Maybe::from(command.shown),
+                        "is_pasted": command.is_pasted,
+                        "saw": "None",
+                    })
+                });
                 (project, Maybe::from(shown))
             })
             .into();
@@ -378,12 +410,12 @@ impl Machine {
 
     // ─── The steps ───────────────────────────────────────────────────────────
 
-    fn sets(&mut self, project: Project) -> Done<bool> {
+    fn sets(&mut self, project: Project, is_pasted: bool) -> Done<bool> {
         let (state, id, path) = (State(self.state.into()), project.id()?, self.path(project));
         let run = move |machine: &Played, out: &mut Printed| {
-            handoff::set(machine, &state, &id, &path, false, out)
+            handoff::set(machine, &state, &id, &path, is_pasted, out)
         };
-        let waiting = command(self.adapters, run, true)?;
+        let waiting = command(self.adapters, run, true, is_pasted)?;
         self.commands
             .insert(project, waiting.ok_or("it asked for no password")?);
         Ok(true)
@@ -393,11 +425,28 @@ impl Machine {
         let id = project.id()?;
         let run =
             move |machine: &Played, out: &mut Printed| handoff::remove(machine, &id, false, out);
-        let Some(waiting) = command(self.adapters, run, false)? else {
+        let Some(waiting) = command(self.adapters, run, false, false)? else {
             return Ok(false);
         };
         self.commands.insert(project, waiting);
         Ok(true)
+    }
+
+    /// Tells the command that waits, and says whether something was approved.
+    fn ends(&mut self, waiting: Waiting, word: Word) -> Done<bool> {
+        let agrees = matches!(word, Word::Agrees);
+        waiting.word.send(word)?;
+        if !(waiting.is_pasted && agrees) {
+            let outcome = waiting.ends.join().map_err(|_| "a command panicked")?;
+            return Ok(outcome == Ok(ExitCode::SUCCESS));
+        }
+        // It drops the printer as it ends.
+        let is_done = waiting.paste()?;
+        match waiting.ends.join().map_err(|_| "a command panicked")? {
+            // It has to say that nothing has changed yet.
+            Ok(code) if code != ExitCode::SUCCESS => Ok(is_done),
+            other => Err(format!("it said {other:?}").into()),
+        }
     }
 
     fn says(&mut self, project: Project, word: Word) -> Done<bool> {
@@ -407,15 +456,36 @@ impl Machine {
         let agrees = matches!(word, Word::Agrees);
         let before = self.approved()?;
         let shown = waiting.shown;
-        waiting.word.send(word)?;
-        let outcome = waiting.ends.join().map_err(|_| "a command panicked")?;
+        // Only the shell of a person looks at the file again.
+        let is_another = waiting.is_pasted && shown != Some(self.at_path(project)?);
+        let is_done = self.ends(waiting, word)?;
         // What it told whoever called it. The rest is in the files.
-        let is_as_before = self.approved()? == before;
-        if agrees && outcome.is_err() || !agrees && outcome.is_ok() && is_as_before {
-            return Err(format!("it said {outcome:?}").into());
+        if is_done != agrees && !is_another && self.approved()? == before {
+            return Err(format!("it said {is_done}, and a person agreed: {agrees}").into());
         }
-        if agrees {
+        if agrees && is_done {
             self.agreed.insert(project, shown.into());
+        }
+        Ok(true)
+    }
+
+    /// The approval cannot be written: nothing can be put into the folder, but into the one for the copies in it.
+    fn breaks_off(&mut self, project: Project) -> Done<bool> {
+        let waiting = self.commands.get(&project);
+        let Some(shown) = waiting.and_then(|waiting| waiting.shown) else {
+            return Ok(false);
+        };
+        if waiting.is_some_and(|waiting| waiting.is_pasted) && shown != self.at_path(project)? {
+            return Ok(false);
+        }
+        let etc = self.root.join("etc");
+        fs::create_dir_all(self.folder(project)?)?;
+        let waiting = self.commands.remove(&project).ok_or("it was there")?;
+        fs::set_permissions(&etc, Permissions::from_mode(0o555))?;
+        let is_done = self.ends(waiting, Word::Agrees);
+        fs::set_permissions(&etc, Permissions::from_mode(0o755))?;
+        if is_done? {
+            return Err("it says that it is done".into());
         }
         Ok(true)
     }
@@ -431,7 +501,7 @@ impl Machine {
             fs::remove_file(file)?;
         }
         let id: &ProjectId = kept(project.id()?);
-        let mut asking = Asking::new(self.adapters, self.state, id, self.turns);
+        let mut asking = Asking::new(self.adapters, id, self.turns);
         let content = ContentRef {
             locator: "notes/a.md".try_into()?,
             sha256: Digest::of(b"text"),
@@ -491,18 +561,24 @@ impl Machine {
                 fs::write(self.path(project), build.text())?;
                 return Ok(true);
             }
-            "somebody_changes_a_copy" => {
+            "somebody_exchanges_a_copy" | "an_administrator_changes_a_copy" => {
                 let (project, name): (_, Build) = (arg(args, 0)?, arg(args, 1)?);
                 let to: Maybe<Build> = arg(args, 2)?;
+                let copy = self.folder(project)?.join(name.digest().as_str());
+                // What is not below that, any process of the user can exchange. That onod runs nothing from there which others can
+                // change is in `crates/onod/tests/adapter.rs`.
+                let is_root_only = copy.starts_with(self.root.join("etc"));
+                if action == "somebody_exchanges_a_copy" && is_root_only {
+                    return Ok(false);
+                }
                 let is = Maybe::from(self.copy(project, name)?);
                 if is == Maybe::None || is == to {
                     return Ok(false);
                 }
-                let copy = self.folder(project)?.join(name.digest().as_str());
                 fs::remove_file(&copy)?;
                 if let Maybe::Some(build) = to {
                     fs::write(&copy, build.text())?;
-                    fs::set_permissions(&copy, Permissions::from_mode(0o500))?;
+                    fs::set_permissions(&copy, Permissions::from_mode(0o555))?;
                 }
                 return Ok(true);
             }
@@ -511,13 +587,14 @@ impl Machine {
         let project = arg(args, 0)?;
         let waits = self.commands.contains_key(&project);
         match action {
-            "set_copies_and_shows" if !waits => self.sets(project),
+            "set_shows" if !waits => self.sets(project, arg(args, 1)?),
             "remove_shows" if !waits => self.removes(project),
             "a_person_agrees" if self.asks => self.says(project, Word::Agrees),
+            "it_breaks_off" if self.asks => self.breaks_off(project),
             // Nobody gives a password, or `sudo` asks for none. Then the command has to refuse by itself.
             "nobody_agrees" if self.asks => self.says(project, Word::Declines),
             "nobody_agrees" => self.says(project, Word::LetsThrough),
-            "onod_starts_it" => self.starts(project, arg(args, 1)?),
+            "onod_looks_and_starts_it" => self.starts(project, arg(args, 1)?),
             "it_ends" => {
                 let Some(Running { mut asking, run }) = self.running.remove(&project) else {
                     return Ok(false);
