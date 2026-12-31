@@ -134,7 +134,7 @@ export class Draft {
   /** Tells onod what its tab is to be called. An older onod would not know what to do with it. */
   name(id: string): void {
     const session = this.next.sessions.get(id);
-    if (!session || this.next.hosts.get(session.host)?.features?.includes("names") !== true) return;
+    if (!session || session.compute === "parked" || this.next.hosts.get(session.host)?.features?.includes("names") !== true) return;
     this.send(id, { type: "name", session: id, label: labelOf(session), taken: session.renamesTaken });
   }
 
@@ -148,7 +148,7 @@ export class Draft {
     const revision = (this.before.sessions.get(id)?.assignment.revision ?? 0) + 1;
     const assignment = { ...session.assignment, ...patch, revision };
     this.session(id, { assignment });
-    if (session.ended) return;
+    if (session.ended || session.compute === "parked") return;
     const effect: Effect = { type: "assign", session: id, assignment };
     const earlier = this.effects.findIndex(sent => sent.type === "assign" && sent.session === id);
     if (earlier < 0) this.send(id, effect);

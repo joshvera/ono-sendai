@@ -18,6 +18,7 @@ export function restartable(state: State, id: string): RestartAnswer {
   const role = rolesOf(state, session).length > 0 ? "same" as const : holder === null ? "vacant" as const : "other" as const;
   const beside = session.placement?.splitWith;
   const error = session.ended ? "It has ended."
+    : session.compute ? "This worker has no available tab. Wake it first."
     // Nobody holds a role there, so this has to come before the next one.
     : !project || project.archived ? "Its project is archived or gone."
     : role !== "same" ? "It does not hold the orchestrator or a custom worker role of its project."
@@ -97,6 +98,7 @@ function whyNot(
 export function restart(draft: Draft, id: string): Refusal {
   const old = draft.next.sessions.get(id);
   if (!old) return notFound("session", id);
+  if (old.compute) return invalid("session", "This worker has no available tab. Wake it first.");
   if (!old.ended) return invalid("session", "Only a session that has ended can be restored.");
   if (!successorOf(draft.next, id)) {
     const refusal = wake(draft, { name: "agents_wake", args: { agentId: id } });

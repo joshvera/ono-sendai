@@ -47,12 +47,20 @@ export function waitsFor(state: State, session: string): boolean {
 }
 
 export type SessionStatus = "starting" | "idle" | "working" | "input_required" | "unavailable" | "archived";
+export type WorkerStatus = SessionStatus | NonNullable<Session["compute"]>;
 
 /** Without a setting of its project, and for a worker in none. */
 export const SILENT_AFTER_MINUTES = 30;
 
 /** The status that agents_list filters by. */
-export function sessionStatus(session: Session): SessionStatus {
+export function sessionStatus(session: Session): WorkerStatus {
+  const status = tabStatus(session);
+  if (status === "archived" || status === "unavailable" || status === "input_required") return status;
+  return session.compute ?? status;
+}
+
+/** The original viewer only knows tab states until the rollout. */
+export function tabStatus(session: Session): SessionStatus {
   if (session.archived) return "archived";
   if (session.ended) return "unavailable";
   // onod may still say that the agent has gone.
@@ -131,6 +139,7 @@ export function cancelled(state: State, agentId: string, submissionId?: string):
   if (!found.ok) return found;
   switch (found.value.status) {
     // A refused turn was never typed.
+    case "failed":
     case "busy":
     case "cancelled": return { ok: true, value: { status: "cancelled" } };
     // Still queued after the cancel: an attempt is out and may have been typed.

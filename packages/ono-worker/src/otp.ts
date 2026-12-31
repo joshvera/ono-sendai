@@ -216,9 +216,9 @@ export class AccountOtp implements Otp {
       // It names the tab that the command was sent with. ono-otp ignores one that names another, so it must not count here either.
       input => {
         if (input.type === "host_result" && input.request === pending.request && input.session === pending.session) return input.result;
-        // Only an adoption is given up without an answer.
-        return this.#state.pendingHostCommands.has(pending.request) ? undefined
-          : { type: "failed", reason: "The machine is connected with an ono that is too old to adopt an agent. Update it there." };
+        if (this.#state.pendingHostCommands.has(pending.request)) return undefined;
+        if (name === "agents_wake") return { type: "failed", reason: "The tab ended before it was ready." };
+        return { type: "failed", reason: "The machine is connected with an ono that is too old to adopt an agent. Update it there." };
       }, HOST_WAIT_MS);
     return result?.type === "failed" ? no({ code: "unavailable", reason: result.reason }) : null;
   }
@@ -253,7 +253,7 @@ function stopFor(state: State, { agentId, submissionId }: Commands["agents_cance
   return { session: submission.value.key.session, turn: submission.value.turn };
 }
 
-const isSettled = (submission: Submission) => submission.status === "cancelled" || submission.status === "busy"
+const isSettled = (submission: Submission) => submission.status === "failed" || submission.status === "cancelled" || submission.status === "busy"
   || (submission.status === "delivered" && submission.outcome !== null);
 
 const progress = (submission: Submission) => submission.status === "delivered"

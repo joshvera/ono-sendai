@@ -1,3 +1,4 @@
+import * as parking from "#otp/parking";
 import type {
   ActiveHold, AttemptState, Clear, DeliveryResult, FoundAgent, Host, HostCommand, HostReport, Input, OwnFeature, Settle, State, Stop, Unresolved,
 } from "./contract";
@@ -216,7 +217,12 @@ export function report(draft: Draft, input: HostReport): Refusal {
       if (origin && sameKey(origin.key, key)) {
         draft.next.unplaced = without(draft.next.unplaced, key.attempt);
         const id = JSON.stringify([key.session, turn]);
-        draft.next.origins = new Map(draft.next.origins).set(id, { ...origin, turn });
+        const done = draft.next.sessions.get(key.session)?.done;
+        if (done?.turn === turn) {
+          draft.session(key.session, { done: { ...done, prompted: true, ...(origin.quiet && { quiet: true, read: false }) } });
+        } else {
+          draft.next.origins = new Map(draft.next.origins).set(id, { ...origin, turn });
+        }
       }
       // Only a confirming hook links a turn, so for an attempt in flight this is also its answer.
       if (draft.next.inFlight.some(other => sameKey(other.key, key))) taken(draft, key, turn);
@@ -293,6 +299,11 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
       if (result.type === "ok") return undefined;
       if (worker !== session) {
         dropTab(draft, worker, session);
+        const target = draft.next.sessions.get(worker);
+        if (target?.compute === "resuming") {
+          parking.failed(draft, target, request, result.reason);
+          eraseEnded(draft, worker);
+        }
         return undefined;
       }
       // The tab never opened. Forget the session, so that the same request can try again.
@@ -321,7 +332,9 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
       }
       return undefined;
     case "agents_configure":
+      return undefined;
     case "agents_park":
+      if (result.type === "failed") parking.refused(draft, worker);
       return undefined;
   }
 }
@@ -395,6 +408,7 @@ export function connect(draft: Draft, host: Host): Refusal {
   if (draft.next.found.has(host.id)) draft.next.found = without(draft.next.found, host.id);
   if (!host.online) return undefined;
   failUnanswerable(draft, host);
+  parking.downgrade(draft, host);
   const here = (session: string) => draft.next.sessions.get(session)?.host === host.id;
   if (host.features?.some(feature => feature === "inbox" || KNOWN.includes(feature))) {
     const adopted = [...draft.next.sessions.values()]
@@ -407,7 +421,7 @@ export function connect(draft: Draft, host: Host): Refusal {
   forgetAsked(draft, host.id);
   for (const session of draft.next.sessions.values()) {
     const { id, assignment, ended } = session;
-    if (!here(id) || ended) continue;
+    if (!here(id) || ended || session.compute === "parked") continue;
     silence.reconnect(draft, session);
     draft.effects.push({ type: "assign", session: id, assignment });
     draft.name(id);

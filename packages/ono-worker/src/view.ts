@@ -4,7 +4,7 @@ import type {
 } from "ono-otp/contract";
 import { shown } from "ono-otp/holders";
 import { readLabel } from "ono-otp/label";
-import { adoptable, sessionStatus, waitsFor } from "ono-otp/queries";
+import { adoptable, tabStatus, waitsFor } from "ono-otp/queries";
 import type { SessionStatus } from "ono-otp/queries";
 import type { Question } from "#worker/questions";
 
@@ -166,7 +166,7 @@ export function view(state: State, questions: readonly Question[]): View {
     })),
     sessions: sessions.map(session => ({
       id: session.id, agentId: address(session.id), host: session.host, name: session.name, emoji: session.emoji,
-      harness: session.harness, workspace: session.workspace, placement: session.placement, status: sessionStatus(session),
+      harness: session.harness, workspace: session.workspace, placement: session.placement, status: tabStatus(session),
       role: session.assignment.role, projectId: session.assignment.projectId, createdAt: session.createdAt,
       resumedFrom: session.resumedFrom, turn: session.activeTurn,
       subagents: [...session.awaitingSubagents.values()].reduce((sum, left) => sum + left, 0),

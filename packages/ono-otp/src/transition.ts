@@ -1,3 +1,4 @@
+import * as parking from "#otp/parking";
 import type { Command, Input, State, Transition } from "./contract";
 import { adopt } from "#otp/adoption";
 import * as agents from "#otp/agents";
@@ -33,6 +34,8 @@ export const transition: Transition = (state, input, context) => {
     if (!written.ok || written.value.state === state) return written;
     const fresh = new Draft(written.value.state, context);
     hint(fresh);
+    parking.check(fresh);
+    schedule(fresh, false);
     return { ok: true, value: {
       state: fresh.next, effects: fresh.effects.map(effect => toHost(fresh, effect)), response: written.value.response,
     } };
@@ -48,6 +51,7 @@ export const transition: Transition = (state, input, context) => {
   stuck.sync(draft);
   waiting.tidy(draft);
   pruneTurns(draft);
+  parking.check(draft);
   if (input.type === "command" && input.command.name === "agents_prompt") {
     const { agentId, requestId } = input.command.args;
     const found = submission(draft.next, agentId, requestId);

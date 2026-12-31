@@ -1,3 +1,4 @@
+import * as parking from "#otp/parking";
 import type { Event, Session, State } from "./contract";
 import { notFound, without, type Draft, type Refusal } from "#otp/draft";
 import { finish } from "#otp/outcomes";
@@ -32,6 +33,12 @@ export function ingest(draft: Draft, event: Event): Refusal {
 
 function apply(draft: Draft, session: Session, { id, sequence, event }: Event): void {
   const worker = session.id;
+  parking.life(draft, session, event);
+  if (event.type === "working" || event.type === "gap") {
+    draft.session(worker, { done: undefined, opening: event.type === "working" && session.opening === true ? id : undefined });
+  } else if (event.type === "continued" || event.type === "blocked" || event.type === "resting" || event.type === "subagents_ended") {
+    draft.session(worker, { done: undefined });
+  }
   if (event.type === "failure_explained") {
     causes.explain(draft, session, id, event);
     return;
@@ -100,11 +107,18 @@ function apply(draft: Draft, session: Session, { id, sequence, event }: Event): 
     case "ended":
       replaceBlocks(draft, worker, undefined);
       silence.over(draft, worker);
+      if (parking.tabEnded(draft, session, id, event.reason)) return;
       break;
   }
   const turn = "turn" in event ? event.turn : session.activeTurn;
   const key = JSON.stringify([worker, turn]);
   const origin = draft.next.origins.get(key);
+  if (event.type === "turn_ended") {
+    const prompted = session.opening === event.turn || origin !== undefined;
+    const done: Session["done"] = event.outcome === "completed" && event.subagents === 0 && !event.asked
+      ? { turn: event.turn, prompted, read: false, ...(origin?.quiet && { quiet: true }) } : undefined;
+    draft.session(worker, { opening: undefined, done });
+  }
   const report = reportOn(event, session);
   // Trouble says more than that the turn is over, as a question does. All else follows from that.
   const plain = event.type === "turn_ended" && event.outcome === "completed"

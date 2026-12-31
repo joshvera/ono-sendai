@@ -52,6 +52,8 @@ export type Project = {
   // After how many minutes without an event or a write to its transcript a worker counts as silent, or null for never.
   // Without it, 30. One that goes on writing counts after 3 hours, or after the limit if that is longer.
   silentAfterMinutes?: number | null;
+  // Not writable until RFD 0014 lane 4.
+  parkWhenDone?: boolean;
 };
 
 /** As clients see it: `orchestrator` and `roleBindings` are who holds each role now. A vacant custom role has no key. */
@@ -76,6 +78,12 @@ export type Session = {
   // The onod session of each of its tabs, oldest first. The last one is the current one, also once the worker has ended.
   // Without it there is one, which has the worker's own ID.
   tabs?: readonly string[];
+  // Absent for a worker with a tab. A park never ends the worker.
+  compute?: "parking" | "parked" | "resuming" | undefined;
+  // A create with a prompt, then the ID of its first turn.
+  opening?: true | string | undefined;
+  done?: { turn: string; prompted: boolean; read: boolean; quiet?: true } | undefined;
+  parkAt?: number | undefined;
   host: string;
   name: string;
   emoji: string;
@@ -210,6 +218,7 @@ export type SubmissionMeta = {
 export type Submission = SubmissionMeta & SubmissionStatus;
 export type SubmissionStatus =
   | { status: "queued" | "cancelled" }
+  | { status: "failed"; reason: string }
   | { status: "busy"; state: Exclude<BusyState, "unconfirmed"> }
   | { status: "unconfirmed"; key: Unresolved }
   // Until linked, cancellation must never guess from the session's current turn.
@@ -223,7 +232,7 @@ export type WaitsBehind = { turn: string | null; ahead: number };
  * it now. A new value is no new state. RFD 0012 says what each means and what ono-worker cannot see.
  */
 export type WaitsOn =
-  | { reason: "vacant" | "host_offline" | "sending" | "unconfirmed" | "composer" | "starting" | "nothing_known" }
+  | { reason: "vacant" | "host_offline" | "sending" | "unconfirmed" | "composer" | "starting" | "nothing_known" | "parking" | "resuming" }
   | ({ reason: "turn" } & WaitsBehind)
   | { reason: "tab_held"; hold: ActiveHold["state"] };
 

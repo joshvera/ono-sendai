@@ -147,6 +147,7 @@ export function addTab(draft: Draft, worker: string, tab: string): void {
   const old = next.sessions.get(worker);
   if (!old) return;
   const {
+    done: _done, opening: _opening, parkAt: _parkAt,
     lastTurn: _lastTurn, activeSince: _activeSince, silence: _silence, unexplained: _unexplained, ...kept
   } = old;
   next.sessions = new Map(next.sessions).set(worker, {
