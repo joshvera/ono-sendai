@@ -192,6 +192,8 @@ The vouching gets a spec and a drive of its own: no write without a word for thi
 
 **In Codex the sandbox decides.** In its default one (`workspace-write`, network off) the shell tool could not reach `onod`'s socket at all, so nothing could be forged from there. With network access on, both commands passed, and without a written `exec` too, since zsh replaces itself with its last command. A command that a person lets out of the sandbox should behave the same (not run). Codex's hooks and MCP servers are not under that sandbox. ono does not see which sandbox an agent has, and does not count on it.
 
+**Claude Code can be set up to the same effect, and is not by default.** With `sandbox.enabled` on macOS, the shell of the main agent and that of a subagent could not reach `onod`'s socket, while `ono mcp` and `ono hook` still did. A command can ask to run outside of it (`dangerouslyDisableSandbox`), unless `allowUnsandboxedCommands` is `false`. It has a price: no `ps`, no Unix sockets of its own, no writes outside the folder, and network only to allowed hosts, so some of ono's own tests fail in it. It is a choice for whoever sets up the machine, and no condition for writes.
+
 **Not tried.**
 
 - Both: an adopted agent, Linux, remote hosts, other versions.
