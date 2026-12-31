@@ -20,7 +20,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, TryRecvError, channel},
+        mpsc::{Receiver, TryRecvError, channel, sync_channel},
     },
     thread,
     time::{Duration, Instant},
@@ -191,12 +191,18 @@ cat > /dev/null"#
             sha256: digest(),
         };
         let (tells, told) = channel();
+        let (arrived, in_line) = sync_channel(1);
         call.phase = Phase::Waits;
-        call.came = Some(Instant::now());
         call.result = Some(told);
         let is_waited_for = Arc::clone(&call.is_waited_for);
         thread::spawn(move || {
-            let is_waited_for = || is_waited_for.load(Ordering::Relaxed);
+            let began = Instant::now();
+            let is_waited_for = || {
+                // Turns checks for a caller after joining the line, whether waiting or first.
+                // This can run under the queue lock, so never block here.
+                let _ = arrived.try_send(began);
+                is_waited_for.load(Ordering::Relaxed)
+            };
             let mut asking = Asking::new(&setup.adapters, &id, &setup.turns, &is_waited_for);
             let answer = asking.ask(&OfContent {
                 task: &task,
@@ -206,6 +212,8 @@ cat > /dev/null"#
             asking.end();
             let _ = tells.send(answer.map(drop));
         });
+        // Spawning two threads in order does not put their calls in that order.
+        call.came = Some(in_line.recv_timeout(SOON)?);
         self.order.push(name);
         Ok(true)
     }
