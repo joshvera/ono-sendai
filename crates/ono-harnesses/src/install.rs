@@ -541,7 +541,7 @@ pub(crate) fn resolve(path: &Path) -> Result<PathBuf, InstallError> {
 }
 
 /// Puts the new text in place in one step, if the file is still what it was.
-pub(crate) fn replace(path: &Path, before: Option<&str>, text: &str) -> Result<(), InstallError> {
+pub fn replace(path: &Path, before: Option<&str>, text: &str) -> Result<(), InstallError> {
     let error = |source| InstallError::Io {
         path: path.to_owned(),
         source,

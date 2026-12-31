@@ -1038,13 +1038,13 @@ fn the_role_inbox_round_trips_from_a_vouched_call_to_another_tab() {
     let boss = team.orchestrator();
     let worker = team.open("reader");
     let state = team.rig.settings().state;
-    let mut config = Config::load(&state).unwrap();
+    let (mut config, revision) = Config::edit(&state).unwrap();
     let project = ProjectId::try_from(team.project.as_str()).unwrap();
     let repository = Repository::new(&team.rig.file("inbox.git"));
     config
         .handoffs
         .insert(project, repository.path().to_owned());
-    config.save(&state).unwrap();
+    revision.save(&config).unwrap();
     team.cloud.tool(
         "projects_update",
         &json!({"projectId":team.project,"workerRoles":{"eng":"Build"}}),
@@ -1124,10 +1124,10 @@ fn an_agent_reads_the_record_of_its_projects_task_and_a_script_of_it_does_not() 
     assert!(said.contains("says nothing about any task"), "{said}");
 
     let state = team.rig.settings().state;
-    let mut config = Config::load(&state).unwrap();
+    let (mut config, revision) = Config::edit(&state).unwrap();
     let path = repository.path().to_owned();
     config.handoffs.insert(project, path);
-    config.save(&state).unwrap();
+    revision.save(&config).unwrap();
 
     team.prompt(&worker, "1", "build it");
     team.until_state(&worker, "1", "completed");

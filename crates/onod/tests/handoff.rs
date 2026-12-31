@@ -120,11 +120,12 @@ fn an_agent_that_nobody_adopted_is_in_no_project() {
 fn a_project_without_a_store_of_its_own_gets_no_other_and_none_is_made() {
     let dir = Directory::create();
     let repository = Repository::new(&dir.0.join("records.git"));
-    let named = |path: &std::path::Path| Config {
-        handoffs: [(id(PROJECT), path.to_owned())].into(),
-        ..Config::default()
+    let name_store = |path: &std::path::Path| {
+        let (mut config, revision) = Config::edit(&dir.0).unwrap();
+        config.handoffs.insert(id(PROJECT), path.to_owned());
+        revision.save(&config).unwrap();
     };
-    named(repository.path()).save(&dir.0).unwrap();
+    name_store(repository.path());
     assert!(handoff::open(&dir.0, &id(PROJECT)).is_ok());
     let without = handoff::open(&dir.0, &id(OTHER)).unwrap_err();
     assert_eq!(without, Untold::NoStore(id(OTHER)));
@@ -138,7 +139,7 @@ fn a_project_without_a_store_of_its_own_gets_no_other_and_none_is_made() {
     let relative = up.join(whole.strip_prefix("/").unwrap());
     assert!(relative.is_dir());
     for path in [&missing, &relative] {
-        named(path).save(&dir.0).unwrap();
+        name_store(path);
         let refused = handoff::open(&dir.0, &id(PROJECT)).unwrap_err();
         assert!(matches!(refused, Untold::Store(_)), "{refused:?}");
     }
@@ -723,11 +724,11 @@ impl Served {
         machine.start();
         let mut socket = tungstenite::accept(machine.knock()).unwrap();
         // Only now: with a config onod also connects for transcripts, and could do so first.
-        let config = Config {
-            handoffs: [(id(PROJECT), repository.path().to_owned())].into(),
-            ..Config::default()
-        };
-        config.save(&machine.state()).unwrap();
+        let (mut config, revision) = Config::edit(&machine.state()).unwrap();
+        config
+            .handoffs
+            .insert(id(PROJECT), repository.path().to_owned());
+        revision.save(&config).unwrap();
         let hello = json!({"type": "hello", "features": features, "adopted": []});
         socket.send(Message::text(hello.to_string())).unwrap();
         let deadline = Instant::now() + LIMIT;

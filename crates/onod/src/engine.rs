@@ -2562,12 +2562,10 @@ mod tests {
         for folder in [&trusted, &other] {
             std::fs::create_dir(folder).unwrap();
         }
-        let config = Config {
-            trusted_roots: vec![trusted.clone()],
-            ..Config::default()
-        };
+        let (mut config, revision) = Config::edit(&state).unwrap();
+        config.trusted_roots = vec![trusted.clone()];
         // onod reads it anew for each launch.
-        config.save(&state).unwrap();
+        revision.save(&config).unwrap();
         let mut open = |session: &str, folder: &Path| {
             let Action::Open(mut open) = sleeper(&state) else {
                 unreachable!();

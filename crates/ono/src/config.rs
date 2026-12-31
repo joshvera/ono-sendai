@@ -25,8 +25,8 @@ impl State {
         Config::load(&self.0)
     }
 
-    pub fn save(&self, config: &Config) -> Result<(), String> {
-        config.save(&self.0)
+    pub fn edit(&self) -> Result<(Config, config::Revision), String> {
+        Config::edit(&self.0)
     }
 
     /// For `ono doctor`. Off is a choice that only a person makes, so neither is a failure.

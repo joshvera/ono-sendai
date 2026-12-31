@@ -1,0 +1,83 @@
+// A command reads config.json, then a person can turn transcript sharing off
+// before the command publishes its own change. An edit before the read is kept too.
+const CHECKS_BEFORE_WRITING: Bool;
+
+struct Config {
+    pending: Bool,
+    edited: Bool,
+    saw_edit: Bool,
+    off: Bool,
+    trusted: Bool,
+    conflict: Bool,
+}
+
+impl Config {
+    action init() -> Config {
+        Config { pending: false, edited: false, saw_edit: false, off: false, trusted: false, conflict: false, }
+    }
+
+    action begin(self) -> Config {
+        require !self.pending && !self.trusted;
+        Self { ..self, pending: true, saw_edit: self.edited, conflict: false, }
+    }
+
+    action opt_out(self) -> Config {
+        require !self.edited;
+        Self { ..self, edited: true, off: true, }
+    }
+
+    action save(self) -> Config {
+        require self.pending;
+        let refuse = CHECKS_BEFORE_WRITING && self.edited != self.saw_edit;
+        Self { ..self, pending: false, conflict: refuse, trusted: !refuse,
+               off: if refuse { self.off } else { self.saw_edit }, }
+    }
+
+    action next(self) -> Config {
+        any { self.begin(), self.opt_out(), self.save(), }
+    }
+
+    fn a_command_keeps_the_persons_choice(self) -> Bool {
+        !self.edited || self.off
+    }
+}
+
+model config_write {
+    const CHECKS_BEFORE_WRITING = true;
+    init = Config::init;
+    next = Config::next;
+    invariants = [Config::a_command_keeps_the_persons_choice];
+    deadlock = false;
+}
+
+model a_stale_copy_wins {
+    ..config_write;
+    const CHECKS_BEFORE_WRITING = false;
+    expect = invariant(Config::a_command_keeps_the_persons_choice);
+}
+
+test save_the_same_config {
+    model = config_write;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "config_write", "--"];
+    seeds = 12;
+    steps = 8;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test overwrite_a_hand_edit {
+    model = config_write;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "config_write", "--", "--overwrite"];
+    seeds = 12;
+    steps = 8;
+    coverage = strict;
+    disabled_every = 4;
+    expect = diverges;
+}

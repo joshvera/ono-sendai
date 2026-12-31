@@ -25,7 +25,7 @@ pub fn run(mut args: Args) -> Outcome {
     }
     let action = args.next_word();
     let state = State::from(&mut args)?;
-    let mut config = state.load()?;
+    let (mut config, revision) = state.edit()?;
     let roots = &mut config.trusted_roots;
     match action.as_deref() {
         Some("add") => {
@@ -34,7 +34,7 @@ pub fn run(mut args: Args) -> Outcome {
             }
             roots.sort();
             roots.dedup();
-            state.save(&config)?;
+            revision.save(&config)?;
         }
         Some("remove") => {
             for path in paths(args)? {
@@ -46,7 +46,7 @@ pub fn run(mut args: Args) -> Outcome {
                     return Err(format!("{} is not in `ono trust list`", root.display()));
                 }
             }
-            state.save(&config)?;
+            revision.save(&config)?;
         }
         Some("list") => {
             args.done()?;

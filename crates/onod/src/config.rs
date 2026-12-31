@@ -9,6 +9,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsStr,
     fs, io,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -138,16 +139,14 @@ impl Config {
         Self::read(state).map(Option::unwrap_or_default)
     }
 
-    /// Nothing if there is no file.
+    /// The exact file the command is going to change, including its absence.
+    pub fn edit(state: &Path) -> Result<(Self, Revision), String> {
+        let revision = Revision::read(state)?;
+        Ok((revision.parse()?.unwrap_or_default(), revision))
+    }
+
     fn read(state: &Path) -> Result<Option<Self>, String> {
-        let file = file(state);
-        match fs::read(&file) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| format!("{}: {e}", file.display())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{}: {e}", file.display())),
-        }
+        Revision::read(state)?.parse()
     }
 
     /// What an open of this harness needs from here: its entry, the `PATH` and the program.
@@ -165,18 +164,59 @@ impl Config {
             .ok_or_else(|| format!("{name} is not on the PATH that `ono link` was run with"))?;
         Ok((entry, path, program))
     }
+}
 
-    pub fn save(&self, state: &Path) -> Result<(), String> {
-        let file = file(state);
-        let write = || -> io::Result<()> {
-            fs::create_dir_all(state)?;
-            let temp = state.join(format!("config.json.{}", std::process::id()));
-            let mut text = serde_json::to_vec_pretty(self)?;
-            text.push(b'\n');
-            fs::write(&temp, text)?;
-            fs::rename(temp, &file)
+/// A command may only replace the revision from which it built its change.
+pub struct Revision {
+    state: PathBuf,
+    before: Option<String>,
+}
+
+impl Revision {
+    fn read(state: &Path) -> Result<Self, String> {
+        let path = file(state);
+        let before = match fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        write().map_err(|e| format!("{}: {e}", file.display()))
+        Ok(Self {
+            state: state.to_owned(),
+            before,
+        })
+    }
+
+    fn parse(&self) -> Result<Option<Config>, String> {
+        self.before
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| format!("{}: {e}", file(&self.state).display()))
+    }
+
+    pub fn save(self, config: &Config) -> Result<(), String> {
+        let path = file(&self.state);
+        let mut text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+        text.push('\n');
+        // The lock must survive replacement of config.json. Serialize the comparison
+        // and rename across commands. An editor need not take the lock, so compare
+        // the bytes again after writing the temporary file.
+        let lock = self.state.join("config.json.lock");
+        let guard = fs::create_dir_all(&self.state)
+            .and_then(|()| {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .mode(0o600)
+                    .open(&lock)
+            })
+            .map_err(|e| format!("{}: {e}", lock.display()))?;
+        guard
+            .try_lock()
+            .map_err(|e| format!("cannot lock {}: {e}", lock.display()))?;
+        ono_harnesses::install::replace(&path, self.before.as_deref(), &text)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -222,6 +262,55 @@ mod tests {
         }
         state
     }
+    #[test]
+    fn a_command_cannot_undo_a_hand_edit_made_after_it_read_the_file() {
+        let state = state("hand-edit", Some("{}"));
+        let (mut config, revision) = Config::edit(&state).unwrap();
+        config.trusted_roots.push("/work".into());
+        let edited = Config {
+            history: Some(HistoryExport::OFF),
+            ..Config::default()
+        };
+        let bytes = serde_json::to_vec(&edited).unwrap();
+        fs::write(file(&state), &bytes).unwrap();
+        let saved = revision.save(&config);
+        assert_eq!(readers(&state), (false, false), "the person's no was lost");
+        assert_eq!(fs::read(file(&state)).unwrap(), bytes);
+        assert!(saved.is_err());
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn two_commands_cannot_both_publish_from_an_absent_file() {
+        let state = state("two-writers", None);
+        let (mut first, one) = Config::edit(&state).unwrap();
+        let (second, two) = Config::edit(&state).unwrap();
+        first.path = Some("/programs".into());
+        one.save(&first).unwrap();
+        assert!(two.save(&second).is_err());
+        assert_eq!(Config::load(&state).unwrap(), first);
+
+        let (_, revision) = Config::edit(&state).unwrap();
+        fs::remove_file(file(&state)).unwrap();
+        assert!(revision.save(&second).is_err());
+        assert!(!file(&state).exists());
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn a_writer_cannot_publish_while_another_has_the_lock() {
+        let state = state("writing", Some("{}"));
+        let lock = fs::File::create(state.join("config.json.lock")).unwrap();
+        lock.lock().unwrap();
+        let (config, revision) = Config::edit(&state).unwrap();
+        assert!(revision.save(&config).is_err());
+        assert_eq!(fs::read_to_string(file(&state)).unwrap(), "{}");
+        drop(lock);
+        let (config, revision) = Config::edit(&state).unwrap();
+        revision.save(&config).unwrap();
+        fs::remove_dir_all(state).unwrap();
+    }
+
     fn readers(state: &Path) -> (bool, bool) {
         let export = HistoryExport::load(state);
         let allows = |reader| export.allows(reader);
@@ -250,9 +339,9 @@ mod tests {
             assert_eq!(readers(&state), expected, "{text}");
             // As `ono hooks` and `ono trust` do it, more than once.
             for root in ["/one", "/two"] {
-                let mut config = Config::load(&state).unwrap();
+                let (mut config, revision) = Config::edit(&state).unwrap();
                 config.trusted_roots.push(root.into());
-                config.save(&state).unwrap();
+                revision.save(&config).unwrap();
                 assert_eq!(readers(&state), expected, "{text}, written again");
             }
             // An onod from before the key refuses a file with it, so nobody gets it unasked.
