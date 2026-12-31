@@ -2,8 +2,8 @@
 // section 6, item 4. What was probed, what each model showed and what follows for the code:
 // docs/research/2026-12-30-late-start-model.md.
 //
-// This file models even attempts that a writer has yet to disclose. specs/handoff-record-link.spock drives the observable
-// rules through onod and Git, including ordinary and late starts in the same revision, the claim, and the repeated receipt.
+// Readback below drives Tale's publication, attribution and assessment rules through onod, Git and the worker.
+// It keeps a single history through successive edits, project decisions, a later disclosure and damage.
 // A real drive cannot tell which undisclosed attempts were made.
 //
 // Begins with: a task without a revision, and attempts that nobody has made.
@@ -102,6 +102,7 @@ struct Start {
 type Starts = Seq<Start>;
 
 type Refusal =
+    | NoComplaint
     | LostStart
     | ChangedStart
     | MovedStart
@@ -143,7 +144,9 @@ struct Tale {
 }
 
 impl Tale {
-    action init() -> Tale {
+    action init() -> Tale { Tale::empty() }
+
+    fn empty() -> Tale {
         Tale {
             history: [],
             offers: [],
@@ -968,6 +971,7 @@ impl Tale {
 
 // Writers do and say what they like.
 model late_starts {
+    const RELEASES_TURN = true;
     const REVISIONS = 4;
     type Attempt = {a1, a2};
     type Offer = {o1};
@@ -1429,4 +1433,364 @@ model an_older_decision_can_hide_a_late_start {
     const OVER_IS_SAID_OF_EVERY_START = false;
     invariants = [Tale::no_late_start_is_missed_by_an_older_decision];
     expect = invariant(Tale::no_late_start_is_missed_by_an_older_decision);
+}
+
+// A concrete four-revision history. Keep the store and the account open even
+// across rejected edits. Re-read through both tools after each action.
+// An ordinary start has mark -1, an unclaimed late start 0, a claim its revision.
+type Edit = | MixedPair | MissingOffer | ExtraOffer | Lost | RemovedMark | AddedMark
+    | Displaced | OrdinaryBefore | MarkedBefore | SameAttempt | OwnRevision
+    | ClaimOne | AnotherClaim | Carried | OutOfOrder
+const RELEASES_TURN: Bool;
+struct Readback {
+    tale: Tale, attempts: Seq<Attempt>, offer: Offer,
+    tried: Int, revision: Int, answer: Refusal,
+    ids: Seq<Int>, against: Seq<Int>, marks: Seq<Int>, credited: Seq<Bool>,
+    holds: Seq<Bool>, proved: Seq<Bool>, listed: Bool, damaged: Bool, turn: Bool,
+}
+impl Readback {
+    action begin(a: Attempt, b: Attempt, c: Attempt, d: Attempt, offer: Offer) -> Readback {
+        require {a,b,c,d}.len() == 4;
+        Self { tale: Tale::empty(), attempts: [a,b,c,d], offer: offer,
+            tried: 0, revision: 0, answer: NoComplaint, ids: [], against: [], marks: [],
+            credited: [], holds: [], proved: [], listed: false, damaged: false, turn: false }
+    }
+    action init() -> Readback {
+        any a: Attempt { any b: Attempt { any c: Attempt { any d: Attempt {
+            any o: Offer { Readback::begin(a,b,c,d,o) }
+        } } } }
+    }
+    fn show(self, story: Tale, why: Refusal) -> Readback {
+        let shown = Tale::latest(story.read());
+        Self { ..self, tale: story, tried: self.tried + 1, revision: story.read().len(),
+            answer: why, ids: shown.map(fn(s) { s.id }),
+            against: shown.map(fn(s) { s.against }),
+            marks: shown.map(fn(s) { match Tale::shown(s) {
+                Known(_) => -1, Uncertain(Unsaid) => 0, Uncertain(Said(n)) => n,
+            } }),
+            credited: shown.map(fn(s) { self.offer in story.shown_offer(s) }),
+            holds: shown.map(fn(s) { story.is_held(s) }),
+            proved: shown.map(fn(s) { s.attempt in story.settled }),
+            listed: story.is_listed(), damaged: story.is_broken(),
+            turn: self.turn || (RELEASES_TURN && shown.len() > 0) }
+    }
+    fn write(self, now: Starts, names: Set<Offer>) -> Readback {
+        let t = self.tale;
+        let before = Tale::latest(t.history);
+        let revision = t.history.len() + 1;
+        let complaint = Tale::complaint(before, now, revision);
+        let refusal = if complaint == None { Tale::complaint_about_offers(before, now, names) } else { complaint };
+        match refusal {
+            Some(why) => self.show(t, why),
+            None => self.show(Tale { ..t, history: t.history.push(now), offers: t.offers.push(names) }, NoComplaint),
+        }
+    }
+    action propose(self, edit: Edit) -> Readback {
+        let schedule = [MissingOffer, ExtraOffer, MixedPair, Lost, RemovedMark, AddedMark,
+            Displaced, OrdinaryBefore, MarkedBefore, SameAttempt, OwnRevision, ClaimOne,
+            AnotherClaim, Carried, OutOfOrder];
+        require self.tried < schedule.len();
+        require edit == schedule[self.tried];
+        let old = Tale::latest(self.tale.history);
+        let a = Start { id: 1, attempt: self.attempts[0], mark: Unmarked, against: 1 };
+        let b = Start { id: 2, attempt: self.attempts[1], mark: Late(Unsaid), against: 1 };
+        let c = Start { id: 3, attempt: self.attempts[2], mark: Late(Said(1)), against: 2 };
+        let d = Start { id: 4, attempt: self.attempts[3], mark: Late(Said(1)), against: 4 };
+        let one = {self.offer};
+        match edit {
+            MixedPair => self.write([a,b], one),
+            MissingOffer => self.write([a,b], {}),
+            ExtraOffer => self.write([b], {o for o: Offer}),
+            Lost => self.write([a], {}),
+            RemovedMark => self.write([a, Start { ..b, mark: Unmarked }], one),
+            AddedMark => self.write([Start { ..a, mark: Late(Unsaid) }, b], {}),
+            Displaced => self.write([b,a], {}),
+            OrdinaryBefore => self.write(old.push(Start { ..c, against: 1, mark: Unmarked }), one),
+            MarkedBefore => self.write(old.push(Start { ..c, against: 1, mark: Late(Unsaid) }), {}),
+            SameAttempt => self.write(old.push(Start { ..c, attempt: b.attempt }), {}),
+            OwnRevision => self.write(old.push(Start { ..c, mark: Late(Said(2)) }), {}),
+            ClaimOne => self.write(old.push(c), {}),
+            AnotherClaim => self.write([a,b,Start { ..c, mark: Late(Unsaid) }], {}),
+            Carried => self.write(old, one),
+            OutOfOrder => self.write(old.push(d), {}),
+        }
+    }
+    action settle(self) -> Readback {
+        require self.tried == 15;
+        let t = self.tale;
+        self.show(Tale { ..t, settled: Tale::attempts(Tale::latest(t.history)) }, NoComplaint)
+    }
+    action decide(self) -> Readback {
+        require self.tried == 16;
+        let t = self.tale;
+        self.show(Tale { ..t, decided_with: Some(t.settled) }, NoComplaint)
+    }
+    action reopen(self) -> Readback {
+        require self.tried == 17;
+        self.show(Tale { ..self.tale, decided_with: None }, NoComplaint)
+    }
+    action damage(self) -> Readback {
+        require self.tried == 18;
+        let t = self.tale;
+        self.show(Tale { ..t, history: t.history.slice(1,t.history.len()) }, NoComplaint)
+    }
+    action next(self) -> Readback {
+        any { any e: Edit { self.propose(e) }, self.settle(), self.decide(), self.reopen(), self.damage() }
+    }
+    fn unlocked(self) -> Bool { self.revision > 0 ==> self.turn }
+    fn prefix(self) -> Bool {
+        self.tale.a_late_start_stays_and_keeps_its_mark() && self.tale.a_claim_stays_as_it_was_made()
+        && self.tale.earlier_starts_keep_their_order() && self.tale.no_start_gets_a_mark_later()
+        && self.tale.no_attempt_is_there_twice() && self.tale.a_claim_is_about_an_earlier_revision()
+    }
+    fn report(self) -> Bool {
+        self.tale.what_is_not_settled_is_held() && self.tale.what_is_settled_is_not_held()
+        && self.tale.the_offer_of_a_late_start_stays_unknown() && self.tale.no_revision_names_two_offers()
+        && self.tale.what_is_uncertain_is_shown_so()
+    }
+}
+model readback {
+    ..late_starts;
+    type Attempt = {a1,a2,a3,a4};
+    type Offer = {o1,o2};
+    init = Readback::init;
+    next = Readback::next;
+    invariants = [Readback::prefix, Readback::report, Readback::unlocked];
+    symmetry = [];
+}
+model readback_loses_prefix {
+    ..readback;
+    const REFUSES_A_LOST_START = false;
+    expect = invariant(Readback::prefix);
+}
+model readback_waives_hold {
+    ..readback;
+    const HOLDS_A_LATE_START = false;
+    expect = invariant(Readback::report);
+}
+model keeps_turn_during_lookup {
+    ..readback;
+    const RELEASES_TURN = false;
+    expect = invariant(Readback::unlocked);
+}
+test late_history {
+    model = readback;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "late_history"];
+    // Observe the replies and effects. The model also keeps private state.
+    coverage = partial;
+    seeds = 1;
+    steps = 19;
+    shrink = false;
+    expect = ok;
+}
+
+test keeps_turn_during_lookup {
+    ..late_history;
+    steps = 3;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "keeps_turn_during_lookup"];
+    expect = diverges;
+}
+test history_drops_disclosed {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "drops_disclosed"];
+    expect = diverges;
+}
+
+test history_removes_late_mark {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "removes_late_mark"];
+    expect = diverges;
+}
+
+test history_adds_late_mark {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "adds_late_mark"];
+    expect = diverges;
+}
+
+test history_revises_claim {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "revises_claim"];
+    expect = diverges;
+}
+
+test history_displaces_late_start {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "displaces_late_start"];
+    expect = diverges;
+}
+
+test history_backdates_ordinary {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "backdates_ordinary"];
+    expect = diverges;
+}
+
+test history_backdates_mark {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "backdates_mark"];
+    expect = diverges;
+}
+
+test history_repeats_attempt {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "repeats_attempt"];
+    expect = diverges;
+}
+
+test history_orders_claims {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "orders_claims"];
+    expect = diverges;
+}
+
+test history_forgets_parent_damage {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "forgets_parent_damage"];
+    expect = diverges;
+}
+
+test history_hides_all_late_marks {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "hides_all_late_marks"];
+    expect = diverges;
+}
+
+test history_reports_claim_as_known {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "reports_claim_as_known"];
+    expect = diverges;
+}
+
+test history_guesses_claim {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "guesses_claim"];
+    expect = diverges;
+}
+
+test history_credits_claim {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "credits_claim"];
+    expect = diverges;
+}
+
+test history_credits_proof {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "credits_proof"];
+    expect = diverges;
+}
+
+test history_hides_ordinary_offer {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "hides_ordinary_offer"];
+    expect = diverges;
+}
+
+test history_two_offers_taken {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "two_offers_taken"];
+    expect = diverges;
+}
+
+test history_releases_late_start {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "releases_late_start"];
+    expect = diverges;
+}
+
+test history_holds_late_forever {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "holds_late_forever"];
+    expect = diverges;
+}
+
+test history_stale_project_decision {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "stale_project_decision"];
+    expect = diverges;
+}
+
+test history_claim_of_current_revision {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "claim_of_current_revision"];
+    expect = diverges;
+}
+
+test history_late_start_needs_offer {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "late_start_needs_offer"];
+    expect = diverges;
+}
+
+test history_mix_hides_ordinary_start {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "mix_hides_ordinary_start"];
+    expect = diverges;
+}
+
+test history_old_starts_rechecked {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "old_starts_rechecked"];
+    expect = diverges;
+}
+
+test history_credits_late_start {
+    ..late_history;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["late_history", "credits_late_start"];
+    expect = diverges;
 }
