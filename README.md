@@ -168,7 +168,8 @@ ono ls                                       # your agent is marked (by hand)
 ono adopt <session> --name "Orchestrator"
 ```
 
-Then ask it, in your own words: *"Create an ono project called demo, make yourself its orchestrator, and start a worker in this repository that fixes the flaky test."* It has the tools for that.
+Ask the agent to create a project called `demo` and file itself in it. In **ono-web**, choose that session to fill the vacant orchestrator role.
+Only the viewer can fill a vacancy. Once you have assigned the role, ask the orchestrator to start a worker to fix the flaky test.
 When the worker has news, `onod` types a wake into the orchestrator's tab, the first time together with short instructions for the role.
 
 ## Day to day
@@ -204,7 +205,7 @@ Agents get these from `ono-worker`. The schemas are in [`packages/ono-mcp/src`](
 | To | Tools |
 |---|---|
 | Set up a project | `projects_create`, `projects_update`, `projects_list`, `projects_get`, `projects_move` |
-| Fill the role or hand it over | `projects_orchestrate` |
+| Give or take roles as the viewer | `projects_orchestrate`, `projects_role` |
 | Start, find and adopt agents | `hosts_list`, `agents_create`, `agents_list`, `agents_get`, `agents_adoptable`, `agents_adopt` |
 | Talk to them | `agents_prompt`, `agents_submission`, `agents_cancel` |
 | Read what was said | `agents_history` |
@@ -212,6 +213,15 @@ Agents get these from `ono-worker`. The schemas are in [`packages/ono-mcp/src`](
 | Watch agents outside the role | `agents_supervise`, `agents_unsupervise`, `agents_supervisions` |
 | Leave a note for later | `projects_timer_set`, `projects_timer_cancel` |
 | Ask you something | `elicitation_create` |
+
+**Changing roles.** Keep the viewer token away from agents. The shared `mcp` token cannot change roles, even by moving or deleting a holder, archiving a project, or clearing a role waiting for restart.
+The orchestrator may hand over its role and assign custom roles. A custom holder may give up its own role. Use the local `change_role` tool of `ono mcp handoff` with the regular tool name and arguments, for example
+
+```json
+{"name":"projects_role","arguments":{"projectId":"forecast","role":"build","session":"mac:oak"}}
+```
+
+Use `null` for the session to give up the role. The server must be started directly by the harness in a managed tab. Anyone who can make that call from the tab has its authority, including subagents. New Claude Code and Codex tabs launched with the local `ono` binary get the server. For an existing or manually launched tab, make sure it loads `ono mcp handoff` before switching the worker over. Until then a viewer can still make the change. See [RFD 0018 §4](docs/rfds/RFD0018-who-holds-a-role.md#4-a2-who-may-change-a-role).
 
 - **Workers of a project are supervised by its orchestrator role** from the start. Nobody has to poll.
 - **A project's instructions can differ by role.** Everybody in it is given `instructions`. `orchestratorInstructions` are only for the session with the role, and `workerInstructions` only for the others. After a handover each side gets

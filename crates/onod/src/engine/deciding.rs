@@ -22,6 +22,11 @@ pub(crate) enum Question {
         session: String,
         apply: bool,
     },
+    RoleChange {
+        session: String,
+        project: ProjectId,
+        change: crate::ipc::RoleChange,
+    },
     Inbox {
         session: String,
         project: ProjectId,
@@ -38,6 +43,7 @@ pub(crate) enum Question {
 pub(crate) enum Told {
     Prompts(Vec<Undecided>),
     Settled,
+    RoleChanged,
     Restart(Restarted),
     /// None if the session is not in that project any more.
     Found(Option<Vec<Value>>),
@@ -75,6 +81,7 @@ pub(super) struct Questions {
     /// The same for what an agent asks of a task.
     pub(super) takes_lookups: bool,
     takes_inbox: bool,
+    takes_role_changes: bool,
     posed: BTreeMap<String, Posed>,
 }
 
@@ -86,6 +93,10 @@ impl Engine {
 
     pub(crate) fn worker_takes_restarts(&mut self, does: bool) {
         self.questions.takes_restarts = does;
+    }
+
+    pub(crate) fn worker_takes_role_changes(&mut self, does: bool) {
+        self.questions.takes_role_changes = does;
     }
 
     pub(crate) fn worker_takes_inbox(&mut self, features: &[String]) {
@@ -112,6 +123,10 @@ impl Engine {
             Question::Restart { .. } => (
                 self.questions.takes_restarts,
                 "the worker is too old to restart a session",
+            ),
+            Question::RoleChange { .. } => (
+                self.questions.takes_role_changes,
+                "the worker is too old for role changes from a tab",
             ),
             Question::Inbox { .. } => (
                 self.questions.takes_inbox,
@@ -175,6 +190,7 @@ impl Engine {
         self.questions.takes_reports = false;
         self.questions.takes_lookups = false;
         self.questions.takes_inbox = false;
+        self.questions.takes_role_changes = false;
         for posed in self.questions.posed.values_mut() {
             posed.told.get_or_insert_with(|| {
                 Err(match posed.question {
@@ -184,6 +200,7 @@ impl Engine {
                     | Question::LookUp { .. } => {
                         "the connection to the worker broke"
                     }
+                    Question::RoleChange { .. } => crate::ipc::ROLE_UNCERTAIN,
                     Question::Decide(_) => {
                         "the connection to the worker broke, so it is not known whether the prompt was settled: run this again"
                     }
@@ -211,6 +228,40 @@ mod tests {
         engine.worker_gone();
         assert_eq!(engine.drain_questions(), []);
         assert!(matches!(engine.told(&request), Some(Err(_))));
+        drop(engine);
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn a_lost_role_change_is_uncertain_and_never_replayed_even_to_a_newer_worker() {
+        let state = std::env::temp_dir().join(format!("onod-role-change-{}", std::process::id()));
+        std::fs::create_dir(&state).unwrap();
+        let mut engine = Engine::open(settings(&state, &state.join("no-rex.sock"))).unwrap();
+        let change = Question::RoleChange {
+            session: "tab".into(),
+            project: "forecast".try_into().unwrap(),
+            change: crate::ipc::RoleChange {
+                name: crate::ipc::RoleTool::ProjectsOrchestrate,
+                arguments: serde_json::Map::from_iter([
+                    ("projectId".into(), "forecast".into()),
+                    ("session".into(), "mac:oak".into()),
+                ]),
+            },
+        };
+        engine.worker_begins();
+        engine.worker_takes_inbox(&["inbox".into()]);
+        assert!(engine.pose(change.clone()).unwrap().is_err());
+        engine.worker_takes_role_changes(true);
+        let lost = engine.pose(change.clone()).unwrap().unwrap();
+        engine.worker_gone();
+        engine.worker_begins();
+        assert!(engine.pose(change).unwrap().is_err());
+        engine.worker_takes_role_changes(true);
+        assert!(engine.drain_questions().is_empty());
+        assert_eq!(
+            engine.told(&lost),
+            Some(Err(crate::ipc::ROLE_UNCERTAIN.into()))
+        );
         drop(engine);
         std::fs::remove_dir_all(state).unwrap();
     }

@@ -959,7 +959,9 @@ fn claude_gets_the_tool_for_reports_with_its_permission_at_a_start_and_a_resume(
             let json = |at: usize| serde_json::from_str::<serde_json::Value>(args[at]).unwrap();
             assert_eq!(
                 json(at + 1),
-                serde_json::json!({"mcpServers": {"ono_report": {
+                serde_json::json!({"mcpServers": {
+                    "ono_handoff": {"command": "/a \"b\"/ono", "args": ["mcp", "handoff"]},
+                    "ono_report": {
                     "command": "/a \"b\"/ono", "args": ["mcp", "report"],
                 }}})
             );
@@ -1019,7 +1021,7 @@ fn only_the_main_agent_of_claude_may_report() {
 
 /// `agy` has it in its own files. Its flag would replace the person's rules.
 #[test]
-fn no_other_harness_is_started_differently_for_reports() {
+fn agy_and_pi_launch_unchanged_and_codex_gets_only_handoff() {
     fn compare(adapter: &impl HarnessAdapter<Error = HarnessError>) {
         let with = LaunchRequest {
             reporter: Some("/bin/ono"),
@@ -1030,7 +1032,24 @@ fn no_other_harness_is_started_differently_for_reports() {
             args(&adapter.launch(request(Some("go"))).unwrap())
         );
     }
-    compare(&Codex::default());
+    let codex = Codex::default()
+        .launch(LaunchRequest {
+            reporter: Some("/bin/ono"),
+            ..request(Some("go"))
+        })
+        .unwrap();
+    assert_eq!(
+        args(&codex),
+        [
+            "--no-daemon",
+            "-c",
+            r#"mcp_servers.ono_handoff={command="/bin/ono",args=["mcp","handoff"],env_vars=["ONO_SOCKET"]}"#,
+            "--model",
+            "m",
+            "--",
+            "go"
+        ]
+    );
     compare(&Agy::default());
     compare(&Pi::default());
 }

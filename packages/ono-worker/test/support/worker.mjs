@@ -33,6 +33,7 @@ const GRANTS = [
   { account: "other", role: "viewer" },
   { account: "other", role: "host", host: "mac" },
 ];
+const defaultAccount = GRANTS[0].account;
 export const tokenOf = (account, role, host = "") => `token-${account}-${role}-${host}`;
 const sha256 = text => createHash("sha256").update(text).digest("hex");
 const accessOf = grants => JSON.stringify(grants.map(grant => ({ ...grant, sha256: sha256(tokenOf(grant.account, grant.role, grant.host)) })));
@@ -185,25 +186,28 @@ export class Worker {
     return error ? [response.status, error.code] : [response.status];
   }
 
-  async rpc(method, params, token = tokenOf("vera", "mcp")) {
+  async rpc(method, params, token = tokenOf(defaultAccount, "mcp"), headers) {
     const response = await this.fetch("/mcp", {
-      method: "POST", token, body: JSON.stringify({ jsonrpc: "2.0", id: ++this.#calls, method, params }),
+      method: "POST", token, headers, body: JSON.stringify({ jsonrpc: "2.0", id: ++this.#calls, method, params }),
     });
     assert.equal(response.status, 200);
     return response.json();
   }
 
+  asViewer(name, args) { return this.tool(name, args, defaultAccount, "viewer"); }
+  refusedAsViewer(name, args) { return this.refused(name, args, defaultAccount, "viewer"); }
+
   /** A tool call that has to work. */
-  async tool(name, args = {}, account = "vera") {
-    const { result, error } = await this.rpc("tools/call", { name, arguments: args }, tokenOf(account, "mcp"));
+  async tool(name, args = {}, account = defaultAccount, role = "mcp") {
+    const { result, error } = await this.rpc("tools/call", { name, arguments: args }, tokenOf(account, role));
     assert.equal(error, undefined, JSON.stringify(error));
     assert.equal(result.isError, undefined, `${name}: ${JSON.stringify(result.structuredContent)}`);
     return result.structuredContent;
   }
 
   /** The error code of a tool call that has to be refused. */
-  async refused(name, args = {}, account = "vera") {
-    const { result } = await this.rpc("tools/call", { name, arguments: args }, tokenOf(account, "mcp"));
+  async refused(name, args = {}, account = defaultAccount, role = "mcp") {
+    const { result } = await this.rpc("tools/call", { name, arguments: args }, tokenOf(account, role));
     assert.equal(result.isError, true, `${name} was accepted: ${JSON.stringify(result.structuredContent)}`);
     return result.structuredContent.error.code;
   }
@@ -254,7 +258,7 @@ export async function team(t, workers = 1, options = {}) {
     await acknowledged(onod);
     return turn;
   };
-  const promote = tab => worker.tool("projects_orchestrate", { projectId: project.id, session: tab.agentId });
+  const promote = tab => worker.asViewer("projects_orchestrate", { projectId: project.id, session: tab.agentId });
   const boss = await open("boss");
   await promote(boss);
   const crew = [];

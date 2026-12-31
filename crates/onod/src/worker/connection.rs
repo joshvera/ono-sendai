@@ -267,6 +267,7 @@ impl Connection {
                 engine.worker_takes_restarts(features.iter().any(|f| f == "restart"));
                 engine.worker_takes_reports(features.iter().any(|f| f == "reports"));
                 engine.worker_takes_inbox(&features);
+                engine.worker_takes_role_changes(features.iter().any(|f| f == "role_changes"));
                 engine.worker_takes_lookups(features.iter().any(|f| f == "lookups"));
                 self.outgoing().greeted(engine, &features);
                 Ok(())
@@ -287,6 +288,10 @@ impl Connection {
             }),
             WorkerMessage::DecideResult { request, error } => change(&self.shared, |engine| {
                 engine.tell(&request, error.map_or(Ok(Told::Settled), Err));
+                Ok(())
+            }),
+            WorkerMessage::RoleChangeResult { request, error } => change(&self.shared, |engine| {
+                engine.tell(&request, error.map_or(Ok(Told::RoleChanged), Err));
                 Ok(())
             }),
             WorkerMessage::InboxResult { request, answer } => change(&self.shared, |engine| {

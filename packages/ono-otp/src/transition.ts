@@ -37,7 +37,7 @@ export const transition: Transition = (state, input, context) => {
       state: fresh.next, effects: fresh.effects.map(effect => toHost(fresh, effect)), response: written.value.response,
     } };
   }
-  const draft = new Draft(state, context);
+  const draft = new Draft(state, context, input.type === "command" ? input.caller : undefined);
   const heard = fromHost(state, input);
   const error = heard ? apply(draft, heard) : undefined;
   if (error) return { ok: false, error: refusalTo(input, error) };

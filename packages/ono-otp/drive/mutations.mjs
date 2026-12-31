@@ -5,6 +5,21 @@ import { inboxMutations } from "./inbox-mutations.mjs";
 
 export const mutations = {
   ...inboxMutations,
+  // RFD 0018 §4. Break one check at a time, including each path that removes a role.
+  token_can_assign: ["role-changes", 'caller === "viewer"', 'caller === "viewer" || caller === "mcp"'],
+  viewer_cannot_assign: ["role-changes", 'if (caller === "viewer") return undefined;', ""],
+  orchestrator_cannot_assign: ["role-changes", "if (holderOf(before, project, ORCHESTRATOR) === actor.id)", "if (false)"],
+  holder_cannot_resign: ["role-changes", "to === null && holderOf", "false && holderOf"],
+  holder_can_transfer: ["role-changes", "to === null && holderOf", "holderOf"],
+  suspended_has_a_vote: ["role-changes", "holderOf(before, project, role)", "storedIn(before.projects.get(project)).held.get(role)"],
+  suspended_is_unprotected: ["role-changes", "if (session !== undefined && session !== id)", "if (holderOf(draft.before, project.id, role) !== id || (session !== undefined && session !== id))"],
+  last_is_unprotected: ["role-changes", "[...held, ...last]", "[...held]"],
+  anybody_can_promote: ["projects", "checkChange(draft, projectId, ORCHESTRATOR, id)", "undefined"],
+  anybody_can_bind: ["projects", "checkChange(draft, projectId, role, targetId)", "undefined"],
+  anybody_can_move: ["projects", "checkRemoval(draft, source, id)", "undefined"],
+  anybody_can_delete: ["agents", "checkRemoval(draft, project, agentId)", "undefined"],
+  anybody_can_archive: ["projects", "checkRemoval(draft, old)", "undefined"],
+  anybody_can_drop_a_role: ["projects", "checkChange(draft, old.id, role, null)", "undefined"],
   // mailbox.spock
   settled_when_busy: ["host", 'const pending = busy(draft, key, state === "typing");', "taken(draft, key, null); const pending = undefined;"],
   old_orchestrator_settles: ["wakes", "recipient(draft.next, unit.mail.target) === session && unit.events.every", "unit.events.every"],

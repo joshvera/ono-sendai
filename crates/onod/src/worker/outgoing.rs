@@ -157,6 +157,16 @@ impl Outgoing {
                     session,
                     apply,
                 },
+                Question::RoleChange {
+                    session,
+                    project,
+                    change,
+                } => Own::RoleChange {
+                    request,
+                    session,
+                    project,
+                    change,
+                },
                 Question::Inbox {
                     session,
                     project,

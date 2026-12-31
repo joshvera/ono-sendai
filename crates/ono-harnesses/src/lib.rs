@@ -59,8 +59,7 @@ pub struct LaunchRequest<'a> {
     pub config_dir: &'a Path,
     /// Per-session auto-compact threshold in tokens (set for orchestrators only).
     pub autocompact_tokens: Option<u64>,
-    /// The `ono` with which the agent reports how a turn went, if it gets that tool. Only
-    /// Claude Code takes it here. See `report::is_ready`.
+    /// The local `ono` for handoffs (Codex and Claude Code) and reports (Claude Code only).
     pub reporter: Option<&'a str>,
 }
 

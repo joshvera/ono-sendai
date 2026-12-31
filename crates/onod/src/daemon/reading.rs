@@ -41,9 +41,13 @@ impl Ono for Worker<'_> {
         match told.map_err(Unanswered::Because)? {
             Told::Found(Some(answers)) => Ok(answers),
             Told::Found(None) => Err(Unanswered::Moved),
-            Told::Prompts(_) | Told::Settled | Told::Restart(_) | Told::Inbox(_) => Err(
-                Unanswered::Because("the worker answered another question".into()),
-            ),
+            Told::Prompts(_)
+            | Told::Settled
+            | Told::RoleChanged
+            | Told::Restart(_)
+            | Told::Inbox(_) => Err(Unanswered::Because(
+                "the worker answered another question".into(),
+            )),
         }
     }
 }

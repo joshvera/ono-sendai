@@ -465,3 +465,17 @@ test("what belonged to a tab is gone with it, and what belongs to the worker sta
   assert.deepEqual([now.name, now.report.summary, now.assignment.projectId], ["Bob", "s", a.projectId]);
   assert.equal(says(a, "second", 1, { type: "ready" }), true, "its numbers begin at 1 again");
 });
+
+test("a handover needs the current tab of the orchestrator, even when the first tab names the worker", () => {
+  const a = Account.team();
+  const args = { projectId: a.projectId, session: a.worker };
+  const tab = next(a, a.orchestrator, "second");
+  for (const caller of [{ host: "h", tab: a.orchestrator }, { host: "elsewhere", tab }]) {
+    a.caller = caller;
+    assert.equal(a.run("projects_orchestrate", args), false);
+    assert.equal(a.refused, "forbidden");
+  }
+  a.caller = { host: "h", tab };
+  assert.equal(a.run("projects_orchestrate", args), true);
+  assert.equal(a.state.projects.get(a.projectId).orchestrator.session, a.worker);
+});

@@ -339,6 +339,33 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             };
             ipc::send(stream, &response)
         }
+        Request::ChangeRole { change } => {
+            // The same direct process check as a handoff read. There is no store, signing hook
+            // or claim of main-agent identity here. The trust boundary is the tab (RFD 0018).
+            wait_for_tab(shared, &caller)?;
+            let reader = shared.engine()?.reader(&caller);
+            let response = match reader {
+                Err(why) => Response::Error {
+                    message: why.to_string(),
+                },
+                Ok(reader) => {
+                    let question = Question::RoleChange {
+                        session: reader.session,
+                        project: reader.project,
+                        change,
+                    };
+                    let until = Instant::now() + WORKER_ANSWERS;
+                    match ask_worker(shared, stream, question, Some(until))? {
+                        Ok(Told::RoleChanged) => Response::Done,
+                        Ok(_) => Response::Error {
+                            message: ipc::ROLE_UNCERTAIN.into(),
+                        },
+                        Err(message) => Response::Error { message },
+                    }
+                }
+            };
+            ipc::send(stream, &response)
+        }
         Request::Inbox { read } => inbox::read(shared, stream, &caller, read),
         Request::InboxWrite { sign, entry } => inbox::write(shared, stream, &caller, sign, *entry),
         Request::HandoffStatus { task, wakes } => {
@@ -412,9 +439,13 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             let told = ask_worker(shared, stream, Question::Prompts { session }, None)?;
             let response = match told {
                 Ok(Told::Prompts(prompts)) => Response::Undecided { prompts },
-                Ok(Told::Settled | Told::Restart(_) | Told::Found(_) | Told::Inbox(_)) => {
-                    Response::Done
-                }
+                Ok(
+                    Told::Settled
+                    | Told::RoleChanged
+                    | Told::Restart(_)
+                    | Told::Found(_)
+                    | Told::Inbox(_),
+                ) => Response::Done,
                 Err(message) => Response::Error { message },
             };
             ipc::send(stream, &response)
@@ -556,6 +587,7 @@ fn ask_worker(
         return Ok(Err("the time for this call was over".into()));
     }
     let late = match question {
+        Question::RoleChange { .. } => ipc::ROLE_UNCERTAIN,
         Question::Inbox { .. } | Question::LookUp { .. } => "the worker did not answer in time",
         Question::Prompts { .. } | Question::Restart { .. } => {
             "the worker did not answer in time: run this again"

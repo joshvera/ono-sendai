@@ -90,18 +90,18 @@ const HISTORY: Record<HistoryProblem, ToolError> = {
 function contractError(tool: string, family: Family, error: ContractError): ToolError {
   const codes = CODES[family];
   switch (error.code) {
+    case "forbidden":
+      return { code: error.code, retry: "never", message: error.reason ?? "The session does not belong to the specified project." };
     case "already_exists":
     case "archived":
     case "not_a_member":
     case "session_in_other_project":
-    case "forbidden":
     case "idempotencyConflict":
       return { code: error.code, retry: "never", message: {
         already_exists: "A project with this name already exists.",
         archived: "Restore this project first.",
         not_a_member: "Only a project member can be promoted.",
         session_in_other_project: "The session belongs to another project.",
-        forbidden: "The session does not belong to the specified project.",
         idempotencyConflict: "This key was already used with different arguments.",
       }[error.code] };
     case "not_found":

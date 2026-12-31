@@ -18,7 +18,7 @@ test("an agent's onod is told who has the roles, and nothing of what the project
   const { worker: cloud, onod, boss, crew: [worker] } = await team(t);
   const id = await projectOf(cloud);
   await cloud.tool("projects_update", { projectId: id, workerRoles: { reviewer: "Be strict." } });
-  await cloud.tool("projects_role", { projectId: id, role: "reviewer", session: worker.agentId });
+  await cloud.asViewer("projects_role", { projectId: id, role: "reviewer", session: worker.agentId });
   const { revision } = await cloud.tool("projects_get", { projectId: id });
   const answers = await lookUp(onod, worker.session, id, PROJECT, { tool: "agents_get", agentId: boss.agentId });
   assert.deepEqual(answers, [

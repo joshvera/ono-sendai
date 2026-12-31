@@ -1,4 +1,4 @@
-import type { ContractError, Effect, HostFeature, Project, Session, SettleAction, State, SubmissionStatus, CommandResponse, Unresolved } from "./contract";
+import type { Caller, ContractError, Effect, HostFeature, Project, Session, SettleAction, State, SubmissionStatus, CommandResponse, Unresolved } from "./contract";
 import { holderOf, ORCHESTRATOR, storedFor } from "#otp/holders";
 import { labelOf } from "#otp/label";
 
@@ -68,13 +68,15 @@ export class Draft {
   /** A wake-up that the state alone does not imply. */
   wakeAt: number | null = null;
   readonly before: State;
+  readonly caller: Caller;
   readonly now: number;
   readonly mailboxLimit: number;
   private readonly inputId: string;
   private ids = 0;
 
-  constructor(before: State, context: { now: number; inputId: string; mailboxLimit: number }) {
+  constructor(before: State, context: { now: number; inputId: string; mailboxLimit: number }, caller: Caller = "mcp") {
     this.before = before;
+    this.caller = caller;
     this.next = { ...before };
     this.now = context.now;
     this.inputId = context.inputId;

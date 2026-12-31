@@ -1,11 +1,11 @@
 # RFD 0018: who holds a role
 
-- Status: Reviewed on 2026-12-31, apart from what the user decided on that day: option C in section 4, and that roles compose (section 2). Both were reviewed once, and changed after that: what a session is told now fits on every path (sections 2 and 3), and archiving the project follows the rule for the last holder (section 4). A1 is built, and not reviewed or deployed yet: sections 1 to 3 say "today" of the code before it. Nothing of A2 is built
+- Status: Reviewed on 2026-12-31, apart from what the user decided on that day: option C in section 4, and that roles compose (section 2). Both were reviewed once, and changed after that: what a session is told now fits on every path (sections 2 and 3), and archiving the project follows the rule for the last holder (section 4). A1 and A2 are implemented. “Today” in each section describes the code before that part. A2 awaits independent review
 - Date: 2026-12-30
 - Two parts that can be reviewed, built and landed apart:
   - **A1, sections 1 to 3: what "holds the role" means.** It needs to know nothing of who calls, and comes first
   - **A2, section 4: who may change a role.** The user chose option C. It only refuses steps that A1 allows, and changes nothing in A1
-- Model: the sections A1 (`role_holder`, and `role_texts` for the lengths) and A2 (`who_may_change`) of [`specs/custom-worker-roles.spock`](../../specs/custom-worker-roles.spock). What is above them there has the texts of two custom roles, and what `onod` is sent. All of it but A2 is driven against the code
+- Model: the sections A1 (`role_holder`, and `role_texts` for the lengths) and A2 (`who_may_change`) of [`specs/custom-worker-roles.spock`](../../specs/custom-worker-roles.spock). What is above them there has the texts of two custom roles, and what `onod` is sent. The drive for C is `from_above_drive`
 - Checked against `main` at `c95ed6c`, and again at `90e6899`. "Tried" means a script that drove the real `ono-otp`, with `onod` and the clock made up
 
 ## Summary
@@ -132,7 +132,9 @@ The older one was tried with states from here: 9,384 random steps of the code of
 
 **What C promises: no agent can give itself a role, except the orchestrator.** That one can have any custom role of its project, and so can a script or a subagent in its tab. No other agent can give itself any, and none can take the orchestrator's role. This is what the handoff records and the inbox rest on once their writes are turned on: whoever forges a write from a tab has the roles of that tab, and in the orchestrator's tab those of the whole project.
 
-It is not turned on before `ono mcp` can carry role changes with a verified session. Otherwise no orchestrator could hand over anything.
+Roll out `ono mcp handoff` with `change_role` to orchestrator tabs before enabling this rule at the worker. Otherwise no orchestrator could hand over anything. A tab proves its identity again on each call. A role change needs no handoff store.
+
+**Without a team file**, the orchestrator and a custom role can be given independently, even to the same session. [RFD 0020 §3](RFD0020-leads-and-spawned-roles.md#3-lead-and-orchestrator) changes this for teams. The named lead supplies the orchestrator through `holderOf`. Its compatibility copy confers no authority and has no separate last holder. A handover gives the lead, which cannot be cleared with `session: null`. Other leads gain no right to assign roles. Changing which lead is named will also need the role check.
 
 **Today anybody can.** A call to `/mcp` reaches the account as `{ account, role }`, with `mcp` for every agent and `viewer` for the person (`access.ts`). `account.ts` uses that role only for reading transcripts. No command gets it, and none hears of a session. So any agent can give itself any role, or take one from its holder.
 

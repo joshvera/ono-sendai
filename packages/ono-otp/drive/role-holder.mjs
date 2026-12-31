@@ -110,6 +110,7 @@ export function roleHolder({ model, seed }) {
   const shared = ["end", "delete", "deletion_fails", "erase", "move_out", "move_in", "wake", "restart", "never_opened"];
 
   return {
+    three,
     step(action, args) {
       if (steps[action]) return steps[action](...args);
       if (!shared.includes(action)) throw new Error(`unknown action ${action}`);

@@ -1,24 +1,24 @@
 import { digest } from "./digest.mjs";
-import type { CommandResponse, Command, ContractError, Effect, Event, HostFeature, Input, Lifecycle, State } from "../src/contract";
+import type { Caller, CommandResponse, Command, ContractError, Effect, Event, HostFeature, Input, Lifecycle, State } from "../src/contract";
 import { empty, transition } from "#otp/transition";
 
 type Request = Extract<Command, { name: "agents_prompt" | "agents_create" }>;
 type RawCommand = Exclude<Command, Request> | {
   [K in Request["name"]]: { name: K; args: Omit<Extract<Request, { name: K }>["args"], "digest"> }
 }[Request["name"]];
-type RawInput = Exclude<Input, { type: "command" }> | { type: "command"; command: RawCommand };
+type RawInput = Exclude<Input, { type: "command" }> | { type: "command"; command: RawCommand; caller?: Caller };
 
 function withSyncDigest<T extends Parameters<typeof digest>[0]>(args: T) {
   return { ...args, digest: digest(args) };
 }
 
-export function prepare(input: RawInput): Input {
+export function prepare(input: RawInput, fallback: Caller = "viewer"): Input {
   if (input.type !== "command") return input;
-  const { command } = input;
+  const { command, caller = fallback } = input;
   switch (command.name) {
-    case "agents_prompt": return { type: "command", command: { name: command.name, args: withSyncDigest(command.args) } };
-    case "agents_create": return { type: "command", command: { name: command.name, args: withSyncDigest(command.args) } };
-    default: return { type: "command", command };
+    case "agents_prompt": return { type: "command", caller, command: { name: command.name, args: withSyncDigest(command.args) } };
+    case "agents_create": return { type: "command", caller, command: { name: command.name, args: withSyncDigest(command.args) } };
+    default: return { type: "command", caller, command };
   }
 }
 
@@ -26,6 +26,8 @@ export const HOST = "h";
 
 /** The shipped transition with a clock that only inputs move. Everything observed is read from its state or effects. */
 export class World {
+  // Models that do not restrict who calls exercise every command as the user.
+  caller: Caller = "viewer";
   state: State = empty;
   effects: readonly Effect[] = [];
   /** The last input's error code, or null. */
@@ -40,7 +42,8 @@ export class World {
   send(input: RawInput): boolean {
     const n = ++this.inputs;
     this.clock += this.tick;
-    const result = transition(this.state, prepare(input), { now: this.clock, inputId: `i${n}`, mailboxLimit: 50 });
+    const result = transition(this.state, prepare(input, this.caller),
+      { now: this.clock, inputId: `i${n}`, mailboxLimit: 50 });
     this.response = result.ok ? result.value.response : undefined;
     this.error = result.ok ? null : result.error;
     this.refused = this.error?.code ?? null;

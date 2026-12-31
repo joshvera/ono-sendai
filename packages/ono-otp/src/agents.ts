@@ -8,6 +8,7 @@ import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, typ
 import { erase, requestStop, understands } from "#otp/host";
 import { deliver, forget, isFull, place } from "#otp/mailbox";
 import { rests } from "#otp/queries";
+import { checkRemoval } from "#otp/role-changes";
 import { supervise, superviseByRole, tell, unsupervise } from "#otp/roles";
 import * as silence from "#otp/silence";
 import { ownerOf, placementFor, tabFor, tabOf } from "#otp/tabs";
@@ -161,6 +162,11 @@ export function remove(draft: Draft, request: Extract<Command, { name: "agents_d
   const project = draft.next.projects.get(session.assignment.projectId ?? "");
   if (project && storedFor(project, ORCHESTRATOR) === agentId) {
     return { code: "orchestrator_protected", session: agentId, ...(project.archived && { suspended: true as const }) };
+  }
+  // Archiving an ended session leaves its last roles intact. Erasing it forgets them.
+  if (project && (!session.ended || mode === "erase")) {
+    const denied = checkRemoval(draft, project, agentId);
+    if (denied) return denied;
   }
   if (session.ended) {
     if (mode === "erase") erase(draft, agentId);

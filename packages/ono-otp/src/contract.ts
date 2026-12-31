@@ -23,8 +23,9 @@ export type HostFeature = "effort" | "names" | "recovery" | "adopt" | "park" | "
 // activity: when the agents last wrote to their transcripts.
 // continued: `continued`, which takes back the `ready` of an agent that rested beside its background jobs.
 // reports: `reported`, what an agent says of its turn, which is told to whoever supervises it.
+// role_changes: the role commands that onod passes on for a verified tab.
 // lookups: `look_up`, what onod asks for an agent that reads the record of a task.
-export type OwnFeature = HostFeature | "causes" | "settle" | "activity" | "restart" | "continued" | "reports" | "lookups";
+export type OwnFeature = HostFeature | "causes" | "settle" | "activity" | "restart" | "continued" | "reports" | "lookups" | "role_changes";
 export type Host = { id: string; online: boolean; features?: readonly HostFeature[] };
 export type Project = {
   id: string;
@@ -310,7 +311,8 @@ export type State = {
 };
 
 export type ContractError =
-  | { code: "already_exists" | "archived" | "not_a_member" | "session_in_other_project" | "forbidden" | "idempotencyConflict" }
+  | { code: "already_exists" | "archived" | "not_a_member" | "session_in_other_project" | "idempotencyConflict" }
+  | { code: "forbidden"; reason?: string }
   | { code: "not_found"; resource: "host" | "project" | "session" | "submission" | "supervision"; id: string }
   // suspended: its project is archived, so nobody holds the role, and this session has it again with the project.
   | { code: "orchestrator_protected"; session: string; suspended?: true }
@@ -479,11 +481,14 @@ export type RestartAnswer = {
 /** waits: the old session is still its last holder, so another restart can give it back. */
 export type RestartedRole = { role: string; holder: "new" | "other" | "vacant"; waits: boolean };
 
+// From the authenticated transport alone. Only onod may attest to a tab, and only on its own host.
+export type Caller = "viewer" | "mcp" | { host: string; tab: string };
+
 // A failed open completes the matching request with an error. Never wait for ready.
 export type Input =
   | HostReport
   | { type: "inbox"; call: Commit }
-  | { type: "command"; command: Command }
+  | { type: "command"; command: Command; caller?: Caller }
   | { type: "connection"; host: Host }
   | { type: "event"; event: Event }
   | { type: "reply"; key: Unresolved; result: DeliveryResult }

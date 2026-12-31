@@ -634,6 +634,59 @@ fn an_unsigned_or_mixed_answer_never_reaches_onod_and_a_lost_write_is_uncertain(
 }
 
 #[test]
+fn a_role_call_can_name_neither_its_caller_nor_an_unrelated_tool_and_is_never_replayed() {
+    let mut mcp = Mcp::serving("handoff");
+    let change = ipc::RoleChange {
+        name: ipc::RoleTool::ProjectsRole,
+        arguments: serde_json::Map::from_iter([
+            ("projectId".into(), json!("forecast")),
+            ("role".into(), json!("build")),
+            ("session".into(), json!("mac:next")),
+        ]),
+    };
+    let mut claimed = json!(change);
+    claimed["session"] = json!("boss");
+    mcp.say(&reads(1, "change_role", claimed));
+    assert!(mcp.told(1).0);
+    mcp.say(&reads(
+        2,
+        "change_role",
+        json!({"name": "agents_prompt", "arguments": {}}),
+    ));
+    assert!(mcp.told(2).0);
+    mcp.nobody_asks_onod();
+    for id in 3..=5 {
+        mcp.say(&reads(id, "change_role", json!(change)));
+        let socket = mcp.accept();
+        let request: Request = Receiver::new(&socket).receive().unwrap().unwrap();
+        let Request::ChangeRole { change: asked } = request else {
+            panic!("{request:?}")
+        };
+        assert_eq!(asked, change);
+        match id {
+            3 => ipc::send(&socket, &Response::Done).unwrap(),
+            4 => ipc::send(
+                &socket,
+                &Response::Error {
+                    message: "forbidden".into(),
+                },
+            )
+            .unwrap(),
+            _ => drop(socket),
+        }
+        let (failed, text) = mcp.told(id);
+        assert_eq!(failed, id != 3, "{text}");
+        if id == 4 {
+            assert_eq!(text, "forbidden");
+        }
+        if id == 5 {
+            assert_eq!(text, ipc::ROLE_UNCERTAIN);
+        }
+    }
+    mcp.nobody_asks_onod();
+}
+
+#[test]
 fn the_server_for_handoffs_separates_reads_from_writes() {
     let mut mcp = Mcp::serving("handoff");
     let params = json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {}});
@@ -656,10 +709,17 @@ fn the_server_for_handoffs_separates_reads_from_writes() {
             "close",
             "challenge",
             "answer",
-            "deliver"
+            "deliver",
+            "change_role"
         ]
     );
-    for tool in &tools[4..] {
+    let change = tools.last().unwrap();
+    assert_eq!(change["annotations"]["readOnlyHint"], false);
+    assert_eq!(
+        change["inputSchema"]["required"],
+        json!(["name", "arguments"])
+    );
+    for tool in &tools[4..tools.len() - 1] {
         assert_eq!(tool["annotations"]["readOnlyHint"], false);
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         for field in ["project", "operation", "task", "text"] {

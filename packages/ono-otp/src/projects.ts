@@ -4,6 +4,7 @@ import { invalid, nameKey, notFound, sameTarget, type Draft, type Refusal } from
 import { cleared, given, holderOf, isDefined, ORCHESTRATOR, rolesStoredFor, storedFor, storedIn, suspension } from "#otp/holders";
 import { releaseMisdirected } from "#otp/mailbox";
 import { needsRole } from "#otp/inbox";
+import { checkChange, checkRemoval } from "#otp/role-changes";
 import { beginsToRead, promote, setProject, strip, superviseByRole, tell, unsupervise } from "#otp/roles";
 import * as timers from "#otp/timers";
 
@@ -124,8 +125,20 @@ export function update(draft: Draft, args: Args<"projects_update">): Refusal {
   if (!old) return notFound("project", projectId);
   const revRefusal = checkRevision(draft, revision);
   if (revRefusal) return revRefusal;
+  if (!old.archived && fields.archived) {
+    const denied = checkRemoval(draft, old);
+    if (denied) return denied;
+  }
   const patched = applyRolePatch(draft.next, { ...old, ...fields }, rolePatch);
   if ("code" in patched) return patched;
+  // A patch can also restore the project. A suspended holder has no say in that same step.
+  if (rolePatch) {
+    for (const role of storedIn(old).last.keys()) {
+      if (isDefined(patched, role)) continue;
+      const denied = checkChange(draft, old.id, role, null);
+      if (denied) return denied;
+    }
+  }
   const refusal = checkText(draft.next, patched);
   if (refusal) return refusal;
   setProject(draft, patched);
@@ -157,6 +170,12 @@ function refile(draft: Draft, sessions: readonly string[], projectId: string | n
     if (!session) return notFound("session", id);
     const old = session.assignment.projectId;
     if (old === projectId) continue;
+    if (old !== null) {
+      const source = draft.before.projects.get(old);
+      if (!source) return notFound("project", old);
+      const denied = checkRemoval(draft, source, id);
+      if (denied) return denied;
+    }
     const watchers = [...draft.next.supervisions.values()].filter(({ worker }) => worker === id);
     draft.assign(id, assignmentFor(project, []));
     if (old !== null) {
@@ -176,6 +195,8 @@ export function orchestrate(draft: Draft, args: Args<"projects_orchestrate">): R
   const refusal = checkRevision(draft, args.revision);
   if (refusal) return refusal;
   const { projectId, session: id, mode } = args;
+  const denied = checkChange(draft, projectId, ORCHESTRATOR, id);
+  if (denied) return denied;
   const project = draft.next.projects.get(projectId);
   if (!project) return notFound("project", projectId);
   if (project.archived) return { code: "archived" };
@@ -204,6 +225,8 @@ export function assignRole(draft: Draft, args: Args<"projects_role">): Refusal {
   const refusal = checkRevision(draft, args.revision);
   if (refusal) return refusal;
   const { projectId, role, session: targetId, expectedSession } = args;
+  const denied = checkChange(draft, projectId, role, targetId);
+  if (denied) return denied;
   const project = draft.next.projects.get(projectId);
   if (!project) return notFound("project", projectId);
   if (project.archived) return { code: "archived" };

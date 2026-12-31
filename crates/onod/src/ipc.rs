@@ -32,6 +32,27 @@ const LAST_WORD: usize = 64;
 /// Set in every tab that onod opens, so that its hooks find the right daemon.
 pub const SOCKET_VARIABLE: &str = "ONO_SOCKET";
 
+/// The public MCP schema is checked at the account. No caller or host comes from the tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleChange {
+    pub name: RoleTool,
+    pub arguments: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleTool {
+    ProjectsOrchestrate,
+    ProjectsRole,
+    ProjectsMove,
+    ProjectsCreate,
+    ProjectsUpdate,
+    AgentsDelete,
+}
+
+pub const ROLE_UNCERTAIN: &str = "Unknown outcome. Check the project before trying again.";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
@@ -100,6 +121,9 @@ pub enum Request {
     },
     Inbox {
         read: handoff::inbox::Read,
+    },
+    ChangeRole {
+        change: RoleChange,
     },
     InboxWrite {
         sign: ono_harnesses::handoff::Write,

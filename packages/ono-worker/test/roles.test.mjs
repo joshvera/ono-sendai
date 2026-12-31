@@ -8,7 +8,7 @@ const roles = async (cloud, project) => {
   return { orchestrator: orchestrator === "vacant" ? orchestrator : orchestrator.id, ...Object.fromEntries(Object.entries(roleBindings).map(([role, { id }]) => [role, id])) };
 };
 const define = (cloud, project) => cloud.tool("projects_update", { projectId: project.id, workerRoles: { eng: "Eng.", ops: "Ops." } });
-const give = (cloud, project, role, session) => cloud.tool("projects_role", { projectId: project.id, role, session });
+const give = (cloud, project, role, session) => cloud.asViewer("projects_role", { projectId: project.id, role, session });
 
 let requests = 0;
 async function restart(onod, session) {
@@ -29,7 +29,7 @@ test("a custom role has no holder and no key once its session has ended, and a r
   const { projects } = await cloud.view();
   assert.doesNotMatch(JSON.stringify(projects), /lastHolders|roleBindings|workerRoles/);
   assert.doesNotMatch(JSON.stringify(await cloud.tool("projects_list")), /lastHolders/);
-  assert.equal(await cloud.refused("projects_role", {
+  assert.equal(await cloud.refusedAsViewer("projects_role", {
     projectId: project.id, role: "eng", session: boss.agentId, expectedSession: worker.agentId,
   }), "invalid_argument");
 
@@ -44,7 +44,7 @@ test("an archived project shows no holders, tells them so, and has them again", 
   const { worker: cloud, project, boss, crew: [worker] } = await team(t);
   await define(cloud, project);
   await give(cloud, project, "eng", worker.agentId);
-  const archive = archived => cloud.tool("projects_update", { projectId: project.id, archived });
+  const archive = archived => cloud.asViewer("projects_update", { projectId: project.id, archived });
   await archive(true);
   assert.deepEqual(await roles(cloud, project), { orchestrator: "vacant" });
   assert.equal((await cloud.view()).projects[0].orchestrator, null);

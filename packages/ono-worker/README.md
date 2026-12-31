@@ -182,6 +182,7 @@ and `Effect` wherever there is one.
 - The same goes for `continued` and a `hello` that names `continued`.
 - Send `activity` only after a `hello` that names `activity`: which agents in a turn have written to their transcripts since the last one, and how many seconds ago.
   It is no event, and nobody acknowledges it ([RFD 0009](../../docs/rfds/RFD0009-transcript-activity.md)).
+- After a `hello` with `role_changes`, onod can pass a `role_change` for a direct child of a managed tab. It carries `request`, `session`, `project` and `change` (the tool name and arguments). The worker verifies the host, current tab and project again when applying the command. A `role_change_result` with `error: null` means the command was accepted. A lost answer leaves the result unknown. Check the project before trying again. There is no retry on reconnect.
 - Send `found`, `adopt` and `renamed` only after a `hello` that names `adopt` or `names`. `found` is the whole list of agents that a person started and nobody
   has adopted, on each connection and after each change. `adopt` is `ono adopt`, and `adopt_result` its answer: `error` is `null` once the agent is registered, and the host command
   `agents_adopt` follows ([RFD 0003](../../docs/rfds/RFD0003-tab-adoption-and-rename-sync.md)).

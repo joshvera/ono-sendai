@@ -8,7 +8,7 @@ test("a host opts into the inbox on each connection and a retry gets one receipt
   const { worker, onod, project, boss, crew: [eng] } = await team(t);
   const projectId = project.id;
   await worker.tool("projects_update", { projectId, workerRoles: { eng: "Build" } });
-  await worker.tool("projects_role", { projectId, role: "eng", session: eng.agentId });
+  await worker.asViewer("projects_role", { projectId, role: "eng", session: eng.agentId });
   const greets = () => onod.heard.filter(m => m.type === "hello");
   const reconnect = async features => {
     const count = greets().length;

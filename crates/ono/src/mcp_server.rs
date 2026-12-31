@@ -41,7 +41,7 @@ const HANDOFF_USAGE: &str = "\
 usage: ono mcp handoff
 
 The MCP server ono_handoff, through which an agent reads the records of its project's
-tasks and reads and writes the role inbox. A harness starts it for its agent and
+tasks, uses the role inbox and changes roles. A harness starts it for its agent and
 talks to it over standard input and output. It is not for people: onod answers only
 what the agent of a tab has started itself, and only about that agent's project.
 
@@ -219,10 +219,36 @@ impl Tools {
                     }),
                 ];
                 tools.extend(inbox::tools());
+                tools.push(role_tool());
                 Value::Array(tools)
             }
         }
     }
+}
+
+const CHANGE_ROLE: &str = "change_role";
+
+fn role_tool() -> Value {
+    use ipc::RoleTool::*;
+    json!({
+        "name": CHANGE_ROLE,
+        "description": "Call a role-changing tool for your own project with its usual ono arguments. \
+            Only the current orchestrator can give a role or hand over. A holder can give up its own \
+            custom role. Use projects_role with projectId, role and session (host:id or null), or \
+            projects_orchestrate with projectId and session. Use this also when moving or deleting \
+            holders, archiving the project or removing roles. Authority belongs to this tab.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "enum": [ProjectsOrchestrate, ProjectsRole, ProjectsMove,
+                    ProjectsCreate, ProjectsUpdate, AgentsDelete]},
+                "arguments": {"type": "object", "description": "The arguments of the named ono tool."},
+            },
+            "required": ["name", "arguments"],
+            "additionalProperties": false,
+        },
+        "annotations": {"readOnlyHint": false, "destructiveHint": true},
+    })
 }
 
 /// onod gives up the adapter and the worker by itself before this. What is left is for git.
@@ -526,9 +552,12 @@ impl Server {
                 return self.say(Some(&id), Said::error(INVALID_PARAMS, error.to_string()));
             }
         };
-        let writing = inbox::WRITES.contains(&call.name.as_str());
+        let writing = call.name == CHANGE_ROLE || inbox::WRITES.contains(&call.name.as_str());
         let request = match (self.tools, call.name.as_str()) {
             (Tools::Report, TOOL) => reported(call),
+            (Tools::Handoff, CHANGE_ROLE) => {
+                arguments(call.arguments).map(|change| Request::ChangeRole { change })
+            }
             (Tools::Handoff, STATUS) => status(call.arguments),
             (Tools::Handoff, PENDING) => pending(call.arguments),
             (Tools::Handoff, name)
@@ -568,7 +597,8 @@ impl Server {
     fn ask(&self, number: u64, request: &Request) -> Result<String, String> {
         let timeout = self.tools.timeout();
         let deadline = Instant::now() + timeout;
-        let writing = matches!(request, Request::InboxWrite { .. });
+        let changing = matches!(request, Request::ChangeRole { .. });
+        let writing = changing || matches!(request, Request::InboxWrite { .. });
         let unreachable = |e: io::Error| {
             let socket = self.socket.display();
             if writing {
@@ -582,7 +612,7 @@ impl Server {
                 Tools::Handoff => why,
             }
         };
-        if writing || matches!(request, Request::Inbox { .. }) {
+        if matches!(request, Request::InboxWrite { .. } | Request::Inbox { .. }) {
             // Older daemons recognize Status and ignore new response fields.
             // Probe each time: the server can outlive a daemon restart.
             let probe = UnixStream::connect(&self.socket).map_err(unreachable)?;
@@ -619,6 +649,8 @@ impl Server {
         match answer {
             Ok(Some(Response::Error { message })) if writing => Err(message),
             Ok(Some(Response::Error { message })) => Err(self.tools.failed(message)),
+            Ok(Some(Response::Done)) if changing => Ok("Role change accepted.".into()),
+            _ if changing => Err(ipc::ROLE_UNCERTAIN.into()),
             Ok(None) | Err(_) if writing => Err(handoff::inbox::UNCERTAIN.into()),
             Ok(Some(answer)) => self.tools.told(answer),
             Err(e)

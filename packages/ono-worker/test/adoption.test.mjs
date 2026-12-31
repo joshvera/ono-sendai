@@ -46,7 +46,9 @@ test("an adoption with a name renames the tab, and with the role it gets the rol
   const tab = onod.start("s1", "🔥 Fix login");
   tab.ready();
   await isOffered(cloud, "s1");
-  await cloud.tool("agents_adopt", { agentId: "mac:s1", projectId: project.id, orchestrator: true, name: "lead" });
+  const args = { agentId: "mac:s1", projectId: project.id, orchestrator: true, name: "lead" };
+  assert.equal(await cloud.refused("agents_adopt", args), "forbidden");
+  await cloud.asViewer("agents_adopt", args);
   assert.equal(tab.label, "🔥 lead");
   await got(tab, "completed");
   assert.equal(tab.pasted[0].role, "orchestrator");
@@ -60,7 +62,7 @@ test("an agent that quits before the command costs no role, and the caller is to
   await isOffered(cloud, "s1");
   // The list that says so is still on its way.
   tab.ended = true;
-  assert.equal(await cloud.refused("agents_adopt", { agentId: "mac:s1", projectId: project.id, orchestrator: true }), "agentUnavailable");
+  assert.equal(await cloud.refusedAsViewer("agents_adopt", { agentId: "mac:s1", projectId: project.id, orchestrator: true }), "agentUnavailable");
   const { projects, sessions } = await cloud.view();
   assert.equal(projects[0].orchestrator, null);
   assert.equal(sessions.some(({ id }) => id === "s1"), false);

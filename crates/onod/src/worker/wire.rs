@@ -59,6 +59,12 @@ pub(super) enum Own {
         session: String,
         apply: bool,
     },
+    RoleChange {
+        request: String,
+        session: String,
+        project: ProjectId,
+        change: crate::ipc::RoleChange,
+    },
     /// What ono knows of a task, for the agent of this tab, which has asked `ono_handoff`. The
     /// worker answers only if that agent is in this project.
     Inbox {
@@ -112,6 +118,12 @@ pub(super) enum WorkerMessage {
     },
     DecideResult {
         request: String,
+        error: Option<String>,
+    },
+    RoleChangeResult {
+        request: String,
+        // Missing is not a successful answer. Only an explicit null is.
+        #[serde(deserialize_with = "Option::deserialize")]
         error: Option<String>,
     },
     InboxResult {

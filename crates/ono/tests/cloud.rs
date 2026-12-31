@@ -1029,6 +1029,60 @@ fn codex_with_only_an_effort_uses_the_model_that_a_plain_resume_would() {
     assert_eq!(thinking, plain);
 }
 
+/// Script only the harness. onod finds the direct child on its socket, and the worker decides at each call.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn only_the_current_orchestrators_tab_can_hand_over_a_role() {
+    let team = Team::new();
+    let boss = team.orchestrator();
+    let worker = team.open("builder");
+    team.cloud.tool(
+        "projects_update",
+        &json!({"projectId":team.project,"workerRoles":{"build":"Build"}}),
+    );
+    let give = json!({"name":"projects_role","arguments":{"projectId":team.project,"role":"build","session":worker}});
+    let promote = json!({"name":"projects_orchestrate","arguments":{"projectId":team.project,"session":worker}});
+    let server = format!("{ONO} mcp handoff");
+    let ask = |agent: &str, n: usize, change: &Value, command: &str| {
+        let request = format!("role-{n}");
+        team.prompt(
+            agent,
+            &request,
+            &format!("READ change_role {change} {command}"),
+        );
+        let answer: Value = until("the role answer", PATIENCE, || {
+            let lines = fs::read_to_string(team.rig.file("reads.jsonl")).ok()?;
+            serde_json::from_str(lines.lines().nth(n)?).ok()
+        });
+        team.until_state(agent, &request, "completed");
+        team.until_status(agent, "idle");
+        let result = &answer["result"];
+        (
+            result["isError"].as_bool().unwrap(),
+            result["content"][0]["text"].as_str().unwrap().to_owned(),
+        )
+    };
+    let script = team.rig.file("indirect");
+    fs::write(&script, format!("#!/bin/sh\n{server}\n:\n")).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let (failed, why) = ask(&boss, 0, &give, &script.display().to_string());
+    assert!(
+        failed && why.contains("has not started this itself"),
+        "{why}"
+    );
+    let (failed, why) = ask(&worker, 1, &promote, &server);
+    assert!(failed && why.contains("forbidden"), "{why}");
+    assert!(!ask(&boss, 2, &promote, &server).0);
+    let (failed, why) = ask(&boss, 3, &give, &server);
+    assert!(failed && why.contains("forbidden"), "{why}");
+    assert!(!ask(&worker, 4, &give, &server).0);
+    let now = team
+        .cloud
+        .tool("projects_get", &json!({"projectId":team.project}));
+    assert_eq!(now["project"]["roleBindings"]["build"]["id"], worker);
+    assert_eq!(now["project"]["orchestrator"]["id"], worker);
+}
+
 /// Only Claude Code is scripted. The sign, socket, store and host
 /// connection are the ones used by a launched agent.
 #[test]

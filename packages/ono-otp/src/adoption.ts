@@ -6,6 +6,7 @@ import { command, isRefusal, live, monitor } from "#otp/agents";
 import { invalid, notFound, sameTarget, type Draft, type Refusal, type Target } from "#otp/draft";
 import { holderOf, ORCHESTRATOR } from "#otp/holders";
 import { readLabel } from "#otp/label";
+import { checkChange } from "#otp/role-changes";
 import { promote, supervise } from "#otp/roles";
 
 type Args = Commands["agents_adopt"]["args"];
@@ -14,6 +15,10 @@ type Args = Commands["agents_adopt"]["args"];
 export function adopt(draft: Draft, args: Args): Refusal {
   const { agentId, host, projectId, orchestrator = false } = args;
   const known = draft.next.sessions.get(agentId);
+  if (orchestrator) {
+    const denied = checkChange(draft, projectId ?? known?.assignment.projectId ?? null, ORCHESTRATOR, agentId);
+    if (denied) return denied;
+  }
   if (known) return known.host === host ? again(draft, known, args) : notFound("session", agentId);
   if (draft.next.hosts.get(host)?.online === false) return { code: "unavailable", reason: `Host ${host} is offline.` };
   const listed = draft.next.found.get(host) ?? [];

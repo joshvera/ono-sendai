@@ -1,7 +1,7 @@
 // One account: its state, its hosts' connections, and the HTTP interface to both.
 import { DurableObject } from "cloudflare:workers";
 import type { DurableObjectState, WebSocket } from "@cloudflare/workers-types";
-import { adoptionIssue, explainAdoption } from "ono-mcp";
+import { adoptionIssue, callTool, explainAdoption } from "ono-mcp";
 import type {
   Command, ContractError, Effect, HistoryPage, HistoryProblem, HistoryReader, HistoryRequest, HostFeature, Input, Queries, Result, RestartAnswer,
   Session,
@@ -18,7 +18,7 @@ import { AccountOtp } from "#worker/otp";
 import { json, Malformed } from "#worker/parse";
 import { answerInbox } from "#worker/inbox";
 import { answer, clear, CLOSE, decision, FEATURES_HEADER, featuresOf, parseHostMessage, sessionsOf, SILENCE_MS } from "#worker/protocol";
-import type { Adopt, Answer, Decision, HostMessage, LookUp, WorkerMessage } from "#worker/protocol";
+import type { Adopt, Answer, Decision, HostMessage, LookUp, RoleChange, WorkerMessage } from "#worker/protocol";
 import { Questions } from "#worker/questions";
 import type { Question } from "#worker/questions";
 import { Store } from "#worker/store";
@@ -106,7 +106,7 @@ export class Account extends DurableObject {
     let hasText = false;
     const response = await handleMcp(request, new AccountOtp({
       machine: this.#machine,
-      run: command => this.#apply({ type: "command", command }),
+      run: command => this.#apply({ type: "command", command, caller: reader }),
       ask: command => this.#ask(command),
       history: async args => {
         const page = await this.#history(reader, args);
@@ -277,6 +277,11 @@ export class Account extends DurableObject {
       send(socket, { type: "restart_result", request: message.request, ...answer });
       return;
     }
+    if (message.type === "role_change") {
+      const answer = (error: string | null) => send(socket, { type: "role_change_result", request: message.request, error });
+      void this.#changeRole(socket, host, message).then(answer, () => answer("Unknown outcome. Check the project before trying again."));
+      return;
+    }
     if (message.type === "inbox") {
       const answer = answerInbox(this.#machine.state, host, message, input => this.#apply(input));
       send(socket, { type: "inbox_result", request: message.request, answer });
@@ -291,6 +296,39 @@ export class Account extends DurableObject {
     if (!result.ok && message.type === "event") {
       send(socket, { type: "refused", session: message.event.session, id: message.event.id, error: result.error });
     }
+  }
+
+  /** An authenticated host vouches for its own current tab only. Never forward raw fields into a command. */
+  async #changeRole(socket: WebSocket, host: string, { session, project, change }: RoleChange): Promise<string | null> {
+    const current = () => {
+      const tab = this.#workerOn(host, session);
+      return !linkOf(socket).retired && socket.readyState === OPEN && tab && !tab.ended && tab.assignment.projectId === project;
+    };
+    if (!current()) return "This is not a current tab of this project on this host.";
+    const denied = { ok: false, error: { code: "forbidden" } } satisfies Result<never>;
+    const member = (id: string) => this.#machine.state.sessions.get(id)?.assignment.projectId === project;
+    const here = (command: Command) => {
+      switch (command.name) {
+        case "agents_delete": return member(command.args.agentId);
+        case "projects_create":
+        case "projects_move": return command.args.sessions?.every(member) === true;
+        case "projects_update":
+        case "projects_role":
+        case "projects_orchestrate": return command.args.projectId === project;
+        default: return false;
+      }
+    };
+    const otp = new AccountOtp({
+      machine: this.#machine,
+      // Resolving session selectors can yield. Check again at the transition, against the same state as the role rule.
+      run: command => current() && command.name === change.name && here(command)
+        ? this.#apply({ type: "command", command, caller: { host, tab: session } }) : denied,
+      ask: async () => denied,
+      history: async () => denied,
+    });
+    const outcome = await callTool(otp, change);
+    if (!outcome.ok) return outcome.error.message;
+    return outcome.result.isError ? JSON.stringify(outcome.result.structuredContent.error) : null;
   }
 
   /** For `ono adopt`. What a person got wrong is an answer, and no reason to close the connection. */

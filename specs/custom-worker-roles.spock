@@ -3346,3 +3346,96 @@ model user_only_gains_nothing_by_a_claim {
     ..user_only;
     const BELIEVES_A_CLAIM = true;
 }
+
+// A2. The same steps and observations as role_holder, with the caller supplied outside the tool arguments.
+test from_above_drive {
+    ..role_holder_drive;
+    model = from_above;
+    args = ["from_above"];
+    seeds = 256;
+    disabled_every = 1;
+}
+
+test token_can_assign {
+    ..from_above_drive;
+    args = ["from_above", "token_can_assign"];
+    expect = diverges;
+}
+
+test viewer_cannot_assign {
+    ..from_above_drive;
+    args = ["from_above", "viewer_cannot_assign"];
+    expect = refused_enabled;
+}
+
+test orchestrator_cannot_assign {
+    ..from_above_drive;
+    args = ["from_above", "orchestrator_cannot_assign"];
+    expect = refused_enabled;
+}
+
+test holder_cannot_resign {
+    ..from_above_drive;
+    args = ["from_above", "holder_cannot_resign"];
+    expect = refused_enabled;
+}
+
+test holder_can_transfer {
+    ..from_above_drive;
+    args = ["from_above", "holder_can_transfer"];
+    expect = diverges;
+}
+
+test suspended_has_a_vote {
+    ..from_above_drive;
+    args = ["from_above", "suspended_has_a_vote"];
+    expect = diverges;
+}
+
+test suspended_is_unprotected {
+    ..from_above_drive;
+    args = ["from_above", "suspended_is_unprotected"];
+    expect = diverges;
+}
+
+test last_is_unprotected {
+    ..from_above_drive;
+    args = ["from_above", "last_is_unprotected"];
+    expect = diverges;
+}
+
+test anybody_can_promote {
+    ..from_above_drive;
+    args = ["from_above", "anybody_can_promote"];
+    expect = diverges;
+}
+
+test anybody_can_bind {
+    ..from_above_drive;
+    args = ["from_above", "anybody_can_bind"];
+    expect = diverges;
+}
+
+test anybody_can_move {
+    ..from_above_drive;
+    args = ["from_above", "anybody_can_move"];
+    expect = diverges;
+}
+
+test anybody_can_delete {
+    ..from_above_drive;
+    args = ["from_above", "anybody_can_delete"];
+    expect = diverges;
+}
+
+test anybody_can_archive {
+    ..from_above_drive;
+    args = ["from_above", "anybody_can_archive"];
+    expect = diverges;
+}
+
+test anybody_can_drop_a_role {
+    ..from_above_drive;
+    args = ["from_above", "anybody_can_drop_a_role"];
+    expect = diverges;
+}

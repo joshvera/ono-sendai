@@ -27,8 +27,17 @@ export type LookUp = { session: string; project: string; wanted: readonly Wanted
 /** In one `look_up`. onod asks again for the rest: see MOST_LOOK_UPS in crates/onod/src/handoff.rs. */
 export const MOST_LOOK_UPS = 100;
 
+// The same public arguments as the remote tools. The account parses them with ono-mcp.
+// Adoption can only fill a vacancy, in which case only the viewer can give the role.
+const change = object({
+  name: oneOf("projects_orchestrate", "projects_role", "projects_move", "projects_create", "projects_update", "agents_delete"),
+  arguments: record,
+});
+export type RoleChange = { type: "role_change"; request: string; session: string; project: string; change: ReturnType<typeof change> };
+
 /** From onod. */
 export type HostMessage =
+  | RoleChange
   | InboxMessage
   | HostReport
   | { type: "event"; event: Event }
@@ -47,6 +56,7 @@ export type HostMessage =
 
 /** To onod. */
 export type WorkerMessage =
+  | { type: "role_change_result"; request: string; error: string | null }
   | { type: "inbox_result"; request: string; answer: InboxAnswer }
   | Exclude<Effect, { type: "alarm" | "elicit" }>
   | Extract<Effect, { type: "elicit" }> & { request: string }
@@ -279,6 +289,7 @@ export function parseHostMessage(source: string): HostMessage {
     case "ask_unresolved": return { type: from.type, ...object({ request: text, session: text })(value, at) };
     case "decide": return { type: from.type, ...object({ request: text, decision })(value, at) };
     case "restart": return { type: from.type, ...object({ request: text, session: text, apply: flag })(value, at) };
+    case "role_change": return { type: from.type, ...object({ request: text, session: text, project: text, change })(value, at) };
     case "inbox": return { type: from.type, ...object({ request: text, session: text, project: text, query })(value, at) };
     case "look_up": return { type: from.type, ...object({
       request: text, session: text, project: text, wanted: atMost(MOST_LOOK_UPS, wanted),
@@ -308,6 +319,7 @@ export function sessionsOf(message: HostMessage): readonly string[] {
     case "ask_unresolved":
     case "decide":
     case "restart":
+    case "role_change":
     case "inbox":
     case "look_up":
     case "elicit_result": return [];

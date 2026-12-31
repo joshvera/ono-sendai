@@ -67,6 +67,9 @@ the role's holder has taken a wake, and `catchingUp` the hosts that have just co
 its session is being deleted, or its project is archived. A step that clears a role, or refuses because somebody has it, goes by what is
 stored (`storedFor`, `rolesStoredFor`), or that role would come back to a session that is gone. `lastHolders` is for `ono restart` alone.
 
+`role-changes.ts` checks the verified caller against the live holders before the command. To decide which roles are at stake it reads both
+maps from `storedIn`, including suspended and last holders. Missing evidence has only the rights of an account token.
+
 ## Drive models
 
 From the repository root:
@@ -94,7 +97,7 @@ fails if it no longer occurs exactly once.
 | `specs/failure-causes.spock` | itself, through `drive/causes.mjs` | Everything onod does to find a cause, failed attempts, wakes that are given up on, a handover while a wake is open |
 | `specs/one-copy.spock` | itself, through `drive/copies.mjs` | Every reason to refuse but `working`, `settled` and `cleared` (as `confirmed`), a socket that is replaced without a break, attempts that are given up on, links, time, the end of the session |
 | `specs/role-instructions.spock` | itself, through `drive/role-instructions.mjs` | The exact words, the project's name, the limit on the length, adoptions, and how `onod` brings the text into the conversation (`specs/assignment.spock`) |
-| `specs/custom-worker-roles.spock` | itself, through `drive/custom-worker-roles.mjs`, `drive/role-holder.mjs` and `drive/role-texts.mjs` | Who may change a role (its part A2, not built), adoptions, and what an older `ono-worker` tells anybody after a rollback. Its steps are done by hand on what is stored |
+| `specs/custom-worker-roles.spock` | itself, through `drive/custom-worker-roles.mjs`, `drive/role-holder.mjs`, `drive/role-texts.mjs` and `drive/from-above.mjs` | Caller verification by the host and worker, adoptions, and what an older `ono-worker` tells anybody after a rollback. Its steps are done by hand on what is stored |
 | `placement` | `specs/placement.spock` | A person dragging a tab: ono-otp never hears of it |
 
 Each model is a bounded projection, and none covers what crosses two of them:
