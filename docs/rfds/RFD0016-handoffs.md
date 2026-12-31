@@ -272,7 +272,7 @@ A spec of its own, with `publish` as one step, since `specs/handoff-store.spock`
 
 ## 10. Amendment: how ono asks a project
 
-- Status: Proposed on 2026-12-30. An independent critic of another model found nothing to cut, and accepted it in the second round, after four changes. A review against the code then asked for changes in five points, three of them serious. They are made here and not reviewed again. There is no model and no code
+- Status: Proposed on 2026-12-30. An independent critic of another model found nothing to cut, and accepted it in the second round, after four changes. A review against the code then asked for changes in five points, three of them serious. They were made, and approved on the same day. There is no model and no code
 
 ### The problem
 

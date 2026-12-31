@@ -1,6 +1,6 @@
 # RFD 0017: a role's inbox
 
-- Status: Draft, for review. The rules were accepted by an independent critic of another model after four rounds. This text was reviewed, and tightened after that by a second design for the tools: a repeat compares the whole request, a result names the accepted offer, and `read` also reads one task. Those changes were reviewed too. A model was written from an earlier version, and is in review. What it found is taken in here. A review of that asked for changes, which are made and not reviewed again yet. Nothing is built
+- Status: Draft, for review. The rules were accepted by an independent critic of another model after four rounds. This text was reviewed, and tightened after that by a second design for the tools: a repeat compares the whole request, a result names the accepted offer, and `read` also reads one task. Those changes were reviewed too. A model was written from an earlier version and approved. What it found is taken in here, and so are two more reviews, the last of the caller rules in section 3. All of it was approved on 2026-12-30. The model does not have the latest rules yet. Nothing is built
 - Date: 2026-12-30
 - Step 2 of [RFD 0016](RFD0016-handoffs.md). Builds on how a caller is identified in [RFD 0013](RFD0013-report-status.md)
 - Model: `specs/handoff-inbox.spock`, from sections 2 and 4, reviewed before any code
@@ -250,7 +250,7 @@ Then the real `ono-otp`, `onod` and store are driven with the steps that the mod
 
 ## 9. Amendment: a worker hands in what it did
 
-- Status: Proposed on 2026-12-30. An independent critic of another model found it needed, and asked for changes twice. The three of the first round are closed. The one of the second, that `answer` must not mix two things, is made here as it proposed, and it has not read that again. After that the section was fitted to the reviewed wording of rules 2 to 6. A review found that repair sound and asked for a missing mutant and some details, which are made here. There is no model and no code. The inbox can be built without it
+- Status: Proposed on 2026-12-30. An independent critic of another model found it needed, and asked for changes twice. The three of the first round are closed. The one of the second, that `answer` must not mix two things, was made as it proposed. A reviewer found that sound, asked for a missing mutant and some details, and approved the section on the same day. There is no model and no code. The inbox can be built without it
 
 ### The problem
 
