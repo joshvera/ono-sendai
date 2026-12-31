@@ -61,7 +61,7 @@ One bridge outside `ono-worker` can subscribe to MCP servers and post here. Sect
 ## 2. The request
 
 ~~~text
-POST /api/projects/44fd222f-….project.0/events
+POST /api/projects/f00dcafe-….project.0/events
 Authorization: Bearer <a notifier's token>
 
 { "subject": "ci/main", "text": "Run 8123 at 1a2b3c4: failed, 2 of 14 jobs" }
@@ -162,7 +162,7 @@ As for a timer: after `unconfirmed`, or a day without an answer, a person decide
 ### The token
 
 ~~~json
-{ "account": "vera", "role": "notifier", "project": "44fd222f-….project.0", "source": "github-ci", "sha256": "…" }
+{ "account": "vera", "role": "notifier", "project": "f00dcafe-….project.0", "source": "github-ci", "sha256": "…" }
 ~~~
 
 | | `host` | `mcp` | `viewer` | `notifier` |
