@@ -195,3 +195,60 @@ not known. Its server would not be a child of the tab's agent if the teammate is
 rule would refuse it.
 
 Side effects: Claude Code kept the probe session's transcript under this worktree. The private Rex server is stopped.
+
+## Which tab a hook ran in
+
+A fourth round, the same day, for a design in which a `PreToolUse` hook tells `onod` the `tool_use_id` of a call.
+Claude Code 2.1.358 in its terminal UI, macOS. The hook ran the real `ono hook --harness claude --event …`, and
+`ONO_SOCKET` pointed at a throwaway listener that ran the real `caller::started_by` and `session_of`, with the
+`claude` of the tab as the only root. The event name told the forms apart. `report::whose` begins with `started_by`;
+its other checks are about the session and were not run here.
+
+### The hook's parent chain
+
+The same for the main agent's call and a subagent's.
+
+| Hook command | Chain above `ono` | `started_by` | `session_of` |
+|---|---|---|---|
+| `ono hook …`, the form `ono` installs | `claude` | accepted | accepted |
+| `VAR=1 ono hook …` | `claude` | accepted | accepted |
+| exec form (`command` and `args`) | `claude` | accepted | accepted |
+| `ono hook … 2>/dev/null` | shell, `claude` | **refused** (`Nested`) | accepted |
+| `ono hook …; true` or `\|\| true` | shell, `claude` | **refused** | accepted |
+| `cat \| ono hook …` | shell, `claude` | **refused** | accepted |
+
+`onod` takes hooks by `session_of` today, which accepts any descendant of the tab that is not below a second agent.
+
+### What the agent's own shell can do
+
+Run through the Bash tool by the main agent:
+
+| Command | Chain above `ono` | `started_by` |
+|---|---|---|
+| `ono hook … </dev/null` | `zsh`, `claude` | refused |
+| `true; ono hook … </dev/null` | `zsh`, `claude` | refused |
+| `exec ono hook … </dev/null` | `claude` | **accepted** |
+| `exec ono mcp < <(cat request.jsonl; sleep 2)` | `claude` | **accepted** |
+
+`exec` replaces the tool's shell, so what follows is the agent's direct child. The last row sent a `report_status`
+request written by hand. **This concerns `report_status` as it is on `main` now**, not only the planned hook: the
+caller check that `report::whose` begins with accepts such a report (that the rest of `whose` would take it for an
+adopted session is inferred). Claude Code asked for permission for that command, since it cannot check a command used
+as a file. The other three ran with an allow rule written for exactly them.
+
+### The smallest safe rule
+
+- `onod` takes a hook's word about a call only if `started_by` names a tab, and it is the tab of the call's caller.
+  `session_of` is too wide: it accepts whatever the agent's shell starts.
+- For one `tool_use_id`, "a subagent" wins over "the main agent", in whichever order they come.
+- The hook has to be one command, best in the exec form, which needs no shell at all. The shell form `ono` installs
+  passed because the shell ran its only command in its own place; a shell that does not would be refused (inferred,
+  Linux not tried). `ono hooks install` knows its own entries by `command`, so the exec form needs that changed.
+
+**What the rule does and does not do.** It stops a subagent that calls the tool as told, by mistake or not: its hook
+says `agent_id`. It does **not** stop an agent that sets out to get around it. With two `exec`s it can send a hook's
+word without `agent_id` for an id it makes up, and then a call with that id. No rule on ancestry alone can tell these
+from the real hook and server. The design should say that reports rest on the agent not doing this.
+
+**Not run:** the `exec` commands from a subagent's Bash tool (nothing suggests a difference), a background Bash
+command, other shells, Linux, and a real `onod` taking the forged report.
