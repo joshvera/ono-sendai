@@ -192,8 +192,12 @@ impl Prompts {
 
     // Sections 3 and 4: the lead of the one whose tab it is, or the orchestrator. Nobody hears of itself.
     fn responsible(self, s: Session) -> Option<Target> {
-        let is_the_roles = self.target != Only(s);
-        if !(s in self.here) || self.orchestrator_now() == Some(s) || is_the_roles && !A_ROLES_PROMPT_IS_WATCHED {
+        if self.target != Only(s) && !A_ROLES_PROMPT_IS_WATCHED { None } else { self.right_reader(s) }
+    }
+
+    // Sections 3 and 4, for a tab that is stuck.
+    fn right_reader(self, s: Session) -> Option<Target> {
+        if !(s in self.here) || self.orchestrator_now() == Some(s) {
             None
         } else {
             match self.lead[s] {
@@ -660,7 +664,7 @@ impl Prompts {
     fn somebody_else_hears_that_it_is_stuck(self) -> Bool {
         all s in self.here {
             self.is_stuck_in(s) && self.orchestrator_now() != Some(s) ==>
-                match self.responsible(s) {
+                match self.right_reader(s) {
                     None => false,
                     Some(r) => self.stored(r) != Some(s) && (self.is_told(s, r) ==> (s, r) in self.alerts || (s, self.role(r)) in self.reads),
                 }
@@ -671,7 +675,7 @@ impl Prompts {
     fn the_alarm_can_come(self) -> Bool {
         all s: Session {
             self.is_stuck_in(s) ==>
-                match self.responsible(s) {
+                match self.right_reader(s) {
                     None => true,
                     Some(r) => (s, r) in self.alerts || (s, self.role(r)) in self.reads || enabled(self.the_alarm_comes(s)),
                 }
@@ -679,7 +683,7 @@ impl Prompts {
     }
 
     fn an_alert_says_what_is_so(self) -> Bool {
-        all (s, r) in self.alerts { self.is_stuck_in(s) && self.responsible(s) == Some(r) }
+        all (s, r) in self.alerts { self.is_stuck_in(s) && self.right_reader(s) == Some(r) }
     }
 
     // Section 3: whoever has the role.
@@ -896,9 +900,9 @@ model a_removal_leaves_a_leads_prompt {
 model a_prompt_for_a_role_is_never_reported {
     ..alerts;
     const A_ROLES_PROMPT_IS_WATCHED = false;
-    invariants = [Prompts::somebody_else_hears_that_it_is_stuck];
+    invariants = [Prompts::the_alarm_can_come];
     step_properties = [];
-    expect = invariant(Prompts::somebody_else_hears_that_it_is_stuck);
+    expect = invariant(Prompts::the_alarm_can_come);
 }
 
 model what_one_reader_was_told_counts_for_the_next {
@@ -951,7 +955,7 @@ model the_orchestrator_is_alerted_again_as_a_lead {
     expect = invariant(Prompts::no_session_is_alerted_twice);
 }
 
-// Section 3 does not say these two. The alert waits while another lead is named.
+// The alert waits while another lead is named.
 model a_former_orchestrator_counts_as_told_of_what_it_never_read {
     ..alerts;
     const A_WAITING_ALERT_COUNTS_FOR_WHO_GETS_IT = false;

@@ -16,6 +16,9 @@
 // name. `Applies` has three changes. A supervisor of an agent in here that is in another project is not modeled here: when it ends, that project's
 // orchestrator hears of the agent, or nobody does. `leads-rollback.spock` has that.
 //
+// In `Silences` whoever asked by name counts as told if its report was one with that of its role, and the role went to somebody else before it was
+// read. That is so today. If such a session gets a lead with a first team, that lead counts as told as well, and no property complains of it.
+//
 // Not modeled here: spawned roles and `max` (step 3), how long texts are (`role_texts` in `custom-worker-roles.spock`), a session that is
 // being deleted (`role_holder` there), what a supervision is limited to (`on`, `once`), and how a wake is typed (`wake-batching.spock`).
 
@@ -762,11 +765,14 @@ impl Hears {
         let holders = self.holders_in(orchestrator);
         let is_vacant = holders[orchestrator] == None;
         let have = {h for h: Session if exists l in leads { holders[l] == Some(h) }};
-        let joins = {w -> if w in have || !self.is_running(w) || self.status[w] != Runs {
-            ({})
+        let can_join = {w for w: Session if !(w in have) && self.status[w] == Runs};
+        let joins = {w -> if w in can_join && !(A_NEW_LEAD_LEAVES_THE_AGENTS_OF_OTHERS && self.lead[w] != None) {
+            self.asked_by_new_leads(w, new, holders)
         } else {
-            self.asked_by_new_leads(w, if A_NEW_LEAD_LEAVES_THE_AGENTS_OF_OTHERS && self.lead[w] != None { {} } else { new }, holders)
+            ({})
         } for w: Session};
+        // The same by the text alone, for the history.
+        let is_to_join = {w -> if w in can_join && self.lead[w] == None { self.asked_by_new_leads(w, new, holders) } else { ({}) } for w: Session};
         let becomes = {h for h: Session if exists l in new { holders[l] == Some(h) }};
         // At most one, or it is refused.
         let lead_of = {w -> if joins[w] == {} { self.lead[w] } else { Some(choose l in joins[w] { true }) } for w: Session};
@@ -796,12 +802,9 @@ impl Hears {
             lead: {w -> if w in becomes { None } else { lead_of[w] } for w: Session},
             supervisions: (self.supervisions - drops)
                 | {(w, LeadOf(l)) for w: Session, l: Lead if lead_of[w] == Some(l) && joins[w] != {}},
-            meant: {w -> match lead_of[w] {
-                Some(l) => if joins[w] != {} { ToItsLead(l) } else { self.meant[w] },
-                None => self.meant[w],
-            } for w: Session},
+            meant: {w -> if is_to_join[w] == {} { self.meant[w] } else { ToItsLead(choose l in is_to_join[w] { true }) } for w: Session},
             // Whoever asked for it hears of it as its lead now.
-            asked: {(w, by) for (w, by) in self.asked if !(exists l in joins[w] { holders[l] == Some(by) })},
+            asked: {(w, by) for (w, by) in self.asked if !(exists l in is_to_join[w] { holders[l] == Some(by) })},
         };
         // The holders of new leads stop being supervised for a role. What each of the others is told changes too.
         let led = {(w, t) for (w, t) in set.supervisions if w in becomes && match t {
@@ -1999,7 +2002,7 @@ const REMOVAL_BRINGS_NO_KNOWN_SILENCE: Bool;
 // if the new one knows of the silence already.
 const A_WAITING_REPORT_COUNTS_FOR_WHO_GETS_IT: Bool;
 const ANOTHER_ORCHESTRATOR_GETS_NO_KNOWN_SILENCE: Bool;
-// The RFD does not say this. Whoever reads of the silence by name may hold a role, and that counts as told from then on.
+// Section 3. Whoever reads of the silence by name may hold a role, and that counts as told from then on.
 const WHAT_ITS_HOLDER_READ_BY_NAME_COUNTS: Bool;
 // Bound: a session has asked for the agent by name.
 const HAS_AN_ASKER: Bool;
@@ -2149,7 +2152,8 @@ impl Silences {
         require role != {} || asker != {};
         let marked = Silences {
             ..self,
-            waits: self.waits | role | {a for a in asker if !(exists r in role { self.who(r) == self.who(a) })},
+            // In an archived project nobody is a role's reader, so both wait.
+            waits: self.waits | role | {a for a in asker if self.archived || !(exists r in role { self.who(r) == self.who(a) })},
             told: self.told | asker | (if TOLD_IS_KEPT == ForEachRole { {self.mark(r) for r in role} } else { {} }),
         };
         (if role == {} || TOLD_IS_KEPT == ForEachRole {
@@ -2167,14 +2171,11 @@ impl Silences {
         let mine = {r for r in self.waits if self.who(r) == Some(s) && !(self.archived && self.is_a_role(r))};
         require mine != {};
         let roles = {self.role(r) for r in mine if self.is_a_role(r)};
-        let own = match self.role_of(s) {
-            Some(r) => if WHAT_ITS_HOLDER_READ_BY_NAME_COUNTS && TOLD_IS_KEPT == ForEachRole { {r} } else { {} },
-            None => ({}),
-        };
+        let own = {r for r: Reader if self.role_of(s) == Some(r)};
         Silences {
             ..self,
             waits: self.waits - mine,
-            told: self.told | {self.mark(r) for r in own},
+            told: self.told | (if WHAT_ITS_HOLDER_READ_BY_NAME_COUNTS && TOLD_IS_KEPT == ForEachRole { {self.mark(r) for r in own} } else { {} }),
             remember: self.remember | {s},
             heard: self.heard | roles | own,
             knows: self.knows | {s},
@@ -2483,7 +2484,7 @@ model a_removal_brings_a_silence_that_the_orchestrator_knows {
     expect = invariant(Silences::no_session_is_told_twice);
 }
 
-// Section 3 does not say these two. The report waits while another lead is named.
+// The report waits while another lead is named.
 model a_former_orchestrator_counts_as_told_of_what_it_never_read {
     ..silences;
     const A_WAITING_REPORT_COUNTS_FOR_WHO_GETS_IT = false;
@@ -2498,7 +2499,7 @@ model another_orchestrator_gets_a_silence_that_it_knows {
     expect = invariant(Silences::no_session_is_told_twice);
 }
 
-// Nor this one. A lead has read of an agent for which it had asked by name, and then the agent is given to it.
+// A lead has read of an agent for which it had asked by name, and then the agent is given to it.
 model whoever_asked_by_name_hears_again_as_its_lead {
     ..silences_that_somebody_asked_for;
     const WHAT_ITS_HOLDER_READ_BY_NAME_COUNTS = false;
