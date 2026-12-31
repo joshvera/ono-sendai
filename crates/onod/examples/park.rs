@@ -299,6 +299,8 @@ fn write_log(dir: &Path) -> Outcome<()> {
 struct Driver {
     // Before its files.
     engine: Option<Engine>,
+    /// Waits for the next event from Rex, without a step of onod.
+    next_event: Option<Box<dyn Fn()>>,
     rex: RexServer,
     dir: Directory,
     own: ProcessIdentity,
@@ -335,6 +337,7 @@ impl Driver {
         write_log(&dir.0)?;
         let mut driver = Self {
             engine: None,
+            next_event: None,
             rex,
             dir,
             own,
@@ -387,13 +390,15 @@ impl Driver {
     fn until(&mut self, what: &str, done: impl Fn(&Session) -> bool) -> Outcome<()> {
         let deadline = Instant::now() + LIMIT;
         loop {
-            let engine = self.engine()?;
-            let (has_rex, _) = engine.step()?;
-            if has_rex.is_some() && done(engine.log().session("s")?) {
+            let (queue, _) = self.engine()?.step()?;
+            if let Some(queue) = queue
+                && done(self.session()?)
+            {
+                self.next_event = Some(Box::new(move || queue.wait(LIMIT)));
                 return Ok(());
             }
             if Instant::now() > deadline {
-                let session = serde_json::to_string(engine.log().session("s")?)?;
+                let session = serde_json::to_string(self.session()?)?;
                 let journal = fs::read_to_string(self.dir.0.join("state/onod.log"))?;
                 return Err(format!("onod never knew of {what}: {journal}{session}").into());
             }
@@ -506,6 +511,11 @@ impl Driver {
     }
     fn begins(&mut self) -> Outcome<()> {
         self.rex.says("working");
+        // So that onod hears of the turn before it finds out anything else, such as the tab's
+        // process after a restart. This is the harder order for the turn's hooks.
+        if let Some(wait) = &self.next_event {
+            wait();
+        }
         self.until("the turn", |s| s.turn().is_some())
     }
     fn ends(&mut self) -> Outcome<()> {
