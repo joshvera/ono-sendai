@@ -38,7 +38,7 @@ In this text, *Research* is the role that offers and *Eng* the role that the tas
 
 **2. A write.**
 
-1. `onod` finds the caller's tab from its process, never from what it says. In doubt it refuses.
+1. `onod` finds the caller's tab from its process, never from what it says, and checks that the tab's main agent made the call (section 3). In doubt it refuses.
 2. `onod` stores the text durably.
 3. `onod` asks `ono-otp` to commit. In **one transition** `ono-otp` looks up the operation ID, checks that this session holds the needed role now, checks the task's state and, for all but a challenge, that its head is still the one the caller named, appends the entry, and notes a hint for the role that it concerns (rule 4).
 
@@ -92,20 +92,42 @@ So a task that is not closed is always on one role's list. Hints go to the role 
 
 **6. Hints.** One "your inbox changed" for each role, merged, with no text of an entry. A lost one loses nothing, because every start, transfer and normal wake reads the inbox first. It must never go to `unresolved`, where a person has to settle it.
 
-## 3. Codex
+## 3. Which agent in a tab calls
 
-RFD 0013 refuses Codex. The inbox needs it, since a role can be held by a Codex agent.
+The caller check of RFD 0013 finds the tab. A tab can have several agents: the main agent, which can hold a role, and its subagents, which cannot. **A write needs both: the tab's own agent process as the parent of the server, and a sign that the main agent made the call.** Without the sign it is refused. Reads need no sign, since any session of the project may read.
 
-**The caller check works for the main agent** of a Codex that runs in a tab with `--no-daemon` ([probe](../research/2026-12-30-codex-caller.md)). The rule of `caller.rs`, as it is, accepted its server after a start, a resume, a launch through npm's `codex`, and after the server was killed and started again. It refused the servers of Codex's shared background service.
+Everything here that is "seen" is in [the probe](../research/2026-12-30-codex-caller.md). None of it is built.
 
-**It does not tell a subagent or Codex's approval reviewer from the main agent.** A subagent has a server of its own that is also a child of the tab's Codex, so the check accepts it. What is needed:
+**Codex.** RFD 0013 refuses it. The inbox needs it, since a role can be held by a Codex agent.
 
-- For a caller that `onod` has found to be Codex, and only for Codex: `ono mcp` passes on the **value** of `thread_source` in `x-codex-turn-metadata`, and `onod` refuses every call that is not marked as the main thread's. Today it passes on only the names of the keys. **A call without the mark is refused too.** The mark can only refuse. What a call of the main agent really carries has to be probed first.
-- `report::whose` takes Codex, `onod` launches it with `--no-daemon`, and `env_vars` passes `ONO_SOCKET` to the server. A Codex that runs in the shared background service stays refused, also if ono adopted it.
+- The rule of `caller.rs`, as it is, accepted the server of a Codex that runs in a tab with `--no-daemon`: after a start, a resume, a launch through npm's `codex`, and after the server was killed and started again. It refused the servers of Codex's shared background service.
+- A subagent has a server of its own that is also a child of the tab's Codex, so that check accepts it. But each call says whose it is. **A write passes only if `thread_source` in `x-codex-turn-metadata` is exactly `user`.** It was that for the main agent, and `subagent` for a subagent. Any other value is refused, and so is a call that lacks the value, the key or the object.
+- The approval reviewer has no MCP servers, so it cannot call (read in Codex's source, not run).
+- To build: `ono mcp` passes on that value, and not only the names of the keys as today. `report::whose` takes Codex, `onod` launches it with `--no-daemon`, and `env_vars` passes `ONO_SOCKET` to the server. A Codex that runs in the shared background service stays refused, also if ono adopted it.
 
-The check finds a process and not an intent. A command that a shell of the agent `exec`s is a direct child of the agent, and passes. Such a call has no mark from Codex, so it is refused, unless somebody makes one up. That is outside of what this protects against (section 7).
+**Claude Code.** The call alone does not tell: the main agent and a subagent call through the same process, with the same keys. A `PreToolUse` hook does. Its input has an `agent_id` only for a subagent, and its `tool_use_id` is the call's `claudecode/toolUseId`. That was so in the terminal UI for the main agent, also after `/compact`, after a resume and in a turn that a background agent had opened, and for foreground, background and forked subagents, a workflow agent and a teammate in the same process.
 
-Not tried: a subagent, the model's own shell tool and what its sandbox lets through, a `codex` that this shell starts, a call that is abandoned by a time limit or by the end of the session, an adopted agent, npm's launcher where it has to keep `node` as the parent, Linux, remote hosts, and other versions of Codex. Until the mark is probed and checked, Codex stays refused.
+**So `onod` accepts a write only if the hook has vouched for it:**
+
+1. The hook tells `onod` the `tool_use_id`, and that there was no `agent_id`. It runs to its end before the call reaches the server.
+2. `ono mcp` passes on the call's `claudecode/toolUseId`.
+3. `onod` accepts an ID **once**, only for the session whose tab the hook ran in, and only for a short time. It keeps such IDs in memory. If it was restarted in between, the call is refused and made again.
+
+A repeated call has a new `tool_use_id` and runs the hook again, so using an ID once blocks no honest repeat. Whether it is an exact repeat is judged after that, by the operation ID (rule 3).
+
+A hook that refuses subagents by itself would be less to build, but it fails open: where hooks are turned off, every subagent passes and `onod` cannot tell. With the rule above, no hook means no write.
+
+The vouching gets a spec and a drive of its own. How `onod` finds the tab of the hook's process has to be shown there first.
+
+**What this does not stop.** It finds a process and not an intent. A command that a shell of the agent `exec`s is a direct child of the agent and passes the first check. The signs come from the caller's side, so such a command can make them up. That is outside of what this protects against (section 7).
+
+**Not tried.**
+
+- Both: the model's own shell tool and what its sandbox lets through, an adopted agent, Linux, remote hosts, other versions.
+- Codex: a `codex` that its shell starts, a call from `/review` or a side chat, a call that is abandoned by a time limit or by the end of the session, npm's launcher where it has to keep `node` as the parent.
+- Claude Code: a teammate in a process of its own, compaction that starts by itself, a `/fork` typed by a person, a subagent of a subagent, a subagent that is resumed.
+
+Until its sign is built and checked, writes from a harness are refused.
 
 ## 4. The model
 
@@ -153,7 +175,7 @@ Then the real `ono-otp`, `onod` and store are driven with the steps that the mod
 ## 7. What it does not do
 
 - **It proves who writes and that they hold the role, not that they got it rightly.** Any agent with the account's token can still give a role to a session, also to itself. That needs a rule of its own before live use.
-- **It cannot tell a subagent of Claude Code from its main agent** (RFD 0013). A subagent could decline in the role's name. A hook has to stop that before live use. For Codex the mark in section 3 has to.
+- **It does not stop the main agent's own shell.** Section 3 refuses subagents, which could otherwise decline in the role's name. A command of the agent's shell that makes up the sign of a main agent passes. RFD 0013 has the same limit.
 - It starts nothing, and does not limit how much is started.
 - It is for roles of one project whose holders are on the machine that has the store. Workers without a named role, other projects, Pi and `agy` are left out.
 - It does not protect against a hostile process of the same user, which can change the store itself.
