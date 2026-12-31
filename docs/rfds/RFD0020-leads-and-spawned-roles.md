@@ -22,9 +22,11 @@ Today a project has one role that others report to, the orchestrator's. So a sec
 - `eng` and `research` are fixed. The roles below them are spawned.
 - Point 4 above.
 
+- The orchestrator hears when another lead is blocked, has failed or is silent (section 3). Otherwise nobody but the user would notice that `research` hangs. The price: a question that `research` asks the user can wake `eng` too.
+- The team file is TOML, with the crate `toml` as a new dependency of `ono`. JSON has no comments, and YAML's usual crate for Rust is no longer maintained.
 - The roles of the first team: [`docs/teams/ono-sendai`](../teams/ono-sendai/README.md).
 
-The rest is proposed here. Section 9 lists what the user still has to decide.
+The rest is proposed here. Section 9 lists what is open.
 
 ## 1. What there is today
 
@@ -346,16 +348,9 @@ Until step 4 the team is set with the MCP tool `projects_team_set`.
 
 ## 9. Open
 
-For the user:
+For a probe, before step 2: whether an older `onod` can still read its own log if that has an assignment with `lead` in it. `Role` in `event.rs` has no value for what it does not know.
 
-1. **The format of the file.** This text uses TOML. It allows comments, and needs the crate `toml`, a new dependency of `ono`. JSON would need none and has no comments. YAML's usual crate for Rust is no longer maintained.
-2. **The orchestrator hears of trouble with other leads** (section 3). Otherwise nobody but the user would notice that `research` hangs. The price: a question that `research` asks the user can wake `eng` too.
-
-3. **A lead that forgets to name itself** gets no report of that agent. The orchestrator does (section 4). ono cannot do better before it can tell who calls.
-
-For a probe, before step 2:
-
-4. Whether an older `onod` can still read its own log if that has an assignment with `lead` in it. `Role` in `event.rs` has no value for what it does not know.
+A limit that stays for now: if a lead forgets to name itself, the orchestrator gets the reports of that agent (section 4). ono cannot do better before it can tell who calls.
 
 ## Not in this RFD
 
