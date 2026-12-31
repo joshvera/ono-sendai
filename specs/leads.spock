@@ -37,6 +37,8 @@ const FORMER_LEAD_IS_SUPERVISED: Bool;
 const ONE_LEAD_FOR_EACH_SESSION: Bool;
 const A_RESTART_GIVES_NO_SECOND_LEAD: Bool;
 const A_RESTART_GIVES_THE_ORCHESTRATORS_LEAD_FIRST: Bool;
+// If the texts of that one do not fit, the session gets no other lead for it.
+const WHAT_DOES_NOT_FIT_IS_NOT_REPLACED: Bool;
 const A_WAKE_KEEPS_THE_LEAD: Bool;
 const OWN_MAIL_IS_DROPPED: Bool;
 const READERS_REMEMBER: Bool;
@@ -652,11 +654,15 @@ impl Hears {
         let was_orchestrators = {l for l in self.leads() if self.is_the_orchestrators(l) && self.last[l] == Some(old)};
         // What the orchestrator is told can be too long. Then the old one stays the last holder. Two roles would be two texts, one of them too long.
         let fits = one_of(if was_orchestrators != {} { {true, false} } else { {true} });
-        let restored = open.restored(old, s, if fits || !ORCHESTRATOR_FOLLOWS_ITS_LEAD { lead } else { None });
+        let others = {l for l in self.leads() if self.last[l] == Some(old) && !self.is_the_orchestrators(l) && self.leads_of(s) == {}};
+        let instead = one_of(if WHAT_DOES_NOT_FIT_IS_NOT_REPLACED || others == {} { {None} } else { {Some(l) for l in others} });
+        let restored = open.restored(old, s, if fits || !ORCHESTRATOR_FOLLOWS_ITS_LEAD { lead } else { instead });
         let back = if fits { restored } else { Hears { ..restored, orchestrator: open.orchestrator }.tell({s}) };
         let is_orchestrator = back.told[s].is_orchestrator;
         let has_its_lead = exists l in was_orchestrators { l in back.told[s].roles };
-        let is_split = was_orchestrators != {} && self.leads_of(s) == {} && !(if fits { is_orchestrator && has_its_lead } else { !is_orchestrator && !has_its_lead });
+        // Section 2: "None" is none at all, also if it was the last holder of another lead.
+        let has_none = !is_orchestrator && !has_its_lead && back.leads_of(s) == {};
+        let is_split = was_orchestrators != {} && self.leads_of(s) == {} && !(if fits { is_orchestrator && has_its_lead } else { has_none });
         Hears { ..back, role_was_lost_in_a_restart: self.role_was_lost_in_a_restart || is_split }.done(self, None)
     }
 
@@ -1159,6 +1165,7 @@ model who_hears {
     const ONE_LEAD_FOR_EACH_SESSION = true;
     const A_RESTART_GIVES_NO_SECOND_LEAD = true;
     const A_RESTART_GIVES_THE_ORCHESTRATORS_LEAD_FIRST = true;
+    const WHAT_DOES_NOT_FIT_IS_NOT_REPLACED = true;
     const A_WAKE_KEEPS_THE_LEAD = true;
     const OWN_MAIL_IS_DROPPED = true;
     const READERS_REMEMBER = true;
@@ -1336,6 +1343,15 @@ model a_restart_gives_a_second_lead {
 model a_restart_gives_back_another_lead_than_the_orchestrators {
     ..who_hears;
     const A_RESTART_GIVES_THE_ORCHESTRATORS_LEAD_FIRST = false;
+    invariants = [Hears::a_restart_gives_back_both_or_none];
+    step_properties = [];
+    expect = invariant(Hears::a_restart_gives_back_both_or_none);
+}
+
+// It was the last holder of two leads, and the texts of the orchestrator's do not fit.
+model a_restart_gives_another_lead_for_one_that_does_not_fit {
+    ..who_hears;
+    const WHAT_DOES_NOT_FIT_IS_NOT_REPLACED = false;
     invariants = [Hears::a_restart_gives_back_both_or_none];
     step_properties = [];
     expect = invariant(Hears::a_restart_gives_back_both_or_none);
