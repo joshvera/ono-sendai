@@ -1,6 +1,8 @@
 //! A transaction replaces one session image (outbox and checkpoint together).
 //! Only the directory lock owner writes. A failed publish poisons that owner:
 //! after a rename followed by a failed sync only reopening can resolve the commit.
+mod line;
+
 use crate::{
     delivery::{Note, Place, Session},
     names::Names,
@@ -109,13 +111,6 @@ impl Log {
         if self.session(id)?.erasable() {
             self.forget(id)?;
         }
-        Ok(())
-    }
-    /// Removes the session, whatever it still has to say.
-    pub(crate) fn forget(&mut self, id: &str) -> io::Result<()> {
-        fs::remove_file(self.file(id)?)?;
-        self.directory.sync_all()?;
-        self.sessions.remove(id);
         Ok(())
     }
     /// Those that the worker has.

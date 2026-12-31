@@ -171,8 +171,9 @@ impl Engine {
         Ok(Some(result))
     }
 
-    /// Nobody asks for these any more: `ono` cannot resume what a person started.
-    pub(super) fn forget_the_ended(&mut self, now: u64) -> io::Result<()> {
+    /// Retire ended sessions started by hand after the grace period on the
+    /// awake clock. An open already under way can still name one of them.
+    pub fn forget_the_ended(&mut self, now: u64) -> io::Result<()> {
         let over = self.log.sessions().filter(|s| s.is_over());
         let over: BTreeSet<_> = over.map(|s| s.id().to_owned()).collect();
         self.forget_at.retain(|id, _| over.contains(id));
@@ -188,7 +189,7 @@ impl Engine {
 
     /// The worker refused an event of a session that it does not have. Of one that
     /// has ended nothing more can come.
-    pub(crate) fn refused_ended(&mut self, id: &str) -> io::Result<()> {
+    pub fn refused_ended(&mut self, id: &str) -> io::Result<()> {
         let session = self.log.session(id).ok();
         if session.is_some_and(|s| s.ended() && s.adoption() == Some(Adoption::Adopted)) {
             self.log.forget(id)?;

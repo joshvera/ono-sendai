@@ -48,6 +48,15 @@ shrunk trace. Build errors and missing coverage do not satisfy `diverges`.
 | report-tool | Who gets the tool for reports and who is told of it, from `specs/report-tool.spock` (`examples/report_tool.rs`): the files of `agy` as the installer writes them and as a person changes them, `Engine::opening_launch` with its command line for all four harnesses, new and resumed, agents that a person or an older onod started, changes of role, restarts, the assignment in the answer to a hook and in a typed prompt, and the hook of Claude Code that refuses a subagent's report, run from the command line. Whether an agent has the tool is read from its command line or, for `agy`, from the files at its start, not from what onod says. A second, narrower walk has only new `agy`s and their files, since the first seldom gets to each state of those. No tab is opened: the way from the launch into the log is tested with a real Rex in `src/engine.rs`, on macOS only |
 | orchestrator-autocompact | Role resolution (`self.early` over `Open.role`, never `resumed_from`) and autocompact flags/env across all four harness adapters (`examples/orchestrator_autocompact.rs`), three mutants in `drive/mutant.mjs`, plus Pi's extension auto-compact guard (`drive/pi-guard.mjs`) from `specs/orchestrator-autocompact.spock` |
 
+[`specs/handoff-line.spock`](../../../specs/handoff-line.spock) drives the first session
+lookup in RFD 0017 (r, t) through `examples/handoff_line.rs`. The first tab has ended
+and the next is opening. The driver uses the real request file, session log and the
+three ways of forgetting a session. Rex is represented by the delay before filing
+the successor, the timeout uses the awake clock supplied by the test, and an
+older daemon's deletion is simulated by unlinking a checkpoint without a note.
+The drive also interrupts a note write and checks the files after restart.
+It does not exercise a power failure or authorize a write to an inbox.
+
 `background` has an adapter of its own, `examples/background.rs`. Its processes are real ones
 from `tests/common/family.rs`, so `onod` judges real ancestry and terminals. Rex, the clock and
 Claude Code's files are simulated, and the adapter calls `background` in the order in which

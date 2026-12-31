@@ -10,6 +10,7 @@ const files = {
   mod: "crates/onod/src/delivery/mod.rs",
   status: "crates/onod/src/delivery/status.rs",
   log: "crates/onod/src/log/mod.rs",
+  line: "crates/onod/src/log/line.rs",
   opens: "crates/onod/src/opens.rs",
   names: "crates/onod/src/names.rs",
   rest: "crates/onod/src/delivery/rest.rs",
@@ -61,6 +62,19 @@ const files = {
 };
 // [module, unique expression, replacement]
 const rules = {
+  // The first session of a line, from specs/handoff-line.spock. The three paths
+  // meet in forget: erased, timed out after the last ack, refused with events left.
+  no_note_on_erase: ["line", "if let Some(first) = first {", "if let Some(first) = first.filter(|_| !self.sessions[id].erasable()) {"],
+  no_note_after_timeout: ["line", "if let Some(first) = first {", "if let Some(first) = first.filter(|_| self.sessions[id].erasable() || !self.sessions[id].is_over()) {"],
+  no_note_on_refusal: ["line", "if let Some(first) = first {", "if let Some(first) = first.filter(|_| self.sessions[id].erasable() || self.sessions[id].is_over()) {"],
+  waits_for_the_successor: ["line", "if let Some(first) = first {", "if let Some(first) = first.filter(|_| self.sessions().any(|s| s.place().and_then(|p| p.resumed_from.as_deref()) == Some(id))) {"],
+  only_the_parent_is_kept: ["line", "session: id.to_owned(),\n                first,", "session: id.to_owned(), first: id.to_owned(),"],
+  guesses_at_a_gap: ["line", "io::ErrorKind::NotFound => return Ok(None)", "io::ErrorKind::NotFound => return Ok(Some(before.to_owned()))"],
+  removes_before_saving: ["line", "self.save_first(id, &file, first)?;\n        fs::remove_file(&file)?;", "fs::remove_file(&file)?; self.save_first(id, &file, first)?;"],
+  drops_a_sessions_note: ["line", ".chain(opening)", ".take(0).chain(opening)"],
+  drops_a_pending_opens_note: ["line", ".chain(opening)", ".chain(opening.take(0))"],
+  keeps_unused_notes: ["line", "&& !needed.contains(&path)", "&& false"],
+  a_cycle_has_a_first: ["line", "if !seen.insert(session.id()) {\n                return Ok(None);", "if !seen.insert(session.id()) { return Ok(Some(session.id().to_owned()));"],
   // The reading tools for handoffs, from specs/handoff-reads.spock.
   anything_in_the_tab_reads_records: ["handoff", "caller::started_by(caller, roots)", "caller::session_of(caller, roots)"],
   an_ended_session_reads_records: ["handoff", ".filter(|s| !s.ended())", ""],
@@ -624,6 +638,8 @@ if (isOfOno) {
   copy("crates/onod/examples/handoff_adapter/asking.rs");
   copy("crates/onod/examples/handoff_adapter/runs.rs");
   copy("crates/onod/tests/common/adapters.rs");
+} else if (model === "handoff_line") {
+  copy("crates/onod/examples/handoff_line.rs", "crates/onod/examples/" + example + ".rs");
 } else if (["handoff_reads", "a_prompt_is_out", "a_revision_is_lost"].includes(model)) {
   copy("crates/onod/examples/handoff_reads.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/records.rs");

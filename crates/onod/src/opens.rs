@@ -158,6 +158,12 @@ impl Opens {
     /// Open the log first: its lock makes this the only writer.
     pub fn open(state: &Path, own: &str, log: &Log) -> io::Result<Self> {
         let requests = Requests::open(state, log)?;
+        // A tab can still open from a session forgotten since the request.
+        // Only now do we have both sets of references to the first-session notes.
+        let predecessors = requests
+            .opening()
+            .filter_map(|(request, _)| requests.plan(request)?.resumed_from.as_deref());
+        log.prune_first_sessions(predecessors)?;
         // onod stopped before it knew what became of these.
         let opening = requests.opening();
         let waiting: BTreeMap<_, _> = opening

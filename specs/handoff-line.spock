@@ -1,0 +1,288 @@
+// RFD 0017, rule 4 (r, t). The local part of Inbox::first_of and onod_forgets
+// in handoff-inbox.spock, split at the two places where a restart matters.
+// A ended. B is opening from A. Once B is on file it ends and C starts
+// opening from B. A may be forgotten while B is still opening, likewise B
+// while C is opening. A person started A and it was adopted. Only A can
+// disappear by all three routes. An older daemon may forget A without a note.
+//
+// Only sessions are listed. A note says which session was first, even if
+// that first one is gone too. 0 means unknown or no file, 1 means A, 2 B.
+// The driver sees files, pending requests, and the answers for B and C.
+// The last two fields remember why a gap is legitimate and when to check GC.
+
+type Way = | Sweep | Timeout | Refusal
+const NOTES: Set<Way>;
+const BEFORE_OPEN: Bool;
+const FIRST_NOT_PARENT: Bool;
+const NO_GUESS: Bool;
+const DURABLE_FIRST: Bool;
+const KEEP_SESSIONS: Bool;
+const KEEP_OPENS: Bool;
+const PRUNE: Bool;
+const REJECTS_CYCLES: Bool;
+
+struct Line {
+    a: Bool, a_note: Bool,
+    opening_b: Bool, b: Bool, b_note: Bool, b_first: 0..=2,
+    opening_c: Bool, c: Bool, c_first: 0..=2,
+    circle: Bool, circle_known: Bool,
+    #gap: Bool, #restarted: Bool,
+}
+
+impl Line {
+    action init() -> Line {
+        Line {
+            a: true, a_note: false,
+            opening_b: true, b: false, b_note: false, b_first: 0,
+            opening_c: false, c: false, c_first: 0,
+            circle: false, circle_known: false,
+            #gap: false, #restarted: false,
+        }
+    }
+
+    fn observed(self) -> Line {
+        let from_a = if self.a || self.a_note || !NO_GUESS { 1 } else { 0 };
+        let from_b = if self.b { from_a }
+            else if self.b_note { if FIRST_NOT_PARENT { 1 } else { 2 } }
+            else if NO_GUESS { 0 } else { 2 };
+        Self { ..self,
+            b_first: if self.b { from_a } else { 0 },
+            c_first: if self.c { from_b } else { 0 },
+        }
+    }
+
+    action b_opens(self) -> Line {
+        require self.opening_b;
+        Self { ..self, opening_b: false, b: true, opening_c: true, #restarted: false }.observed()
+    }
+    action c_opens(self) -> Line {
+        require self.opening_c;
+        Self { ..self, opening_c: false, c: true, #restarted: false }.observed()
+    }
+
+    action forget_a(self, way: Way) -> Line {
+        require self.a && (self.opening_b || self.b);
+        let leaves = way in NOTES && (BEFORE_OPEN || self.b);
+        Self { ..self, a: false, a_note: leaves, #restarted: false }.observed()
+    }
+    action older_forgets_a(self) -> Line {
+        require self.a && (self.opening_b || self.b);
+        Self { ..self, a: false, #gap: true, #restarted: false }.observed()
+    }
+    action forget_b(self) -> Line {
+        require self.b;
+        let leaves = self.b_first != 0 && Sweep in NOTES && (BEFORE_OPEN || self.c);
+        Self { ..self, b: false, b_note: leaves, #restarted: false }.observed()
+    }
+
+    // A failed note write must leave the session. Look again from disk.
+    action note_fails(self) -> Line {
+        require self.b && self.b_first == 1;
+        Self { ..self, b: DURABLE_FIRST, #restarted: false }.observed()
+    }
+
+    action restart(self) -> Line {
+        let keep_a = self.b && KEEP_SESSIONS || self.opening_b && KEEP_OPENS;
+        let keep_b = self.c && KEEP_SESSIONS || self.opening_c && KEEP_OPENS;
+        Self { ..self,
+            a_note: self.a_note && (!PRUNE || keep_a),
+            b_note: self.b_note && (!PRUNE || keep_b),
+            #restarted: true,
+        }.observed()
+    }
+
+    // A separate, damaged pair of files points back to itself.
+    action circle_on_disk(self) -> Line {
+        require !self.circle;
+        Self { ..self, circle: true, circle_known: !REJECTS_CYCLES }
+    }
+
+    action next(self) -> Line {
+        any {
+            self.b_opens(), self.c_opens(),
+            any way: Way { self.forget_a(way) },
+            self.older_forgets_a(), self.forget_b(), self.note_fails(), self.restart(), self.circle_on_disk(),
+        }
+    }
+
+    fn knows_the_first(self) -> Bool {
+        self.#gap || (
+            (self.a || self.a_note || !(self.opening_b || self.b))
+            && (!self.b || self.b_first == 1)
+            && (self.opening_b || self.b || self.b_note)
+            && (!self.c || self.c_first == 1)
+        )
+    }
+    fn a_circle_is_unknown(self) -> Bool { !self.circle_known }
+    fn a_gap_stays_unknown(self) -> Bool {
+        self.#gap ==> self.b_first == 0 && self.c_first == 0 && !self.b_note
+    }
+    fn only_needed_notes_remain(self) -> Bool {
+        self.#restarted && !self.b && !self.opening_b ==> !self.a_note
+    }
+}
+
+model line {
+    const NOTES = {Sweep, Timeout, Refusal};
+    const BEFORE_OPEN = true;
+    const FIRST_NOT_PARENT = true;
+    const NO_GUESS = true;
+    const DURABLE_FIRST = true;
+    const KEEP_SESSIONS = true;
+    const KEEP_OPENS = true;
+    const PRUNE = true;
+    const REJECTS_CYCLES = true;
+    init = Line::init;
+    next = Line::next;
+    invariants = [Line::knows_the_first, Line::a_gap_stays_unknown, Line::only_needed_notes_remain, Line::a_circle_is_unknown];
+    deadlock = false;
+}
+
+model no_note_on_erase {
+    ..line;
+    const NOTES = {Timeout, Refusal};
+    invariants = [Line::knows_the_first];
+    expect = invariant(Line::knows_the_first);
+}
+
+model no_note_after_timeout {
+    ..line;
+    const NOTES = {Sweep, Refusal};
+    invariants = [Line::knows_the_first];
+    expect = invariant(Line::knows_the_first);
+}
+
+model no_note_on_refusal {
+    ..line;
+    const NOTES = {Sweep, Timeout};
+    invariants = [Line::knows_the_first];
+    expect = invariant(Line::knows_the_first);
+}
+
+model waits_for_the_successor {
+    ..line;
+    const BEFORE_OPEN = false;
+    invariants = [Line::knows_the_first];
+    expect = invariant(Line::knows_the_first);
+}
+
+model only_the_parent_is_kept {
+    ..line;
+    const FIRST_NOT_PARENT = false;
+    invariants = [Line::knows_the_first];
+    expect = invariant(Line::knows_the_first);
+}
+
+model guesses_at_a_gap {
+    ..line;
+    const NO_GUESS = false;
+    invariants = [Line::a_gap_stays_unknown];
+    expect = invariant(Line::a_gap_stays_unknown);
+}
+
+model removes_before_saving {
+    ..line;
+    const DURABLE_FIRST = false;
+    invariants = [Line::knows_the_first];
+    expect = invariant(Line::knows_the_first);
+}
+
+model drops_a_sessions_note {
+    ..line;
+    const KEEP_SESSIONS = false;
+    invariants = [Line::knows_the_first];
+    expect = invariant(Line::knows_the_first);
+}
+
+model drops_a_pending_opens_note {
+    ..line;
+    const KEEP_OPENS = false;
+    invariants = [Line::knows_the_first];
+    expect = invariant(Line::knows_the_first);
+}
+
+model keeps_unused_notes {
+    ..line;
+    const PRUNE = false;
+    invariants = [Line::only_needed_notes_remain];
+    expect = invariant(Line::only_needed_notes_remain);
+}
+
+model a_cycle_has_a_first {
+    ..line;
+    const REJECTS_CYCLES = false;
+    invariants = [Line::a_circle_is_unknown];
+    expect = invariant(Line::a_circle_is_unknown);
+}
+
+// The same steps against Log and Opens, then against an isolated build for each fault.
+test line_drive {
+    model = line;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "handoff_line"];
+    coverage = strict;
+    disabled_every = 4;
+    seeds = 48;
+    steps = 16;
+    expect = ok;
+}
+
+test no_note_on_erase {
+    ..line_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_line", "no_note_on_erase"];
+    expect = diverges;
+}
+
+test no_note_after_timeout {
+    ..no_note_on_erase;
+    args = ["handoff_line", "no_note_after_timeout"];
+}
+
+test no_note_on_refusal {
+    ..no_note_on_erase;
+    args = ["handoff_line", "no_note_on_refusal"];
+}
+
+test waits_for_the_successor {
+    ..no_note_on_erase;
+    args = ["handoff_line", "waits_for_the_successor"];
+}
+
+test only_the_parent_is_kept {
+    ..no_note_on_erase;
+    args = ["handoff_line", "only_the_parent_is_kept"];
+}
+
+test guesses_at_a_gap {
+    ..no_note_on_erase;
+    args = ["handoff_line", "guesses_at_a_gap"];
+}
+
+test removes_before_saving {
+    ..no_note_on_erase;
+    args = ["handoff_line", "removes_before_saving"];
+}
+
+test drops_a_sessions_note {
+    ..no_note_on_erase;
+    args = ["handoff_line", "drops_a_sessions_note"];
+}
+
+test drops_a_pending_opens_note {
+    ..no_note_on_erase;
+    args = ["handoff_line", "drops_a_pending_opens_note"];
+}
+
+test keeps_unused_notes {
+    ..no_note_on_erase;
+    args = ["handoff_line", "keeps_unused_notes"];
+}
+
+test a_cycle_has_a_first {
+    ..no_note_on_erase;
+    args = ["handoff_line", "a_cycle_has_a_first"];
+}

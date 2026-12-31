@@ -568,6 +568,67 @@ fn an_erased_session_stays_until_its_last_event_is_acknowledged() {
 }
 
 #[test]
+fn a_forgotten_parent_connects_both_branches_but_cannot_be_resumed() {
+    let mut h = Host::new(Harness::Claude);
+    let mut place = h.s().place().unwrap().clone();
+    assert_eq!(h.log.first_session("s").unwrap().as_deref(), Some("s"));
+    h.log.leave("s").unwrap();
+    for child in ["left", "right"] {
+        place.tab = format!("session:home/block:{child}");
+        place.resumed_from = Some("s".into());
+        h.log
+            .place(
+                child,
+                Harness::Claude,
+                "boot",
+                place.clone(),
+                Default::default(),
+                None,
+            )
+            .unwrap();
+    }
+    h.log.erase("s").unwrap();
+    for event in h.s().events().clone() {
+        assert!(h.log.acknowledge("s", &event.id).unwrap());
+    }
+    let h = h.reopen();
+    assert_eq!(h.log.sessions().count(), 2);
+    assert_eq!(
+        h.log.session("s").err().unwrap().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(h.log.first_session("s").is_err());
+    for child in ["left", "right"] {
+        assert_eq!(h.log.first_session(child).unwrap().as_deref(), Some("s"));
+    }
+
+    // A damaged note must not block reads or supply an invented first session.
+    std::fs::write(h.dir.0.join("73.first"), b"{").unwrap();
+    let h = h.reopen();
+    assert!(h.log.session("right").is_ok());
+    assert_eq!(h.log.first_session("right").unwrap(), None);
+}
+
+#[test]
+fn a_failed_first_session_note_leaves_the_checkpoint_on_disk() {
+    let mut h = Host::new(Harness::Claude);
+    h.log.leave("s").unwrap();
+    while let Some(event) = h.s().events().front().cloned() {
+        assert!(h.log.acknowledge("s", &event.id).unwrap());
+    }
+    // A directory in the way of the rename, even for a privileged test process.
+    let note = h.dir.0.join("73.first");
+    std::fs::create_dir(&note).unwrap();
+    assert!(h.log.erase("s").is_err(), "erased without a durable note");
+    std::fs::remove_dir(note).unwrap();
+    let mut h = h.reopen();
+    assert!(h.s().ended());
+    h.log.erase("s").unwrap();
+    let h = h.reopen();
+    assert!(h.log.session("s").is_err());
+}
+
+#[test]
 fn no_approval_outlives_the_hook_that_waited_for_it() {
     let mut h = Host::new(Harness::Claude);
     h.report(Status::Idle);
