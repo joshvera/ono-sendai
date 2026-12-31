@@ -72,7 +72,7 @@ stored (`storedFor`, `rolesStoredFor`), or that role would come back to a sessio
 From the repository root:
 
 ```sh
-"$(node tools/spock/ensure-spock.mjs)" test packages/ono-otp/drive/*.spock specs/supervision-v2.spock specs/wake-batching.spock specs/role-timer.spock specs/stuck-prompt.spock specs/waiting-prompts.spock specs/failure-causes.spock specs/one-copy.spock specs/role-instructions.spock specs/custom-worker-roles.spock specs/idle-parking.spock specs/idle-parking-clock.spock
+"$(node tools/spock/ensure-spock.mjs)" test packages/ono-otp/drive/*.spock specs/supervision-v2.spock specs/wake-batching.spock specs/role-timer.spock specs/stuck-prompt.spock specs/waiting-prompts.spock specs/failure-causes.spock specs/one-copy.spock specs/role-instructions.spock specs/custom-worker-roles.spock specs/idle-parking.spock specs/idle-parking-clock.spock specs/idle-parking-upkeep.spock
 ```
 
 Spock picks steps, `drive/fixtures.ts` turns them into inputs, and every field is read back from the state or the effects.
@@ -87,6 +87,7 @@ the five additional OTP faults in section 13. The ordinary tests also exercise t
 |---|---|---|
 | `specs/idle-parking.spock` | `driven_results`, `driven_changes`, `driven_pairs` compose actions of the three safety models into one burst per seed. `drive/parking.mjs` plays the host and both kinds of caller. | Rex, the two looks, transcript and process checks. Their controls run against onod in `crates/onod/drive/park.spock`. |
 | `specs/idle-parking-clock.spock` | `three_finished_workers` through `drive/parking-clock.mjs` | Why a tab is busy. A composer refusal represents a worker obstacle. The bounded retry takes three ticks. Plain tests check the five-minute and one-hour deadlines. |
+| `specs/idle-parking-upkeep.spock` | `upkeep` through `drive/parking-upkeep.mjs`, one input per step | Time: that a silent turn is reported during a park is a plain test. So are holds and clears, for which a composer refusal stands here, and a turn that goes on after its job. |
 | `mailbox` | `specs/ono-otp.spock` | What onod does while it is down, boot ids, what the harness really took |
 | `delivery` | `specs/delivery.spock`, from `choose_attempt` to `role_returns` | The composer, hooks, Enter and receipts |
 | `cancel` | `specs/cancel.spock`, `specs/stop.spock` | How onod finds the link, and the key itself |
