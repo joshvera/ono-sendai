@@ -26,7 +26,7 @@ In this text, *Research* is the role that offers and *Eng* the role that the tas
 | Requests from a host | `ono restart` and `ono settle` go from `onod` to `ono-worker`, which finds the worker by its current tab (`#workerOn`) | The inbox goes the same way, also for a worker with several tabs |
 | Who holds a role | An orchestrator's role becomes vacant when its session ends. A custom role still names the ended session, and `ono restart` needs that | "Holds the role" means: is bound, has not ended or been archived, and the project is not archived. Hints use the same test |
 | Handoff records | They always have a decision and an acceptance reference, and refuse unknown fields | An offer has no decision yet, so an entry is a format of its own |
-| Launch | No harness starts `ono mcp` yet. RFD 0013 plans it (lane 6) for the agents that `onod` starts, without Codex and Pi, and its server has only `report_status` | The inbox needs that launch, its own tools in the server, and Codex |
+| Launch | No harness starts `ono mcp` yet. RFD 0013 plans it (lane 6) for the agents that `onod` starts, without Codex and Pi, and its server has only `report_status` | The inbox needs that launch, a second server `ono_handoff` beside the one for reports, and Codex |
 
 ## 2. The rules
 
@@ -63,7 +63,7 @@ A change of role is another transition, so a write is either before it or refuse
 
 **4. Entries and states.** A task has one offering role and one home role, which differ. A named role is one that the project defines, or the orchestrator's. A task's **head** is its latest offer, accept, decline or result.
 
-The tools are those of the local MCP server `ono_handoff`. Texts may write `ono_handoff.offer`. Each has one name and no alias. Every write passes the project, the task, an operation ID and a text. What else it passes:
+The tools are those of the local MCP server `ono_handoff`. It is registered beside the server for reports of RFD 0013 and does not replace it, since hooks and permissions go by the server's name. Texts may write `ono_handoff.offer`. Each has one name and no alias. Every write passes the project, the task, an operation ID and a text. What else it passes:
 
 | Tool | Fields |
 | --- | --- |
@@ -138,38 +138,55 @@ That holds also if the state stays the same, as with a second result. A repeat g
 
 ## 3. Which agent in a tab calls
 
-The caller check of RFD 0013 finds the tab. A tab can have several agents: the main agent, which can hold a role, and its subagents, which cannot. **A write needs both: the tab's own agent process as the parent of the server, and a sign that the main agent made the call.** Without the sign it is refused. Reads need no sign, since any session of the project may read.
+The caller check of RFD 0013 finds the tab. A tab can have several agents: the main agent, which can hold a role, and its subagents, which cannot. It can also have more than one conversation.
 
-Everything here that is "seen" is in [the probe](../research/2026-12-30-codex-caller.md). None of it is built.
+**A write has a check of its own**, and does not take over `report::whose`, which serves `report_status` and lets other harnesses in. All of this has to hold, or the write is refused:
+
+1. **The process.** The tab's own agent process has started the server itself (`caller::started_by`). `session_of` is not enough, since it takes anything below the tab.
+2. **The session.** It has not ended, `onod` manages it, its conversation does not go on in the background, and it is no copy of another. `report::whose` asks the same today.
+3. **The sign** that the main agent of this very conversation made the call. Each harness has its own, below. A harness without one is refused, so `agy` and Pi are.
+
+Reads need no sign, since any session of the project may read. `report_status` stays as RFD 0013 has it: nothing here opens it to Codex.
+
+**This stops an agent that uses the tools as they are, by mistake or because it was told to.** It does not stop one that sets out to get around it (below).
+
+What is "seen" here is in [the probe](../research/2026-12-30-codex-caller.md). None of it is built.
 
 **Codex.** RFD 0013 refuses it. The inbox needs it, since a role can be held by a Codex agent.
 
-- The rule of `caller.rs`, as it is, accepted the server of a Codex that runs in a tab with `--no-daemon`: after a start, a resume, a launch through npm's `codex`, and after the server was killed and started again. It refused the servers of Codex's shared background service.
-- A subagent has a server of its own that is also a child of the tab's Codex, so that check accepts it. But each call says whose it is. **A write passes only if `thread_source` in `x-codex-turn-metadata` is exactly `user`.** It was that for the main agent, and `subagent` for a subagent. Any other value is refused, and so is a call that lacks the value, the key or the object.
+- `started_by`, as it is, accepted the server of a Codex that runs in a tab with `--no-daemon`: after a start, a resume, a launch through npm's `codex`, and after the server was killed and started again. It refused the servers of Codex's shared background service.
+- A subagent has a server of its own that is also a child of the tab's Codex, so that check accepts it. But each call says whose it is. **`thread_source` in `x-codex-turn-metadata` has to be exactly `user`.** It was that for the main agent, and `subagent` for a subagent.
+- That is not enough. By Codex's source, a thread that the terminal UI forks or starts is `user` as well, in the same process. So **`thread_id` in the same object has to be the conversation that `onod` knows for this session** from its hooks.
+- Any other value is refused, and so is a call that lacks one of the two, the key or the object.
 - The approval reviewer has no MCP servers, so it cannot call (read in Codex's source, not run).
-- To build: `ono mcp` passes on that value, and not only the names of the keys as today. `report::whose` takes Codex, and `env_vars` passes `ONO_SOCKET` to the server. `onod` starts Codex with `--no-daemon` already. A Codex that runs in the shared background service stays refused, also if ono adopted it.
+- **To show before Codex may write:** that the ID in the hooks is the `thread_id` of the calls, and what the hooks say after `/fork`, `/new` and a change of the thread. Today `onod` does not see that a Codex conversation is a copy, as it does for Claude Code. If the hooks of a fork cannot be told from those of a new conversation, a write after either is refused until the session is started anew.
+- To build: `ono mcp` passes on those two values, and not only the names of the keys as today, and `env_vars` passes `ONO_SOCKET` to the server. `onod` starts Codex with `--no-daemon` already. A Codex that runs in the shared background service stays refused, also if ono adopted it.
 
 **Claude Code.** The call alone does not tell: the main agent and a subagent call through the same process, with the same keys. A `PreToolUse` hook does. Its input has an `agent_id` only for a subagent, and its `tool_use_id` is the call's `claudecode/toolUseId`. That was so in the terminal UI for the main agent, also after `/compact`, after a resume and in a turn that a background agent had opened, and for foreground, background and forked subagents, a workflow agent and a teammate in the same process.
 
 **So `onod` accepts a write only if the hook has vouched for it:**
 
-1. The hook tells `onod` the `tool_use_id`, and that there was no `agent_id`. It runs to its end before the call reaches the server.
-2. `ono mcp` passes on the call's `claudecode/toolUseId`.
-3. `onod` accepts an ID **once**, only for the session whose tab the hook ran in, and only for a short time. It keeps such IDs in memory. If it was restarted in between, the call is refused and made again.
+1. The hook runs for the writing tools of `ono_handoff` and no others. It tells `onod` the `tool_use_id`, the tool, and whether there was an `agent_id`. It runs to its end before the call reaches the server.
+2. **`onod` takes the hook's word only if `started_by` puts the hook in a tab.** Not `session_of`, which other hooks may go on using, and not the way by which hooks of a background agent are taken. Otherwise any script below the tab could vouch.
+3. `ono mcp` passes on the call's `claudecode/toolUseId`.
+4. `onod` accepts an ID **once**, only for the same session and tool, and only for a short time. It keeps such IDs in memory, and drops them when the session ends or the tab gets another root process. If `onod` was restarted in between, the call is refused and made again.
+5. **"A subagent" beats "the main agent"** for one ID, in whichever order they come. So `onod` keeps the refusal too, for as long.
+
+**The hook has to be one command in the exec form** (`command` and `args`). With a redirect, a pipe or `|| true`, a shell stands between Claude Code and `ono hook`, and `started_by` refuses it. The form that `ono hooks install` writes today passed on macOS, because that shell ran its only command in its own place. Another shell need not do that, and Linux was not tried. `ono hooks install` knows its own entries by `command`, and has to learn the new form.
 
 A repeated call has a new `tool_use_id` and runs the hook again, so using an ID once blocks no honest repeat. Whether it is an exact repeat is judged after that, by the operation ID (rule 3).
 
 A hook that refuses subagents by itself would be less to build, but it fails open: where hooks are turned off, every subagent passes and `onod` cannot tell. With the rule above, no hook means no write.
 
-The vouching gets a spec and a drive of its own. How `onod` finds the tab of the hook's process has to be shown there first.
+The vouching gets a spec and a drive of its own: no write without a word for this ID, session and tool; none twice; none after a subagent's word, in either order; none after a restart, the end of the session or the time limit. Each has a mutant, and one more takes the hook's word by `session_of`.
 
-**What this does not stop.** It finds a process and not an intent. A command that a shell of the agent `exec`s is a direct child of the agent and passes the first check. The signs come from the caller's side, so such a command can make them up. That is outside of what this protects against (section 7).
+**What this does not stop.** It finds a process and not an intent. What a shell `exec`s is a direct child of the agent and passes the first check, and the signs come from the caller's side. **So any agent in the tab that has a shell can forge a write, a subagent as well as the main agent**: the shell of both belongs to the same process. For Claude Code it takes two commands, one that vouches for an invented ID and one that writes with it. Seen for the main agent's shell in Claude Code: `exec ono hook` and `exec ono mcp` both pass `started_by`. For a subagent's shell nothing suggests a difference. No rule about ancestry can close that (section 7).
 
 **Not tried.**
 
-- Both: the model's own shell tool and what its sandbox lets through, an adopted agent, Linux, remote hosts, other versions.
-- Codex: a `codex` that its shell starts, a call from `/review` or a side chat, a call that is abandoned by a time limit or by the end of the session, npm's launcher where it has to keep `node` as the parent.
-- Claude Code: a teammate in a process of its own, compaction that starts by itself, a `/fork` typed by a person, a subagent of a subagent, a subagent that is resumed.
+- Both: an adopted agent, Linux, remote hosts, other versions.
+- Codex: what its shell tool can do, and what its sandbox lets through; `/fork` and a change of the thread; a `codex` that its shell starts, a call from `/review` or a side chat, a call that is abandoned by a time limit or by the end of the session, npm's launcher where it has to keep `node` as the parent.
+- Claude Code: the shell of a subagent, a teammate in a process of its own, compaction that starts by itself, a `/fork` typed by a person, a subagent of a subagent, a subagent that is resumed.
 
 Until its sign is built and checked, writes from a harness are refused.
 
@@ -220,7 +237,7 @@ Then the real `ono-otp`, `onod` and store are driven with the steps that the mod
 ## 7. What it does not do
 
 - **It proves who writes and that they hold the role, not that they got it rightly.** Any agent with the account's token can still give a role to a session, also to itself. That needs a rule of its own before live use.
-- **It does not stop the main agent's own shell.** Section 3 refuses subagents, which could otherwise decline in the role's name. A command of the agent's shell that makes up the sign of a main agent passes. RFD 0013 has the same limit.
+- **It does not stop an agent that forges a call from a shell**, neither the main agent nor a subagent. Section 3 refuses a subagent that calls the tools as they are, which could otherwise decline in the role's name. A command that a shell `exec`s, and that makes up the sign of a main agent, passes. So an entry shows which session wrote it, and is no proof against its own agents. RFD 0013 has the same limit.
 - It starts nothing, and does not limit how much is started.
 - It is for roles of one project whose holders are on the machine that has the store. Workers without a named role, other projects, Pi and `agy` are left out.
 - It does not protect against a hostile process of the same user, which can change the store itself.

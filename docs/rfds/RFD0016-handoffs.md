@@ -164,10 +164,12 @@ The store checks the tip of a task, and not who holds its role. If ono checked t
 5. Commit in `ono-otp`, in **one transition**. The tab has to belong to the session of step 2 still. Then:
    - The head has this operation and this request: the answer is yes, and nothing changes.
    - The head has this operation with another request: refused.
-   - Otherwise the head has to be the record that the request continues, by revision and by digest of the record. The request has to name the head's owner, and this session has to hold that role. Then the new record is the head, with the same owner.
-   - For a first revision there must be no head, and the session has to hold the role that the record names. That role is the owner from then on.
-   - In both cases: if the record brings new ordinary starts and the task is in the inbox, the request has to name the offer that is accepted there now, and the task must not be closed there. If the task is not in the inbox, the request must name none. Otherwise it is refused, with what is accepted now, and nothing changes. **That is a refusal at this step, and nothing remembers it.** `onod` does not try again by itself. `onod` takes this from the record: whether it brings such a start, and the digest of the offer that it names. No text goes along.
-   - In every other case the head does not fit, also if a first revision finds a head or a later one finds none. Nothing changes, and `onod` begins again at step 2, **once**. Step 3 then says what became of the request: its receipt, or `Stale`. If the head does not fit a second time, the answer is "not verified".
+   - Otherwise the head has to fit: for a later revision it is the record that the request continues, by revision and by digest of the record, and for a first revision there is none. **If it does not fit, and only then**, nothing changes, and `onod` begins again at step 2, **once**. Step 3 then says what became of the request: its receipt, or `Stale`. If the head does not fit a second time, the answer is "not verified".
+   - If it fits, the request may still be **refused**, at once and without another try, and nothing changes:
+     - The session has to hold the role that owns the task. For a later revision that is the head's owner, and the request has to name it. For a first one it is the role that the record names, which is the owner from then on.
+     - If the record brings new ordinary starts and the task is in the inbox, the request has to name the offer that is accepted there now, and the task must not be closed there. If the task is not in the inbox, the request must name none. The refusal says what is accepted now. `onod` takes this from the record: whether it brings such a start, and the digest of the offer that it names. No text goes along.
+   - That is a refusal at this step, and nothing remembers it. `onod` does not try again by itself.
+   - Otherwise the new record is the head.
 6. `publish` the stored request, and answer with the receipt.
 
 If an answer is lost anywhere, the caller sends the same request again, and it begins at step 1. If the head has moved on since, step 3 finds the record in the history.
