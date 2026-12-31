@@ -50,6 +50,7 @@ const REMOVAL_KEEPS_THE_LAST_ORCHESTRATOR: Bool;
 const THE_FIRST_TEAM_KEEPS_THE_LAST_ORCHESTRATOR: Bool;
 const A_LEAD_THAT_BECOMES_PLAIN_KEEPS_ITS_LAST_HOLDER: Bool;
 const UNSUPERVISE_ENDS_WHAT_WAS_ASKED_FOR: Bool;
+const THE_SAME_LEAD_TURNS_THE_SUPERVISION_ON: Bool;
 // Also for `Vacancies`.
 const THE_ORCHESTRATOR_IS_NOT_REPLACED_BY_NOBODY: Bool;
 // Bounds.
@@ -440,11 +441,18 @@ impl Hears {
 
     // `agents_update` with `lead`. It replaces the supervision for a role.
     action belongs_to(self, s: Session, l: Lead) -> Hears {
-        require self.status[s] == Runs && l in self.leads() && self.lead[s] != Some(l) && self.leads_of(s) == {};
+        require self.status[s] == Runs && l in self.leads() && self.leads_of(s) == {};
+        // With the lead that it has, this turns the supervision on again that `agents_unsupervise` has ended.
+        require self.lead[s] != Some(l) || !((s, LeadOf(l)) in self.supervisions);
+        let changes = self.lead[s] != Some(l) || THE_SAME_LEAD_TURNS_THE_SUPERVISION_ON;
         Hears {
             ..self,
             lead: self.lead.update(s, Some(l)),
-            supervisions: {(w, t) for (w, t) in self.supervisions if !(w == s && is_a_role(t))} | {(s, LeadOf(l))},
+            supervisions: if changes {
+                {(w, t) for (w, t) in self.supervisions if !(w == s && is_a_role(t))} | {(s, LeadOf(l))}
+            } else {
+                self.supervisions
+            },
             meant: self.meant.update(s, ToItsLead(l)),
         }.done(self, None)
     }
@@ -1111,6 +1119,13 @@ impl Hears {
         !(next.team != None && exists l in self.leads() { !(l in next.leads()) && self.last[l] != None })
     }
 
+    // Nobody ends and the team stays, so it is `agents_update` with the lead that the agent has.
+    fn no_supervision_for_a_lead_is_turned_on_again(self, next: Hears) -> Bool {
+        !(self.team == next.team && self.status == next.status && exists s: Session, l: Lead {
+            self.lead[s] == Some(l) && next.lead[s] == Some(l) && !((s, LeadOf(l)) in self.supervisions) && (s, LeadOf(l)) in next.supervisions
+        })
+    }
+
     fn no_first_team_with_a_last_orchestrator(self, next: Hears) -> Bool {
         !(self.team == None && next.team != None && self.last_orchestrator != None)
     }
@@ -1157,6 +1172,7 @@ model who_hears {
     const THE_FIRST_TEAM_KEEPS_THE_LAST_ORCHESTRATOR = true;
     const A_LEAD_THAT_BECOMES_PLAIN_KEEPS_ITS_LAST_HOLDER = true;
     const UNSUPERVISE_ENDS_WHAT_WAS_ASKED_FOR = true;
+    const THE_SAME_LEAD_TURNS_THE_SUPERVISION_ON = true;
     const THE_ORCHESTRATOR_IS_NOT_REPLACED_BY_NOBODY = true;
     const NAMED_AT_ONCE = 1;
     const CAN_LEAVE_A_ROLE_OUT = false;
@@ -1429,6 +1445,22 @@ model a_change_costs_the_project_its_orchestrator {
     invariants = [];
     step_properties = [Hears::no_change_of_the_team_costs_the_project_its_orchestrator];
     expect = step_property(Hears::no_change_of_the_team_costs_the_project_its_orchestrator);
+}
+
+// As if `agents_update` with the lead that the agent has were no change.
+model the_same_lead_turns_no_supervision_on {
+    ..who_hears_when_roles_are_left_out;
+    const THE_SAME_LEAD_TURNS_THE_SUPERVISION_ON = false;
+    invariants = [Hears::everybody_hears_whom_they_should];
+    step_properties = [];
+    expect = invariant(Hears::everybody_hears_whom_they_should);
+}
+
+model a_supervision_for_a_lead_is_turned_on_again {
+    ..who_hears_when_roles_are_left_out;
+    invariants = [];
+    step_properties = [Hears::no_supervision_for_a_lead_is_turned_on_again];
+    expect = step_property(Hears::no_supervision_for_a_lead_is_turned_on_again);
 }
 
 model an_unsupervise_changes_nothing {
