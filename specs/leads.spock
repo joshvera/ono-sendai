@@ -1108,7 +1108,7 @@ model who_hears {
     const FILLING_TAKES_THE_REPORT_BACK = true;
     const FILLING_BEGINS_ANEW = true;
     const NEVER_HELD_IS_NOT_VACANT = true;
-    const THE_CLOCK_RESTS_WITH_THE_PROJECT = true;
+    const THE_CLOCK_STARTS_AGAIN_AFTER_AN_ARCHIVE = true;
     const THE_ORCHESTRATOR_IS_NOT_REPLACED_BY_NOBODY = true;
     // Of `Silences`.
     const TOLD_IS_KEPT = ForEachReader;
@@ -1210,7 +1210,7 @@ model a_new_lead_keeps_its_default_supervision {
     expect = invariant(Hears::everybody_hears_whom_they_should);
 }
 
-// Section 7, point 1 does not say that it goes. It shows once another lead is named.
+// It shows once another lead is named.
 model the_first_orchestrator_keeps_its_default_supervision {
     ..who_hears;
     const THE_FIRST_ORCHESTRATORS_GOES_TOO = false;
@@ -1219,7 +1219,6 @@ model the_first_orchestrator_keeps_its_default_supervision {
     expect = invariant(Hears::everybody_hears_whom_they_should);
 }
 
-// Section 4, "When a supervisor's session ends", as it is written.
 model a_lead_gets_a_supervision_when_its_supervisor_ends {
     ..who_hears;
     const A_LEAD_IS_NOT_SUPERVISED_WHEN_A_SUPERVISOR_ENDS = false;
@@ -1252,7 +1251,7 @@ model a_restart_gives_a_second_lead {
     expect = invariant(Hears::a_lead_has_one_role_and_belongs_to_nobody);
 }
 
-// One session can be the last holder of two leads. The text does not say which one a restart gives back.
+// One session can be the last holder of two leads.
 model a_restart_gives_back_another_lead_than_the_orchestrators {
     ..who_hears;
     const A_RESTART_GIVES_THE_ORCHESTRATORS_LEAD_FIRST = false;
@@ -1293,7 +1292,6 @@ model only_the_new_orchestrator_is_told {
     expect = invariant(Hears::everybody_is_told_what_they_are);
 }
 
-// Section 7, "a custom role that becomes a lead later follows points 2, 3 and 5", as it is written.
 model a_new_lead_takes_an_agent_from_another {
     ..who_hears;
     const A_NEW_LEAD_LEAVES_THE_AGENTS_OF_OTHERS = false;
@@ -1328,7 +1326,6 @@ model a_removal_leaves_former_leads_alone {
     expect = invariant(Hears::everybody_hears_whom_they_should);
 }
 
-// Section 8 does not say that `Session.lead` goes.
 model a_removal_leaves_agents_with_a_lead {
     ..who_hears;
     const REMOVAL_FORGETS_WHO_BELONGED = false;
@@ -1434,7 +1431,7 @@ const A_VACANCY_IS_TOLD_ONCE: Bool;
 const FILLING_TAKES_THE_REPORT_BACK: Bool;
 const FILLING_BEGINS_ANEW: Bool;
 const NEVER_HELD_IS_NOT_VACANT: Bool;
-const THE_CLOCK_RESTS_WITH_THE_PROJECT: Bool;
+const THE_CLOCK_STARTS_AGAIN_AFTER_AN_ARCHIVE: Bool;
 const THE_ORCHESTRATOR_IS_NOT_REPLACED_BY_NOBODY: Bool;
 
 type Phase =
@@ -1498,7 +1495,6 @@ impl Vacancies {
     }
 
     action time_passes(self) -> Vacancies {
-        let counts = !self.archived || !THE_CLOCK_RESTS_WITH_THE_PROJECT;
         Vacancies {
             ..self,
             posts: {l -> {
@@ -1506,7 +1502,7 @@ impl Vacancies {
                 let runs = it.phase == Vacant || it.phase == NeverHeld && !NEVER_HELD_IS_NOT_VACANT;
                 Post {
                     ..it,
-                    since: if runs && counts && it.since < LIMIT { it.since + 1 } else { it.since },
+                    since: if runs && it.since < LIMIT { it.since + 1 } else { it.since },
                     lasted: if it.phase == Vacant && !self.archived && it.lasted < LIMIT { it.lasted + 1 } else { it.lasted },
                 }
             } for l: Lead},
@@ -1561,8 +1557,21 @@ impl Vacancies {
         self.is_given(l)
     }
 
+    // The clock is a time that is stored. When the project is back, the time is now, unless the vacancy was told already.
     action is_archived_or_back(self) -> Vacancies {
-        Vacancies { ..self, archived: !self.archived }
+        Vacancies {
+            ..self,
+            archived: !self.archived,
+            posts: {l -> {
+                let it = self.posts[l];
+                let is_untold = self.archived && !it.told;
+                Post {
+                    ..it,
+                    since: if is_untold && THE_CLOCK_STARTS_AGAIN_AFTER_AN_ARCHIVE { 0 } else { it.since },
+                    lasted: if is_untold { 0 } else { it.lasted },
+                }
+            } for l: Lead},
+        }
     }
 
     action next(self) -> Vacancies {
@@ -1598,12 +1607,12 @@ impl Vacancies {
         !self.lost_its_orchestrator
     }
 
-    // If the project and the roles are left alone for long enough.
+    // If the project and the roles are left alone for long enough. An archive starts the clock again.
     fn a_vacancy_that_lasts_is_told() -> Temporal {
         all l: Lead {
             leads_to(
-                fn(v: Vacancies) { v.posts[l].phase == Vacant },
-                fn(v: Vacancies) { v.posts[l].reads > 0 || v.posts[l].phase == Held || v.orchestrator == l }
+                fn(v: Vacancies) { v.posts[l].phase == Vacant && !v.archived },
+                fn(v: Vacancies) { v.posts[l].reads > 0 || v.posts[l].phase == Held || v.orchestrator == l || v.archived }
             )
         }
     }
@@ -1675,9 +1684,9 @@ model a_lead_nobody_has_held_is_reported {
     expect = invariant(Vacancies::only_a_vacancy_that_lasts_is_told);
 }
 
-model the_clock_runs_in_an_archived_project {
+model the_clock_runs_on_in_an_archived_project {
     ..vacancies;
-    const THE_CLOCK_RESTS_WITH_THE_PROJECT = false;
+    const THE_CLOCK_STARTS_AGAIN_AFTER_AN_ARCHIVE = false;
     invariants = [Vacancies::only_a_vacancy_that_lasts_is_told];
     expect = invariant(Vacancies::only_a_vacancy_that_lasts_is_told);
 }
@@ -1706,7 +1715,7 @@ model the_former_orchestrators_lead_has_long_been_vacant {
 
 // One agent is silent all the time, and its roles change meanwhile, as when somebody else takes over from a lead that hangs.
 //
-// Today `toldSilence` is on a supervision. The RFD adds one for each lead. `ForEachReader` keeps with the silence itself which roles were told.
+// Today `toldSilence` is on a supervision. `ForEachReader` keeps with the silence itself which roles were told, as section 3 says.
 const TOLD_IS_KEPT: Keeps;
 const A_DROPPED_REPORT_IS_UNTOLD: Bool;
 const REMOVAL_BRINGS_NO_KNOWN_SILENCE: Bool;
@@ -1919,7 +1928,7 @@ model silences {
     step_properties = [];
 }
 
-// Section 3, as it is written: `toldSilence` is kept with the lead, and the default supervision that a former lead gets is a new one.
+// Kept with the lead, while the default supervision that a former lead gets is a new one.
 model a_lead_that_hangs_is_reported_again_once_it_is_replaced {
     ..silences;
     init = Silences::init_as_a_lead;

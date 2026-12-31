@@ -30,8 +30,8 @@ const REMOVAL_LEAVES_AN_ATTEMPT_WHERE_IT_IS: Bool;
 const REMOVAL_LEAVES_A_TIMERS_ATTEMPT_TOO: Bool;
 const REMOVAL_WAITS_FOR_VACANT_LEADS: Bool;
 const REMOVAL_CHANGES_THE_TARGET: Bool;
-// "Waiting signals of leads become the orchestrator's". Otherwise `sync` withdraws them, and the alarm tells the orchestrator if it does not know.
-const REMOVAL_MOVES_ALERTS: Bool;
+// "Waiting signals of leads become the orchestrator's", but not one of a stuck prompt that it was told of already.
+const REMOVAL_BRINGS_NO_KNOWN_ALERT: Bool;
 // Bounds: whether anything is typed, whether tabs shut and alarms come, whether timers do, and whether the project is archived.
 const HAS_ATTEMPTS: Bool;
 const HAS_ALERTS: Bool;
@@ -411,7 +411,7 @@ impl Prompts {
         if self.out == {} { None } else { Some(choose s in self.out { true }) }
     }
 
-    // An attempt that is out counts as on its way, also if the lead is vacant by now. The text does not say so.
+    // An attempt that is out counts as on its way, also if the lead is vacant by now.
     fn waits_for_a_vacant_lead(self) -> Bool {
         self.step == Waits && self.out == {} && !self.is_a_timers && match self.target {
             Orchestrator => false,
@@ -427,7 +427,7 @@ impl Prompts {
             Orchestrator => Orchestrator,
             LeadOf(_) => Orchestrator,
             Only(o) => Only(o),
-        }) for (s, r) in self.alerts};
+        }) for (s, r) in self.alerts if r == Orchestrator || !REMOVAL_BRINGS_NO_KNOWN_ALERT || !((s, Orchestrator) in self.told)};
         Prompts {
             ..self,
             has_team: false,
@@ -436,8 +436,8 @@ impl Prompts {
             target: if REMOVAL_CHANGES_THE_TARGET { self.target_without_a_team() } else { self.target },
             sent_to: None,
             reads: {(s, r) for (s, r) in self.reads if r == Orchestrator},
-            alerts: if REMOVAL_MOVES_ALERTS { to_the_orchestrator } else { self.alerts },
-            told: {(s, r) for (s, r) in self.told if r == Orchestrator} | (if REMOVAL_MOVES_ALERTS { to_the_orchestrator } else { {} }),
+            alerts: to_the_orchestrator,
+            told: {(s, r) for (s, r) in self.told if r == Orchestrator} | to_the_orchestrator,
         }.done()
     }
 
@@ -576,7 +576,7 @@ model prompts {
     const REMOVAL_LEAVES_A_TIMERS_ATTEMPT_TOO = true;
     const REMOVAL_WAITS_FOR_VACANT_LEADS = true;
     const REMOVAL_CHANGES_THE_TARGET = true;
-    const REMOVAL_MOVES_ALERTS = false;
+    const REMOVAL_BRINGS_NO_KNOWN_ALERT = true;
     const HAS_ATTEMPTS = true;
     const HAS_ALERTS = false;
     const HAS_TIMERS = true;
@@ -631,7 +631,7 @@ model a_prompt_to_a_lead_is_for_its_session {
     expect = invariant(Prompts::it_stays_with_the_lead_it_was_sent_to);
 }
 
-// Section 4 says "stored for the role, as for the orchestrator today", and not which of its two roles that is.
+// Section 3: a prompt to the orchestrator is stored as one for its lead.
 model a_prompt_to_the_orchestrator_goes_to_the_next_one {
     ..prompts;
     const THE_ORCHESTRATORS_ARE_ITS_LEADS = false;
@@ -725,7 +725,7 @@ model an_alert_outlasts_its_cause {
 // Section 8, "waiting signals of leads become the orchestrator's", also of an alert.
 model a_removal_moves_an_alert_that_the_orchestrator_knows {
     ..alerts;
-    const REMOVAL_MOVES_ALERTS = true;
+    const REMOVAL_BRINGS_NO_KNOWN_ALERT = false;
     invariants = [Prompts::nobody_is_alerted_twice];
     step_properties = [];
     expect = invariant(Prompts::nobody_is_alerted_twice);
