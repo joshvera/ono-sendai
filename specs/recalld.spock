@@ -529,7 +529,7 @@ model store {
     const GATHERS_BEFORE_IT_REDACTS = true;
     const LOOKS_IN_THE_WHOLE_SESSION = true;
     const ONLY_WHAT_IS_NO_WORD_IS_FOR_ALL = true;
-    const SOME_KEYS_ARE_NO_SECRETS = true;
+    const CHECKS_CACHE_KEYS = true;
     const FIELDS_NAME_THEIR_STRINGS = true;
     const RESULTS_ARE_GATHERED = true;
     const SAYS_THAT_THERE_ARE_MORE = true;
@@ -1396,13 +1396,13 @@ const MOST_SECRETS: Int;
 const GATHERS_BEFORE_IT_REDACTS: Bool;
 const LOOKS_IN_THE_WHOLE_SESSION: Bool;
 const ONLY_WHAT_IS_NO_WORD_IS_FOR_ALL: Bool;
-const SOME_KEYS_ARE_NO_SECRETS: Bool;
+const CHECKS_CACHE_KEYS: Bool;
 const FIELDS_NAME_THEIR_STRINGS: Bool;
 const RESULTS_ARE_GATHERED: Bool;
 const SAYS_THAT_THERE_ARE_MORE: Bool;
 
 type Value =
-    // Two that look random. One contains `&` and `=`, the other a pair of brackets.
+    // One begins like a port and contains & and =. The other looks like a call.
     | Marked
     | Random
     // `correct-horse-battery-staple`
@@ -1415,12 +1415,12 @@ type Value =
 type Form =
     // `export DB_PASSWORD=… run`
     | Assigned
-    // `postgres://u:…@db.test/x`
+    // `postgres://svc.prod:…@db.test/x`
     | InUrl
-    // A password, a cookie or a key inside a call, and once more behind it.
+    // A password, a cookie or a key that looks like a call, and once more behind it.
     | Repeated
     // `cache key: …`
-    | OpenKey
+    | CacheKey
     | Bare
     // Only in JSON: a password, x-auth-token, credential or authorization, and a field named by the value.
     | Field
@@ -1458,7 +1458,7 @@ struct Session {
 }
 
 // A long result has no fields.
-const FORMS_OF_A_RESULT: Set<Form> = {Assigned, InUrl, Repeated, OpenKey, Bare};
+const FORMS_OF_A_RESULT: Set<Form> = {Assigned, InUrl, Repeated, CacheKey, Bare};
 
 fn marks(piece: Piece) -> Bool {
     match piece.form {
@@ -1466,8 +1466,8 @@ fn marks(piece: Piece) -> Bool {
         InUrl => true,
         Assigned => piece.value != Placeholder,
         Repeated => piece.value != Placeholder,
-        Field => piece.value != Placeholder && FIELDS_NAME_THEIR_STRINGS,
-        OpenKey => !SOME_KEYS_ARE_NO_SECRETS && piece.value in {Marked, Random},
+        Field => FIELDS_NAME_THEIR_STRINGS,
+        CacheKey => CHECKS_CACHE_KEYS && piece.value in {Marked, Random},
         Bare => false,
         FieldName => false,
     }
@@ -1571,7 +1571,9 @@ impl Session {
     // ─── Properties. They say themselves what a secret is, and ask no rule ───
 
     fn is_named(piece: Piece) -> Bool {
-        piece.form == InUrl || piece.form in {Assigned, Repeated, Field} && piece.value != Placeholder
+        piece.form in {InUrl, Field}
+        || piece.form in {Assigned, Repeated} && piece.value != Placeholder
+        || piece.form == CacheKey && piece.value in {Marked, Random}
     }
 
     fn names_of_all(self, of: Int) -> Set<Value> {
@@ -1656,11 +1658,11 @@ model a_word_is_taken_out_of_the_whole_session {
     expect = invariant(Session::what_nothing_named_stays);
 }
 
-model any_key_is_a_secret {
+model a_cache_key_is_skipped {
     ..session;
-    const SOME_KEYS_ARE_NO_SECRETS = false;
-    invariants = [Session::what_nothing_named_stays];
-    expect = invariant(Session::what_nothing_named_stays);
+    const CHECKS_CACHE_KEYS = false;
+    invariants = [Session::what_is_marked_is_gone];
+    expect = invariant(Session::what_is_marked_is_gone);
 }
 
 model a_string_is_read_without_its_field {
@@ -1739,11 +1741,27 @@ test shipped_a_placeholder_is_for_all {
     expect = diverges;
 }
 
-test shipped_any_key_is_a_secret {
+test shipped_a_cache_key_is_skipped {
     ..session_drive;
     runtime = node;
     entry = "crates/ono-harnesses/drive/mutant.mjs";
-    args = ["any_key_is_a_secret"];
+    args = ["a_cache_key_is_skipped"];
+    expect = diverges;
+}
+
+test shipped_a_port_is_not_a_password {
+    ..session_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["a_port_is_not_a_password"];
+    expect = diverges;
+}
+
+test shipped_a_call_is_not_a_credential {
+    ..session_drive;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["a_call_is_not_a_credential"];
     expect = diverges;
 }
 

@@ -101,9 +101,7 @@ impl<'a> Quoted<'a> {
             return marked(text);
         };
         let marks = Marks::of(&name);
-        // Decide on a lookup before the synthetic quotes or a short sample can
-        // cut it in two. Its arguments can still name secrets of their own.
-        if marks.is_empty() || text.len() < SHORTEST || more::is_call(text.trim()) {
+        if marks.is_empty() || text.len() < SHORTEST {
             return marked(text);
         }
         // Keep the text rules for e.g. cookies and individual tokens in descriptions.
@@ -117,19 +115,7 @@ impl<'a> Quoted<'a> {
                 span.from < span.to
             });
         }
-        let all = found.old.iter().chain(&found.more);
-        let first = all.filter(|span| span.from == 0 && span.rule == "named-secret");
-        let begins = first.map(|span| span.to).max();
-        if begins != Some(text.len())
-            && let Some(field) = more::field(&name, marks, self.in_list, text, begins.is_some())
-        {
-            // A partial token from the synthetic quotes must not use up a session
-            // slot ahead of the actual value.
-            found
-                .more
-                .retain(|s| s.from != field.from || s.rule != field.rule);
-            found.more.push(field);
-        }
+        more::field(&name, marks, self.in_list, text, &mut found.more);
         let alone = marked(text);
         found.old.extend(alone.old);
         found.more.extend(alone.more);

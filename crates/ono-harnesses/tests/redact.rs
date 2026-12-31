@@ -35,7 +35,7 @@ fn hides_and_remembers(name: &str, before: &str, value: &str, after: &str, rule:
 }
 
 #[test]
-fn calls_and_lookups_in_fields_are_not_session_secrets() {
+fn calls_and_lookups_in_credential_fields_are_hidden() {
     for value in [
         "getUserKey(1234567890)",
         "getPassword(2026)",
@@ -47,32 +47,25 @@ fn calls_and_lookups_in_fields_are_not_session_secrets() {
         "${AUTH_TOKEN_12345}",
     ] {
         for name in ["key", "token", "auth", "credential", "creds", "password"] {
-            let named = json!({name: value}).to_string();
-            let echo = json!({"text": value}).to_string();
-            let input = [named, echo];
-            assert_eq!(lines(&input), input);
+            hides_and_remembers(name, "", value, "", "named-secret");
         }
     }
 }
 
 #[test]
-fn quotes_inside_a_call_do_not_turn_its_prefix_into_a_credential() {
+fn a_quote_inside_a_call_does_not_end_the_credential_field() {
     for name in ["key", "password", "auth", "token"] {
         for value in [
             r#"lookup(session_id_42,"user")"#,
             r#"settings["AUTH_TOKEN_12345"]"#,
         ] {
-            let input = json!({name: value});
-            assert_eq!(line(input.clone()), input.to_string());
+            hides_and_remembers(name, "", value, "", "named-secret");
         }
     }
-    hides_and_remembers(
-        "password",
-        "get(password=\"",
-        "a1B2c3d4e5F6g7H8",
-        "\")",
-        "named-secret",
-    );
+    let token = "a1B2c3d4e5F6g7H8";
+    let input = json!({"password": format!("get(password=\"{token}\")")});
+    let output = lines(&[input.to_string(), json!({"text":token}).to_string()]);
+    assert!(output.iter().all(|line| !line.contains(token)));
 }
 
 #[test]
@@ -90,7 +83,7 @@ fn two_pairs_of_brackets_do_not_enclose_one_placeholder() {
 }
 
 #[test]
-fn a_secret_nested_in_a_lookup_leaves_the_outer_delimiters() {
+fn a_secret_nested_in_a_lookup_is_also_hidden_on_its_own() {
     for (before, after) in [
         ("password=get(password=", ") after"),
         ("password=env[password=", "] after"),
@@ -98,40 +91,37 @@ fn a_secret_nested_in_a_lookup_leaves_the_outer_delimiters() {
         ("key=lookup(key=", ") after"),
         ("key=lookup(key=get(key=", ")) after"),
     ] {
-        for value in ["a1B2c3d4e5F6g7H8", "a1B2c3d4(x)e5F6g7H8"] {
-            hides_and_remembers("text", before, value, after, "named-secret");
+        for value in [
+            "a1B2c3d4e5F6g7H8".to_owned(),
+            "a1B2c3d4(x)e5F6g7H8".to_owned(),
+            "a1B2c3d4e5F6g7H8".repeat(20),
+            "a1B2c3d4(x)e5F6g7H8".repeat(20),
+        ] {
+            let nested = json!({"text": format!("{before}{value}{after}")});
+            let echo = json!({"text": value});
+            let out = lines(&[nested.to_string(), echo.to_string()]);
+            assert!(
+                !out[0].contains(&value) && out[0].contains(" after"),
+                "{before}"
+            );
+            assert_eq!(
+                out[1],
+                json!({"text":"[REDACTED:named-secret]"}).to_string(),
+                "{before}"
+            );
         }
     }
-    hides_and_remembers(
-        "text",
-        "password=get(password=",
-        "a1B2c3d4",
-        ") after",
-        "named-secret",
-    );
 }
 
 #[test]
-fn a_lookup_can_close_beyond_the_sample_used_to_check_randomness() {
-    let value = "a1B2c3d4e5F6g7H8".repeat(20);
-    hides_and_remembers("text", "key=lookup(key=", &value, ") after", "named-secret");
-    let input = json!({"credential": format!("lookup({value})")});
-    assert_eq!(line(input.clone()), input.to_string());
+fn a_variable_in_a_url_cannot_clear_an_inner_password() {
+    let input = json!({"text":"password=$base?password=a1B2c3d4&page=2"});
+    let out = lines(&[input.to_string(), json!({"text":"a1B2c3d4"}).to_string()]);
+    assert!(out.iter().all(|s| !s.contains("a1B2c3d4")));
 }
 
 #[test]
-fn only_the_inner_value_is_in_the_url() {
-    hides_and_remembers(
-        "text",
-        "password=$base?password=",
-        "a1B2c3d4",
-        "&page=2",
-        "named-secret",
-    );
-}
-
-#[test]
-fn a_port_and_public_path_with_an_at_sign_stay_in_the_session() {
+fn an_apparent_port_and_path_can_be_a_url_password() {
     for url in [
         "http://localhost:8080/api/users/alice@example.test",
         "http://127.0.0.1:3000/v1/accounts/bob@test.test",
@@ -143,11 +133,17 @@ fn a_port_and_public_path_with_an_at_sign_stay_in_the_session() {
         "https://git.test:8443?user=alice@example.test",
         "https://git.test:8443#commit@main",
     ] {
-        let named = json!({"text": url}).to_string();
-        let echo = url.rsplit_once('@').unwrap().0.rsplit_once(':').unwrap().1;
-        let input = [named, json!({"text": echo}).to_string()];
-        assert_eq!(lines(&input), input);
-        assert_eq!(Secrets::new().redact_text(url), url);
+        let (scheme, rest) = url.split_once("://").unwrap();
+        let (user, rest) = rest.split_once(':').unwrap();
+        let (value, host) = rest.rsplit_once('@').unwrap();
+        hides_and_remembers(
+            "text",
+            &format!("{scheme}://{user}:"),
+            value,
+            &format!("@{host}"),
+            "url-password",
+        );
+        assert!(!Secrets::new().redact_text(url).contains(value));
     }
 }
 
@@ -188,7 +184,7 @@ fn raw_authorization_uses_the_decoded_token_even_without_a_scheme() {
 
 #[test]
 fn a_custom_scheme_names_just_its_credential() {
-    for scheme in ["CustomScheme ", "Other-Scheme\t", "OAuth  "] {
+    for scheme in ["CustomScheme ", "Other-Scheme ", "OAuth  "] {
         for value in [
             "a1B2c3d4\"e5F6g7H8",
             "a1B2c3d4e5\nf6G7h8J9k0",
@@ -197,21 +193,37 @@ fn a_custom_scheme_names_just_its_credential() {
             hides_and_remembers("Authorization", scheme, value, "", "authorization");
         }
     }
-    for value in [
-        "CustomScheme getUserKey(1234567890)",
-        "information about requests",
-    ] {
-        let input = json!({"Authorization": value});
-        assert_eq!(line(input.clone()), input.to_string());
-    }
+    hides_and_remembers(
+        "Authorization",
+        "CustomScheme ",
+        "getUserKey(1234567890)",
+        "",
+        "authorization",
+    );
 }
 
 #[test]
-fn a_tab_before_a_lookup_does_not_make_a_header_a_raw_token() {
-    for scheme in ["Bearer", "CustomScheme"] {
-        let input = json!({"Authorization": format!("{scheme}\tenv[AUTH_TOKEN_12345]")});
-        assert_eq!(line(input.clone()), input.to_string());
-    }
+fn a_tab_can_separate_a_scheme_or_belong_to_a_raw_credential() {
+    let value = "env[AUTH_TOKEN_12345]";
+    hides_and_remembers("Authorization", "Bearer\t", value, "", "authorization");
+    let raw = format!("Other-Scheme\t{value}");
+    let out = lines(&[
+        json!({"Authorization":raw}).to_string(),
+        json!({"text":value}).to_string(),
+        json!({"text":raw}).to_string(),
+    ]);
+    assert_eq!(
+        out[0],
+        json!({"Authorization":"[REDACTED:named-secret]"}).to_string()
+    );
+    assert_eq!(
+        out[1],
+        json!({"text":"[REDACTED:authorization]"}).to_string()
+    );
+    assert_eq!(
+        out[2],
+        json!({"text":"[REDACTED:named-secret]"}).to_string()
+    );
 }
 
 #[test]
@@ -235,14 +247,15 @@ fn brackets_inside_a_credential_are_not_placeholders() {
         "<your-password>",
         "${DB_PASSWORD}",
         "{{secret}}",
-        "[REDACTED:named-secret]",
         "getPassword()",
         "lookup(key)",
         "getPassword(2)",
         "env[DB_PASSWORD]",
     ] {
-        let input = json!({"password": value, "text": format!("postgres://u:{value}@db.test")});
-        assert_eq!(line(input.clone()), input.to_string());
+        assert_eq!(
+            line(json!({"password":value})),
+            json!({"password":"[REDACTED:named-secret]"}).to_string()
+        );
     }
 }
 
@@ -360,27 +373,45 @@ fn a_slash_in_a_url_password_is_not_a_length_or_port_limit() {
 }
 
 #[test]
-fn a_redacted_username_keeps_its_label_and_does_not_hide_a_password_from_the_parser() {
+fn a_colon_in_a_redacted_username_does_not_expose_a_password_or_split_a_label() {
     let user = "[REDACTED:named-secret]";
     for login in [user.to_owned(), format!("{user}:[REDACTED:url-password]")] {
         let url = format!("postgres://{login}@db.test/x");
-        assert_eq!(Secrets::new().redact_text(&url), url);
+        assert_eq!(
+            Secrets::new().redact_text(&url),
+            "postgres://[REDACTED:url-password]@db.test/x"
+        );
     }
     for password in ["a1B2c3[4]", "a1B2/c3d4"] {
-        hides_and_remembers(
-            "text",
-            &format!("postgres://{user}:"),
-            password,
-            "@db.test/x",
-            "url-password",
+        let url = format!("postgres://{user}:{password}@db.test/x");
+        let out = lines(&[
+            json!({"text":url}).to_string(),
+            json!({"text":password}).to_string(),
+        ]);
+        // The old label can itself name the rest of the URL as a secret.
+        let named: Value = serde_json::from_str(&out[0]).unwrap();
+        assert!(matches!(
+            named["text"].as_str(),
+            Some(
+                "postgres://[REDACTED:url-password]"
+                    | "postgres://[REDACTED:url-password]@db.test/x"
+            )
+        ));
+        assert_eq!(
+            out[1],
+            json!({"text":"[REDACTED:url-password]"}).to_string()
         );
+        assert!(out.iter().all(|s| !s.contains(password)));
     }
 }
 
 #[test]
-fn a_port_followed_by_a_path_is_not_a_password() {
+fn a_port_next_to_a_package_scope_is_ambiguous() {
     let text = "https://localhost:8080/path/@scope/package";
-    assert_eq!(Secrets::new().redact_text(text), text);
+    assert_eq!(
+        Secrets::new().redact_text(text),
+        "https://localhost:[REDACTED:url-password]@scope/package"
+    );
 }
 
 #[test]
@@ -606,12 +637,9 @@ fn the_name_of_a_field_says_what_its_string_is() {
 #[test]
 fn ordinary_lines_stay_as_they_are() {
     for value in [
-        json!({ "password": "${DB_PASSWORD}", "secret": "<your secret>" }),
         json!({ "password": { "type": "string", "description": "horse battery" } }),
         json!({ "password_hint": "horse battery", "secretary": "Jane Smith" }),
-        json!({ "password": "Required", "token": "horse battery staple" }),
         json!({ "key": "Enter", "tokens": 1234, "password": null }),
-        json!({ "cacheKey": "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567" }),
         json!({ "password": "[REDACTED:named-secret]", "Cookie": "a=[REDACTED:cookie]" }),
         json!([{ "password": 1 }, "horse battery"]),
     ] {
@@ -641,7 +669,7 @@ fn only_the_secret_is_written_anew() {
 
 /// `recalld redact` does this when the rules have changed.
 #[test]
-fn a_label_is_no_name_of_a_secret() {
+fn an_existing_label_does_not_clear_adjacent_credentials() {
     for rule in [
         "named-secret",
         "authorization",
@@ -651,15 +679,19 @@ fn a_label_is_no_name_of_a_secret() {
         "url-password",
     ] {
         let label = format!("[REDACTED:{rule}]");
-        let text =
-            format!("{label}: a1B2c3d4e5F6g7H8\n{label}=x-a1B2c3d4e5F6g7H8 {label} : 'horse'");
-        let line = json!({ label.clone(): "a1B2c3d4e5F6g7H8 and more", "text": text }).to_string();
-        let mut secrets = Secrets::new();
-        secrets.gather_line(&line);
-        secrets.gather_text(&text);
-        assert_eq!(secrets.redact_line(&line), line);
-        assert_eq!(secrets.redact_text(&text), text);
+        let input = json!({"password":label});
+        assert_eq!(line(input.clone()), input.to_string());
+        let value = "a1B2c3d4e5F6g7H8";
+        let text = format!("PASSWORD={label}{value}");
+        assert!(!Secrets::new().redact_text(&text).contains(value));
     }
+    hides_and_remembers(
+        "text",
+        "[REDACTED:named-secret]: ",
+        "a1B2c3d4e5F6g7H8",
+        "",
+        "named-secret",
+    );
     // Only a whole one is a label.
     for text in [
         "[REDACTED:password=a1B2c3d4",
@@ -777,6 +809,13 @@ fn any_line_stays_json_with_all_other_bytes() {
 
 const PROJECT_ID: &str = "5e1f0c2a-7b3d-4c19-9a40-d3b1c7e2f605.project.0";
 
+#[test]
+fn a_project_shaped_password_outside_an_assignment_is_still_a_credential() {
+    let value = format!("({PROJECT_ID})");
+    let text = format!("password={value}\\n");
+    assert!(!Secrets::new().redact_text(&text).contains(PROJECT_ID));
+}
+
 /// Which project and role a session had can only be found in these lines later on.
 #[test]
 fn the_assignment_of_onod_stays_but_for_a_secret_in_its_instructions() {
@@ -882,4 +921,70 @@ fn assert_block_stays(block: &str, assignment: &Assignment, heading: &str, marks
     let mut secrets = Secrets::new();
     secrets.gather_text(block);
     assert_eq!(secrets.redact_text(block), clean);
+}
+
+#[test]
+fn a_numeric_password_prefix_is_not_evidence_of_a_port() {
+    for scheme in ["http", "https", "postgres", "redis", "smtp"] {
+        for user in ["svc.prod", "user", "localhost", "127.0.0.1"] {
+            for value in [
+                "2026/a1B2/c3d4",
+                "080?a1B2c3d4",
+                "1234#a1B2c3d4",
+                "1/a1B2c3d4/",
+            ] {
+                let before = format!("{scheme}://{user}:");
+                hides_and_remembers("text", &before, value, "@db.test/x", "url-password");
+                let mut secrets = Secrets::new();
+                secrets.gather_text(&format!("{before}{value}@db.test/x"));
+                assert_eq!(secrets.redact_text(value), "[REDACTED:url-password]");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_passphrase_can_look_like_a_variable_or_a_call() {
+    for value in [
+        "$horse battery",
+        "%horse battery",
+        "$ключ от дома",
+        "a(horse battery)",
+        "a[ключ от дома]",
+        "get(Tr0ub4dor&1\nline2)",
+        "k[9M2p4Q8w1](x2)",
+        "k(9M2p4Q8w1a2B3c4D5)",
+        "${DB_PASSWORD_42}",
+        "[a1B2c3d4]",
+    ] {
+        for name in ["password", "passphrase", "api-key"] {
+            let out = line(json!({name:value,"other":"keep"}));
+            assert_eq!(
+                serde_json::from_str::<Value>(&out).unwrap(),
+                json!({name:"[REDACTED:named-secret]","other":"keep"}),
+                "{name} {value:?}"
+            );
+        }
+    }
+    for value in ["k[9M2p4Q8w1](x2)", "k(9M2p4Q8w1a2B3c4D5)"] {
+        hides_and_remembers("token", "", value, "", "named-secret");
+        hides_and_remembers("Authorization", "Bearer ", value, "", "authorization");
+        hides_and_remembers("text", "postgres://u:", value, "@db.test/x", "url-password");
+        hides_and_remembers("text", "Cookie: id=", value, "; Path=/", "cookie");
+    }
+}
+
+#[test]
+fn a_sample_ending_in_an_argument_cannot_clear_the_rest() {
+    for size in [7, 8, 9, 10, 20] {
+        let value = format!("abc(x={})", "a1B2c3d4e5F6g7H8".repeat(size));
+        hides_and_remembers("text", "password=", &value, " after", "named-secret");
+    }
+}
+
+#[test]
+fn a_tab_and_a_bracket_do_not_clear_a_raw_credential() {
+    for value in ["a1B2c3d4\t[e5F6g7H8]", "a1B2c3d4\t(e5F6g7H8)"] {
+        hides_and_remembers("Authorization", "", value, "", "named-secret");
+    }
 }

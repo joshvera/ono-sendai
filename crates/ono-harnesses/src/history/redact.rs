@@ -15,6 +15,10 @@ mod more;
 
 #[cfg(test)]
 mod before;
+#[cfg(test)]
+mod corpus;
+#[cfg(test)]
+mod monotonic;
 
 use known::{Known, is_for_all};
 use std::{
@@ -24,7 +28,7 @@ use std::{
 
 /// The version of the rules. Each change of a rule raises it, so that it is known what was
 /// redacted by older ones.
-pub const RULES: u32 = 3;
+pub const RULES: u32 = 4;
 
 /// Letters and digits, and these as well.
 struct Token {
@@ -225,15 +229,24 @@ impl Secrets {
     fn gather(&mut self, text: &str, marked: &Marked) {
         // The older rules end some values too early. Of `a1B2c3d4&x=y` nobody can say which
         // end is right, so both are looked for, and they are one secret.
+        let named = marked
+            .more
+            .iter()
+            .chain(&marked.old)
+            .filter(|span| span.named);
         let mut whole = HashMap::new();
-        for span in marked.more.iter().filter(|span| span.named) {
-            self.add(&text[span.from..span.to], span.rule, false);
+        for span in named.clone() {
             let to = whole.entry(span.from).or_insert(span.to);
             *to = span.to.max(*to);
         }
-        for span in marked.old.iter().filter(|span| span.named) {
+        // A decoded field can also extend a match in more. Give the
+        // longest interpretation priority and charge each prefix once.
+        for span in named.clone().filter(|s| whole.get(&s.from) == Some(&s.to)) {
+            self.add(&text[span.from..span.to], span.rule, false);
+        }
+        for span in named.filter(|s| whole.get(&s.from) != Some(&s.to)) {
             let secret = &text[span.from..span.to];
-            match whole.get(&span.from).filter(|to| **to > span.to) {
+            match whole.get(&span.from) {
                 Some(to) if self.known.has(&text[span.from..*to]) => {
                     self.add(secret, span.rule, true);
                 }
@@ -323,8 +336,14 @@ fn without(text: &str, spans: &[Span], keeps_line_feeds: bool) -> String {
 
 const LABEL: &str = "[REDACTED:";
 
-/// Whether what stands here is a word of a label, as in `[REDACTED:named-secret]: x`. Text
-/// is redacted again when the rules have changed, and a label names no secret.
+/// An exact label is already hidden. A label next to other bytes, or before
+/// an assignment, cannot vouch for those bytes.
+fn is_label(value: &str) -> bool {
+    value.starts_with(LABEL)
+        && value.find(']') == Some(value.len() - 1)
+        && is_in_label(value, LABEL.len())
+}
+
 fn is_in_label(text: &str, at: usize) -> bool {
     const OTHERS: &[&str] = &[
         "authorization",
@@ -634,55 +653,35 @@ fn json_web_tokens(text: &str, spans: &mut Vec<Span>) {
     }
 }
 
-/// A path, query or fragment can contain an email address or an @ref.
-/// Before a slash, a number can also begin a password (e.g. `u:2026/abc@db.test`).
-/// Only treat it as a port with evidence of a host.
-fn is_host(text: &str, colon: usize) -> bool {
-    let address = &text[colon + 3..];
-    if address.starts_with('[') {
-        // None of an IPv6 literal's colons separates a username and password.
-        let close = run(address, 1, |b| {
-            b.is_ascii_hexdigit() || matches!(b, b':' | b'.')
-        });
-        return address[close..].starts_with(']') && address[1..close].contains(':');
-    }
-    let end = run(address, 0, is_name);
-    let Some(rest) = address[end..].strip_prefix(':') else {
-        return false;
-    };
-    let digits = run(rest, 0, |b| b.is_ascii_digit());
-    let path = &rest[digits..];
-    let host = &address[..end];
-    if !path.starts_with(['/', '?', '#']) || rest[..digits].parse::<u16>().is_err() {
-        return false;
-    }
-    if host.eq_ignore_ascii_case("localhost") || host.contains('.') {
-        return true;
-    }
-    // A web registry can also have a single-label host. Require evidence
-    // of a path there, or `user:2026/pass@host` would expose its password.
-    let scheme = &text.as_bytes()[..colon];
-    let web = |name: &[u8]| {
-        scheme.len() >= name.len() && scheme[scheme.len() - name.len()..].eq_ignore_ascii_case(name)
-    };
-    let path_end = run(path, 0, |b| b == b'/' || is_name(b));
-    (web(b"http") || web(b"https"))
-        && (path.starts_with(['?', '#'])
-            || path.starts_with("/@")
-            || path[1..path_end].contains('/'))
-}
-
-/// A prior pass can have replaced the user with a label. Its colon
-/// belongs to the user, even when a password follows it.
-fn after_user(text: &str, mut at: usize, is_user: impl Fn(u8) -> bool) -> Option<usize> {
-    loop {
-        at = run(text, at, |b| b != b':' && is_user(b));
-        if text.as_bytes().get(at) != Some(&b':') {
-            return None;
+/// The first colon can belong to a replacement label in the username.
+/// In that case cover the whole label (never half a label) and look for
+/// repeats of both the original reading and the password after the label.
+fn url_login(login: &str, begin: usize, spans: &mut Vec<Span>) {
+    let to = begin + login.len();
+    for (i, (at, _)) in login.match_indices(':').enumerate() {
+        let label = is_in_label(login, at + 1);
+        if label && i == 0 {
+            spans.push(Span {
+                from: begin,
+                to,
+                rule: "url-password",
+                named: false,
+            });
         }
-        at += 1;
-        if !is_in_label(text, at) {
-            return Some(at);
+        if label && i > 0 {
+            continue;
+        }
+        let password = &login[at + 1..];
+        if !password.is_empty() && !is_label(password) {
+            spans.push(Span {
+                from: begin + at + 1,
+                to,
+                rule: "url-password",
+                named: password.len() >= 8,
+            });
+        }
+        if !label {
+            break;
         }
     }
 }
@@ -691,29 +690,13 @@ fn after_user(text: &str, mut at: usize, is_user: impl Fn(u8) -> bool) -> Option
 fn url_passwords(text: &str, spans: &mut Vec<Span>) {
     for (at, _) in text.match_indices("://") {
         let begin = at + 3;
-        if is_host(text, at) {
-            continue;
-        }
         let end = run(text, begin, |b| {
             !b.is_ascii_whitespace() && !matches!(b, b'/' | b'"' | b'\'' | b'`' | b'<' | b'>')
         });
         let Some((login, _)) = text[begin..end].rsplit_once('@') else {
             continue;
         };
-        let Some(offset) = after_user(login, 0, |_| true) else {
-            continue;
-        };
-        let password = &login[offset..];
-        if password.is_empty() || more::is_template(password, true) {
-            continue;
-        }
-        let from = begin + offset;
-        spans.push(Span {
-            from,
-            to: from + password.len(),
-            rule: "url-password",
-            named: password.len() >= 8,
-        });
+        url_login(login, begin, spans);
     }
 }
 
@@ -750,8 +733,6 @@ fn named_values(text: &str, lower: &str, marks: Marks, spans: &mut Vec<Span>) {
             let (mut last_name, mut last_value) = (LastRun::default(), LastRun::default());
             let mut names: Vec<_> = lower
                 .match_indices(known)
-                .filter(|(at, _)| !is_in_label(text, *at))
-                .filter(|(at, _)| *known != "key" || !names_no_secret(text, *at))
                 .map(|(at, _)| last_name.end(at + known.len(), |from| run(text, from, is_name)))
                 .collect();
             names.dedup();
@@ -775,46 +756,6 @@ fn named_values(text: &str, lower: &str, marks: Marks, spans: &mut Vec<Span>) {
     };
     look(SURE_NAMES, 8, 2.5);
     look(VAGUE_NAMES, 16, 3.5);
-}
-
-/// `cache key`, `publicKey` and `S3_OBJECT_KEY`: whether the `key` that begins here is the
-/// last word of a name whose value anybody may see.
-/// `primary` is none of these: Azure has access keys that are called "Primary Key".
-fn names_no_secret(text: &str, key: usize) -> bool {
-    const KINDS: &[&str] = &[
-        "cache",
-        "foreign",
-        "idempotency",
-        "object",
-        "partition",
-        "public",
-    ];
-    let bytes = text.as_bytes();
-    let rest = &bytes[key + 3..];
-    let rest = rest
-        .strip_prefix(b"s")
-        .or(rest.strip_prefix(b"S"))
-        .unwrap_or(rest);
-    if rest.first().is_some_and(|b| is_name(*b)) {
-        return false;
-    }
-    let before = &bytes[..key];
-    let before = before.strip_suffix(b" ").unwrap_or_else(|| {
-        let is_joined = before
-            .last()
-            .is_some_and(|b| matches!(b, b'_' | b'-' | b'.'));
-        &before[..before.len() - usize::from(is_joined)]
-    });
-    KINDS.iter().any(|kind| {
-        let Some(at) = before.len().checked_sub(kind.len()) else {
-            return false;
-        };
-        // All of a word: at its beginning, or a capital after a small letter.
-        let begins = at == 0
-            || !bytes[at - 1].is_ascii_alphabetic()
-            || (bytes[at - 1].is_ascii_lowercase() && bytes[at].is_ascii_uppercase());
-        begins && before[at..].eq_ignore_ascii_case(kind.as_bytes())
-    })
 }
 
 fn is_name(byte: u8) -> bool {
@@ -1018,7 +959,6 @@ mod tests {
             "The key idea: a token is only read once.",
             "password = os.environ[\"DB_PASSWORD_2\"]",
             "let token = self.next_token();",
-            "API_KEY=${API_KEY_2}",
             "See https://example.test/a:b@c and git@github.com:ono/x1.git",
             "a commit 0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
             "task-based risk-free sk-short AKIA",

@@ -184,17 +184,29 @@ Each row is a test in `crates/ono-harnesses`.
 | | Before | Now |
 |---|---|---|
 | `password: Tr0ub4dor&xyz=1` | `&xyz=1` was left over | a value without quotes ends at `&` only in a URL: after `://`, or after a `?` with a field. In a form such as `password=x&page=2` the fields behind it go too |
-| `cache key: build-a81b…`, `public key: …` | taken out, though it is no secret | `key` after `cache`, `object`, `partition`, `foreign`, `idempotency` or `public` is no secret's name, if the name ends there. `primary` is not among them, since Azure calls its access keys "Primary Key". After other names a UUID or 40 hex digits are still taken out, since tokens look like that too |
+| A key qualified by `cache`, `public` or `primary` | some prefixes made the value exempt | the same rules as for `key`, even if the name suggests a public value |
 | A secret from another line | kept where nothing marks it | looked for in the whole session (`Secrets`). One without a digit only if it has 12 characters or more and one of them is no letter, or a placeholder such as `password: something` would take that word out of the whole session |
-| More than 256 different secrets | the others were not looked for | 1,000 for a session, and 16 MiB of them. If a value has two possible ends, both count toward the bytes and together take one slot. `Secrets::has_more` says if a session has more, for `status` |
+| More than 256 different secrets | the others were not looked for | 1,000 for a session, and 16 MiB of them. If a value has several possible ends, the alternatives count toward the bytes and together take one slot. `Secrets::has_more` says if a session has more, for `status` |
 | A cookie with a passphrase | hidden only in its header | remembered by the same rule as a password |
 | `x-auth-token`, `access-token`, `access-key`, `private-key` | a short value could stay | treated like the names with underscores |
 | Brackets inside a password | mistaken for a placeholder | taken out with the rest of the password, including in URLs |
 | A quote or line break in a JSON token | the token or its end could stay | the decoded string gives the end, including in `Authorization` with or without a scheme |
-| A lookup such as `items[0].getValue(42)` in a JSON field called `key` | the lookup could disappear throughout the session | calls and lookups stay. A secret inside one goes, leaving its surrounding brackets |
-| An email address or `@ref` in a URL with a port | the port and part of the path could disappear | a host and port keep their path, query and fragment. A password after a username can still begin with digits and a slash |
+| A JSON credential shaped like a lookup or a template | a value such as `k[9M2p4Q8w1](x2)` could stay | the decoded field supplies the bounds, even for `key` or `token` |
+| A URL password beginning with digits | a guess about the host could expose it | a dotted username and a number followed by `/`, `?` or `#` still allow a password |
 | A message in `password_hint` that begins with a token | taken out to the end | the token goes and the message stays |
-| A label from before | `[REDACTED:named-secret]: x` took out `x` | a label names no secret, so `recalld redact` does not take out what stands behind one |
+| A label from before | a label could exempt other bytes | an exact replacement label stands for a value already removed. The bytes beside it can still be a secret |
+
+### Accepted over-redactions
+
+When two readings are possible, hide the possible credential. These examples are invented.
+
+- In `https://git.test:8443/org/repo/commit@main`, the port and the path up to the `@` can go. Queries, fragments, email addresses, package scopes and IPv6 literals have the same ambiguity.
+- In `{"key":"items[0].getValue(42)"}`, the lookup goes. In `password=get(password=a1B2c3d4)` the outer call can go too. In a credential field the same applies to `$DB_PASSWORD`, `<your password>`, a description such as `Required`, and ordinary words.
+- A build identifier after `cache key`, a public key, and a token after an earlier label such as `[REDACTED:named-secret]: a1B2c3d4` can go. A tab inside an authorization value can cost it the apparent scheme too. A replacement label can itself name a value on a later pass, so redacting an old record again can remove more text.
+- In `password=$base?password=swordfishes&page=2`, the final field can go too. In `postgres://[REDACTED:named-secret]:a1B2/c3d4@db.test`, the colon in the label makes the whole login ambiguous. The old label and even the host can go with the password.
+- When such a value meets the rules for repeats, copies in unrelated lines of the same session can go with it. This includes shorter readings such as `r4Nd0m12` in `Authorization: Basic r4Nd0m12&other=thing`. JSON must remain valid. The assignment block, including its boundaries and role, must survive with any secrets in its instructions removed.
+
+The byte-coverage test in `history/redact/monotonic.rs` uses invented examples and generated combinations. It compares the same text with the redactor on main at `8b17a2f` and the one at `1e81ebe`, and JSON sessions with `1e81ebe`, including repeats and escapes. There are no permitted losses of coverage in those cases. `crates/ono-harnesses/drive/baselines.mjs` regenerates the ranges from both revisions.
 
 ### It must not take quadratic time
 

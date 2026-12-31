@@ -1,7 +1,7 @@
 //! What is taken out on top: values to their real end, passwords without a digit, more
 //! ways to write a name before its value, and cookies.
 //!
-//! Where a secret and ordinary code look the same, the text stays. So these are missed:
+//! Ambiguous credentials take precedence over code. Free text can still miss:
 //! - Without a digit: one word after `password = ` or `--password `, `CorrectHorse` or
 //!   `correct_horse` or `word!` after `password: `, a value with a `/`, and a word in
 //!   quotes that has letters outside ASCII. They can be a variable, a type, a path or the
@@ -10,16 +10,14 @@
 //! - After a vague flag such as `--key `: words and numbers, as in `linux-node-20`.
 //! - In quotes: what comes after the first space, or after a backslash if the quotes
 //!   have one themselves.
-//! - Without quotes: what comes after a quote, a backslash, `<` or `>`, a value that
-//!   looks like a call or placeholder, or one that begins like a variable (`$name`)
-//!   or with a separator.
+//! - Without quotes: what comes after a quote, a backslash, < or >.
 //! - In a URL: a password with a quote, a space, `<` or `>`.
 //! - A cookie after a space and not after a `;` or `,`, and what `curl` gets on another line,
 //!   if no backslash joins them.
 
 use super::{
-    Counts, LABEL, LastRun, Marks, SURE_NAMES, Span, VAGUE_NAMES, after_user, begins_word, is_host,
-    is_in_label, is_name, is_quote, is_word, names_no_secret, run,
+    Counts, LastRun, Marks, SURE_NAMES, Span, VAGUE_NAMES, begins_word, is_label, is_name,
+    is_quote, is_word, run, url_login,
 };
 
 const SESSIONS: &[&str] = &["session", "sessid", "sid"];
@@ -126,148 +124,80 @@ pub(super) fn spans(text: &str, lower: &str, found: &[Span], marks: Marks) -> Ve
     if marks.has(Marks::CURL) {
         curl_cookies(text, &mut spans);
     }
+    // A closing bracket or an ampersand can be part of a longer
+    // credential. Keep the unbalanced reading too, so its shorter echoes
+    // stay hidden even when we extend the original match.
+    for i in 0..spans.len() {
+        let span = spans[i];
+        if !span.named || quote_before(text, span.from).is_some() {
+            continue;
+        }
+        let value = &text[span.from..span.to];
+        if let Some((n, _)) = value
+            .match_indices(SEPARATORS)
+            .find(|(n, _)| ends_field(&text[span.from + n + 1..]))
+        {
+            let to = span.from + n;
+            if n >= 8 {
+                spans.push(Span { to, ..span });
+                let shorter = without_period(text, span.from, to);
+                if shorter < to && shorter - span.from >= 8 {
+                    spans.push(Span {
+                        to: shorter,
+                        ..span
+                    });
+                }
+            }
+        }
+    }
     spans
 }
 
-/// What a string is that has a whole field of JSON for itself, by the field's name. In
-/// `{"password": "horse battery"}` it can have spaces and quotes, which end a value in a
-/// text. `begins` says that the rules for a text have found its beginning.
-pub(super) fn field(
-    name: &str,
-    marks: Marks,
-    in_list: bool,
-    value: &str,
-    begins: bool,
-) -> Option<Span> {
-    if value.len() < 8 || (!begins && !value.bytes().any(special)) || is_described(name) {
-        return None;
+/// JSON already gives us both boundaries, even for a quoted, escaped
+/// or multiline value. Punctuation and apparent source code cannot disprove
+/// what a credential field says about its contents.
+pub(super) fn field(name: &str, marks: Marks, in_list: bool, value: &str, spans: &mut Vec<Span>) {
+    if value.len() < 8 || is_label(value) || is_described(name) {
+        return;
     }
     let lower = name.to_ascii_lowercase();
-    let span = |from, rule| Span {
-        from,
-        to: value.len(),
-        rule,
-        named: true,
+    let mut add = |from, rule| {
+        // Keep shorter interpretations too. They can occur on their own
+        // even when the decoded field has a later closing quote.
+        spans.push(Span {
+            from,
+            to: value.len(),
+            rule,
+            named: true,
+        });
     };
-    let header = lower.ends_with("authorization") || (in_list && lower.ends_with("authorizations"));
-    if header && let Some((scheme, rest)) = value.trim_start().split_once([' ', '\t']) {
-        let credential = rest.trim_start_matches([' ', '\t']);
-        let known = SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s));
-        if known {
-            return is_authorization(credential)
-                .then(|| span(value.len() - credential.len(), "authorization"));
-        }
-        // An unfamiliar scheme needs a token, not just words following a space.
-        // A tab can also be inside a raw credential.
-        if scheme.bytes().all(is_name) {
-            if is_template(credential, true) {
-                return None;
-            }
-            if is_vague_secret(credential) {
-                return Some(span(value.len() - credential.len(), "authorization"));
+    if lower.ends_with("authorization") || (in_list && lower.ends_with("authorizations")) {
+        if let Some((scheme, rest)) = value.trim_start().split_once([' ', '\t']) {
+            let credential = rest.trim_start_matches([' ', '\t']);
+            let known = SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s));
+            if credential.len() >= 8 && scheme.bytes().all(is_name) {
+                if !is_label(credential) {
+                    add(value.len() - credential.len(), "authorization");
+                }
+                // A tab can be the middle of a raw credential. Keep both
+                // readings for an unfamiliar scheme, including both echoes.
+                if known || value.trim_start()[scheme.len()..].starts_with(' ') {
+                    return;
+                }
             }
         }
+        add(0, "named-secret");
+        return;
     }
-    let has_name = |names: &[&str]| {
-        names.iter().filter(|known| marks.has(known)).any(|known| {
-            lower.match_indices(known).any(|(at, _)| {
-                let end = at + known.len();
-                (!goes_on(name, end) || (in_list && &lower[end..] == "s"))
-                    && (*known != "key" || !names_no_secret(name, at))
-                    && !is_in_label(name, at)
-            })
+    let names = SURE_NAMES.iter().chain(VAGUE_NAMES).chain(&["_pass"]);
+    if names.filter(|known| marks.has(known)).any(|known| {
+        lower.match_indices(known).any(|(at, _)| {
+            let end = at + known.len();
+            !goes_on(name, end) || (in_list && &lower[end..] == "s")
         })
-    };
-    let sure = has_name(SURE_NAMES) || has_name(&["passphrase", "_pass"]);
-    let vague = !sure && (header || has_name(VAGUE_NAMES));
-    if !sure && !vague {
-        return None;
+    }) {
+        add(0, "named-secret");
     }
-    // Use the decoded field for characters which can end a token in text.
-    // Keep the stronger test for names like "key".
-    if begins {
-        return Some(span(0, "named-secret"));
-    }
-    if is_usual(value.trim()) || is_template(value.trim(), true) {
-        return None;
-    }
-    (sure || is_vague_secret(value)).then(|| span(0, "named-secret"))
-}
-
-fn special(b: u8) -> bool {
-    !b.is_ascii_graphic() || is_quote(b) || b"(){}[]<>".contains(&b)
-}
-
-fn is_vague_secret(value: &str) -> bool {
-    // Quotes and line breaks can also split random letters without a digit.
-    let letters = || {
-        let mut sample = beginning(value, 0, value.len()).to_owned();
-        sample.retain(|c| !c.is_ascii() || !special(c as u8));
-        is_jumbled(&sample)
-    };
-    value.len() >= 16 && !value.contains(' ') && (Counts::of(value).is_random(3.5) || letters())
-}
-
-/// Consume just one bracketed group. Two separate pairs need not enclose a placeholder.
-fn after_group(value: &str) -> Option<&str> {
-    let open = *value.as_bytes().first()?;
-    let close = match open {
-        b'(' => b')',
-        b'{' => b'}',
-        b'[' => b']',
-        b'<' => b'>',
-        _ => return None,
-    };
-    let mut depth = 0usize;
-    for (at, b) in value.bytes().enumerate() {
-        if b == open {
-            depth += 1;
-        } else if b == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(&value[at + 1..]);
-            }
-        }
-    }
-    None
-}
-
-/// Calls and indexing, including chains like `items[0].getValue(42)`.
-pub(super) fn is_call(mut value: &str) -> bool {
-    loop {
-        let head = run(value, 0, |b| b.is_ascii_alphabetic() || b == b'_');
-        if head == 0 {
-            return false;
-        }
-        value = &value[head..];
-        while !value.starts_with(LABEL)
-            && let Some(rest) = after_group(value)
-        {
-            if rest.is_empty() {
-                return true;
-            }
-            value = rest;
-        }
-        let Some(next) = value.strip_prefix('.') else {
-            return false;
-        };
-        value = next;
-    }
-}
-
-/// A bounded sample may end inside a named argument. Only apply this to
-/// truncated samples, since an unmatched bracket can belong to a password.
-fn starts_named_call(sample: &str) -> bool {
-    let Some((head, args)) = sample.split_once('(') else {
-        return false;
-    };
-    let name = run(args, 0, is_name);
-    name > 0
-        && args[name..].starts_with('=')
-        && !head.is_empty()
-        && head
-            .bytes()
-            .all(|b| b.is_ascii_alphabetic() || b"_.".contains(&b))
 }
 
 /// Where the addresses in a text have their fields. Only there does a `&` end a value.
@@ -290,6 +220,21 @@ impl Urls {
             }
         }
         Self(urls)
+    }
+
+    // A query in an assignment such as password=$base?password=x&tail=y
+    // can also be part of the outer credential. Only its first field can
+    // follow the opening question mark, so each run is scanned once.
+    fn nested(&self, text: &str, begin: usize) -> bool {
+        text[..begin].ends_with('?')
+            && self
+                .0
+                .binary_search_by_key(&(begin - 1), |&(start, _)| start)
+                .is_ok()
+            && text[..begin]
+                .rsplit(|c: char| !c.is_ascii_graphic() || is_quote(c as u8))
+                .next()
+                .is_some_and(|before| before.contains('='))
     }
 
     fn has(&self, at: usize) -> bool {
@@ -336,6 +281,11 @@ fn quoted_end(text: &str, from: usize, at: usize, quote: char) -> usize {
     text.len()
 }
 
+fn ends_field(rest: &str) -> bool {
+    !rest.starts_with(char::is_alphanumeric)
+        || rest[run(rest, 0, is_name)..].starts_with(['=', ':'])
+}
+
 /// A separator is a part of the value if more of it comes right after. In `a=b&c=d` that
 /// is the next field if it is in a URL, and in `Key<Name>` a type.
 fn bare_end(text: &str, at: usize, is_in_url: bool) -> usize {
@@ -364,8 +314,7 @@ fn bare_until(text: &str, at: usize, is_in_url: bool, limit: usize) -> usize {
                     open[n] -= 1;
                     return false;
                 }
-                !rest.starts_with(char::is_alphanumeric)
-                    || rest[run(rest, 0, is_name)..].starts_with(['=', ':'])
+                ends_field(rest)
             }
             _ => !is_part(*c),
         }
@@ -401,29 +350,24 @@ fn url_passwords(text: &str, spans: &mut Vec<Span>) {
     let mut last = LastRun::default();
     let mut done = 0;
     for (at, sign) in text.match_indices("://") {
-        if at < done || is_host(text, at) {
+        if at < done {
             continue;
         }
         let is_part = |b: u8| b.is_ascii_graphic() && !is_quote(b) && !matches!(b, b'<' | b'>');
-        let Some(from) = after_user(text, at + sign.len(), |b| {
-            is_part(b) && !matches!(b, b'/' | b'@')
-        }) else {
+        let begin = at + sign.len();
+        let colon = run(text, begin, |b| {
+            is_part(b) && !matches!(b, b'/' | b'@' | b':')
+        });
+        if !text[colon..].starts_with(':') {
             continue;
-        };
+        }
+        let from = colon + 1;
         // Multiple schemes can precede the same @. Never rescan their common tail.
         let to = last.end(from, |from| run(text, from, |b| is_part(b) && b != b'@'));
         let password = &text[from..to];
-        if text[to..].starts_with('@')
-            && password.contains('/')
-            && !is_template(beginning(text, from, to), true)
-        {
+        if text[to..].starts_with('@') && password.contains('/') && !is_label(password) {
             done = to;
-            spans.push(Span {
-                from,
-                to,
-                rule: "url-password",
-                named: password.len() >= 8,
-            });
+            url_login(&text[begin..to], begin, spans);
         }
     }
 }
@@ -463,7 +407,7 @@ fn authorizations(text: &str, lower: &str, marks: Marks, urls: &Urls, spans: &mu
 }
 
 fn is_authorization(value: &str) -> bool {
-    value.len() >= 8 && !is_usual(value) && !is_variable(value) && !is_template(value, false)
+    value.len() >= 8 && !is_label(value)
 }
 
 /// A value, and the name that it is assigned to.
@@ -511,19 +455,21 @@ fn named_values(text: &str, lower: &str, marks: Marks, urls: &Urls, spans: &mut 
             .iter()
             .filter(|known| marks.has(known) && has_room(known))
         {
+            let rule = if names == SESSIONS {
+                "cookie"
+            } else {
+                "named-secret"
+            };
             let mut plain = LastRun::default();
+            let mut nested: Option<Assigned<'_>> = None;
             let mut done = 0;
             for (at, _) in lower.match_indices(known) {
-                if is_in_label(text, at) {
-                    continue;
-                }
                 let end = at + known.len();
                 let name = near(text, end, is_name);
                 let rest = &text[end..name];
                 let is_session = names == SESSIONS;
                 let is_other = match *known {
                     "_pass" => &text[at..name] != "_PASS",
-                    "key" => names_no_secret(text, at),
                     "sid" if at > 0 && text.as_bytes()[at - 1].is_ascii_alphanumeric() => true,
                     // An agent's session has a name as well.
                     _ if is_session => {
@@ -543,8 +489,10 @@ fn named_values(text: &str, lower: &str, marks: Marks, urls: &Urls, spans: &mut 
                         .take_while(|b| is_name(**b))
                         .count();
                 for (sign, from) in places(text, begin, name) {
-                    if from < done {
-                        continue;
+                    if from >= done
+                        && let Some(inner) = nested.take()
+                    {
+                        spans.push(inner.span(rule));
                     }
                     let quote = quote_before(text, from);
                     let is_bare = quote.is_none();
@@ -555,9 +503,9 @@ fn named_values(text: &str, lower: &str, marks: Marks, urls: &Urls, spans: &mut 
                     };
                     let value = beginning(text, from, to.unwrap_or(text.len()));
                     if value.len() < least
-                        || is_template(value, !is_bare)
+                        || is_label(value)
                         || is_path(value)
-                        || (to.is_none() && starts_named_call(value))
+                        || assignment_project(text, from, value)
                     {
                         continue;
                     }
@@ -583,19 +531,64 @@ fn named_values(text: &str, lower: &str, marks: Marks, urls: &Urls, spans: &mut 
                                 && assigned.is_literal(value, is_bare))
                     };
                     if is_secret && (is_session || !is_described(rest)) {
-                        let to = assigned.end();
-                        done = to;
-                        spans.push(Span {
-                            from,
-                            to,
-                            rule: if is_session { "cookie" } else { "named-secret" },
-                            named: true,
-                        });
+                        if in_url && is_bare && urls.nested(text, begin) {
+                            let full = bare_end(text, from, false);
+                            spans.push(Span {
+                                from,
+                                to: without_period(text, from, full),
+                                rule,
+                                named: true,
+                            });
+                        }
+                        // Hiding the outer expression is not enough. Its arguments
+                        // can appear separately, including in an earlier line.
+                        // For overlapping long runs only scan the outermost and
+                        // innermost values to the end, never every suffix.
+                        if from < done && to.is_none() {
+                            nested = Some(assigned);
+                        } else {
+                            let span = assigned.span(rule);
+                            done = done.max(span.to);
+                            spans.push(span);
+                        }
                     }
                 }
             }
+            if let Some(inner) = nested {
+                spans.push(inner.span(rule));
+            }
         }
     }
+}
+
+/// A project name can itself end in "token:". Only the ID in the project
+/// header of an assignment has this grammar. Hooks quote the line feeds.
+fn assignment_project(text: &str, from: usize, value: &str) -> bool {
+    let Some(id) = value.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    let Some((uuid, number)) = id.split_once(".project.") else {
+        return false;
+    };
+    if uuid.len() != 36
+        || !has_uuid(uuid)
+        || number.is_empty()
+        || !number.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let rest = &text[from + value.len()..];
+    let before = &text[..from];
+    ["\n", r"\n"].iter().any(|sep| {
+        if !rest.starts_with(sep) {
+            return false;
+        }
+        let mut lines = before.rsplit(sep);
+        lines
+            .next()
+            .is_some_and(|line| line.starts_with("Project: "))
+            && matches!(lines.next(), Some("Role: worker" | "Role: orchestrator"))
+    })
 }
 
 /// `secretary` is no name of a secret, and `clientSecretKey` is.
@@ -644,6 +637,15 @@ fn places(text: &str, begin: usize, name: usize) -> impl Iterator<Item = (&str, 
 }
 
 impl Assigned<'_> {
+    fn span(&self, rule: &'static str) -> Span {
+        Span {
+            from: self.from,
+            to: self.end(),
+            rule,
+            named: true,
+        }
+    }
+
     fn end(&self) -> usize {
         self.to.unwrap_or_else(|| {
             let to = bare_end(self.text, self.from, self.in_url);
@@ -655,13 +657,6 @@ impl Assigned<'_> {
     /// This does not ask if it looks random, so it is only for names that are sure.
     fn is_literal(&self, value: &str, is_bare: bool) -> bool {
         let Self { text, sign, .. } = *self;
-        let is_one_word = value.bytes().all(|b| b.is_ascii_lowercase());
-        // `current-password`, `auth.password.label` and `dbPassword` name one.
-        let lower = value.to_ascii_lowercase();
-        let is_name_of_one = SURE_NAMES.iter().any(|name| lower.contains(name)) && !is_one_word;
-        if !value.is_ascii() || is_usual(value) || is_variable(value) || is_name_of_one {
-            return false;
-        }
         if !is_bare {
             // Prose that quotes code: "It checks the password: `validateLogin`". Without
             // the other quote it is the first word of a sentence.
@@ -674,6 +669,13 @@ impl Assigned<'_> {
                     .get(self.end())
                     .copied()
                     .is_some_and(is_quote);
+        }
+        let is_one_word = value.bytes().all(|b| b.is_ascii_lowercase());
+        // `current-password`, `auth.password.label` and `dbPassword` name one.
+        let lower = value.to_ascii_lowercase();
+        let is_name_of_one = SURE_NAMES.iter().any(|name| lower.contains(name)) && !is_one_word;
+        if !value.is_ascii() || is_usual(value) || is_variable(value) || is_name_of_one {
+            return false;
         }
         if has_mark(value) {
             return true;
@@ -726,7 +728,7 @@ fn cookies(text: &str, lower: &str, spans: &mut Vec<Span>) {
     // A name in a header that was read is not the beginning of another one.
     let mut done = 0;
     for (at, known) in lower.match_indices("cookie") {
-        if at < done || is_in_label(text, at) {
+        if at < done {
             continue;
         }
         let name = near(text, at + known.len(), is_name);
@@ -833,7 +835,7 @@ fn cookie_header(text: &str, first: usize, spans: &mut Vec<Span>) -> usize {
                     && !COOKIE_ATTRIBUTES.contains(&name.to_ascii_lowercase().as_str())
                     && !is_usual(value)
                     && !is_variable(value)
-                    && !is_template(value, true)
+                    && !is_label(value)
                 {
                     spans.push(Span {
                         from,
@@ -868,33 +870,6 @@ fn cookie_header(text: &str, first: usize, spans: &mut Vec<Span>) -> usize {
 /// Enough of a value to say what it is.
 fn beginning(text: &str, from: usize, to: usize) -> &str {
     &text[from..text.floor_char_boundary(to.min(from + BEGINNING))]
-}
-
-/// `${NAME}`, `<password>` and `f(x)` say where the secret is. In quotes, a bracket
-/// without its other half is only a character.
-pub(super) fn is_template(value: &str, is_quoted: bool) -> bool {
-    match value.as_bytes() {
-        // A hash has `$2a$` and a cookie `%7B`.
-        [b'$', next, ..] if !next.is_ascii_digit() => return true,
-        [b'%', one, two, ..] if !(one.is_ascii_hexdigit() && two.is_ascii_hexdigit()) => {
-            return true;
-        }
-        _ => {}
-    }
-    let value = value.trim_start_matches(['$', '%']);
-    // Keep enclosing placeholders and calls like getPassword(). Brackets
-    // inside a generated credential are ordinary punctuation.
-    if value.starts_with(LABEL) || after_group(value) == Some("") {
-        return true;
-    }
-    if !is_quoted && (value.starts_with(SEPARATORS) || value.starts_with(['$', '%'])) {
-        return true;
-    }
-    if value.contains(['(', '[', '{', '<']) {
-        return is_call(value)
-            || (!is_quoted && value.starts_with(['(', '[', '{', '<']) && !has_digit(value));
-    }
-    value.bytes().all(|b| b"*xX.".contains(&b))
 }
 
 pub(super) fn is_usual(value: &str) -> bool {
@@ -1150,7 +1125,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_that_anybody_may_see_stays_and_all_others_are_taken_out() {
+    fn a_public_sounding_name_does_not_exempt_a_key() {
         let build = "build-a81b4c5d6e7f80912233445566778899aabbccdd";
         let uuid = "9f8e7d6c-5b4a-3210-fedc-ba9876543210";
         for value in [build, &build[6..], uuid, &randomish(4, 40)] {
@@ -1167,16 +1142,6 @@ mod tests {
                 "Idempotency-Key",
                 "public key",
                 "PUBLIC_KEY",
-            ] {
-                let texts = [
-                    format!("{name}: {value}"),
-                    format!("{name}={value}"),
-                    format!("{{\"{name}\": \"{value}\"}}"),
-                    format!("cmd --{name} {value}"),
-                ];
-                keeps(&texts.each_ref().map(String::as_str));
-            }
-            for name in [
                 "key",
                 "deploy key",
                 "encryption_key",
@@ -1317,6 +1282,32 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_examples_can_be_credentials() {
+        for (before, value, after) in [
+            (
+                "fn encrypt(keys: ",
+                "&FixsliceKeys128",
+                ", blocks: &BatchBlocks)",
+            ),
+            ("Cookie: session=", "${SESSION}", ""),
+            ("API_KEY=", "${API_KEY_2}", ""),
+            ("http://localhost:", "4873/", "@types/node"),
+            ("secret: \"", "DATABASE_PASSWORD", "\""),
+            ("password: \"", "current-password", "\""),
+            ("password = \"", "db_password", "\""),
+            ("password: \"", "auth.password.label", "\""),
+            ("\"password\": \"", "Contraseña", "\""),
+            ("\"password\": \"", "Required", "\""),
+            ("PASSWORD=\"", "$DB_PASSWORD", "\""),
+            ("password: \"", "<your-password>", "\""),
+            ("Authorization: Bearer ", "YOUR_ACCESS_TOKEN", ""),
+            ("Authorization: Basic ", "authentication", ""),
+        ] {
+            hides(before, value, after);
+        }
+    }
+
+    #[test]
     fn code_about_secrets_stays_as_it_is() {
         keeps(&[
             "password = getPassword()",
@@ -1343,7 +1334,6 @@ mod tests {
             "let key = Key::<XChaCha20Poly1305>::generate();",
             "let pkey = LcPtr::<EVP_PKEY>::parse(bytes, EVP_PKEY_X25519)?;",
             "pub const TOKEN_KEY: DISPID_InkCollectorEvent = 5;",
-            "fn encrypt(keys: &FixsliceKeys128, blocks: &BatchBlocks)",
             "key_call_backs: *const CFDictionaryKeyCallBacks,",
             "keyCallBacks: CFDictionaryKeyCallBacks,",
             "fn login(user: &str, password: &str) -> Result<Session>",
@@ -1352,9 +1342,6 @@ mod tests {
             "const { password, accessToken } = credentials;",
             "apiKey: process.env.ANTHROPIC_API_KEY,",
             "api_key_env: \"ANTHROPIC_API_KEY\"",
-            "secret: \"DATABASE_PASSWORD\"",
-            "password: \"current-password\"",
-            "password = \"db_password\"",
             "const SECRET_PREFIX = \"sk_live_\";",
             "secretKeyID = \"my-secret-key-name\"",
             "secretStoreARN = \"arn:aws:secretsmanager\"",
@@ -1364,8 +1351,6 @@ mod tests {
             "BUILD_PASS=production TEST_PASS=succeeded",
             "password: ${{ secrets.DEPLOY_PASSWORD }}",
             "PASSWORD=$(pass show db)",
-            "PASSWORD=\"$DB_PASSWORD\"",
-            "password: \"<your-password>\"",
             "API_KEY=your-api-key-here",
             "PASSWORD=<your password>",
             "PASSWORD=changeme",
@@ -1375,8 +1360,6 @@ mod tests {
             "private_key: ./certs/server.pem",
             "secretName: my-app-tls-cert",
             "passwordField = \"password-input\"",
-            "password: \"auth.password.label\"",
-            "\"password\": \"Contraseña\"",
             "<input type=\"password\" name=\"password\" autocomplete=\"current-password\">",
             "tool --cache-key build-linux-stable-release-2",
             "aws s3api get-object --key backup-2026-12-30.tar.gz",
@@ -1384,12 +1367,9 @@ mod tests {
             "cli --token \"next_token_of_the_stream\"",
             "The --password argument is read once.",
             "Authorization: Bearer <token>",
-            "Authorization: Bearer YOUR_ACCESS_TOKEN",
-            "Authorization: Basic authentication",
             "The bearer authentication-scheme needs a header.",
             "It hashes the password: `validateLogin` does the rest.",
             "It reads the secret: `load_from_disk`, then `client_secret`.",
-            "http://localhost:4873/@types/node",
         ]);
     }
 
@@ -1398,7 +1378,6 @@ mod tests {
         keeps(&[
             "Set-Cookie: name=value; Path=/",
             "Cookie: theme=dark; lang=en-US",
-            "Cookie: session=${SESSION}",
             "let cookie = format!(\"ono_session={token}; HttpOnly; Path=/\");",
             "Cookie: the browser sends it with each request.",
             "const cookie = parseCookie(request.headers.cookie);",
@@ -1443,7 +1422,6 @@ mod tests {
             "Tests: first_pass: optimizer, tests_passed: everything",
             "\"password\": \"Enter your password\"",
             "\"password\": \"At least 8 characters\"",
-            "\"password\": \"Required\"",
             "name: correct-horse-battery-staple",
             "image: registry.test/team/app-server-main",
             "monkey: some-long-ordinary-value",

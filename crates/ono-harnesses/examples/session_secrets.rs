@@ -33,8 +33,8 @@ impl Value {
 
     fn text(self) -> &'static str {
         match self {
-            Self::Marked => "Tr0ub4dor&xyz=1a2B3c4D",
-            Self::Random => "wQ7zR2mK[9p]L4xV8n",
+            Self::Marked => "2026/Tr0ub4dor&xyz=1a2B3c4D",
+            Self::Random => "k[9M2p4Q8w1](x2)",
             Self::Phrase => "correct-horse-battery-staple",
             Self::Word => "swordfishes",
             Self::Placeholder => "your-password-here",
@@ -47,7 +47,7 @@ enum Form {
     Assigned,
     InUrl,
     Repeated,
-    OpenKey,
+    CacheKey,
     Bare,
     Field,
     FieldName,
@@ -70,16 +70,16 @@ impl Piece {
     fn with(self, value: &str) -> String {
         let text = match self.form {
             Form::Assigned => format!("$ export DB_PASSWORD={value} run\n\"é\""),
-            Form::InUrl => format!("see\npostgres://u:{value}@db.test/x"),
+            Form::InUrl => format!("see\npostgres://svc.prod:{value}@db.test/x"),
             Form::Repeated if self.value == Value::Phrase => {
                 format!("Cookie: sid={value}; Path=/\nso it is {value}.")
             }
             Form::Repeated if self.value == Value::Random => {
-                format!("key=lookup(key={value})\nso it is {value}.")
+                format!("key={value}\nso it is {value}.")
             }
             Form::Repeated => format!("PASSWORD={value} run\nso it is {value}."),
-            Form::OpenKey => format!("cache key: {value}"),
-            Form::Bare => format!("https://git.test:8443/org/repo/commit@main\n{value} here."),
+            Form::CacheKey => format!("cache key: {value}"),
+            Form::Bare => format!("https://git.test/org/repo/commit@main\n{value} here."),
             Form::Field if self.value == Value::Marked => {
                 return json!({ "Authorization": format!("CustomScheme {value}"), "n": 1 })
                     .to_string();
@@ -90,7 +90,7 @@ impl Piece {
                     Value::Random => "credential",
                     _ => "password",
                 };
-                return json!({ "key": "items[0].getValue(42)", name: value, "z": "\n" })
+                return json!({ "other": "items[0].getValue(42)", name: value, "z": "\n" })
                     .to_string();
             }
             Form::FieldName => return json!({ "a": [{ value: "\\" }] }).to_string(),
