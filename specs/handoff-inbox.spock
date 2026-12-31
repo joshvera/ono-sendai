@@ -32,7 +32,8 @@
 //   connection cannot be overtaken by its earlier self. If it could, one that was refused could still count later.
 // - A session loses its roles in the step that moves it to another project (`refile` in projects.ts). Since RFD 0018 it can have
 //   several (`promote`, `assignRole`), and here it can with `ROLES_COMPOSE`.
-// - A session that goes on with another one's conversation, after `ono restart` or a wake, says which (`resumedFrom`).
+// - A session that goes on with another one's conversation, after `ono restart`, a wake or `agents_create` with its ID, says which
+//   (`resumedFrom`). An erased session is gone from the state, and a chain of these ends there. So `conversation` is new.
 // - A custom role went on naming a session that has ended, and the orchestrator's became vacant with the end (`end` in roles.ts). Since
 //   RFD 0018 both become vacant. Here the binding always stays, and `role_becomes_vacant` can come next. That has all of it in it.
 // - A session whose deletion fails is not archived any more (`hostResult`), and a project can come back too.
@@ -76,8 +77,10 @@ const SESSIONS_CHANGE_PROJECT: Bool;
 // A session can have several roles. Then a new offer and a challenge say in whose name they are (`Paper.role`). Without it nobody
 // has two, the role follows from the session, and it is left out.
 const ROLES_COMPOSE: Bool;
-// A session that has ended goes on in another one.
+// A session that has ended goes on in another one, and can be erased before or after that.
 const SESSIONS_ARE_REPLACED: Bool;
+// A new offer or a challenge can come without its role.
+const LEAVES_THE_ROLE_OUT: Bool;
 const DAMAGES: Int;
 const HAS_HINTS: Bool;
 const CONNECTION_BREAKS: Bool;
@@ -105,6 +108,13 @@ const OFFERS_ONLY_TO_A_ROLE_OF_THE_PROJECT: Bool;
 const OFFERS_ONLY_TO_ANOTHER_ROLE: Bool;
 const NOBODY_TAKES_UP_ITS_OWN_OFFER: Bool;
 const AN_OFFER_IS_ALSO_THAT_OF_A_SUCCESSOR: Bool;
+// Each session has the conversation that it belongs to. Otherwise it is found by going back from one session to the one before.
+const THE_CONVERSATION_IS_STORED: Bool;
+// And so has an entry, that of its writer, who can be erased.
+const AN_ENTRY_HAS_THE_CONVERSATION: Bool;
+// It goes on with a session that ono does not know any more, so nobody knows whose offers are its own.
+const THE_UNKNOWN_TAKE_UP_NOTHING: Bool;
+const REFUSES_WITHOUT_A_ROLE: Bool;
 const WRITES_IN_THE_ROLE_THAT_IS_NAMED: Bool;
 // If the caller has several that could, it is the one that was asked.
 const WRITES_IN_THE_ROLE_THAT_IS_ASKED: Bool;
@@ -422,6 +432,11 @@ struct Inbox {
     project: Map<Session, Project>,
     // Whose conversation it goes on with.
     replaces: Map<Session, Option<Session>>,
+    // The first session of its conversation, or None if that is unknown.
+    conversation: Map<Session, Option<Session>>,
+    erased: Set<Session>,
+    // All that it goes on with, whatever was erased.
+    #came_from: Map<Session, Set<Session>>,
     project_is_archived: Bool,
     is_connected: Bool,
     hints: Map<Role, Hint>,
@@ -494,6 +509,9 @@ impl Inbox {
             life: {s -> Live for s: Session},
             project: {s -> Here for s: Session},
             replaces: {s -> None for s: Session},
+            conversation: {s -> Some(s) for s: Session},
+            erased: {},
+            #came_from: {s -> {} for s: Session},
             project_is_archived: false,
             is_connected: true,
             hints: {r -> NoHint for r: Role},
@@ -668,7 +686,12 @@ impl Inbox {
         let may = self.who_may(book, r.paper);
         let meant = Inbox::meant(book, r.paper, may);
         let held = {role for role in may if self.holds(r.session, role)};
-        let has = if held & meant != {} {
+        let has = if REFUSES_WITHOUT_A_ROLE
+        && ROLES_COMPOSE
+        && Inbox::says_its_role(r.paper)
+        && r.paper.role == None {
+            None
+        } else if held & meant != {} {
             Inbox::one_role_of(held & meant)
         } else if r.paper.role != None {
             None
@@ -684,16 +707,27 @@ impl Inbox {
         }
     }
 
-    // Whether it wrote the latest offer, or goes on with the conversation of whoever did.
+    // Whether the latest offer was made in the conversation of this session, or may have been.
     fn offered_it(self, book: Book, s: Session) -> Bool {
         let by = Inbox::entry(book, book.offer).by;
-        by == s || AN_OFFER_IS_ALSO_THAT_OF_A_SUCCESSOR && self.goes_on_with(s, by)
+        by == s
+        || AN_OFFER_IS_ALSO_THAT_OF_A_SUCCESSOR
+        && if THE_CONVERSATION_IS_STORED {
+            match self.conversation[s] {
+                Some(first) => self.conversation[by] == Some(first)
+                && (AN_ENTRY_HAS_THE_CONVERSATION || !(by in self.erased)),
+                None => THE_UNKNOWN_TAKE_UP_NOTHING,
+            }
+        } else {
+            self.goes_on_with(s, by)
+        }
     }
 
-    // Three sessions at most, so two steps back are all.
+    // Only in a control. Three sessions at most, so two steps back are all. Of an erased one nobody knows whom it went on with.
     fn goes_on_with(self, s: Session, earlier: Session) -> Bool {
         match self.replaces[s] {
-            Some(before) => before == earlier || self.replaces[before] == Some(earlier),
+            Some(before) => before == earlier
+            || !(before in self.erased) && self.replaces[before] == Some(earlier),
             None => false,
         }
     }
@@ -1070,7 +1104,11 @@ impl Inbox {
         paper.names in named
         && paper.head == (if Inbox::is_against_the_head(paper.kind) { book.head } else { 0 })
         && (paper.home != None) == (book.status == Missing)
-        && (paper.role != None) == (ROLES_COMPOSE && Inbox::says_its_role(paper))
+        && if ROLES_COMPOSE && Inbox::says_its_role(paper) {
+            paper.role != None || LEAVES_THE_ROLE_OUT
+        } else {
+            paper.role == None
+        }
         && (book.status == Missing ==> paper.kind == Offers && paper.answers == {})
         && (paper.kind in {Challenges, Delivers} ==> paper.answers == {})
         && (paper.kind == Answers ==> paper.answers != {} || Inbox::deliveries_in(paper) != {})
@@ -1513,15 +1551,14 @@ impl Inbox {
         }
     }
 
-    // `ono restart` or a wake. The new one has written nothing yet and has no role. It can be given those of the other one.
+    // `ono restart`, a wake, or `agents_create` with its ID, which can also be that of an erased one. The new one has written nothing yet
+    // and has no role. It can be given those of the other one. Two can go on with the same one, one after the other.
     action session_goes_on_in(self, earlier: Session, s: Session) -> Inbox {
         require SESSIONS_ARE_REPLACED && self.life[earlier] == Ended && self.life[s] == Live;
         require self.replaces[s] == None
-        && !(
-            exists other: Session {
-                self.replaces[other] == Some(earlier)
-            }
-        );
+        && all other: Session {
+            self.replaces[other] == Some(earlier) ==> self.life[other] == Ended
+        };
         require all r: Role {
             self.holder[r] != Some(s)
         };
@@ -1530,9 +1567,28 @@ impl Inbox {
                 Inbox::entry(self.books[i], n).by != s
             }
         };
+        // Nobody goes on with it so far, or it would not be the first of its conversation.
+        require all other: Session {
+            self.replaces[other] != Some(s)
+        };
         Self {
             ..self,
             replaces: self.replaces.update(s, Some(earlier)),
+            conversation:
+                self.conversation.update(
+                    s,
+                    if earlier in self.erased { None } else { self.conversation[earlier] }
+                ),
+            #came_from: self.#came_from.update(s, self.#came_from[earlier] | {earlier}),
+        }
+    }
+
+    // `agents_delete` with `erase`.
+    action session_is_erased(self, s: Session) -> Inbox {
+        require SESSIONS_ARE_REPLACED && self.life[s] == Ended && !(s in self.erased);
+        Self {
+            ..self,
+            erased: self.erased | {s},
         }
     }
 
@@ -1671,6 +1727,7 @@ impl Inbox {
                 self.another_session_repeats_it(s),
                 self.session_changes_project(s),
                 self.session_ends(s),
+                self.session_is_erased(s),
                 any earlier: Session {
                     self.session_goes_on_in(earlier, s)
                 },
@@ -1705,7 +1762,7 @@ impl Inbox {
         );
         let role = one_of(
             if ROLES_COMPOSE && (book.status == Missing || kind == Challenges) {
-                {Some(role) for role in self.roles}
+                {Some(role) for role in self.roles} | if LEAVES_THE_ROLE_OUT { {None} } else { {} }
             } else {
                 {None}
             }
@@ -2062,18 +2119,19 @@ impl Inbox {
         !self.#offered_to_nobody
     }
 
-    // Whoever offered, or was that session before.
-    fn really_goes_on_with(self, s: Session, earlier: Session) -> Bool {
-        s == earlier
-        || match self.replaces[s] {
-            Some(before) => before == earlier || self.replaces[before] == Some(earlier),
-            None => false,
-        }
+    // The two are one session, or one goes on with the other, or both with a third.
+    fn are_one_conversation(self, a: Session, b: Session) -> Bool {
+        (self.#came_from[a] | {a}) & (self.#came_from[b] | {b}) != {}
     }
 
+    // It must not take up the latest offer.
     fn really_offered_it(self, book: Book, s: Session) -> Bool {
         let offer = Inbox::last_of(book, {Offers});
-        offer > 0 && self.really_goes_on_with(s, Inbox::entry(book, offer).by)
+        offer > 0
+        && (
+            self.are_one_conversation(s, Inbox::entry(book, offer).by)
+            || self.conversation[s] == None
+        )
     }
 
     // (r)
@@ -2082,7 +2140,7 @@ impl Inbox {
             let book = self.books[i];
             all n in Inbox::of_kinds(book, {Accepts, Declines}) {
                 let offer = {o for o in Inbox::of_kinds(book, {Offers}) if o < n}.max();
-                !self.really_goes_on_with(Inbox::entry(book, n).by, Inbox::entry(book, offer).by)
+                !self.are_one_conversation(Inbox::entry(book, n).by, Inbox::entry(book, offer).by)
             }
         }
     }
@@ -2093,7 +2151,9 @@ impl Inbox {
             let book = self.books[i];
             all n in Inbox::places(book) {
                 let entry = Inbox::entry(book, n);
-                entry.paper.role != None ==> entry.paper.role == Some(entry.role)
+                ROLES_COMPOSE
+                && Inbox::says_its_role(entry.paper)
+                ==> entry.paper.role == Some(entry.role)
             }
         }
     }
@@ -2739,6 +2799,20 @@ impl Inbox {
         !self.is_told(Refused(ItsOwnOffer), {Accepts, Declines})
     }
 
+    // The first offered, the second was erased, and the third is refused.
+    fn no_offer_is_kept_from_the_third_session(self) -> Bool {
+        match self.call {
+            Some(call) => !(
+                call.step == Replied(Refused(ItsOwnOffer))
+                && self.replaces[call.request.session] != Some(self.books[One].entries[0].by)
+                && self.replaces[call.request.session] != None
+                && self.erased != {}
+                && self.conversation[call.request.session] != None
+            ),
+            None => true,
+        }
+    }
+
     fn no_successor_is_refused_its_own_offer(self) -> Bool {
         match self.call {
             Some(call) => !(
@@ -3123,6 +3197,7 @@ model agreement {
     const SESSIONS_CHANGE_PROJECT = false;
     const ROLES_COMPOSE = false;
     const SESSIONS_ARE_REPLACED = false;
+    const LEAVES_THE_ROLE_OUT = false;
     const DAMAGES = 0;
     const HAS_HINTS = false;
     const CONNECTION_BREAKS = false;
@@ -3143,6 +3218,10 @@ model agreement {
     const OFFERS_ONLY_TO_ANOTHER_ROLE = true;
     const NOBODY_TAKES_UP_ITS_OWN_OFFER = true;
     const AN_OFFER_IS_ALSO_THAT_OF_A_SUCCESSOR = true;
+    const THE_CONVERSATION_IS_STORED = true;
+    const AN_ENTRY_HAS_THE_CONVERSATION = true;
+    const THE_UNKNOWN_TAKE_UP_NOTHING = true;
+    const REFUSES_WITHOUT_A_ROLE = true;
     const WRITES_IN_THE_ROLE_THAT_IS_NAMED = true;
     const WRITES_IN_THE_ROLE_THAT_IS_ASKED = true;
     const CHECKS_AND_COMMITS_IN_ONE_STEP = true;
@@ -3539,6 +3618,15 @@ model roles_compose_meanwhile {
     const ROLES_COMPOSE = true;
     const KINDS = {Offers, Accepts, Declines, Challenges};
     const CHALLENGES = 1;
+    const LEAVES_THE_ROLE_OUT = true;
+}
+
+// Whoever has both roles delivers and answers as well.
+model roles_compose_and_deliver {
+    ..roles_compose;
+    const KINDS = {Offers, Accepts, Returns, Challenges, Answers, Delivers};
+    const CHALLENGES = 1;
+    const DELIVERIES = 1;
 }
 
 // A session offers, ends, and goes on in another one.
@@ -3639,10 +3727,40 @@ model a_successor_takes_up_its_own_offer {
     expect = invariant(Inbox::nobody_takes_up_its_own_offer);
 }
 
+// The one in between was erased, so nobody finds the way back.
+model goes_back_from_session_to_session {
+    ..own_offers;
+    const THE_CONVERSATION_IS_STORED = false;
+    invariants = [Inbox::nobody_takes_up_its_own_offer];
+    expect = invariant(Inbox::nobody_takes_up_its_own_offer);
+}
+
+// Whoever offered was erased.
+model an_erased_offerer_is_forgotten {
+    ..own_offers;
+    const AN_ENTRY_HAS_THE_CONVERSATION = false;
+    invariants = [Inbox::nobody_takes_up_its_own_offer];
+    expect = invariant(Inbox::nobody_takes_up_its_own_offer);
+}
+
+model an_unknown_conversation_takes_it_up {
+    ..own_offers;
+    const THE_UNKNOWN_TAKE_UP_NOTHING = false;
+    invariants = [Inbox::nobody_takes_up_its_own_offer];
+    expect = invariant(Inbox::nobody_takes_up_its_own_offer);
+}
+
 // (s)
 model writes_in_another_role_than_it_names {
     ..roles_compose;
     const WRITES_IN_THE_ROLE_THAT_IS_NAMED = false;
+    invariants = [Inbox::an_entry_is_in_the_role_that_it_names];
+    expect = invariant(Inbox::an_entry_is_in_the_role_that_it_names);
+}
+
+model picks_a_role_for_the_caller {
+    ..roles_compose_meanwhile;
+    const REFUSES_WITHOUT_A_ROLE = false;
     invariants = [Inbox::an_entry_is_in_the_role_that_it_names];
     expect = invariant(Inbox::an_entry_is_in_the_role_that_it_names);
 }
@@ -3698,6 +3816,14 @@ model an_own_offer_is_refused {
     ..roles_compose_meanwhile;
     invariants = [Inbox::nobody_is_refused_its_own_offer];
     expect = invariant(Inbox::nobody_is_refused_its_own_offer);
+}
+
+model goes_on_with_somebody_who_was_erased {
+    ..own_offers;
+    const HAS_A_SLOW_CALL = true;
+    const ENTRIES = 2;
+    invariants = [Inbox::no_offer_is_kept_from_the_third_session];
+    expect = invariant(Inbox::no_offer_is_kept_from_the_third_session);
 }
 
 model a_successor_is_refused_its_own_offer {
@@ -4061,6 +4187,7 @@ model another_home_gets_the_receipt {
         TheOperation,
         TheKind,
         TheText,
+        TheRole,
         TheHead,
         WhatItNames,
         WhatItAnswers,
