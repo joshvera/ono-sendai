@@ -4,7 +4,9 @@
 // `hold` beside that one, it gives no answer to requests with the text in that file.
 // A file `call` has a tool call for Codex, `{name, arguments}`, that is made once. For Claude
 // Code it can have a list of answers, each with the calls that are made together. One with
-// `without` waits for a request that lacks this text, such as a subagent's.
+// `without` waits for a request that lacks this text, such as a subagent's. A file
+// `subagent-call` has such a list for a subagent alone, as `{prompt, answers}`: only a
+// conversation that was given that prompt is given them.
 // A file `answers` has a list of what to answer next instead: `usage`, `rate`, `drop`,
 // `cut` or `ok`. Each request takes the first one, and the last one stays.
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -16,6 +18,7 @@ const log = process.argv[2];
 const REPLY = "ok reply";
 const hold = join(dirname(log), "hold");
 const call = join(dirname(log), "call");
+const subagentCall = join(dirname(log), "subagent-call");
 
 // How many requests of subagents are being held.
 let subagents = 0;
@@ -142,16 +145,28 @@ function anthropic(res, body, id) {
 
 /** The next tool calls of the file `call`, as Claude Code wants them, each made once. */
 function toolUses(id, body) {
-  if (!existsSync(call)) return [];
-  const planned = JSON.parse(readFileSync(call, "utf8"));
+  const own = subagentAnswers(body);
+  if (!own && !existsSync(call)) return [];
+  const planned = own ?? JSON.parse(readFileSync(call, "utf8"));
   const [next, ...rest] = Array.isArray(planned) ? planned : [[planned]];
   const isOffered = ({ name }) => (body.tools ?? []).some((tool) => tool.name === name);
   const request = JSON.stringify(body);
   const isMeant = ({ without }) => !without || !request.includes(without);
-  if (!next.every((use) => isOffered(use) && isMeant(use))) return [];
-  if (rest.length) writeFileSync(call, JSON.stringify(rest));
-  else renameSync(call, `${call}.made`);
+  // A subagent also tries what it is not offered: that has to be refused by Claude Code.
+  if (!own && !next.every((use) => isOffered(use) && isMeant(use))) return [];
+  const file = own ? subagentCall : call;
+  if (!rest.length) renameSync(file, `${file}.made`);
+  else writeFileSync(file, JSON.stringify(own ? { ...JSON.parse(readFileSync(file, "utf8")), answers: rest } : rest));
   return next.map(({ name, arguments: input }, at) => ({ type: "tool_use", id: `toolu_${id}_${at}`, name, input }));
+}
+
+/** The agent that started a subagent has its prompt too, but in its own call and not as a user's text. */
+function subagentAnswers(body) {
+  if (!existsSync(subagentCall)) return undefined;
+  const { prompt, answers } = JSON.parse(readFileSync(subagentCall, "utf8"));
+  const texts = (body.messages ?? []).filter(({ role }) => role === "user").flatMap(({ content }) =>
+    typeof content === "string" ? [content] : content.filter(({ type }) => type === "text").map(({ text }) => text));
+  return texts.some((text) => text.includes(prompt)) ? answers : undefined;
 }
 
 function openai(res, body, id) {

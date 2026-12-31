@@ -488,6 +488,10 @@ impl Rig {
         assert!(status.success());
     }
 
+    pub fn rex_pid(&self) -> u32 {
+        self.server.0.id()
+    }
+
     /// What the worker's connection will do.
     pub fn with<T>(&self, f: impl FnOnce(&mut Engine) -> io::Result<T>) -> T {
         self.daemon.as_ref().unwrap().with(f).unwrap()
@@ -617,6 +621,13 @@ impl Rig {
     /// it can also be a list of answers, each a list of calls.
     pub fn call_tool(&self, call: &Value) {
         write(&self.root.0.join("call"), call);
+    }
+    /// The same for a subagent that was given `prompt`. Returns a file that is there once all
+    /// of the calls have been made.
+    pub fn subagent_calls(&self, prompt: &str, answers: &Value) -> PathBuf {
+        let plan = json!({"prompt": prompt, "answers": answers});
+        write(&self.root.0.join("subagent-call"), &plan);
+        self.root.0.join("subagent-call.made")
     }
     /// What the model answers next: `usage`, `rate`, `drop`, `cut` or `ok`. The last one stays.
     pub fn answer_with(&self, answers: &[&str]) {
