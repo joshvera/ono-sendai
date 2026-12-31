@@ -92,3 +92,15 @@ test replay_drive {
     coverage = strict;
     expect = ok;
 }
+
+test a_paste_never_repeats_ready {
+    ..replay_drive;
+    args = ["a_paste_never_repeats_ready"];
+    expect = diverges;
+}
+
+test a_held_tab_repeats_ready {
+    ..replay_drive;
+    args = ["a_held_tab_repeats_ready"];
+    expect = diverges;
+}

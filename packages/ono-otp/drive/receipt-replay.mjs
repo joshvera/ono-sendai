@@ -21,7 +21,7 @@ async function onod(request) {
   host = JSON.parse(value);
 }
 
-let w, session, ack;
+let w, session, ack, offers;
 const online = () => w.state.hosts.get("h").online;
 const freed = () => host.gate || host.pastes === 2;
 const tab = () => w.state.sessions.get(session);
@@ -30,13 +30,18 @@ const next = () => submission(w.state, session, "next").value;
 async function deliveries(out) {
   for (const { delivery } of out) {
     const { text, ...key } = delivery;
+    if (text === "next") offers++;
     await onod({ deliver: delivery });
     w.answer(key, host.result);
-    // Only the follow-up gets its hook. A retry reads its durable receipt.
+    // Only the follow-up gets its hook. Its alarm asks for the durable receipt.
     if (text === "next" && host.result.state === "typing") {
       await onod("take");
-      await onod({ deliver: delivery });
+      w.clock = Math.max(w.clock, w.alarmAt);
+      w.must({ type: "alarm" });
+      assert.deepEqual(w.delivery().key, key);
+      await onod({ deliver: w.sent("deliver")[0].delivery });
       w.answer(key, host.result);
+      assert.equal(next().status, "delivered");
     }
   }
 }
@@ -59,6 +64,7 @@ async function news(reconnect = false) {
 
 async function reset() {
   w = new Account();
+  offers = 0;
   w.online("h", ["recovery"]);
   session = w.open(null);
   await onod("reset");
@@ -90,6 +96,8 @@ async function step(action) {
       if (!online() || !host.unresolved) return false;
       await onod({ ack });
       await news();
+      // Let any alarm for the first attempt run before submitting the second.
+      w.pass(1);
       assert.equal(sessionStatus(tab()), "idle");
       assert.ok(w.prompt(session, "next", "followUp"));
       assert.equal(w.response.waitsBehind, null);
@@ -116,7 +124,7 @@ try {
     const state = {
       freed: freed(), online: online(), ready: online() && tab().ready,
       unconfirmed: w.status("first") === "unconfirmed", acknowledged: host.unresolved === null,
-      queued: next()?.status === "queued", offers: w.given.filter(text => text === "next").length, pastes: host.pastes,
+      queued: next()?.status === "queued", offers, pastes: host.pastes,
     };
     console.log(JSON.stringify({ outcome, state }));
   }

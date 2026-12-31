@@ -516,6 +516,9 @@ that `onod` logged for the session while the tab was `typing`, `unconfirmed` or 
 - On every connection `onod` reports each `unconfirmed` attempt as `unresolved { message, session,
   attempt }` until `ono-worker` acknowledges it. Attempts still in `typing` are not reported; a retry
   of one gets `Busy`.
+- On reconnect the events come before `unresolved`. The worker sets the message aside and treats
+  the tab as held, even if it just heard `ready`. When the acknowledgement arrives, `onod` repeats
+  `ready` if the gate is open and the tab is not held for a restart. The message stays unresolved.
 - **A wake is released the first time**, and its signals are told once more in a new message. Reading a signal twice costs a line, and
   acting on a prompt twice costs the work. Only if that wake is unconfirmed too does a person decide, as below
   ([RFD 0004](RFD0004-wake-batching.md)).

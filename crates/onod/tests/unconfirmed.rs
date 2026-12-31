@@ -575,6 +575,19 @@ fn sent_by_hand() -> Host {
     assert_eq!(h.s().slot(), &Slot::Free);
     h
 }
+
+#[test]
+fn acknowledging_a_freed_attempt_during_a_restart_waits_for_the_hold_to_lift() {
+    let mut h = sent_by_hand();
+    h.log.hold_for_restart("s", true).unwrap();
+    let before = h.s().events().len();
+    assert!(h.log.acknowledge_unresolved(&key()).unwrap());
+    assert_eq!(h.s().events().len(), before);
+    assert_eq!(h.send("b"), busy(BusyState::Closing));
+    h.log.hold_for_restart("s", false).unwrap();
+    assert!(is_ready(&h) && h.s().events().len() > before);
+}
+
 #[test]
 fn a_turn_that_nobody_saw_before_resend_makes_onod_ask_again() {
     for seen in [None, Some(1)] {

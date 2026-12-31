@@ -1062,8 +1062,10 @@ impl Log {
                 return Ok(false);
             };
             r.ack = true;
-            // The worker takes the tab for held now, although nothing was typed into it.
-            if !r.typed && s.gate {
+            // On reconnect the worker hears events before unresolved. The receipt
+            // closes its view of the gate even if the tab has since freed itself.
+            // Repeat ready after the worker has put that attempt aside.
+            if s.gate && !s.held_for_restart {
                 s.emit(Lifecycle::Ready)?;
             }
             Ok(true)
