@@ -1,0 +1,46 @@
+# The team of ono-sendai, in the format proposed in RFD 0020. Nothing reads this file yet.
+# No private details in here or in the texts beside it: this repository is public.
+project = "ono-sendai"
+orchestrator = "eng"
+
+[leads.eng]
+text = "eng.md"
+
+[leads.eng.spawns.executor]
+max = 4
+text = "executor.md"
+
+[leads.eng.spawns.reviewer]
+max = 3
+text = "reviewer.md"
+
+[leads.eng.spawns.lander]
+max = 1
+text = "lander.md"
+
+[leads.eng.spawns.perf]
+max = 1
+text = "perf.md"
+
+[leads.research]
+text = "research.md"
+
+[leads.research.spawns.researcher]
+max = 3
+text = "researcher.md"
+
+[leads.research.spawns.formalizer]
+max = 2
+text = "formalizer.md"
+
+[leads.research.spawns.critic]
+max = 2
+text = "critic.md"
+
+[leads.research.spawns.backlog]
+max = 1
+text = "backlog.md"
+
+[leads.research.spawns.auditor]
+max = 1
+text = "auditor.md"
