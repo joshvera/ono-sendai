@@ -100,7 +100,7 @@ How it was checked: three models with controls and witnesses, drives that replay
 
 ## 6. Before live use
 
-1. **Tools for agents.** Today `ono-handoff` is a library that nothing in ono calls. An agent needs MCP tools to publish a record, to read one with its assessment, and to list open tasks. They need the caller's identity from step 2 for every write, and section 9 says how a write counts. Reading can come before.
+1. **Tools for agents.** Today `ono-handoff` is a library that nothing in ono calls. An agent needs MCP tools for that. They are in the local server `ono_handoff`, together with those of the inbox (RFD 0017): `record` publishes a revision, `status` reads the record with its assessment, and `pending` lists the tasks that are not known to be over. (`read` is about the inbox.) They need the caller's identity from step 2 for every write, and section 9 says how a write counts. Reading can come before.
    - **The reading tools take no facts from the caller**, only a task and wakes. An agent that could say "this was never started" could clear a hold by a mistake. A wake can only add a hold.
    - ono asks for its own facts after the record was read. The facts of the project come from an adapter that the project provides and ono trusts, also asked after that. **Without an adapter every fact of the project is `Unknown`.** Then every task is held, since nobody vouches for its texts, and none leaves the list. That is enough to look at, and not to work with.
    - No tool starts, repeats or admits anything, or says that work is done.

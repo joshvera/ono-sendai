@@ -1,6 +1,6 @@
 # RFD 0017: a role's inbox
 
-- Status: Draft, for review. The rules were accepted by an independent critic of another model after four rounds. This text was reviewed, and tightened after that by a second design for the tools: a repeat compares the whole request, a result names the accepted offer, and `handoff_read` also reads one task. Those changes were not reviewed yet. There is no model yet, and nothing is built
+- Status: Draft, for review. The rules were accepted by an independent critic of another model after four rounds. This text was reviewed, and tightened after that by a second design for the tools: a repeat compares the whole request, a result names the accepted offer, and `read` also reads one task. Those changes were not reviewed yet. There is no model yet, and nothing is built
 - Date: 2026-12-30
 - Step 2 of [RFD 0016](RFD0016-handoffs.md). Builds on how a caller is identified in [RFD 0013](RFD0013-report-status.md)
 - Model: `specs/handoff-inbox.spock`, to be written from sections 2 and 4, and reviewed before any code
@@ -54,16 +54,18 @@ A change of role is another transition, so a write is either before it or refuse
 
 **4. Entries and states.** A task has one offering role and one home role, which differ. A named role is one that the project defines, or the orchestrator's. A task's **head** is its latest offer, accept, decline or result.
 
+The tools are those of the local MCP server `ono_handoff`. Texts may write `ono_handoff.offer`. Each has one name and no alias.
+
 | Tool | Who may | Allowed in | State afterwards |
 | --- | --- | --- | --- |
-| `handoff_offer`, new | a holder of a named role in the project | no such task yet | offered |
-| `handoff_offer`, amended | the offering role | offered, declined, returned | offered |
+| `offer`, new | a holder of a named role in the project | no such task yet | offered |
+| `offer`, amended | the offering role | offered, declined, returned | offered |
 | | | accepted | accepted, and a newer version waits |
-| `handoff_accept` | the home role. Accepts the latest offer | offered, accepted | accepted, and no newer version waits |
-| `handoff_decline` | the home role, with a reference to its own decision | offered, declined | declined |
-| `handoff_result` | the home role. Names the accepted offer, which is older than the latest one if a newer version waits | accepted, returned | returned |
-| `handoff_close` | the offering role | offered (that withdraws it), declined, returned | closed, for good |
-| `handoff_challenge` | a holder of a named role, on an entry of another role | all but closed | unchanged |
+| `accept` | the home role. Accepts the latest offer | offered, accepted | accepted, and no newer version waits |
+| `decline` | the home role, with a reference to its own decision | offered, declined | declined |
+| `result` | the home role. Names the accepted offer, which is older than the latest one if a newer version waits | accepted, returned | returned |
+| `close` | the offering role | offered (that withdraws it), declined, returned | closed, for good |
+| `challenge` | a holder of a named role, on an entry of another role | all but closed | unchanged |
 
 All but the challenge are written against the head, and all but the challenge and the close become the new head. Doing the same again corrects or answers. An amended offer after a decline or a result clears the accepted version, so the task has to be accepted anew.
 
@@ -73,7 +75,7 @@ All but the challenge are written against the head, and all but the challenge an
 
 **Challenges.** A challenge names the offer, accept, decline or result that it questions, which can be an older one, and is addressed to the role that wrote it. It does not move the head, so it never makes another's write stale. **It stays open until an offer, accept, decline or result of the addressed role names it as answered, or the task is closed.** A role can only answer challenges that are addressed to it. An ID that is unknown, named twice, or no longer open is refused. An entry that was written without knowing of a challenge does not answer it. A close has to name every open challenge, or it is refused and shows them. This is the only write that a challenge can hold up.
 
-**What is open, and for whom.** `handoff_open` (read, any session of the project) lists by role:
+**What is open, and for whom.** `inbox` (read, any session of the project) lists by role:
 
 - offered and accepted tasks, for the home role
 - declined and returned tasks, for the offering role, until it closes or amends them
@@ -81,14 +83,14 @@ All but the challenge are written against the head, and all but the challenge an
 
 So a task that is not closed is always on one role's list. Hints go to the role whose list changed.
 
-**Accepting and the handoff record.** The order is fixed: first `handoff_accept`, then a record of [RFD 0016](RFD0016-handoffs.md) for the same task that names the accepted offer in its evidence. The inbox says **who took the task up, and which version**. That record says what is being done, and `decision` still leads to the project's own decision.
+**Accepting and the handoff record.** The order is fixed: first `accept`, then a record of [RFD 0016](RFD0016-handoffs.md) for the same task that names the accepted offer in its evidence. The inbox says **who took the task up, and which version**. That record says what is being done, and `decision` still leads to the project's own decision.
 
-- `handoff_accept` permits no start. A start needs the record, and whatever the project asks for.
+- `accept` permits no start. A start needs the record, and whatever the project asks for.
 - If Eng is replaced between the two, the new holder finds the task accepted, with no record. **That does not prove that nothing was started.** It first asks the project and ono what is known of the task, writes a record, and holds the task if that leaves a question open. Where a project still keeps starts elsewhere, that place counts.
 - The inbox never reads the records, and `ono-handoff` never reads the inbox. A task on both lists is no contradiction: one is about the agreement, the other about the work.
 - Delivery and reading accept nothing.
 
-**5. Reads.** `handoff_open` lists. `handoff_read` gives either the whole text of one entry by its digest, or the history of one task, also of a closed one: its entries in order, its state, head and challenges. Both are for any session of the project, so a worker or a reviewer can read exactly the version that it was given. A digest is only answered if a committed entry of this project has it. `handoff_open` takes the order from `ono-otp` and the text from the store. Without a connection writes are refused, and every read shows only the local texts of this project, marked "not verified, may be incomplete". It cannot say which of them count or in what order. Nobody may conclude from it that nothing is open, or that a task does not exist. A text that is missing or does not match its digest is shown as damaged and concerns that task only.
+**5. Reads.** `inbox` lists. (`read` is about the inbox. The handoff record has `status` for that, RFD 0016.) `read` gives either the whole text of one entry by its digest, or the history of one task, also of a closed one: its entries in order, its state, head and challenges. Both are for any session of the project, so a worker or a reviewer can read exactly the version that it was given. A digest is only answered if a committed entry of this project has it. `inbox` takes the order from `ono-otp` and the text from the store. Without a connection writes are refused, and every read shows only the local texts of this project, marked "not verified, may be incomplete". It cannot say which of them count or in what order. Nobody may conclude from it that nothing is open, or that a task does not exist. A text that is missing or does not match its digest is shown as damaged and concerns that task only.
 
 **6. Hints.** One "your inbox changed" for each role, merged, with no text of an entry. A lost one loses nothing, because every start, transfer and normal wake reads the inbox first. It must never go to `unresolved`, where a person has to settle it.
 
