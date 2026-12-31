@@ -38,6 +38,7 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     fs,
+    io::ErrorKind,
     net::TcpStream,
     os::unix::net::UnixStream,
     path::PathBuf,
@@ -761,9 +762,17 @@ impl Served {
         })
     }
     fn hears(&mut self) -> LookUp {
+        Self::next_lookup(|| self.socket.read())
+    }
+    fn next_lookup(mut read: impl FnMut() -> tungstenite::Result<Message>) -> LookUp {
         loop {
-            let said: Value =
-                serde_json::from_str(self.socket.read().unwrap().to_text().unwrap()).unwrap();
+            let message = match read() {
+                Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::Interrupted => {
+                    continue;
+                }
+                result => result.unwrap(),
+            };
+            let said: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
             if said["type"] == "look_up" {
                 return serde_json::from_value(said).unwrap();
             }
@@ -785,7 +794,14 @@ fn found(asked: JoinHandle<Response>) -> Status {
 fn onod_asks_the_worker_for_the_agent_that_asks_and_for_no_more_than_the_record_names() {
     let mut served = Served::new(&["lookups"]);
     let asked = served.status();
-    let first = served.hears();
+    // Interrupt the worker's first read while the real lookup is on its way.
+    let mut interrupt = true;
+    let first = Served::next_lookup(|| {
+        if std::mem::take(&mut interrupt) {
+            return Err(tungstenite::Error::Io(ErrorKind::Interrupted.into()));
+        }
+        served.socket.read()
+    });
     assert_eq!((&*first.session, &*first.project), ("s", PROJECT));
     assert_eq!(first.wanted, json!([{"tool": "projects_get"}]));
     // An answer to somebody else is not taken for this one.
