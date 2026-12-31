@@ -3,7 +3,7 @@
 Measured on 2026-12-29 on macOS with Claude Code 2.1.358 (and 2.1.357 for the version change), Rex 1.1.0-preview.4 (API
 revision 69) and Codex 0.180.0. It covers the unmeasured assumptions in findings H3, H4 and M1 of the review of
 the first version of `specs/idle-parking.spock`. Times are UTC. One run of each case, unless it says otherwise. **Section 6 and the part on
-transcripts in section 2 were added on 2026-12-30**, with a setup of their own.
+transcripts in section 2 were added on 2026-12-30**, with a setup of their own. Section 7 is of the same day, from real transcripts.
 
 **Everything ran apart from the user's setup:** a private Rex server, a private `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, and a
 stand-in model service on `127.0.0.1` that recorded each request. No real model answered, and `onod` and the ono daemon were not
@@ -524,6 +524,37 @@ Read only, and totals only: the 240 transcripts of ono's workers of the last sev
   the last compaction. Without the rules on size and summary it would be 189 (79%). A result that nobody read, a job in the background or
   a tab that somebody has closed does not show there, so these are upper bounds.
 - The 17 Claude Code processes that were running then used 249 MB each on average.
+
+## 7. How soon does a worker get its next prompt, and what does a resume read from the cache?
+
+Read only, totals only, on 2026-12-30: the transcripts of the last seven days under `~/.claude/projects` whose `<ono-assignment>` blocks all
+said `Role: worker`. That is 250 workers, 670 pauses between the last reply of a turn and the next typed prompt, and 219 workers that were
+at rest at the end of their transcript. A pause that a task notification ended does not count. Who typed a prompt, ono or a person, does not
+show. Nor does whether the worker was done, or whether somebody had closed the tab meanwhile.
+
+| Longer than | 1 min | 3 min | 5 min | 10 min | 15 min | 30 min | 60 min |
+|---|---|---|---|---|---|---|---|
+| Pauses, of 670 | 318 | 275 | 241 | 187 | 154 | 113 | 70 |
+
+There is no step in it: each longer delay saves some reopenings, and none stands out. The time is from the end of the turn. A worker's
+result is read later than that, by up to a minute while completions gather, and by more if its orchestrator is in a turn.
+
+| Context at the last reply | below 200,000 | to 300,000 | 300,000 or more |
+|---|---|---|---|
+| Pauses of 5 to 60 min (170) | 66 | 63 | 41 |
+| Pauses of more than 60 min (70) | 44 | 16 | 10 |
+| At rest at the end (219) | 89 | 82 | 48 (22%) |
+
+**The prompt cache outlives a resume.** Of all ono sessions of these days, orchestrators and quoted roles included, 15 had a `SessionStart` with
+the source `resume` in a pause, and the first reply after it shows what was read from the cache:
+
+| Resumed after | Share of the context that came from the cache |
+|---|---|
+| 1 to 59 min (9 sessions) | 95% to 99% in 8, 20% in one (37 min) |
+| 65 to 348 min (6 sessions) | 6% to 19% |
+| For comparison, an open tab after 5 to 60 min (623) | median 100%, below half in 3 |
+
+So these resumes sent the same beginning as before, and the hour of the cache went on. Few cases, and why one missed was not looked into.
 
 ## What follows (inference, not measured)
 

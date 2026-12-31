@@ -1,4 +1,4 @@
-// RFD 0014: the tab of a finished worker is closed after an hour, and the next prompt opens a new one on the same conversation.
+// RFD 0014: the tab of a worker that has said `done` is closed, and the next prompt opens a new one on the same conversation.
 //
 // The worker's ID stays the same and is only ono-otp's. onod gets an ordinary new session for each tab, numbered here from 0, and an
 // ended one stays ended.
@@ -23,12 +23,15 @@
 // A host names tabs. A person at the web names workers. A host command, its answer and a person's decision each carry the name that
 // they were sent with, and the rules below say what ono-otp takes each for.
 //
-// The hour, and several workers on one host, are in specs/idle-parking-clock.spock.
+// How long ono-otp waits is not here: it can ask for a park as soon as it may. So whatever holds here does not rest on the delay, which is
+// in specs/idle-parking-clock.spock, with several workers on one host.
 
 // ─── Rules, which the negative controls break one by one ─────────────────────
 
 // ono-otp, before it asks for a park.
-const COUNTS_AS_FINISHED: Set<Last>;
+const COUNTS_AS_FINISHED: Set<Ending>;
+const COUNTS_AS_DONE: Set<Word>;
+const A_REPORT_IS_OF_ITS_TURN: Bool;
 const MAY_BE_PARKED: Set<Kind>;
 const ONLY_ONCE_READ: Bool;
 const WAITS_FOR_EVERY_READER: Bool;
@@ -119,17 +122,37 @@ type Kind =
     | Adopted
     | OtherHarness
 
-// How the last turn ended.
+// How the last turn really went.
 type Last =
     | Never
+    // Completed, and the worker had said `done` in it (RFD 0013).
     | Done
     // Of a prompt with `quiet`, whose sender fetches the result. ono-otp does not hear of that.
     | DoneQuietly
+    // Completed, and the worker had said nothing of it. Nobody knows whether its part is done.
+    | Unsaid
+    // It said `done`, and ended the turn with a question.
     | Asked
-    // Completed, and the worker had reported `blocked` or `failed` for it (RFD 0013).
+    // Completed, and the worker had said `blocked` or `failed`.
     | Troubled
+    // It said `done`, and then the turn failed.
     | Failure
+    // A person's prompt. It said `done` all the same.
     | ByHand
+
+// What the harness and ono know of the end of a turn, without the worker's report.
+type Ending =
+    | Completed
+    | CompletedQuietly
+    | WithAQuestion
+    | Broken
+    | OfAPerson
+
+// What the worker has said of a turn.
+type Word =
+    | NoWord
+    | SaysDone
+    | SaysTrouble
 
 type Reader =
     | Role
@@ -168,8 +191,10 @@ type Event =
     | Ready
     | Blocked
     | Working(Option<Mail>)
+    // `reported`. onod takes it only in an open turn, so it comes before the end of its turn.
+    | Reported(Word)
     // With the `ready` that follows.
-    | TurnEnded(Last)
+    | TurnEnded(Ending)
     // Whether the reason is a crash. onod says that of a tab that was gone after its own restart.
     | Ended(Bool)
 
@@ -216,7 +241,7 @@ type Compute =
 type Turn =
     | NoneYet
     | Runs
-    | After(Last)
+    | After(Ending)
 
 type Post =
     | Unsent
@@ -233,8 +258,36 @@ type Post =
 fn readers_of(last: Last) -> Set<Reader> {
     match last {
         Done => READERS,
+        Unsaid => READERS,
         DoneQuietly => ({Caller}),
         _ => ({}),
+    }
+}
+
+fn ending_of(last: Last) -> Ending {
+    match last {
+        DoneQuietly => CompletedQuietly,
+        Asked => WithAQuestion,
+        Failure => Broken,
+        ByHand => OfAPerson,
+        _ => Completed,
+    }
+}
+
+fn word_of(last: Last) -> Word {
+    match last {
+        Never => NoWord,
+        Unsaid => NoWord,
+        Troubled => SaysTrouble,
+        _ => SaysDone,
+    }
+}
+
+fn what_is_heard_of(last: Last) -> Seq<Event> {
+    if word_of(last) == NoWord {
+        [TurnEnded(ending_of(last))]
+    } else {
+        [Reported(word_of(last)), TurnEnded(ending_of(last))]
     }
 }
 
@@ -366,6 +419,9 @@ struct Otp {
     ready: Bool,
     asks: Bool,
     turn: Turn,
+    // The worker's last report. It stays when the next turn begins, so its turn is kept with it.
+    word: Word,
+    is_of_the_last_turn: Bool,
     // Who still has the completion of the last turn waiting, and whether anybody has got it.
     waiting: Set<Reader>,
     read: Bool,
@@ -421,10 +477,16 @@ impl Otp {
         self.compute in {Attached, Parking, Resuming}
     }
 
+    // What it has said of its last turn.
+    fn says(self) -> Word {
+        if self.is_of_the_last_turn || !A_REPORT_IS_OF_ITS_TURN { self.word } else { NoWord }
+    }
+
     fn has_finished(self) -> Bool {
-        exists last in COUNTS_AS_FINISHED {
-            self.turn == After(last)
-        }
+        let has_ended = exists ending in COUNTS_AS_FINISHED {
+            self.turn == After(ending)
+        };
+        has_ended && self.says() in COUNTS_AS_DONE
     }
 
     fn may_be_parked(self) -> Bool {
@@ -464,15 +526,22 @@ impl Otp {
                 ..real,
                 ready: false,
                 turn: Runs,
+                is_of_the_last_turn: false,
                 read: false,
                 mail: {m -> if by == Some(m) { Taken } else { self.mail[m] } for m: Mail},
             }.sees_life(true),
-            TurnEnded(last) => Self {
+            // Only a note, and no sign of life.
+            Reported(word) => Self {
+                ..self,
+                word,
+                is_of_the_last_turn: true,
+            },
+            TurnEnded(ending) => Self {
                 ..real,
                 ready: true,
-                turn: After(last),
+                turn: After(ending),
                 read: false,
-                waiting: if self.supervised && last != DoneQuietly { READERS } else { {} },
+                waiting: if self.supervised && ending != CompletedQuietly { READERS } else { {} },
             },
             Ended(crashed) => real.hears_the_end(crashed),
         }
@@ -623,6 +692,7 @@ impl Otp {
             command: Open,
             tab,
             turn: NoneYet,
+            is_of_the_last_turn: false,
             read: false,
         }
     }
@@ -700,6 +770,8 @@ impl World {
                     ready: false,
                     asks: false,
                     turn: NoneYet,
+                    word: NoWord,
+                    is_of_the_last_turn: false,
                     waiting: {},
                     read: false,
                     helper,
@@ -712,7 +784,7 @@ impl World {
                     told: false,
                 },
             online: true,
-            events: if last == Never { [Ready] } else { [TurnEnded(last)] },
+            events: if last == Never { [Ready] } else { what_is_heard_of(last) },
             echo: false,
             answer: None,
             deleted: None,
@@ -776,6 +848,15 @@ impl World {
                     ..self.onod,
                     news: self.onod.news || self.otp.command == Park,
                 },
+        }
+    }
+
+    fn onod_tells_of_the_turn(self, last: Last) -> World {
+        let end = self.onod_says(TurnEnded(ending_of(last)));
+        if word_of(last) == NoWord {
+            end
+        } else {
+            self.onod_says(Reported(word_of(last))).onod_says(TurnEnded(ending_of(last)))
         }
     }
 
@@ -983,7 +1064,7 @@ impl World {
                         of_the_last_turn: early,
                     }
                 },
-        }.onod_says(TurnEnded(last));
+        }.onod_tells_of_the_turn(last);
         if stop_comes || !spoke { ended } else { ended.one_more_act() }
     }
 
@@ -1696,7 +1777,9 @@ impl World {
 
 // Whatever the worker did last and has running, with one prompt after the park, and a `Stop` before the end of a turn.
 model whatever_it_did {
-    const COUNTS_AS_FINISHED = {Done, DoneQuietly};
+    const COUNTS_AS_FINISHED = {Completed, CompletedQuietly};
+    const COUNTS_AS_DONE = {SaysDone};
+    const A_REPORT_IS_OF_ITS_TURN = true;
     const MAY_BE_PARKED = {Claude};
     const ONLY_ONCE_READ = true;
     const WAITS_FOR_EVERY_READER = true;
@@ -1740,7 +1823,7 @@ model whatever_it_did {
     const FINDS_A_COMMAND = ByItsRequest;
     const TRANSLATES_A_DECISION = WhereAHostAsks;
     type Mail = {m1};
-    const LASTS = {Never, Done, DoneQuietly, Asked, Troubled, Failure, ByHand};
+    const LASTS = {Never, Done, DoneQuietly, Unsaid, Asked, Troubled, Failure, ByHand};
     const EXTRAS = {Nothing, Job, Schedule, Choice, Large, Unseen};
     const KINDS = {Claude, Adopted, OtherHarness};
     const HELPS = {true, false};
@@ -1808,28 +1891,43 @@ model whatever_waits_is_settled {
 
 // ─── Negative controls: ono-otp asks for a park too early ────────────────────
 
-model an_open_question_is_closed {
+// Nothing is known but that its turn is over. It can have stopped halfway.
+model a_worker_that_says_nothing_is_closed {
     ..whatever_it_did;
-    const COUNTS_AS_FINISHED = {Done, DoneQuietly, Asked};
+    const COUNTS_AS_DONE = {SaysDone, NoWord};
     expect = invariant(World::nothing_is_lost);
 }
 
 // It reported `blocked` or `failed`, and its turn completed all the same.
 model a_worker_in_trouble_is_closed {
     ..whatever_it_did;
-    const COUNTS_AS_FINISHED = {Done, DoneQuietly, Troubled};
+    const COUNTS_AS_DONE = {SaysDone, SaysTrouble};
+    expect = invariant(World::nothing_is_lost);
+}
+
+// The report of an earlier turn is still there, and the worker says nothing of the later one.
+model an_earlier_done_counts_for_a_later_turn {
+    ..whatever_it_did;
+    const A_REPORT_IS_OF_ITS_TURN = false;
+    expect = invariant(World::nothing_is_lost);
+}
+
+// The next three have all said `done`. It does not stand for what the harness and ono know themselves.
+model an_open_question_is_closed {
+    ..whatever_it_did;
+    const COUNTS_AS_FINISHED = {Completed, CompletedQuietly, WithAQuestion};
     expect = invariant(World::nothing_is_lost);
 }
 
 model a_failed_turn_is_closed {
     ..whatever_it_did;
-    const COUNTS_AS_FINISHED = {Done, DoneQuietly, Failure};
+    const COUNTS_AS_FINISHED = {Completed, CompletedQuietly, Broken};
     expect = invariant(World::nothing_is_lost);
 }
 
 model a_persons_work_is_closed {
     ..whatever_it_did;
-    const COUNTS_AS_FINISHED = {Done, DoneQuietly, ByHand};
+    const COUNTS_AS_FINISHED = {Completed, CompletedQuietly, OfAPerson};
     expect = invariant(World::nothing_is_lost);
 }
 

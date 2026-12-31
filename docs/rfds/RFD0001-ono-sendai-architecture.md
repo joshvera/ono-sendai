@@ -1025,7 +1025,7 @@ There is no detached state. `closing` is short and ends by itself. `ended` is fi
 conversation**: a new session id, the harness's own resume argument, and a `resumedFrom` link. The
 new session keeps the project. It does not inherit the orchestrator role; someone promotes it.
 
-[RFD 0014](RFD0014-idle-parking.md) (a draft) keeps this for the sessions of `onod`. In `ono-otp` a finished worker could then outlive its
+[RFD 0014](RFD0014-idle-parking.md) keeps this for the sessions of `onod`. In `ono-otp` a worker that has said `done` will then outlive its
 tab: it is `parked` under the same ID, and the next prompt opens a new session of `onod` on its conversation.
 
 Restarting `onod` touches no tab. On start it compares its records with Rex and reports what ended, a missing tab after two minutes.

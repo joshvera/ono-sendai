@@ -21,7 +21,7 @@ A harness says that a turn ended. It does not say whether the work is done. A wo
 
 A report is a claim by a model. It ends no turn, clears no block, settles no prompt and counts as no evidence.
 
-**A report says what it covers.** `done` without its limits reads as "everything was checked". So the worker is asked to say in the summary what it checked and what it did not. The words are still a claim, and nothing acts on them.
+**A report says what it covers.** `done` without its limits reads as "everything was checked". So the worker is asked to say in the summary what it checked and what it did not. The words are still a claim, and nothing acts on them. On the state `done` one thing does: with [RFD 0014](RFD0014-idle-parking.md), a project can have the tab of such a worker closed, once everything that ono can see agrees. The next prompt opens it again.
 
 "Trouble" below is a report that says `blocked` or `failed`.
 
@@ -234,6 +234,8 @@ The assignment gets one line, for workers only:
 
 > Before you end a turn, call `mcp__onoreport__report_status` once: `done`, `blocked` or `failed`, and one or two plain sentences. Say what you checked and what you did not, for example "3 of 5 files read, tests not run". Only the main agent calls it.
 
+**With RFD 0014 the line gets one more sentence:** "`done` means that your part is finished and that you wait for nothing. If you end a turn only to go on later by yourself, for example at a wakeup, do not report." The tool's description gets the same.
+
 **It has the exact name for that harness.** `agy` guessed a wrong one in a probe and gave up. `assignment_text` therefore gets the tool's name or nothing as a second argument. It is called by the adapters and by `delivery/input.rs`, which pastes the assignment.
 
 ## 6. Versions
@@ -373,7 +375,7 @@ Each has to make a drive diverge:
 - Claude Code under a policy that forbids servers from the command line. The assignment would name a tool that is not there.
 - How often a worker is told to try again because it has just gone on after a rest, and whether it does.
 - Remote hosts and adopted agents.
-- Whether workers call the tool when told to, and whether what they say is true. If they often do not, all of this is worth little. Lane 6 should count it before anybody relies on it.
+- Whether workers call the tool when told to, and whether what they say is true. If they often do not, all of this is worth little. Lane 6 should count it before anybody relies on it. RFD 0014 does: a worker that does not report keeps its tab.
 - Whether workers say what they did not check, and whether that helps the reader. The reason to ask is [a study of small models that search a maze together](https://arxiv.org/abs/2611.08615) (appendix K): teams in which an agent had read a false "exhausted" report about the exit's branch succeeded 61% of the time, others 89%. That is a correlation, and far from this use. Lane 6 should look at a sample of summaries.
 - What an orchestrator does with a hostile summary. Only that it stays inside its quotes can be tested.
 

@@ -1,27 +1,47 @@
-// RFD 0014: when the tab of a finished worker is closed, with several workers on one host. specs/idle-parking.spock has one worker and
-// all that can go wrong with its tab.
+// RFD 0014: when the tab of a worker that has said `done` is closed, with several workers on one host. specs/idle-parking.spock has one
+// worker and all that can go wrong with its tab.
 //
-// ono-otp ends every transition in the same way. It sets or clears each worker's clock by one question, whether it could be parked now.
-// Then it asks for at most one park, and sets one alarm. `free` is what that question says about the worker itself: its result was read,
-// no prompt waits, no helper works, and so on.
+// ono-otp ends every transition with one question about each worker: could it be parked now? `free` is what that says about the worker
+// itself: it has said that it is done, its result was read, no prompt waits, no helper works, and so on. The first yes starts a clock of a
+// few minutes, for a prompt that follows at once. A no stops it. Then it asks for at most one park, and sets one alarm.
 //
-// `seen`, `early` and `cold` are history. `seen` is for how long nothing has really stood in the way. Time and the setting are counted in
-// steps.
+// `seen`, `alone`, `early`, `hasty` and `cold` are history. `seen` is for how long nothing has really stood in the way, and `alone` how
+// long ago onod refused, if nothing has happened to the worker since. Time is counted in steps.
 
 const WORKERS: Int;
-// What the setting can be changed to. None is off.
-const SETTINGS: Set<Option<Age>>;
 const BREAKS: Int;
+// From the moment that nothing stands in the way, and from a refusal.
+const DELAY: Time;
+const RETRY: Time;
 // The rules.
 const CLEARS_THE_CLOCK: Set<Obstacle>;
 const SWEEPS_AT_EVERY_STEP: Bool;
 const STARTS_OVER_AFTER_A_REFUSAL: Bool;
+const TRIES_AGAIN: Bool;
+const LEAVES_A_REFUSED_TAB_ALONE: Bool;
 const ONE_AT_A_TIME: Bool;
 const NO_ALARM_FOR_THE_PAST: Bool;
 
 type Worker = 0..WORKERS;
 
-type Age = 0..=3;
+type Time = 0..=3;
+
+// Below 0 it is overdue.
+type Left = -3..=3;
+
+type Clock =
+    | Stopped
+    | Runs(Left)
+    // Nobody asks again until something has happened to the worker.
+    | GivenUp
+
+// Whether onod refuses.
+type Refusal =
+    | Never
+    // Such as a conversation that is too large until Claude Code compacts it, or a draft.
+    | ForNow
+    // Such as a cron.
+    | Always
 
 type Place =
     | IsOpen
@@ -33,43 +53,51 @@ type Obstacle =
     | TheHost
     | TheSetting
 
-fn older(age: Age) -> Age {
-    if age == 3 { 3 } else { age + 1 }
+fn older(time: Time) -> Time {
+    if time == 3 { 3 } else { time + 1 }
+}
+
+fn less(left: Left) -> Left {
+    if left == -3 { -3 } else { left - 1 }
 }
 
 struct Host {
     tab: Map<Worker, Place>,
-    // onod refuses each time, for example because of a cron.
-    refuses: Map<Worker, Bool>,
+    refusal: Map<Worker, Refusal>,
     free: Map<Worker, Bool>,
     online: Bool,
-    setting: Option<Age>,
-    clock: Map<Worker, Option<Age>>,
+    // The project wants it.
+    wanted: Bool,
+    clock: Map<Worker, Clock>,
     // In how much time.
-    alarm: Option<Age>,
+    alarm: Option<Time>,
     breaks: 0..=BREAKS,
     // Alarms since time last passed.
     alarms: 0..=2,
-    seen: Map<Worker, Age>,
+    seen: Map<Worker, Time>,
+    alone: Map<Worker, Option<Time>>,
     early: Bool,
+    hasty: Bool,
     cold: Bool,
 }
 
 impl Host {
     action init() -> Host {
-        let refuses = one_of(maps({w for w: Worker}, {true, false}));
+        let refusal = one_of(maps({w for w: Worker}, {Never, ForNow, Always}));
         Host {
             tab: {w -> IsOpen for w: Worker},
-            refuses,
+            refusal,
             free: {w -> true for w: Worker},
             online: true,
-            setting: Some(2),
-            clock: {w -> Some(0) for w: Worker},
-            alarm: Some(2),
+            wanted: true,
+            clock: {w -> Runs(DELAY) for w: Worker},
+            alarm: Some(DELAY),
             breaks: 0,
             alarms: 0,
             seen: {w -> 0 for w: Worker},
+            alone: {w -> None for w: Worker},
             early: false,
+            hasty: false,
             cold: false,
         }
     }
@@ -80,7 +108,7 @@ impl Host {
         match what {
             TheWorker => !self.free[w],
             TheHost => !self.online,
-            TheSetting => self.setting == None,
+            TheSetting => !self.wanted,
         }
     }
 
@@ -92,24 +120,16 @@ impl Host {
         self.tab[w] == IsOpen && self.obstacles(w) == {}
     }
 
-    // More than any clock shows, if the setting is off.
-    fn limit(self) -> Int {
-        match self.setting {
-            Some(limit) => limit,
-            None => 4,
-        }
-    }
-
-    // How much longer its clock has to run. Below 0 it is overdue.
-    fn waits(self, w: Worker) -> Int {
+    // How much longer its clock has to run.
+    fn left(self, w: Worker) -> Int {
         match self.clock[w] {
-            Some(age) => self.limit() - age,
-            None => self.limit(),
+            Runs(left) => left,
+            _ => 4,
         }
     }
 
     fn due(self) -> Set<Worker> {
-        {w for w: Worker if self.could_be_parked(w) && self.waits(w) <= 0}
+        {w for w: Worker if self.could_be_parked(w) && self.left(w) <= 0}
     }
 
     fn closing(self) -> Set<Worker> {
@@ -117,14 +137,13 @@ impl Host {
     }
 
     // While a tab is being closed its clock is left alone. The answer settles it.
-    fn clock_of(self, w: Worker) -> Option<Age> {
-        let runs_on = self.could_be_parked(w) && self.clock[w] != None;
-        if self.tab[w] == IsClosing || runs_on {
+    fn clock_of(self, w: Worker) -> Clock {
+        if self.tab[w] == IsClosing {
             self.clock[w]
         } else if self.could_be_parked(w) {
-            Some(0)
+            if self.clock[w] == Stopped { Runs(DELAY) } else { self.clock[w] }
         } else if self.obstacles(w) & CLEARS_THE_CLOCK != {} || self.tab[w] == IsClosed {
-            None
+            Stopped
         } else {
             self.clock[w]
         }
@@ -137,26 +156,36 @@ impl Host {
         }
     }
 
+    fn was_just_refused(self, w: Worker) -> Bool {
+        match self.alone[w] {
+            Some(time) => time < RETRY,
+            None => false,
+        }
+    }
+
     // The one that has waited longest.
     fn with_a_park(self) -> Host {
         if self.due() == {} || ONE_AT_A_TIME && self.closing() != {} {
             self
         } else {
-            let longest = {self.waits(w) for w in self.due()}.min();
+            let longest = {self.left(w) for w in self.due()}.min();
             let next = choose w in self.due() {
-                self.waits(w) == longest
+                self.left(w) == longest
             };
             Self {
                 ..self,
                 tab: self.tab.update(next, IsClosing),
-                early: self.early || self.seen[next] < self.limit(),
+                early: self.early || self.seen[next] < DELAY,
+                hasty: self.hasty || self.was_just_refused(next),
             }
         }
     }
 
     // Whoever is overdue gets none. It waits for a tab that is being closed, and the answer to that looks again.
     fn with_an_alarm(self) -> Host {
-        let coming = {self.waits(w) for w: Worker if self.could_be_parked(w) && self.waits(w) > 0};
+        let coming = {
+            self.left(w) for w: Worker if self.could_be_parked(w) && self.left(w) in 1..=3
+        };
         let past: Set<Int> = if NO_ALARM_FOR_THE_PAST || self.due() == {} { {} } else { {0} };
         let all_of_them = coming | past;
         Self {
@@ -182,8 +211,8 @@ impl Host {
             clock:
                 {
                     w -> match self.clock[w] {
-                        Some(age) => Some(older(age)),
-                        None => None,
+                        Runs(left) => Runs(less(left)),
+                        other => other,
                     } for w: Worker
                 },
             alarm:
@@ -194,6 +223,13 @@ impl Host {
             alarms: 0,
             seen:
                 {w -> if self.obstacles(w) == {} { older(self.seen[w]) } else { 0 } for w: Worker},
+            alone:
+                {
+                    w -> match self.alone[w] {
+                        Some(time) => Some(older(time)),
+                        None => None,
+                    } for w: Worker
+                },
         }
     }
 
@@ -207,7 +243,7 @@ impl Host {
     }
 
     action a_tab_is_closed(self, w: Worker) -> Host {
-        require self.online && self.tab[w] == IsClosing && !self.refuses[w];
+        require self.online && self.tab[w] == IsClosing && self.refusal[w] == Never;
         Self {
             ..self,
             tab: self.tab.update(w, IsClosed),
@@ -215,31 +251,53 @@ impl Host {
         }.it_is_settled()
     }
 
+    fn clock_after_a_refusal(self, w: Worker) -> Clock {
+        if !STARTS_OVER_AFTER_A_REFUSAL {
+            self.clock[w]
+        } else if !TRIES_AGAIN {
+            GivenUp
+        } else if LEAVES_A_REFUSED_TAB_ALONE {
+            Runs(RETRY)
+        } else {
+            Runs(DELAY)
+        }
+    }
+
     action a_park_is_refused(self, w: Worker) -> Host {
-        require self.online && self.tab[w] == IsClosing && self.refuses[w];
+        require self.online && self.tab[w] == IsClosing && self.refusal[w] != Never;
         Self {
             ..self,
             tab: self.tab.update(w, IsOpen),
-            clock:
-                if STARTS_OVER_AFTER_A_REFUSAL { self.clock.update(w, None) } else { self.clock },
+            clock: self.clock.update(w, self.clock_after_a_refusal(w)),
+            alone: self.alone.update(w, Some(0)),
         }.it_is_settled()
     }
 
-    fn after_a_break(self, seen: Map<Worker, Age>) -> Host {
+    action the_reason_goes_away(self, w: Worker) -> Host {
+        require self.refusal[w] == ForNow;
+        Self {
+            ..self,
+            refusal: self.refusal.update(w, Never),
+        }
+    }
+
+    // Something has happened to these workers.
+    fn after_a_break(self, whose: Set<Worker>) -> Host {
         Self {
             ..self,
             breaks: self.breaks + 1,
-            seen,
+            seen: {w -> if w in whose { 0 } else { self.seen[w] } for w: Worker},
+            alone: {w -> if w in whose { None } else { self.alone[w] } for w: Worker},
         }.it_is_noted()
     }
 
-    // Such as a helper that starts, or a prompt.
+    // Such as a helper that starts, or a prompt. Until it is out of the way again, it also stands for a result that nobody has read yet.
     action something_comes_up(self, w: Worker) -> Host {
         require self.breaks < BREAKS && self.free[w] && self.tab[w] != IsClosed;
         Self {
             ..self,
             free: self.free.update(w, false),
-        }.after_a_break(self.seen.update(w, 0))
+        }.after_a_break({w})
     }
 
     action it_is_out_of_the_way(self, w: Worker) -> Host {
@@ -247,6 +305,7 @@ impl Host {
         Self {
             ..self,
             free: self.free.update(w, true),
+            alone: self.alone.update(w, None),
         }.it_is_noted()
     }
 
@@ -255,7 +314,7 @@ impl Host {
         Self {
             ..self,
             online: false,
-        }.after_a_break({w -> 0 for w: Worker})
+        }.after_a_break({w for w: Worker})
     }
 
     action the_host_comes(self) -> Host {
@@ -263,16 +322,16 @@ impl Host {
         Self {
             ..self,
             online: true,
+            alone: {w -> None for w: Worker},
         }.it_is_noted()
     }
 
-    action the_setting_changes(self) -> Host {
+    action the_setting_is_turned(self) -> Host {
         require self.breaks < BREAKS;
-        let setting = one_of(SETTINGS - {self.setting});
         Self {
             ..self,
-            setting,
-        }.after_a_break(if setting == None { {w -> 0 for w: Worker} } else { self.seen })
+            wanted: !self.wanted,
+        }.after_a_break({w for w: Worker})
     }
 
     action next(self) -> Host {
@@ -281,10 +340,11 @@ impl Host {
             self.the_alarm_comes(),
             self.the_host_goes(),
             self.the_host_comes(),
-            self.the_setting_changes(),
+            self.the_setting_is_turned(),
             any w: Worker {
                 self.a_tab_is_closed(w),
                 self.a_park_is_refused(w),
+                self.the_reason_goes_away(w),
                 self.something_comes_up(w),
                 self.it_is_out_of_the_way(w),
             },
@@ -297,9 +357,15 @@ impl Host {
         self.closing().len() <= 1
     }
 
-    // Nobody is asked to close a tab that has not been at rest for the whole time, without a break.
+    // Nobody is asked to close a tab that has not been free for the whole delay, without a break. So whoever has read the result has that
+    // long to send something.
     fn each_had_its_time(self) -> Bool {
         !self.early
+    }
+
+    // A refused tab is not asked about again before the time in which a reason can go away.
+    fn a_refused_tab_is_left_alone(self) -> Bool {
+        !self.hasty
     }
 
     // Whoever is due has an alarm coming now, or waits for the tab that is being closed.
@@ -316,7 +382,7 @@ impl Host {
         all w: Worker {
             leads_to(
                 fn(h: Host) {
-                    h.could_be_parked(w) && !h.refuses[w]
+                    h.could_be_parked(w) && h.refusal[w] != Always
                 },
                 fn(h: Host) {
                     h.tab[w] == IsClosed || h.obstacles(w) != {}
@@ -333,11 +399,14 @@ impl Host {
 
 model three_finished_workers {
     const WORKERS = 3;
-    const SETTINGS = {None, Some(1), Some(2)};
     const BREAKS = 2;
+    const DELAY = 1;
+    const RETRY = 3;
     const CLEARS_THE_CLOCK = {TheWorker, TheHost, TheSetting};
     const SWEEPS_AT_EVERY_STEP = true;
     const STARTS_OVER_AFTER_A_REFUSAL = true;
+    const TRIES_AGAIN = true;
+    const LEAVES_A_REFUSED_TAB_ALONE = true;
     const ONE_AT_A_TIME = true;
     const NO_ALARM_FOR_THE_PAST = true;
     init = Host::init;
@@ -345,6 +414,7 @@ model three_finished_workers {
     invariants = [
         Host::one_tab_closes_at_a_time,
         Host::each_had_its_time,
+        Host::a_refused_tab_is_left_alone,
         Host::nobody_is_overlooked,
         Host::the_alarm_does_not_spin,
     ];
@@ -364,13 +434,17 @@ model each_gets_its_turn {
         all w: Worker {
             weakly_fair(fn(h: Host) { h.a_park_is_refused(w) })
         },
+        all w: Worker {
+            weakly_fair(fn(h: Host) { h.the_reason_goes_away(w) })
+        },
         weakly_fair(fn(h: Host) { h.the_host_comes() }),
     ];
 }
 
 // ─── Negative controls ───────────────────────────────────────────────────────
 
-model the_clock_runs_while_a_helper_works {
+// As if the time counted from the worker's report, and not from the moment that somebody has read the result.
+model the_clock_runs_before_the_result_is_read {
     ..three_finished_workers;
     const CLEARS_THE_CLOCK = {TheHost, TheSetting};
     expect = invariant(Host::each_had_its_time);
@@ -388,7 +462,7 @@ model the_clock_runs_while_the_setting_is_off {
     expect = invariant(Host::each_had_its_time);
 }
 
-// The setting is lowered, and whoever is due now would need an alarm for the past.
+// Two are due, and before the alarm comes something happens to one of them. That sets the alarm anew, and none is for the past.
 model only_alarms_and_answers_look {
     ..three_finished_workers;
     const SWEEPS_AT_EVERY_STEP = false;
@@ -412,6 +486,21 @@ model a_refusal_keeps_its_place {
     const STARTS_OVER_AFTER_A_REFUSAL = false;
     invariants = [];
     expect = property(Host::whoever_could_be_parked_is);
+}
+
+// One try for each `done`. A large conversation that is compacted later stays open for good.
+model a_refusal_is_final {
+    ..each_gets_its_turn;
+    const TRIES_AGAIN = false;
+    invariants = [];
+    expect = property(Host::whoever_could_be_parked_is);
+}
+
+// The short delay counts after a refusal too. A worker with a cron is then looked at every few minutes, for ever.
+model a_refused_tab_is_asked_about_at_once {
+    ..three_finished_workers;
+    const LEAVES_A_REFUSED_TAB_ALONE = false;
+    expect = invariant(Host::a_refused_tab_is_left_alone);
 }
 
 // ─── Witness ─────────────────────────────────────────────────────────────────
