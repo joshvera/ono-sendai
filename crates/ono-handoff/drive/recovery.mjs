@@ -4,7 +4,7 @@
 // it needs for the next message to ono. What a reader is told comes from ono's tools, and what it concludes from the crate, by
 // examples/handoff_facts.rs. A tab is at work except for the moment in which ono is to deliver to it, so that ono does so only then.
 //
-//   node crates/ono-handoff/drive/recovery.mjs [a_word_can_be_wrong] [fault]
+//   node crates/ono-handoff/drive/recovery.mjs [a_word_can_be_wrong | an_older_ono] [fault]
 import { readFileSync } from "node:fs";
 import { at, Probe } from "../fixtures/ono.mjs";
 import { crateWith, serve } from "./driver.mjs";
@@ -17,7 +17,9 @@ const VOUCHERS = ["NoHost", "ThisHost", "AnotherHost"];
 const given = process.argv.slice(2);
 /** The constant of the spec: a machine that somebody vouches for can have forgotten what it typed. */
 const aWordCanBeWrong = given[0] === "a_word_can_be_wrong";
-if (aWordCanBeWrong) given.shift();
+/** The other one. An ono from before RFD 0018 went on naming a custom holder that had ended. What this one answers is changed to that. */
+const isOlderOno = given[0] === "an_older_ono";
+if (aWordCanBeWrong || isOlderOno) given.shift();
 const { assess, end } = crateWith(given[0]);
 
 const recorded = name => JSON.parse(readFileSync(new URL(`../fixtures/cancelled/${name}.json`, import.meta.url), "utf8")).structuredContent;
@@ -50,6 +52,8 @@ class Run {
     for (const id of Object.values(this.ids)) this.p.tell(id, { type: "working" });
     this.sent = false;
     this.erased = false;
+    /** Whom an older ono still names, though the session has ended. */
+    this.endedHolder = null;
     /** By session: the attempt that ono made last, those that are typed there, and the one that the agent took. */
     this.key = {};
     this.typed = { A: [], B: [] };
@@ -90,7 +94,7 @@ class Run {
 
   holder() {
     const project = this.p.state.projects.get(this.p.projectId);
-    if (!this.isOrchestrator) return project.roleBindings?.lead ?? null;
+    if (!this.isOrchestrator) return project.roleBindings?.lead ?? this.endedHolder;
     return project.orchestrator === "vacant" ? null : project.orchestrator.session;
   }
 
@@ -171,20 +175,26 @@ class Run {
     role_moves: to => {
       const { p } = this;
       const session = to === none ? null : this.ids[to.Some];
+      this.endedHolder = null;
       if (session === null && this.isOrchestrator) this.may(() => p.command({ name: "projects_move", args: { sessions: [this.holder()], projectId: null } }));
       else this.may(() => p.moveTo(session));
     },
     session_ends: s => {
+      if (isOlderOno && !this.isOrchestrator && this.holder() === this.ids[s]) this.endedHolder = this.ids[s];
       this.may(() => this.p.end(this.ids[s]));
       this.typed[s] = [];
     },
     requested_session_is_erased: () => {
       this.erased = true;
+      if (this.endedHolder === this.p.a) this.endedHolder = null;
       this.may(() => this.p.erase(this.p.a));
     },
     product_shuts_it_out: () => {},
     ask_who_has_the_role: async () => {
       const project = (await this.p.getProject()).structuredContent;
+      if (this.endedHolder !== null) {
+        project.project.roleBindings.lead = project.project.sessions.find(({ id }) => id === at(this.endedHolder));
+      }
       const named = project.project.roleBindings[this.p.role]?.id;
       const holder = named ? (await this.p.call("agents_get", { agentId: named })).structuredContent : null;
       this.who = { project, holder };

@@ -5,7 +5,7 @@
 // nobody knows at which. So the answer says that something was the case at one moment of that span, and of no exact one. Only
 // what never changes again is also known for later moments.
 //
-// - `Holder`: who has a role that the project defines. That takes two answers, since ono goes on naming a session that has ended.
+// - `Holder`: who has a role that the project defines. That takes two answers, since an ono from before RFD 0018 goes on naming a session that has ended.
 //   The first names the session, and the second says whether it lives. A session that has ended never lives again. So one that
 //   lived at the second also lived at the first, if the second was asked for after the first was there. Then the span is that of
 //   the first. The role can have moved since.

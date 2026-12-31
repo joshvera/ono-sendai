@@ -83,8 +83,8 @@ pub struct Reply {
 pub struct OnoFacts {
     /// `projects_get` with the ID of the record's project.
     pub project: Option<Reply>,
-    /// `agents_get` of the session that `project` names as the holder. For any role but the orchestrator it is needed: ono goes
-    /// on naming a session that has ended. It counts only if it was asked for when the answer of `project` was there, or later.
+    /// `agents_get` of the session that `project` names as the holder. For any role but the orchestrator it is needed: an ono from
+    /// before RFD 0018 goes on naming a session that has ended, and its answer does not say which ono it is. It counts only if it was asked for when the answer of `project` was there, or later.
     /// An earlier one can be of a session that has ended since.
     pub holder: Option<Reply>,
     /// One for each start that was a prompt. One for any other start is ignored.
@@ -331,7 +331,8 @@ pub enum WhyNoHolder {
     NoSuchProject,
     /// The project does not define this role.
     NoSuchRole,
-    /// ono names a session that has ended, or that is no member of the project any more.
+    /// ono names a session that has ended since, or that is no member of the project any more. An older ono also names one that had
+    /// ended before.
     Gone,
     /// The reply cannot be understood.
     Unreadable,

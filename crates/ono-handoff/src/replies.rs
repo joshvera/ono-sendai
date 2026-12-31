@@ -110,7 +110,7 @@ struct Seat {
 pub(crate) enum Named {
     /// This is known by the one answer.
     Known(Holder),
-    /// ono goes on naming it after it has ended, so another answer has to say that it lives.
+    /// An ono from before RFD 0018 goes on naming it after it has ended, so another answer has to say that it lives.
     IfItLives(SessionAddress),
 }
 

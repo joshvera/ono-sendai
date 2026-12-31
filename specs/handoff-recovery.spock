@@ -47,6 +47,8 @@ const MOVES: Int;
 const DECISIONS: Int;
 // Whoever vouches for a host, or the product with its proof, can be mistaken.
 const A_WORD_CAN_BE_WRONG: Bool;
+// An ono from before RFD 0018 goes on naming a session that has ended, for any role but the orchestrator.
+const NAMES_WHO_HAS_ENDED: Bool;
 // Each is a rule of `assess`. A control turns one off.
 const READS_THE_ERROR_CODE: Bool;
 const AN_UNKNOWN_END_IS_UNKNOWN: Bool;
@@ -173,7 +175,7 @@ fn work_of(e: Evidence, is_misread: Bool) -> Work {
 
 struct Handoff {
     // ─── ono ───
-    // The orchestrator role is vacant once its holder ends. Any other role goes on naming it.
+    // Every role is vacant once its holder ends, and with an older ono only this one.
     is_orchestrator: Bool,
     holder: Option<Session>,
     live: Set<Session>,
@@ -452,7 +454,7 @@ impl Handoff {
     // What waits for this session alone is then "cancelled", though nobody cancelled it.
     action session_ends(self, s: Session) -> Handoff {
         require s in self.live;
-        let is_vacated = self.is_orchestrator && self.holder == Some(s);
+        let is_vacated = (self.is_orchestrator || !NAMES_WHO_HAS_ENDED) && self.holder == Some(s);
         let now = if is_vacated { self.is_held_by(None) } else { self };
         let is_over = !self.follows_the_role && s == A;
         Handoff {
@@ -473,7 +475,7 @@ impl Handoff {
         }
     }
 
-    // What was sent to the role goes on waiting for its next holder. ono names A no more, whatever the role was.
+    // What was sent to the role goes on waiting for its next holder. An older ono names A no more either.
     action requested_session_is_erased(self) -> Handoff {
         require !(A in self.live) && !self.erased && self.found == None;
         Self {
@@ -1173,6 +1175,7 @@ model recovery {
     const MOVES = 2;
     const DECISIONS = 2;
     const A_WORD_CAN_BE_WRONG = false;
+    const NAMES_WHO_HAS_ENDED = false;
     const READS_THE_ERROR_CODE = true;
     const AN_UNKNOWN_END_IS_UNKNOWN = true;
     const NOT_FOUND_IS_UNKNOWN = true;
@@ -1233,6 +1236,12 @@ model recovery_with_a_wrong_word {
     ];
 }
 
+// The new process can be asking an ono-worker that has not been updated yet, or was rolled back.
+model recovery_with_an_older_ono {
+    ..recovery;
+    const NAMES_WHO_HAS_ENDED = true;
+}
+
 // Starts by `agents_create`, and by the product itself.
 model recovery_without_a_prompt {
     ..recovery;
@@ -1255,6 +1264,11 @@ model driven_recovery {
 
 model driven_recovery_to_an_end {
     ..recovery;
+    next = Handoff::driven_to_an_end;
+}
+
+model driven_recovery_with_an_older_ono {
+    ..recovery_with_an_older_ono;
     next = Handoff::driven_to_an_end;
 }
 
@@ -1637,6 +1651,13 @@ test end_drive {
     seeds = 1000;
 }
 
+// The shipped ono does not name such a session, so there the driver does.
+test older_ono_drive {
+    ..end_drive;
+    model = driven_recovery_with_an_older_ono;
+    args = ["an_older_ono"];
+}
+
 test cancelled_drive {
     ..recovery_drive;
     model = driven_recovery_of_a_cancelled_one;
@@ -1713,8 +1734,8 @@ test trusts_every_host_drive {
 }
 
 test names_a_holder_that_has_ended_drive {
-    ..end_drive;
-    args = ["names_a_holder_that_has_ended"];
+    ..older_ono_drive;
+    args = ["an_older_ono", "names_a_holder_that_has_ended"];
     expect = diverges;
 }
 
