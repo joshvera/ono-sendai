@@ -492,6 +492,23 @@ fn doctor_flags_a_harness_with_hooks_and_no_ono_mcp_server() {
     for (file, text) in &files {
         assert_eq!(&fs::read_to_string(env.home.join(file)).unwrap(), text);
     }
+
+    let codex = env.home.join(".codex/config.toml");
+    let elsewhere = r#"mcp_servers.ono = { url = "https://old.test/mcp", env = { EXAMPLE = "https://ono.test/mcp" } }"#;
+    fs::write(&codex, elsewhere).unwrap();
+    let output = doctor(&env);
+    assert!(
+        output.contains("FAIL codex: the MCP server `ono` in"),
+        "{output}"
+    );
+    let here = r#"mcp_servers = { ono = { args = ["a\"b", "https://ono.test/mcp"] } }"#;
+    fs::write(&codex, here).unwrap();
+    let output = doctor(&env);
+    assert!(
+        output.contains("ok   codex: has ono's MCP server"),
+        "{output}"
+    );
+    assert_eq!(fs::read_to_string(codex).unwrap(), here);
 }
 
 #[test]
