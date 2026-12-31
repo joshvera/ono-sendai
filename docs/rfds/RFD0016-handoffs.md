@@ -128,38 +128,49 @@ How it was checked: three models with controls and witnesses, drives that replay
 
 ## 9. Amendment: when a record counts
 
-- Status: Proposed on 2026-12-30, not reviewed. There is no model and no code
+- Status: Proposed on 2026-12-30. An independent critic of another model agreed that the problem is real and asked for four changes, which are made here and not checked yet. There is no model and no code
 
 ### The problem
 
-The store checks the tip of a task, and not who holds its role. If ono checked the role and Git moved the ref after that, the role could move in between. The tip still protects a new holder that writes: its write is refused as `Stale`, and it reads again. **But one that only reads can miss a record**: the former holder's record arrives after the new holder has read its tasks, and nothing makes it look again. The gap has no limit, since a process can be stopped between the two steps, for example while the machine sleeps.
+The store checks the tip of a task, and not who holds its role. If ono checked the role and Git moved the ref after that, the role could move in between. The tip still protects a new holder that writes: its write is refused as `Stale`, and it reads again. **But one that only reads can miss a record**: the former holder's record arrives after the new holder has read its tasks, and nothing makes it look again. The gap has no limit, since a process can be stopped between the two steps, for example while the machine sleeps. And the former holder then gets a receipt, by which it may start something that nobody else knows of.
 
 ### The decision
 
-**`ono-otp` says which record counts, and the store has what it says.** For each task `ono-otp` keeps one **head**: revision, digest of the record, digest of the request, operation ID, and the role that owns the task. No text leaves the machine.
+**`ono-otp` says which record counts, and the store follows.** For each task `ono-otp` keeps one **head**: revision, digest of the record, digest of the request, operation ID, and the role that owns the task. No text leaves the machine.
 
-The first two are exactly what a `Wake` has. So `read` and `rebuild` get the heads as wakes, and what they do today is what is needed: a store that is behind is `Lost`, one with another record is `Diverged`, and a task that is missing is listed all the same. `publish` stays as it is.
+"Holds the role" is what RFD 0017 says: is bound, has not ended or been archived, and the project is not archived. **The owner of a task cannot change** in this version. `ono-handoff` itself does not check that, so step 3 does.
 
-**A write**, by `onod`:
+**A write**, by `onod`, one at a time for each task:
 
-1. Find the caller from its process (RFD 0017). In doubt refuse.
-2. If the head is ahead of the store, finish that first (below).
-3. Ask the store what would become of the request, without writing. If it was published before, that is its receipt. If it is refused, stop here. This question is new in the crate. Today only `publish` answers it, and writes.
+1. Find the caller from its process (RFD 0017). In doubt refuse. The operation ID in the store is the digest of the session and of the ID that the caller gave.
+2. Ask `ono-otp` for the head. If it is one ahead of the store, finish that first (below).
+3. Ask the store what would become of the request, without writing. If this session has published it before, that is its receipt. If it is refused, or names another owner than the head, stop here. This question is new in the crate. Today only `publish` answers it, and writes.
 4. Store the whole request durably under its digest, outside the refs of the tasks.
-5. Commit in `ono-otp`, in **one transition**: this session holds the role that owns the task, and the head is still the record that the request continues. Then the new record is the head. For a first revision there must be no head, and the session holds the role that the record names.
+5. Commit in `ono-otp`, in **one transition**: if the head already has this operation and this request, the answer is yes, and nothing changes. Otherwise this session has to hold the role that owns the task, and the head has to be the record that the request continues. Then the new record is the head. For a first revision there must be no head, and the session holds the role that the record names.
 6. `publish` the stored request, and answer with the receipt.
 
-**To finish** is step 6 by anybody: the next write or read of that task takes the request that the head names, and publishes it. The same request always gives the same record, so it does not matter who does it, how often, or whether the role has moved since. The commit was before the move.
+If an answer is lost anywhere, the caller sends the same request again, and it begins at step 1. If the head has moved on since, step 3 finds the record in the history.
+
+**To finish** is step 6 by anybody, for a request that is committed. The same request always gives the same record, so it does not matter who does it, how often, or whether the role has moved since: the commit was before the move. `NotPublished` can mean that another one is just finishing, so it is tried again for a moment. **Any other refusal of a committed request holds the task**, also `Stale` and `OperationReused`: then somebody wrote past the tools.
+
+**A read has to compare with the head exactly.** Passing the heads as wakes is not enough. A wake says "at least this revision", so a store that is ahead of the head would pass, and `rebuild` would drop such a task from the list if the project calls it over. So `read` and `rebuild` get a stricter form, which is new in the crate:
+
+| The store has | Then |
+|---|---|
+| exactly the head | it counts |
+| one revision less, and the committed request is there | finish, and read again |
+| less than that, or another record | `Lost` or `Diverged`, the task is held |
+| more than the head, or a task without a head | ask for the head again and read the store again, since a commit can have come in between. If it stays so, the task is held as not committed, before anybody asks whether it is over |
 
 ### What follows
 
-- **A new holder misses nothing.** A former holder's record is committed before the role moves, and then the head shows it, or it is refused.
+- **A new holder misses nothing.** What a former holder committed before it lost the role is in the head. What it tries after that is refused.
 - **Only a receipt permits the attempt.** If step 5 is done and step 6 is not, the answer is "committed, and not in the store yet". The start is on record, and must not be attempted before there is a receipt.
-- **A store that went back is noticed**, since the head is not in the store. That ends the limit in section 4 for reads with a connection.
-- **A record without a head does not count.** If the store is ahead of the head, somebody wrote past the tools, or `ono-otp` went back. The task is held. A reader first asks for the head again, since a commit can have come in between.
-- **If the committed request is gone or cannot be published**, that one task is held, as with any damage.
+- **No receipt for another session.** A successor, also after `ono restart`, that sends its predecessor's request again has another operation ID, and is told `Stale`. Otherwise it would get a sound receipt for a start that was attempted already, and could attempt it again.
+- **A store that went back is mended or noticed.** If one revision is gone and its request is there, it looks like a commit that was cut off, and is finished: the same record comes back. If more is gone, or the request, the task is held. That narrows the limit in section 4 to reads without a connection.
+- **If the committed request is gone or damaged**, that one task is held, as with any damage.
 - **Without a connection nothing can be published**, so nothing can be started either. A read is marked "not verified, may be incomplete", and never says that nothing is open. The library alone still works without ono, for a project that wants it so.
-- **`ono-otp` keeps one entry for each task**, and not a history. Which operations were used is in the store.
+- **`ono-otp` keeps one entry for each task**, and not a history. Which operations were used is in the store. Only the request of the head has to be kept.
 - **It does not stop a late attempt.** A former holder with a receipt can still attempt its start. The new holder sees the start on record, and has to ask what became of it, as today.
 
 ### What a new holder is shown
@@ -170,21 +181,33 @@ ono can count the inbox entries that wait for the role, and the tasks with a rec
 
 A spec of its own, with `publish` as one step, since `specs/handoff-store.spock` has what is inside it.
 
-- **Holds always:** (a) no record was committed by a session that did not hold the owning role at that step. (b) Every committed record had a durable request. (c) The store never has a record that was not committed, unless somebody wrote past the tools, and then the task is held. (d) A connected read after a change of role shows every record that the former holder ever gets committed, or holds the task. (e) A receipt is given only for a record that is committed and in the store. (f) To finish twice, or by another session, changes nothing more. (g) One task never holds another.
-- **Mutants, each has to break the one named:** check the role and commit in two steps (a, d); commit before the request is durable (b); publish before the commit (c); read without the head (d); answer after the commit and before the store (e); finish by making a new request on the present tip (f); fail the whole list for one task that is behind (g).
-- **Reachable:** a cut after each of the steps 4, 5 and 6; the role moves after the commit and the new holder finishes; a former holder is refused after its request was stored; two writers on the same head, one of which is refused; the store goes back and is noticed.
+- **State:** besides head, store, stored requests and sessions, what a reader has fetched of the head and has not yet compared, and whether there is a connection. To see that the store is behind, to finish, and to publish are steps of their own.
+- **Holds always:**
+  - (a) No record was committed by a session that did not hold the owning role at that step. One that has ended or been archived holds none.
+  - (b) Every committed record had a durable request.
+  - (c) The store never has a record that was not committed, unless somebody wrote past the tools or `ono-otp` went back. Then a connected read holds the task.
+  - (d) A connected read that begins after a session has lost the role shows every record that this session committed before that, or holds the task.
+  - (e) A receipt is given only for a record that is committed and in the store, and only to the session that committed it.
+  - (f) One operation has at most one effect, and to finish twice or by another session changes nothing more.
+  - (g) One task never holds another.
+  - (h) A commit against an old head never changes the head.
+  - (i) The owner of a task never changes.
+  - (j) A read without a connection never says "nothing open".
+- **Mutants, each has to break the one named:** check the role and commit in two steps, or take an ended session for a holder (a); commit before the request is durable (b); publish before the commit, or take the head for a wake (c); read without the head (d); answer after the commit and before the store, or give a successor the receipt (e); finish by making a new request on the present tip (f); fail the whole list for one task that is behind (g); ignore the head in the commit (h); take the owner from the request (i); report an unverified read as empty (j).
+- **Reachable:** a cut after each of the steps 4, 5 and 6; an answer lost at step 5, and the same request again after the head has moved on; the role moves after the commit and the new holder finishes; two finish at once; a former holder is refused after its request was stored; A → B → A, with A allowed again; two writers on the same head, one of which is refused; a commit between a reader's look at the head and at the store; the store goes back by one revision and by two; `ono-otp` goes back; somebody writes past the tools.
 
 ### Considered
 
 | | Why not |
 |---|---|
-| Check the role, then `publish` | Much simpler, and the tip catches every write of a new holder that has read too early. But a holder that only reads can miss a record, for as long as the gap lasts |
+| Check the role, then `publish` | Much simpler, and the tip catches every write of a new holder that has read too early. But a holder that only reads can miss a record for as long as the gap lasts, and the former holder gets a receipt |
+| Pass the heads as wakes and change nothing else (the first draft) | A store that is ahead of the head passes |
 | Publish, then tell `ono-otp` | A record that is refused is in the history already, and a revision is never taken away |
 | Keep the records in `ono-otp` | They are private and would leave the machine |
 | Put records into the inbox's order | One head for both would make every record a conflict with an offer. The two are about different things (RFD 0017) |
 
 ### Open
 
-- Whether the owner in a record can change, and who takes over the tasks of a role that is deleted. The proposal is that the present owner's holder can name another role that exists, and that a role that owns tasks with a record is not deleted without a person's decision.
+- Who takes over the tasks of a role that is deleted. The proposal is that a role that owns tasks with a record is not deleted without a person's decision.
 - Whether a first record of a task that is in the inbox has to come from the role that accepted it. `ono-otp` could check that in the same step.
 - How long steps 4 to 6 take together. To be measured with the inbox's commit.

@@ -92,16 +92,16 @@ So a task that is not closed is always on one role's list. Hints go to the role 
 
 RFD 0013 refuses Codex. The inbox needs it, since a role can be held by a Codex agent.
 
-Codex with `--no-daemon` starts its MCP servers itself, after a start and after a resume ([probe](../research/2026-12-29-report-status-probes.md)). `onod` opens its Codex tabs that way, but the probe started Codex in Rex directly and not through `onod`. Some servers run below Codex's shared background service instead.
+**The caller check works for the main agent** of a Codex that runs in a tab with `--no-daemon` ([probe](../research/2026-12-30-codex-caller.md)). The rule of `caller.rs`, as it is, accepted its server after a start, a resume, a launch through npm's `codex`, and after the server was killed and started again. It refused the servers of Codex's shared background service.
 
-**So it looks feasible, and is not shown.** To probe first:
+**It does not tell a subagent or Codex's approval reviewer from the main agent.** A subagent has a server of its own that is also a child of the tab's Codex, so the check accepts it. What is needed:
 
-- the rule of `caller.rs` with Codex, also where it runs below npm's `node`
-- a tab that `onod` itself has opened
-- `onod`'s real socket. Codex strips `ONO_SOCKET`, and `env_vars` passes it
-- a reconnect, and Esc and `/clear` during a call
+- `ono mcp` reads `thread_source` in Codex's turn metadata, and `onod` refuses every call that is not marked as the main thread's. **A call without the mark is refused too.** The mark can only refuse. What a call of the main agent really carries has to be probed first.
+- `report::whose` takes Codex, `onod` launches it with `--no-daemon`, and `env_vars` passes `ONO_SOCKET` to the server.
 
-Servers of the background service are always refused. Subagents are refused by `thread_source` in Codex's turn metadata, which may only refuse and never identify. If Codex cannot be verified, it stays refused, and such a role has to be held by another harness.
+The check finds a process and not an intent. A command that a shell of the agent `exec`s is a direct child of the agent, and passes. Such a call has no mark from Codex, so it is refused, unless somebody makes one up. That is outside of what this protects against (section 7).
+
+Not tried: a subagent, an adopted agent, npm's launcher where it has to keep `node` as the parent, and other versions of Codex. Until the mark is probed and checked, Codex stays refused.
 
 ## 4. The model
 
@@ -148,7 +148,7 @@ Then the real `ono-otp`, `onod` and store are driven with the steps that the mod
 ## 7. What it does not do
 
 - **It proves who writes and that they hold the role, not that they got it rightly.** Any agent with the account's token can still give a role to a session, also to itself. That needs a rule of its own before live use.
-- **It cannot tell a subagent of Claude Code from its main agent** (RFD 0013). A subagent could decline in the role's name. A hook has to stop that before live use.
+- **It cannot tell a subagent of Claude Code from its main agent** (RFD 0013). A subagent could decline in the role's name. A hook has to stop that before live use. For Codex the mark in section 3 has to.
 - It starts nothing, and does not limit how much is started.
 - It is for roles of one project whose holders are on the machine that has the store. Workers without a named role, other projects, Pi and `agy` are left out.
 - It does not protect against a hostile process of the same user, which can change the store itself.
