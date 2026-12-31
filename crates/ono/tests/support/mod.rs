@@ -14,6 +14,7 @@ use onod::{
     decision::{Decisions, Restarts},
     delivery::Session,
     engine::{Action, Engine, HostCommand, Settings},
+    handoff::adapter::ProjectAdapters,
     ipc,
     worker::link::Approvals,
 };
@@ -460,6 +461,10 @@ impl Rig {
             ),
             restarts: Restarts::at(
                 self.root.0.join("restart.json"),
+                fs::metadata(&self.root.0).unwrap().uid(),
+            ),
+            project_adapters: ProjectAdapters::at(
+                self.root.0.join("etc"),
                 fs::metadata(&self.root.0).unwrap().uid(),
             ),
         }

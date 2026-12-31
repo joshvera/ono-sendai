@@ -17,6 +17,7 @@ use onod::{
     decision::{Decisions, Restarts},
     delivery::{Place as TabPlace, Session},
     engine::{Action, Engine, HostCommand, Park, ParkStep, Settings},
+    handoff::adapter::ProjectAdapters,
     ipc::{self, LastWord, OpenTab, Placement, Receiver},
     log::Log,
     names::Names,
@@ -381,6 +382,7 @@ impl Driver {
             approvals: Approvals::at(state.join("approval.json"), u32::MAX),
             decisions: Decisions::at(state.join("settle.json"), u32::MAX),
             restarts: Restarts::at(state.join("restart.json"), u32::MAX),
+            project_adapters: ProjectAdapters::at(state.join("etc"), u32::MAX),
             state,
         })?);
         let here = self.seen.tab == Place::Here;

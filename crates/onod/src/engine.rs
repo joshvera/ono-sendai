@@ -6,6 +6,7 @@ use crate::{
     config::Config,
     decision::{Decisions, Restarts},
     delivery::{Adoption, Clock, Conversation, Injection, Part, Place, Session, Sighting, Slot},
+    handoff::adapter::ProjectAdapters,
     ipc::{self, DaemonStatus, OpenTab, Placement, SessionView, StrayTab},
     link::{self, Ask, Everywhere, Link, Listing, Opened, Purpose, Queue, Said, Target, View},
     log::Log,
@@ -84,6 +85,8 @@ pub struct Settings {
     pub decisions: Decisions,
     /// Which restart a person has approved.
     pub restarts: Restarts,
+    /// Which program a person has approved for a project.
+    pub project_adapters: ProjectAdapters,
 }
 
 /// This program itself as a placeholder. Its `main` has to know the argument.
@@ -2379,6 +2382,7 @@ mod tests {
             approvals: Approvals::at(state.join("approval.json"), u32::MAX),
             decisions: Decisions::at(state.join("settle.json"), u32::MAX),
             restarts: Restarts::at(state.join("restart.json"), u32::MAX),
+            project_adapters: ProjectAdapters::at(state.join("etc"), u32::MAX),
         }
     }
 

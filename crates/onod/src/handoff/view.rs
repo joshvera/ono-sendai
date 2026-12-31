@@ -1,19 +1,27 @@
 //! What the two tools say. All of it is what was found, and none of it a permission.
+use crate::handoff::{
+    adapter::{Approved, Failure},
+    project::AboutTask,
+};
 use ono_handoff::{
     facts::{
         ActionFact, Assessment, ContentFact, Hold, Holder, Observed, PromptFact, StartState, Why,
         WhyNoHolder,
     },
-    names::{Digest, Locator, ProjectId, Revision, Role, Scope, SessionAddress, StartId},
+    names::{
+        Digest, FieldName, Locator, ProjectId, Revision, Role, Scope, SessionAddress, StartId,
+    },
     offer::{NoOffer, is_offer},
     pending,
     record::{ContentRef, How, Start, Task},
     store::{Tip, Trouble, Whole},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 const NOT_VERIFIED: &str = "Not verified: this version of ono cannot tell whether the store is complete. A later revision, or a whole task, can be missing.";
-const NOBODY_ASKED: &str = "Nobody has asked the project, since ono has no way to do that yet. So it is unknown whether the texts are what they were, whether work was begun, and whether it is over. Unknown means neither yes nor no.";
+const UNKNOWN: &str = "Unknown means neither yes nor no.";
+const FROM_THE_PROJECT: &str = "What the project says comes from its adapter, a program that a person has approved. ono cannot check it.";
 const NO_PERMISSION: &str = "Nothing here permits a start, a repeat or a cancellation.";
 const NO_RECORD: &str = "That there is no record does not mean that nothing was started.";
 const NOT_EMPTY: &str =
@@ -32,7 +40,27 @@ pub struct Status {
     pub trouble: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<Recorded>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<Adapter>,
     pub notes: Vec<String>,
+}
+
+/// The program that was asked for the project, also if it gave no proper answer. None if none ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Adapter {
+    /// Of the copy that ran. A person can have set another one since.
+    pub sha256: Digest,
+    /// When a person approved it, in milliseconds since 1970.
+    pub approved_at: u64,
+}
+impl From<&Approved> for Adapter {
+    fn from(approved: &Approved) -> Self {
+        Self {
+            sha256: approved.sha256.clone(),
+            approved_at: approved.at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +69,7 @@ pub enum Standing {
     NoRecord,
     /// Something has to be cleared up first.
     Held,
-    /// [`Recorded::holds`] is empty. That cannot be as long as nobody asks the project.
+    /// [`Recorded::holds`] is empty. That cannot be unless the project has answered.
     NothingHolds,
 }
 impl Standing {
@@ -68,7 +96,7 @@ pub struct Recorded {
     pub holds: Vec<HeldBy>,
 }
 
-/// When it was asked for and when the answer was there, in milliseconds since 1970. None if nobody has asked in time.
+/// When it was asked for and when the answer was there, in milliseconds since 1970. None if there is no answer from after the record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Seen {
@@ -111,6 +139,8 @@ pub struct Text {
     pub state: TextState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<Seen>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +194,8 @@ pub struct Begun {
     pub state: WorkState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<Seen>,
 }
 
 /// The offer that a start was made for.
@@ -204,6 +236,8 @@ pub struct Pending {
     pub tasks: Vec<Listed>,
     /// Refs that are where tasks are and have no name of one. Any of them may be a task.
     pub unnamed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<Adapter>,
     pub notes: Vec<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +251,9 @@ pub struct Listed {
     pub digest: Option<Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trouble: Option<String>,
+    /// Why it is unknown whether the task is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -232,6 +269,15 @@ fn notes(notes: &[&str]) -> Vec<String> {
     notes.iter().map(|&note| note.to_owned()).collect()
 }
 
+/// Whose word this is, and why something is missing.
+fn of_the_project(adapter: Option<&Approved>, failure: Option<&Failure>) -> Vec<String> {
+    let whose = adapter.map(|_| FROM_THE_PROJECT.to_owned());
+    let missing = failure.map(|why| {
+        format!("Not everything that only the project knows is known here, since {why}. {UNKNOWN}")
+    });
+    whose.into_iter().chain(missing).collect()
+}
+
 impl Status {
     pub(super) fn without_record(task: Task) -> Self {
         Self {
@@ -241,6 +287,7 @@ impl Status {
             verified: false,
             trouble: None,
             record: None,
+            adapter: None,
             notes: notes(&[NO_RECORD, NOT_VERIFIED, NO_PERMISSION]),
         }
     }
@@ -254,7 +301,13 @@ impl Status {
         }
     }
 
-    pub(super) fn of(whole: &Whole, found: &Assessment, unanswered: Option<String>) -> Self {
+    pub(super) fn of(
+        whole: &Whole,
+        found: &Assessment,
+        unanswered: Option<String>,
+        said: &AboutTask,
+        adapter: Option<&Approved>,
+    ) -> Self {
         let (record, tip) = (&found.record, &whole.latest.tip);
         let contents = record.contents();
         let refs = [
@@ -270,10 +323,10 @@ impl Status {
             owner: contents.owner.clone(),
             holder: holder(&found.holder, whole),
             texts: texts
-                .map(|((part, of), seen)| text(part, of, seen.fact))
+                .map(|((part, of), seen)| text(whole, part, of, seen, said))
                 .collect(),
             starts: starts
-                .map(|(start, state)| started(whole, start, state))
+                .map(|(start, state)| started(whole, start, state, said))
                 .collect(),
             holds: found.holds.iter().map(held_by).collect(),
         };
@@ -283,8 +336,10 @@ impl Status {
         Self {
             state: Standing::by(&recorded.holds),
             record: Some(recorded),
-            notes: notes(&[NOT_VERIFIED, NOBODY_ASKED, NO_PERMISSION])
+            adapter: adapter.map(Adapter::from),
+            notes: notes(&[NOT_VERIFIED, NO_PERMISSION])
                 .into_iter()
+                .chain(of_the_project(adapter, said.failure()))
                 .chain(unanswered)
                 .collect(),
             ..Self::without_record(record.task().clone())
@@ -323,33 +378,62 @@ fn holder(found: &Observed<Holder>, whole: &Whole) -> Held {
     }
 }
 
-fn text(part: Part, of: &ContentRef, fact: ContentFact) -> Text {
-    let (state, why) = match fact {
-        ContentFact::Matches => (TextState::Matches, None),
-        ContentFact::Differs => (TextState::Differs, None),
-        ContentFact::Missing => (TextState::Missing, None),
-        ContentFact::Unknown if is_offer(of) => {
-            (TextState::Unknown, Some("ono has no inbox to look in yet"))
-        }
-        ContentFact::Unknown => (TextState::Unknown, Some("nobody has asked the project")),
+const CANNOT_TELL: &str = "the project says that it cannot tell";
+
+fn text(
+    whole: &Whole,
+    part: Part,
+    of: &ContentRef,
+    found: &Observed<ContentFact>,
+    said: &AboutTask,
+) -> Text {
+    let state = match found.fact {
+        ContentFact::Matches => TextState::Matches,
+        ContentFact::Differs => TextState::Differs,
+        ContentFact::Missing => TextState::Missing,
+        ContentFact::Unknown => TextState::Unknown,
     };
+    let why = (state == TextState::Unknown).then(|| match said.failure_of_content(of) {
+        _ if is_offer(of) => "ono has no inbox to look in yet".into(),
+        Some(why) => why.to_string(),
+        None => CANNOT_TELL.into(),
+    });
     Text {
         part,
         locator: of.locator.clone(),
         sha256: of.sha256.clone(),
         state,
-        why: why.map(str::to_owned),
+        why,
+        seen: seen(found, whole),
     }
 }
 
-fn started(whole: &Whole, start: &Start, state: &StartState) -> Started {
+fn started(whole: &Whole, start: &Start, state: &StartState, said: &AboutTask) -> Started {
     let (work, why) = match &state.action.fact {
         ActionFact::Started => (WorkState::Begun, None),
         ActionFact::NotStarted => (WorkState::NeverBegun, None),
-        ActionFact::Unknown(Why::Unread) => {
-            (WorkState::Unknown, Some("nobody has asked the project"))
+        ActionFact::Unknown(Why::NotAnswered) => {
+            let why = said.failure_of_start(&start.id);
+            let why = why.map_or_else(|| CANNOT_TELL.into(), Failure::to_string);
+            (WorkState::Unknown, Some(why))
         }
-        ActionFact::Unknown(why) => (WorkState::Unknown, Some(because(why))),
+        ActionFact::Unknown(Why::Unread) => (
+            WorkState::Unknown,
+            Some("nobody has asked the project since the record was read".into()),
+        ),
+        ActionFact::Unknown(Why::MatchedInPart(part)) => {
+            let names = |fields: &[FieldName]| {
+                let names: Vec<_> = fields.iter().map(FieldName::as_str).collect();
+                names.join(", ")
+            };
+            let why = format!(
+                "the project has something that agrees in {}. Not proved: {}",
+                names(part.by()),
+                names(part.unproved())
+            );
+            (WorkState::Unknown, Some(why))
+        }
+        ActionFact::Unknown(why) => (WorkState::Unknown, Some(because(why).into())),
     };
     Started {
         id: start.id.clone(),
@@ -358,7 +442,8 @@ fn started(whole: &Whole, start: &Start, state: &StartState) -> Started {
         prompt: state.prompt.as_ref().map(|found| prompted(found, whole)),
         work: Begun {
             state: work,
-            why: why.map(str::to_owned),
+            why,
+            seen: seen(&state.action, whole),
         },
         offer: match whole.offer_behind(start) {
             Ok(digest) => Offer::Named {
@@ -411,7 +496,7 @@ fn because(why: &Why) -> &'static str {
         Why::AboutAnother => "ono answered about something else",
         Why::Unreadable => "the answer of ono cannot be understood",
         Why::Contradictory => "there is evidence for both",
-        Why::NoEvidence => "there is no evidence",
+        Why::NoEvidence => "the project has looked, and has no evidence",
         Why::NotAnswered => "the project gave no proper answer",
         Why::MatchedInPart(_) => "something matches it in part",
     }
@@ -428,7 +513,12 @@ fn held_by(hold: &Hold) -> HeldBy {
 }
 
 impl Pending {
-    pub(super) fn of(project: &ProjectId, found: pending::Pending) -> Self {
+    pub(super) fn of(
+        project: &ProjectId,
+        found: pending::Pending,
+        unanswered: &BTreeMap<Scope, Failure>,
+        adapter: Option<&Approved>,
+    ) -> Self {
         let tasks = found.tasks.into_iter().map(|of| {
             let at = |state, tip: Tip| (state, Some(tip.revision), Some(tip.record), None);
             let (state, revision, digest, trouble) = match of.state {
@@ -436,12 +526,17 @@ impl Pending {
                 pending::State::Unknown(tip) => at(ListedState::Unknown, tip),
                 pending::State::Held(why) => (ListedState::Held, None, None, Some(why.to_string())),
             };
+            let why = (state == ListedState::Unknown).then(|| {
+                let why = unanswered.get(&of.task.scope);
+                why.map_or_else(|| CANNOT_TELL.into(), Failure::to_string)
+            });
             Listed {
                 task: of.task.scope,
                 state,
                 revision,
                 digest,
                 trouble,
+                why,
             }
         });
         Self {
@@ -449,7 +544,14 @@ impl Pending {
             verified: false,
             tasks: tasks.collect(),
             unnamed: found.unnamed,
-            notes: notes(&[NOT_VERIFIED, NOBODY_ASKED, NOT_EMPTY, NO_PERMISSION]),
+            adapter: adapter.map(Adapter::from),
+            notes: notes(&[NOT_VERIFIED, NOT_EMPTY, NO_PERMISSION])
+                .into_iter()
+                .chain(of_the_project(
+                    adapter,
+                    unanswered.values().next().map(Failure::cause),
+                ))
+                .collect(),
         }
     }
 }

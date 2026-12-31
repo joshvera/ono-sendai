@@ -7,7 +7,8 @@
 // - whose call is answered, and about which project
 // - for which offer a start was made: the one that its own revision names, and not that of the latest
 // - that ono is asked after the record was read
-// - that what nobody has looked up is unknown. There is no way yet to ask a project, so each of its facts is
+// - that what nobody has looked up is unknown. No person has set an adapter for the two projects here, so each of their facts is.
+//   What comes of one is `Asking` in specs/handoff-answers.spock
 // - that no trouble looks like an empty list
 //
 // There is one session with a tab, two projects whose tasks have the same name, and one repository for both. The task of the project

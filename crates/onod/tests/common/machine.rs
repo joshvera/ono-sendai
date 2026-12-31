@@ -5,6 +5,7 @@ use onod::{
     daemon::Daemon,
     decision::{Decisions, Restarts},
     engine::Settings,
+    handoff::adapter::ProjectAdapters,
     worker::{
         WorkerStatus,
         link::{Approval, Approvals, HostName, Link, Token, WorkerUrl},
@@ -100,6 +101,10 @@ impl Machine {
             ),
             restarts: Restarts::at(
                 self.dir.0.join("restart.json"),
+                fs::metadata(&self.dir.0).unwrap().uid(),
+            ),
+            project_adapters: ProjectAdapters::at(
+                self.dir.0.join("etc"),
                 fs::metadata(&self.dir.0).unwrap().uid(),
             ),
         };

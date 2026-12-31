@@ -3,6 +3,7 @@ use onod::{
     daemon,
     decision::{Decisions, Restarts},
     engine::{Settings, own_placeholder},
+    handoff::adapter::ProjectAdapters,
     ipc, placeholder,
     worker::link::Approvals,
 };
@@ -34,6 +35,7 @@ fn settings(home: &std::path::Path) -> Result<Settings, String> {
         approvals: Approvals::of_this_machine(),
         decisions: Decisions::of_this_machine(),
         restarts: Restarts::of_this_machine(),
+        project_adapters: ProjectAdapters::of_this_machine(),
     })
 }
 

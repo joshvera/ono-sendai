@@ -26,6 +26,7 @@ use onod::{
     daemon::Daemon,
     decision::{Decisions, Restarts},
     engine::Settings,
+    handoff::adapter::ProjectAdapters,
     ipc,
     worker::link::{Approval, Approvals, HostName, Link, Token, WorkerUrl},
 };
@@ -241,6 +242,7 @@ impl Rig {
             approvals: Approvals::at(approval, owner),
             decisions: Decisions::at(file.clone(), owner),
             restarts: Restarts::at(etc.join("restart.json"), owner),
+            project_adapters: ProjectAdapters::at(etc.clone(), owner),
         })?;
         let program = std::env::current_exe()?;
         say(

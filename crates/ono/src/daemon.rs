@@ -10,6 +10,7 @@ use onod::{
     daemon,
     decision::{Decisions, Restarts},
     engine::{Settings, own_placeholder},
+    handoff::adapter::ProjectAdapters,
     ipc::{Request, Response},
     worker::{WorkerStatus, link::Approvals},
 };
@@ -46,6 +47,7 @@ pub fn run(mut args: Args) -> Outcome {
                 approvals: Approvals::of_this_machine(),
                 decisions: Decisions::of_this_machine(),
                 restarts: Restarts::of_this_machine(),
+                project_adapters: ProjectAdapters::of_this_machine(),
             };
             daemon::run_with_default_rex(settings, &config::home()?, allow_default)
                 .map_err(|e| format!("onod: {e}"))?;

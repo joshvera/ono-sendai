@@ -8,6 +8,7 @@ use onod::decision::{Decisions, Restarts};
 use onod::delivery::Place;
 use onod::delivery::{Abandoned, Ignored, Note, Receipt, Refused, Slot, Unread, Unrest};
 use onod::engine::{Engine, Settings};
+use onod::handoff::adapter::ProjectAdapters;
 use onod::log::Log;
 use onod::names::Names;
 use onod::process::ProcessIdentity;
@@ -905,6 +906,7 @@ fn onod_log_tells_of_an_abandoned_attempt_and_of_its_late_hook() {
         approvals: Approvals::at(state.0.join("approval.json"), u32::MAX),
         decisions: Decisions::at(state.0.join("settle.json"), u32::MAX),
         restarts: Restarts::at(state.0.join("restart.json"), u32::MAX),
+        project_adapters: ProjectAdapters::at(state.0.join("etc"), u32::MAX),
     })
     .unwrap();
     let hook = serde_json::json!({

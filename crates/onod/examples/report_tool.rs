@@ -21,6 +21,7 @@ use onod::{
     decision::{Decisions, Restarts},
     delivery::Place,
     engine::{Engine, Settings},
+    handoff::adapter::ProjectAdapters,
     ipc::{OpenTab, Placement},
     log::Log,
     names::Names,
@@ -216,6 +217,7 @@ impl Driver {
             approvals: Approvals::at(state.join("approval.json"), u32::MAX),
             decisions: Decisions::at(state.join("settle.json"), u32::MAX),
             restarts: Restarts::at(state.join("restart.json"), u32::MAX),
+            project_adapters: ProjectAdapters::at(state.join("etc"), u32::MAX),
         })?)
     }
 

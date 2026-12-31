@@ -1,11 +1,11 @@
-//! `status` and `pending` for `ono mcp handoff`. The store and the worker can be slow, so the
-//! engine's lock is held only to find out who asks, and to pose a question.
+//! `status` and `pending` for `ono mcp handoff`. The store, the worker and the project's adapter can be slow, so the
+//! engine's lock is held only to find out who asks, to pose a question, and to write into the log.
 use super::*;
 use crate::{
     clock::SystemClock,
     delivery::Clock,
     engine::Reader,
-    handoff::{self, Ono, Unanswered, Untold, Wanted},
+    handoff::{self, Ono, Unanswered, Untold, Wanted, adapter::Asking},
 };
 use ono_handoff::{
     git::GitStore,
@@ -48,7 +48,7 @@ pub(super) fn read<T>(
     shared: &Shared,
     stream: &UnixStream,
     caller: &Caller,
-    read: impl FnOnce(&GitStore, &ProjectId, &mut Worker) -> Result<T, Untold>,
+    read: impl FnOnce(&GitStore, &ProjectId, &mut Worker, &mut Asking) -> Result<T, Untold>,
 ) -> io::Result<Result<T, Untold>> {
     wait_for_tab(shared, caller)?;
     wait_for_hello(shared)?;
@@ -61,6 +61,22 @@ pub(super) fn read<T>(
         stream,
         reader: &reader,
     };
-    Ok(handoff::open(&reader.state, &reader.project)
-        .and_then(|store| read(&store, &reader.project, &mut worker)))
+    let Reader {
+        project,
+        state,
+        adapters,
+        ..
+    } = &reader;
+    let mut adapter = Asking::new(adapters, state, project, &shared.turns);
+    let found = handoff::open(state, project)
+        .and_then(|store| read(&store, project, &mut worker, &mut adapter));
+    adapter.end();
+    let notes = adapter.notes();
+    if !notes.is_empty() {
+        let mut engine = shared.engine()?;
+        for note in notes {
+            engine.note(&note);
+        }
+    }
+    Ok(found)
 }

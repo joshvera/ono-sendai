@@ -8,6 +8,7 @@ use onod::{
     decision::{Decisions, Restarts},
     delivery::Place,
     engine::{Action, Engine, Finished, HostCommand, Next, Settings, new_id},
+    handoff::adapter::ProjectAdapters,
     log::Log,
     names::Names,
     worker::link::Approvals,
@@ -234,6 +235,7 @@ impl Peer {
             approvals: Approvals::at(dir.0.join("approval.json"), u32::MAX),
             decisions: Decisions::at(dir.0.join("settle.json"), u32::MAX),
             restarts: Restarts::at(dir.0.join("restart.json"), u32::MAX),
+            project_adapters: ProjectAdapters::at(dir.0.join("etc"), u32::MAX),
         })
         .unwrap();
         let seen = Arc::new(Mutex::new(Seen::default()));

@@ -10,6 +10,7 @@ use onod::{
     daemon::Daemon,
     decision::{Decisions, Restarts},
     engine::Settings,
+    handoff::adapter::ProjectAdapters,
     worker::WorkerStatus,
 };
 use serde_json::{Value, json};
@@ -114,6 +115,7 @@ impl Computer {
             approvals: self.place.approvals.clone(),
             decisions: Decisions::at(self.root.join("etc/1.settle.json"), u32::MAX),
             restarts: Restarts::at(self.root.join("etc/1.restart.json"), u32::MAX),
+            project_adapters: ProjectAdapters::at(self.root.join("etc"), u32::MAX),
         })
         .unwrap()
     }

@@ -3,7 +3,7 @@
 use crate::{
     caller::{self, Caller},
     engine::{Action, Engine, HookAnswer, HostCommand, Next, Question, Settings, Told, new_id},
-    handoff,
+    handoff::{self, adapter::Turns},
     ipc::{self, Patience, Receiver, Request, Response},
     report::{BadSummary, Mark, Refused, Summary},
     worker::{self, WorkerStatus},
@@ -45,6 +45,8 @@ pub(crate) struct Shared {
     stopped: Mutex<Option<io::Result<()>>>,
     stopping: Condvar,
     socket: PathBuf,
+    /// Which call may run the adapter of a project.
+    turns: Turns,
 }
 
 impl Shared {
@@ -60,6 +62,7 @@ impl Shared {
             stopped: Mutex::new(None),
             stopping: Condvar::new(),
             socket,
+            turns: Turns::default(),
         };
         Ok((shared, woken))
     }
@@ -336,8 +339,8 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             ipc::send(stream, &response)
         }
         Request::HandoffStatus { task, wakes } => {
-            let found = reading::read(shared, stream, &caller, |store, project, ono| {
-                handoff::status(store, project, &task, wakes, ono)
+            let found = reading::read(shared, stream, &caller, |store, project, ono, adapter| {
+                handoff::status(store, project, &task, wakes, ono, adapter)
             })?;
             let response = match found {
                 Ok(status) => Response::HandoffStatus {
@@ -350,8 +353,8 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             ipc::send(stream, &response)
         }
         Request::HandoffPending { wakes } => {
-            let found = reading::read(shared, stream, &caller, |store, project, ono| {
-                handoff::pending(store, project, wakes, ono)
+            let found = reading::read(shared, stream, &caller, |store, project, ono, adapter| {
+                handoff::pending(store, project, wakes, ono, adapter)
             })?;
             let response = match found {
                 Ok(pending) => Response::HandoffPending { pending },

@@ -74,6 +74,7 @@ mod tests {
         decision::{Decisions, Restarts},
         delivery::Place,
         engine::{Action, Engine, Settings},
+        handoff::adapter::ProjectAdapters,
         log::Log,
         names::Names,
         worker::link::Approvals,
@@ -109,6 +110,7 @@ mod tests {
             approvals: Approvals::at(state.join("approval.json"), u32::MAX),
             decisions: Decisions::at(state.join("settle.json"), u32::MAX),
             restarts: Restarts::at(state.join("restart.json"), u32::MAX),
+            project_adapters: ProjectAdapters::at(state.join("etc"), u32::MAX),
         })
         .unwrap();
         let (shared, _woken) = Shared::new(engine, state.join("sock")).unwrap();

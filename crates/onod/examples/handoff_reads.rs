@@ -1,15 +1,19 @@
 //! The adapter for `specs/handoff-reads.spock`: what an agent is told by `status` and `pending`.
 //!
 //! Real are the configuration, the repository with its records, the log with the session, the
-//! processes that call, and all that `onod::handoff` does with them. The driver plays ono. How
+//! processes that call, and all that `onod::handoff` does with them. The driver plays ono. No project
+//! has an adapter here: `examples/handoff_adapter.rs` has what comes of one. How
 //! onod asks the worker is in `tests/handoff.rs`, and how the worker answers in
 //! `specs/handoff-lookups.spock` and `packages/ono-worker/test/lookup.test.mjs`.
+#[path = "../tests/common/adapters.rs"]
+mod adapters;
 #[path = "../tests/common/mod.rs"]
 mod common;
 #[path = "../tests/common/family.rs"]
 mod family;
 #[path = "../tests/common/records.rs"]
 mod records;
+use adapters::Setup;
 use common::*;
 use family::{Family, Terminal, kin, run_as_kin};
 use ono_handoff::{
@@ -353,6 +357,8 @@ struct Driver {
     family: Family,
     roots: Roots,
     dir: Directory,
+    /// No person has set an adapter in it.
+    setup: Setup,
     repository: Repository,
     host: Host,
     receipts: Vec<Receipt>,
@@ -384,6 +390,7 @@ impl Driver {
             roots: Roots::from([("s".into(), agent)]),
             family,
             repository: Repository::new(&dir.0.join("first.git")),
+            setup: Setup::new(&dir.0),
             dir,
             host: Host::new(Harness::Claude),
             receipts: vec![],
@@ -543,7 +550,15 @@ impl Driver {
             let store = handoff::open(&self.dir.0, &project)?;
             let store = Watched(&store, &self.world);
             let mut ono = Asked(&self.world, project.clone());
-            handoff::status(&store, &project, &scope, known.collect(), &mut ono)
+            let mut adapter = self.setup.asking(&project);
+            handoff::status(
+                &store,
+                &project,
+                &scope,
+                known.collect(),
+                &mut ono,
+                &mut adapter,
+            )
         });
         self.answer = Answer::status(found)?;
         // If the call did not get so far.
@@ -575,7 +590,8 @@ impl Driver {
         let found = self.whose(by).and_then(|project| {
             let store = handoff::open(&self.dir.0, &project)?;
             let mut ono = Asked(&self.world, project.clone());
-            handoff::pending(&store, &project, known, &mut ono)
+            let mut adapter = self.setup.asking(&project);
+            handoff::pending(&store, &project, known, &mut ono, &mut adapter)
         });
         self.answer = Answer::list(found)?;
         Ok(())

@@ -9,6 +9,7 @@ use onod::{
     decision::{Decisions, Restarts},
     delivery::{Clock, Conversation, Place},
     engine::{Engine, Settings},
+    handoff::adapter::ProjectAdapters,
     ipc::{OpenTab, Placement},
     log::Log,
     names::Names,
@@ -176,6 +177,7 @@ impl Rig {
             approvals: Approvals::at(self.dir.join("approval.json"), u32::MAX),
             decisions: Decisions::at(self.dir.join("settle.json"), u32::MAX),
             restarts: Restarts::at(self.dir.join("restart.json"), u32::MAX),
+            project_adapters: ProjectAdapters::at(self.dir.join("etc"), u32::MAX),
         }
     }
 

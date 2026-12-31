@@ -1,10 +1,10 @@
 //! `status` and `pending`, the two reading tools of `ono_handoff` (RFD 0016, section 6): who may read, what ono is asked, and what
 //! the caller is told. The rules are `specs/handoff-reads.spock`. What a history and an answer are worth decides `ono-handoff`.
 //!
-//! There is no way to ask a project yet (section 10), so whatever only a project knows is unknown here. Every task is held then,
-//! and none leaves the list. There are no heads to compare with either (section 9), so no answer is called verified.
-#[cfg(test)]
-mod tests;
+//! What only a project knows says its [`adapter`] (section 10). Without one that is unknown. Every task is held then, and none leaves
+//! the list. There are no heads to compare with (section 9), so no answer is called verified.
+pub mod adapter;
+pub mod project;
 mod view;
 
 pub use view::*;
@@ -14,17 +14,19 @@ use crate::{
     config::Config,
     log::Log,
 };
+use adapter::Asking;
 use ono_handoff::{
     facts::{
-        AboutPrompt, ActionFact, Busy, ContentFact, Observed, OnoFacts, ProductFacts, Reply, Why,
-        WorkFact, assess, whom_to_ask,
+        AboutPrompt, ActionFact, Busy, OnoFacts, ProductFacts, Reply, assess, whom_to_ask,
+        whose_end_matters,
     },
     git::GitStore,
     names::{Digest, ProjectId, RequestId, Revision, Scope, SessionAddress, Timestamp},
     pending,
-    record::{ContentRef, How, Record, Start, Task},
+    record::{How, Task},
     store::{Latest, Store, Trouble, Wake},
 };
+use project::{AboutTask, AboutWork};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fmt, path::Path, thread, time::Duration};
@@ -188,36 +190,14 @@ pub trait Ono {
     fn look_up(&mut self, wanted: Vec<Wanted>) -> Result<Vec<Value>, Unanswered>;
 }
 
-/// Nobody has asked the project. That is not the same as a project that has looked and has no evidence.
-struct Unasked;
-
-fn unasked<T>(fact: T) -> Observed<T> {
-    // From before everything, so it never counts as a look.
-    Observed {
-        fact,
-        asked_at: Timestamp(0),
-        answered_at: Timestamp(0),
-    }
-}
-impl ProductFacts for Unasked {
-    fn content(&self, _: &Task, _: &ContentRef) -> Observed<ContentFact> {
-        unasked(ContentFact::Unknown)
-    }
-    fn start(&self, _: &Task, _: &Start) -> Vec<Observed<ActionFact>> {
-        vec![unasked(ActionFact::Unknown(Why::Unread))]
-    }
-    fn work(&self, _: &Record) -> Observed<WorkFact> {
-        unasked(WorkFact::Unknown)
-    }
-}
-
-/// The tool `status`: one task, its latest record, and what ono can say of it.
+/// The tool `status`: one task, its latest record, and what ono and the project can say of it.
 pub fn status(
     store: &impl Store,
     project: &ProjectId,
     scope: &Scope,
     known: Vec<Known>,
     ono: &mut impl Ono,
+    adapter: &mut Asking,
 ) -> Result<Status, Untold> {
     let task = Task {
         project: project.clone(),
@@ -236,10 +216,13 @@ pub fn status(
         Err(Trouble::Nothing) => return Ok(Status::without_record(task)),
         Err(trouble) => return Ok(Status::in_trouble(task, &trouble)),
     };
-    // Only now: what was asked for before the record was read proves nothing.
-    let (facts, unanswered) = ask(&whole.latest, ono)?;
-    let found = assess(&whole.latest, &facts, &Unasked);
-    Ok(Status::of(&whole, &found, unanswered))
+    // Only now: what was asked for before the record was read proves nothing. The project comes first, so that a slow worker takes
+    // nothing of its time. And ono is asked for the end of a session only if the project has proof of the start.
+    let said = AboutTask::ask(&whole.latest, adapter, ono);
+    adapter.end();
+    let (facts, unanswered) = ask(&whole.latest, &said, ono)?;
+    let found = assess(&whole.latest, &facts, &said);
+    Ok(Status::of(&whole, &found, unanswered, &said, adapter.by()))
 }
 
 /// The tool `pending`: every task of the project that is not known to be over.
@@ -248,25 +231,38 @@ pub fn pending(
     project: &ProjectId,
     known: Vec<KnownOf>,
     ono: &mut impl Ono,
+    adapter: &mut Asking,
 ) -> Result<Pending, Untold> {
     let wakes: Vec<_> = known.into_iter().map(|known| known.wake(project)).collect();
     let now = ono.now();
-    match pending::rebuild_of(project, store, &wakes, &Unasked, now) {
-        Ok(found) => Ok(Pending::of(project, found)),
+    let said = AboutWork::new(now, adapter, ono);
+    let found = pending::rebuild_of(project, store, &wakes, &said, now);
+    let unanswered = said.unanswered();
+    adapter.end();
+    match found {
+        Ok(found) => Ok(Pending::of(project, found, &unanswered, adapter.by())),
         Err(trouble) => Err(Untold::Store(trouble.to_string())),
     }
 }
 
-/// What ono knows of this record, and why something of it is missing.
-fn ask(latest: &Latest, ono: &mut impl Ono) -> Result<(OnoFacts, Option<String>), Refused> {
-    let mut facts = OnoFacts::default();
-    // The same millisecond is not later.
+/// What is asked for in the millisecond of the record, or of the beginning of the list, does not count.
+fn wait_until_after(moment: Timestamp, ono: &mut impl Ono) {
     for _ in 0..10 {
-        if ono.now() > latest.read_at {
+        if ono.now() > moment {
             break;
         }
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// What ono knows of this record, and why something of it is missing.
+fn ask(
+    latest: &Latest,
+    project: &AboutTask,
+    ono: &mut impl Ono,
+) -> Result<(OnoFacts, Option<String>), Refused> {
+    let mut facts = OnoFacts::default();
+    wait_until_after(latest.read_at, ono);
     let mut look_up = |wanted: Vec<Wanted>| -> Result<Result<Vec<Reply>, String>, Refused> {
         let count = wanted.len();
         let asked_at = ono.now();
@@ -307,19 +303,19 @@ fn ask(latest: &Latest, ono: &mut impl Ono) -> Result<(OnoFacts, Option<String>)
         How::Create { .. } | How::Product { .. } => None,
     });
     let (ids, prompts): (Vec<_>, Vec<_>) = prompts.unzip();
-    let wanted: Vec<_> = holder.into_iter().chain(prompts).collect();
-    let mut replies = Vec::new();
-    let mut unanswered = None;
-    for part in wanted.chunks(MOST_LOOK_UPS) {
-        match look_up(part.to_vec())? {
-            Ok(answered) => replies.extend(answered),
-            // What was answered before that stays known.
-            Err(why) => {
-                unanswered = Some(why);
-                break;
+    let mut look_up_all = |wanted: Vec<Wanted>| -> Result<(Vec<Reply>, Option<String>), Refused> {
+        let mut replies = Vec::new();
+        for part in wanted.chunks(MOST_LOOK_UPS) {
+            match look_up(part.to_vec())? {
+                Ok(answered) => replies.extend(answered),
+                // What was answered before that stays known.
+                Err(why) => return Ok((replies, Some(why))),
             }
         }
-    }
+        Ok((replies, None))
+    };
+    let wanted: Vec<_> = holder.into_iter().chain(prompts).collect();
+    let (replies, mut unanswered) = look_up_all(wanted)?;
     let mut replies = replies.into_iter();
     if has_holder {
         facts.holder = replies.next();
@@ -327,10 +323,31 @@ fn ask(latest: &Latest, ono: &mut impl Ono) -> Result<(OnoFacts, Option<String>)
     // Nobody vouches for the onod that said `busy`.
     let about = |reply| AboutPrompt {
         reply,
-        // Nobody asks whether the session of a start has ended. That only holds more, and without an adapter every start is held.
         session: None,
         busy: Busy::Unknown,
     };
     facts.starts = ids.into_iter().zip(replies.map(about)).collect();
+
+    if unanswered.is_none() {
+        let begun = starts.iter().filter(|start| {
+            let evidence = project.start(latest.record.task(), start);
+            evidence.iter().any(|seen| seen.fact == ActionFact::Started)
+        });
+        let ended = begun.filter_map(|start| {
+            let about = facts.starts.get(&start.id)?;
+            Some((start.id.clone(), whose_end_matters(start, &about.reply)?))
+        });
+        let (ids, sessions): (Vec<_>, Vec<_>) = ended.unzip();
+        let wanted = sessions
+            .into_iter()
+            .map(|agent_id| Wanted::AgentsGet { agent_id });
+        let replies;
+        (replies, unanswered) = look_up_all(wanted.collect())?;
+        for (id, reply) in ids.iter().zip(replies) {
+            if let Some(about) = facts.starts.get_mut(id) {
+                about.session = Some(reply);
+            }
+        }
+    }
     Ok((facts, unanswered))
 }

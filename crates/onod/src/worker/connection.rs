@@ -6,6 +6,7 @@ use crate::{
     decision::{Decisions, Restarts},
     delivery::Source,
     engine::{self, Engine, Told},
+    handoff::adapter::ProjectAdapters,
     history::last_written,
     worker::{
         WorkerStatus,
@@ -649,6 +650,7 @@ pub fn drive_say_with(
         approvals: Approvals::at(state.join("approval.json"), u32::MAX),
         decisions: Decisions::at(state.join("settle.json"), u32::MAX),
         restarts: Restarts::at(state.join("restart.json"), u32::MAX),
+        project_adapters: ProjectAdapters::at(state.join("etc"), u32::MAX),
     })
     .map_err(|e| e.to_string())?;
     let (shared, _woken) = Shared::new(engine, state.join("sock")).map_err(|e| e.to_string())?;
@@ -713,6 +715,7 @@ mod tests {
     use super::*;
     use crate::{
         decision::{Decisions, Restarts},
+        handoff::adapter::ProjectAdapters,
         log::Log,
         worker::link::Approvals,
     };
@@ -762,6 +765,7 @@ mod tests {
             approvals: Approvals::at(state.join("approval.json"), u32::MAX),
             decisions: Decisions::at(state.join("settle.json"), u32::MAX),
             restarts: Restarts::at(state.join("restart.json"), u32::MAX),
+            project_adapters: ProjectAdapters::at(state.join("etc"), u32::MAX),
         })
         .unwrap();
         let (shared, _woken) = Shared::new(engine, state.join("sock")).unwrap();
@@ -807,6 +811,7 @@ mod tests {
             approvals: Approvals::at(state.join("approval.json"), u32::MAX),
             decisions: Decisions::at(state.join("settle.json"), u32::MAX),
             restarts: Restarts::at(state.join("restart.json"), u32::MAX),
+            project_adapters: ProjectAdapters::at(state.join("etc"), u32::MAX),
         })
         .unwrap();
         let (shared, _woken) = Shared::new(engine, state.join("sock")).unwrap();

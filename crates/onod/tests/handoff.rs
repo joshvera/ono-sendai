@@ -1,6 +1,8 @@
 //! `status` and `pending`, as onod answers them: who may read, and what it asks a worker that a
 //! test plays. `examples/handoff_reads.rs` replays the rules, and `crates/ono/tests/cloud.rs`
 //! has the real worker.
+#[path = "common/adapters.rs"]
+mod adapters;
 mod common;
 #[path = "common/machine.rs"]
 mod machine;
@@ -8,16 +10,20 @@ mod machine;
 mod records;
 #[path = "common/rex_server.rs"]
 mod rex_server;
+use adapters::{APPROVED_AT, Setup, answering, saying};
 use common::*;
 use machine::*;
-use ono_handoff::names::{ProjectId, Scope, Timestamp};
+use ono_handoff::{
+    names::{ProjectId, Scope, Timestamp},
+    store::Store,
+};
 use ono_harnesses::event::{Assignment, Harness, Role};
 use onod::{
     caller::{Caller, Refusal, Roots},
     config::{self, Config},
     handoff::{
-        self, HeldBy, Offer, Ono, PromptState, Refused, Standing, Status, TextState, Unanswered,
-        Untold, Wanted, WorkState,
+        self, HeldBy, ListedState, Offer, Ono, Pending, PromptState, Refused, Standing, Status,
+        TextState, Unanswered, Untold, Wanted, WorkState,
     },
     ipc::{self, Receiver, Request, Response},
     log::Log,
@@ -200,8 +206,30 @@ fn stored() -> (Directory, Repository) {
         .unwrap();
     (dir, repository)
 }
+/// Without an adapter.
 fn status(repository: &Repository, ono: &mut Script) -> Result<Status, Untold> {
-    handoff::status(&repository.store(), &id(PROJECT), &scope(), vec![], ono)
+    let dir = Directory::create();
+    status_with(&Setup::new(&dir.0), repository, ono)
+}
+fn status_with(setup: &Setup, repository: &Repository, ono: &mut Script) -> Result<Status, Untold> {
+    let project = id(PROJECT);
+    let mut adapter = setup.asking(&project);
+    let store = repository.store();
+    handoff::status(&store, &project, &scope(), vec![], ono, &mut adapter)
+}
+fn pending_with(setup: &Setup, repository: &Repository) -> Pending {
+    let project = id(PROJECT);
+    let mut adapter = setup.asking(&project);
+    let mut ono = Script::new(vec![]);
+    let pending = handoff::pending(
+        &repository.store(),
+        &project,
+        vec![],
+        &mut ono,
+        &mut adapter,
+    );
+    assert!(ono.asked.is_empty(), "a list needs nothing of ono");
+    pending.unwrap()
 }
 
 #[test]
@@ -247,8 +275,308 @@ fn what_only_the_project_knows_is_unknown_and_holds_the_task() {
         status
             .notes
             .iter()
-            .any(|note| note.starts_with("Nobody has asked the project"))
+            .any(|note| note.contains("no person has set an adapter"))
     );
+    assert_eq!(status.adapter, None);
+    let why = start.work.why.as_deref().unwrap();
+    assert!(why.contains("ono handoff adapter set"), "{why}");
+}
+
+// ─── What the project says ───────────────────────────────────────────────────
+
+/// A task that no offer holds, and whose one start is a prompt that an agent took.
+fn taken() -> (Directory, Repository, Setup) {
+    let dir = Directory::create();
+    let repository = Repository::new(&dir.0.join("records.git"));
+    repository
+        .publish(&id(PROJECT), 1, vec![], Some("mac:s"))
+        .unwrap();
+    let setup = Setup::new(&dir.0);
+    (dir, repository, setup)
+}
+fn completed() -> Script {
+    Script::new(vec![Ok(vec![project()]), Ok(vec![submission("completed")])])
+}
+
+/// RFD 0016, section 10. The one start is cleared by an answer about it, and by nothing else.
+#[test]
+fn a_task_is_held_until_the_project_has_answered_about_every_text_and_start() {
+    let (_dir, repository, setup) = taken();
+    let in_part = r#"[{"matched_in_part":{"by":["key"],"unproved":["number"]}}]"#;
+    let clear = [
+        (r#"["started"]"#, WorkState::Begun, None),
+        (r#"["not_started"]"#, WorkState::NeverBegun, None),
+        ("[]", WorkState::Unknown, Some("has no evidence")),
+        (
+            in_part,
+            WorkState::Unknown,
+            Some("agrees in key. Not proved: number"),
+        ),
+    ];
+    let held = [
+        (r#""unknown""#, Some("cannot tell")),
+        (r#"["started","not_started"]"#, Some("evidence for both")),
+        (r#"["no_evidence"]"#, Some("does not know")),
+    ];
+    let clear = clear.map(|(said, state, why)| (said, state, why, true));
+    let held = held.map(|(said, why)| (said, WorkState::Unknown, why, false));
+    for (said, state, why, is_clear) in clear.into_iter().chain(held) {
+        let sha256 = setup.set(&id(PROJECT), &saying(r#""matches""#, said, r#""open""#));
+        let found = status_with(&setup, &repository, &mut completed()).unwrap();
+        let record = found.record.unwrap();
+        let start = &record.starts[0];
+        assert_eq!(start.work.state, state, "{said}");
+        match (why, &start.work.why) {
+            (None, None) => {}
+            (Some(part), Some(why)) => assert!(why.contains(part), "{said}: {why}"),
+            other => panic!("{said}: {other:?}"),
+        }
+        let id = start.id.clone();
+        let (standing, holds) = match is_clear {
+            true => (Standing::NothingHolds, vec![]),
+            false => (Standing::Held, vec![HeldBy::Start { id }]),
+        };
+        assert_eq!((found.state, record.holds), (standing, holds), "{said}");
+        let adapter = found.adapter.unwrap();
+        assert_eq!((adapter.sha256, adapter.approved_at), (sha256, APPROVED_AT));
+        for text in &record.texts {
+            assert_eq!(text.state, TextState::Matches);
+            assert!(
+                text.seen
+                    .is_some_and(|seen| seen.asked_at <= seen.answered_at)
+            );
+        }
+    }
+    for (said, state, why) in [
+        ("differs", TextState::Differs, None),
+        ("missing", TextState::Missing, None),
+        ("unknown", TextState::Unknown, Some("cannot tell")),
+    ] {
+        setup.set(
+            &id(PROJECT),
+            &saying(&format!("\"{said}\""), "[]", r#""open""#),
+        );
+        let found = status_with(&setup, &repository, &mut completed()).unwrap();
+        let record = found.record.unwrap();
+        assert_eq!(found.state, Standing::Held);
+        assert_eq!(record.holds.len(), 3, "{:?}", record.holds);
+        for text in record.texts {
+            assert_eq!(text.state, state);
+            let is_told = text
+                .why
+                .is_some_and(|told| told.contains(why.unwrap_or("?")));
+            assert_eq!(is_told, why.is_some(), "{said}");
+        }
+    }
+}
+
+/// The adapter fails at the question about the start, or at the one before it.
+#[test]
+fn a_run_that_breaks_off_holds_what_it_did_not_answer_and_says_why() {
+    let (_dir, repository, setup) = taken();
+    for (body, are_known, reason) in [
+        (
+            "case $ask in content) say '\"matches\"';; *) exit;; esac",
+            true,
+            "ended without an answer",
+        ),
+        ("exit", false, "ended without an answer"),
+        (
+            "case $ask in content) say '\"matches\"';; *) id=old; say '[]';; esac",
+            true,
+            "no answer to this question",
+        ),
+    ] {
+        setup.set(&id(PROJECT), &answering(body));
+        let mut ono = completed();
+        let found = status_with(&setup, &repository, &mut ono).unwrap();
+        let record = found.record.unwrap();
+        let known = record
+            .texts
+            .iter()
+            .filter(|text| text.state == TextState::Matches);
+        assert_eq!(known.count(), if are_known { 3 } else { 0 });
+        let start = &record.starts[0];
+        assert_eq!(
+            (start.work.state, start.work.seen),
+            (WorkState::Unknown, None)
+        );
+        let id = start.id.clone();
+        assert!(record.holds.contains(&HeldBy::Start { id }));
+        assert!(start.work.why.as_ref().unwrap().contains(reason));
+        let note = found.notes.iter().find(|note| note.contains(reason));
+        assert!(!note.unwrap().contains("asked any more"), "{note:?}");
+        // What ono knows is told all the same.
+        assert_eq!(ono.asked.len(), 2);
+        assert!(record.holder.session.is_some() && found.adapter.is_some());
+    }
+}
+
+/// The project knows nothing of the inbox, and is asked about no text twice.
+#[test]
+fn the_project_is_asked_once_for_each_text_and_never_for_an_offer() {
+    let (dir, repository) = stored();
+    let setup = Setup::new(&dir.0);
+    let log = dir.0.join("asked");
+    let twice = text("notes/evidence.md", offer(9));
+    repository
+        .publish(&id(PROJECT), 2, vec![twice], None)
+        .unwrap();
+    let body = format!(
+        "echo \"$line\" >> '{}'; case $ask in content) say '\"matches\"';; *) say '[]';; esac",
+        log.display()
+    );
+    setup.set(&id(PROJECT), &answering(&body));
+    let found = status_with(&setup, &repository, &mut completed()).unwrap();
+    let asked = fs::read_to_string(log).unwrap();
+    let asked: Vec<Value> = asked
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let locators: Vec<_> = asked
+        .iter()
+        .filter_map(|question| question["content"]["locator"].as_str())
+        .collect();
+    assert_eq!(
+        locators,
+        [
+            "notes/decision.md",
+            "notes/acceptance.md",
+            "notes/evidence.md"
+        ]
+    );
+    assert_eq!(asked.len(), 4);
+    let mut ids: Vec<_> = asked.iter().map(|asked| asked["id"].to_string()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 4, "each has its own");
+    // The adapter learns nothing of whoever calls.
+    let keys = |question: &Value| -> Vec<String> {
+        let mut keys: Vec<_> = question.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(keys(&asked[0]), ["ask", "content", "id", "task"]);
+    assert_eq!(keys(&asked[3]), ["ask", "id", "start", "task"]);
+    let texts = found.record.unwrap().texts;
+    let twice = texts
+        .iter()
+        .filter(|text| text.locator.as_str() == "notes/evidence.md");
+    assert!(twice.clone().count() == 2 && twice.into_iter().all(|t| t.state == TextState::Matches));
+}
+
+fn turn(state: &str, delivery: &str) -> Value {
+    json!({"submission": {
+        "agentId": "mac:s", "requestId": "prompt-1", "delivery": delivery, "state": state,
+        "error": {"code": "unconfirmed", "message": "words"},
+    }})
+}
+
+/// ono is asked whether a session has ended only if that can clear something.
+#[test]
+fn a_proved_turn_that_nobody_confirmed_is_cleared_by_the_end_of_its_session() {
+    let (_dir, repository, setup) = taken();
+    let agent = |status: &str| json!({"agent": {"id": "mac:s", "status": status}});
+    let of_s = [Wanted::AgentsGet {
+        agent_id: "mac:s".try_into().unwrap(),
+    }];
+    for (said, delivery, status, is_asked, is_clear) in [
+        (r#"["started"]"#, "turn", "unavailable", true, true),
+        (r#"["started"]"#, "turn", "idle", true, false),
+        (r#"["started"]"#, "turn", "archived", true, false),
+        (r#"["started"]"#, "queue", "unavailable", false, false),
+        ("[]", "turn", "unavailable", false, false),
+        (r#""unknown""#, "turn", "unavailable", false, false),
+    ] {
+        let what = format!("{said} {delivery} {status}");
+        setup.set(&id(PROJECT), &saying(r#""matches""#, said, r#""open""#));
+        let mut ono = Script::new(vec![
+            Ok(vec![project()]),
+            Ok(vec![turn("running", delivery)]),
+            Ok(vec![agent(status)]),
+        ]);
+        let found = status_with(&setup, &repository, &mut ono).unwrap();
+        assert_eq!(ono.asked.len(), if is_asked { 3 } else { 2 }, "{what}");
+        assert!(!is_asked || ono.asked[2] == of_s, "{what}");
+        let expected = if is_clear {
+            Standing::NothingHolds
+        } else {
+            Standing::Held
+        };
+        assert_eq!(found.state, expected, "{what}");
+        // What became of the prompt stays unknown.
+        let start = found.record.unwrap().starts.remove(0);
+        assert_eq!(start.prompt.unwrap().state, PromptState::Unknown);
+    }
+    // No answer is no end.
+    setup.set(
+        &id(PROJECT),
+        &saying(r#""matches""#, r#"["started"]"#, r#""open""#),
+    );
+    let answers = vec![Ok(vec![project()]), Ok(vec![turn("running", "turn")])];
+    let found = status_with(&setup, &repository, &mut Script::new(answers)).unwrap();
+    assert_eq!(found.state, Standing::Held);
+    assert!(
+        found
+            .notes
+            .iter()
+            .any(|note| note.contains("nobody is there"))
+    );
+}
+
+#[test]
+fn a_task_leaves_the_list_only_once_the_project_says_that_it_is_over() {
+    let (_dir, repository, setup) = taken();
+    let without = pending_with(&setup, &repository);
+    assert_eq!(without.tasks[0].state, ListedState::Unknown);
+    assert_eq!(without.adapter, None);
+    for (body, state, why) in [
+        ("say '\"over\"'", None, None),
+        ("say '\"open\"'", Some(ListedState::Open), None),
+        (
+            "say '\"unknown\"'",
+            Some(ListedState::Unknown),
+            Some("cannot tell"),
+        ),
+        (
+            "say '\"finished\"'",
+            Some(ListedState::Unknown),
+            Some("a form that ono does not know"),
+        ),
+        (
+            "id=0; say '\"over\"'",
+            Some(ListedState::Unknown),
+            Some("no answer to this question"),
+        ),
+        (
+            "exit",
+            Some(ListedState::Unknown),
+            Some("ended without an answer"),
+        ),
+    ] {
+        let sha256 = setup.set(&id(PROJECT), &answering(body));
+        let found = pending_with(&setup, &repository);
+        assert_eq!(found.adapter.unwrap().sha256, sha256, "{body}");
+        let tasks = found.tasks;
+        assert_eq!(tasks.first().map(|task| task.state), state, "{body}");
+        let told = tasks.first().and_then(|task| task.why.as_deref());
+        match (why, told) {
+            (None, None) => {}
+            (Some(part), Some(told)) => assert!(told.contains(part), "{body}: {told}"),
+            other => panic!("{body}: {other:?}"),
+        }
+    }
+    // Its history is not sound, and the project's word does not mend that.
+    setup.set(&id(PROJECT), &answering("say '\"over\"'"));
+    let tip = repository
+        .store()
+        .read(&records::task(&id(PROJECT)), &[], Timestamp(1))
+        .unwrap()
+        .tip;
+    repository.hide(&tip.position, true).unwrap();
+    let found = pending_with(&setup, &repository);
+    assert_eq!(found.tasks[0].state, ListedState::Held);
+    assert_eq!(found.adapter, None, "nobody was asked");
 }
 
 #[test]
@@ -477,7 +805,7 @@ fn onod_asks_the_worker_for_the_agent_that_asks_and_for_no_more_than_the_record_
     {
         Response::HandoffPending { pending } => {
             assert_eq!(pending.tasks.len(), 1);
-            assert_eq!(pending.tasks[0].state, handoff::ListedState::Unknown);
+            assert_eq!(pending.tasks[0].state, ListedState::Unknown);
         }
         other => panic!("{other:?}"),
     }
@@ -516,4 +844,62 @@ fn an_older_worker_is_asked_nothing_and_a_lost_one_leaves_its_part_unknown() {
     let notes = status.notes.join(" ");
     assert!(notes.contains("connection to the worker broke"), "{notes}");
     assert_eq!(status.state, Standing::Held);
+}
+
+/// The engine's lock is not held while an adapter runs, and what it says reaches the caller and onod's log.
+#[test]
+fn hooks_and_others_are_answered_while_an_adapter_hangs() {
+    let mut served = Served::new(&["lookups"]);
+    let root = &served.machine.dir.0;
+    let (began, goes_on) = (root.join("began"), root.join("goes-on"));
+    let answers = saying(r#""matches""#, r#"["started"]"#, r#""over""#);
+    let script = format!(
+        "echo 'it hangs' >&2; echo > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.02; done\n{answers}",
+        began.display(),
+        goes_on.display()
+    );
+    let sha256 = Setup::new(root).set(&id(PROJECT), &script);
+    let asked = served.status();
+    let deadline = Instant::now() + LIMIT;
+    while !began.exists() {
+        assert!(Instant::now() < deadline, "{}", served.machine.journal());
+        thread::sleep(Duration::from_millis(2));
+    }
+    let hook = served.ask(Request::Hook {
+        harness: Harness::Claude,
+        event: "Stop".into(),
+        payload: "{}".into(),
+    });
+    let hook = hook.join().unwrap();
+    assert!(matches!(
+        hook,
+        Response::Hook { .. } | Response::Error { .. }
+    ));
+    let sessions = served.ask(Request::List).join().unwrap();
+    assert!(matches!(sessions, Response::Sessions { .. }));
+    assert!(!asked.is_finished());
+
+    fs::write(&goes_on, "").unwrap();
+    // Only now is the worker asked: the project has answered, and its program has ended.
+    let first = served.hears();
+    served.answers(&first.request, &json!([project()]));
+    let second = served.hears();
+    served.answers(&second.request, &json!([submission("completed")]));
+    let status = found(asked);
+    assert_eq!(status.adapter.unwrap().sha256, sha256);
+    assert_eq!(
+        status.record.unwrap().starts[0].work.state,
+        WorkState::Begun
+    );
+    let journal = served.machine.journal();
+    assert!(journal.contains("it hangs"), "{journal}");
+
+    match served
+        .ask(Request::HandoffPending { wakes: vec![] })
+        .join()
+        .unwrap()
+    {
+        Response::HandoffPending { pending } => assert_eq!(pending.tasks, []),
+        other => panic!("{other:?}"),
+    }
 }

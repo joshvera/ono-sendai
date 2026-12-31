@@ -16,6 +16,7 @@ use onod::{
     decision::{Decisions, Restarts},
     delivery::{self, Receipt, Session, Slot},
     engine::{Engine, Settings},
+    handoff::adapter::ProjectAdapters,
     ipc::{self, LastWord, Receiver, Request},
     names::Names,
     process::ProcessIdentity,
@@ -283,6 +284,7 @@ fn started(host: &Host) -> io::Result<(Engine, Directory)> {
         approvals: Approvals::at(state.0.join("approval.json"), u32::MAX),
         decisions: Decisions::at(state.0.join("settle.json"), u32::MAX),
         restarts: Restarts::at(state.0.join("restart.json"), u32::MAX),
+        project_adapters: ProjectAdapters::at(state.0.join("etc"), u32::MAX),
     })?;
     Ok((engine, state))
 }

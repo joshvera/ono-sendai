@@ -10,6 +10,7 @@ pub(crate) struct Reader {
     pub project: ProjectId,
     /// onod's directory, with the configuration in it.
     pub state: PathBuf,
+    pub adapters: ProjectAdapters,
 }
 
 impl Engine {
@@ -35,6 +36,7 @@ impl Engine {
             session,
             project,
             state: self.settings.state.clone(),
+            adapters: self.settings.project_adapters.clone(),
         })
     }
 }

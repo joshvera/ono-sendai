@@ -46,6 +46,9 @@ const files = {
   // What an agent reads of its project's tasks.
   handoff: "crates/onod/src/handoff.rs",
   handoffView: "crates/onod/src/handoff/view.rs",
+  handoffProject: "crates/onod/src/handoff/project.rs",
+  adapter: "crates/onod/src/handoff/adapter.rs",
+  program: "crates/onod/src/handoff/adapter/program.rs",
   offer: "crates/ono-handoff/src/offer.rs",
   handoffFacts: "crates/ono-handoff/src/facts.rs",
   handoffStore: "crates/ono-handoff/src/store.rs",
@@ -62,12 +65,15 @@ const rules = {
   several_offers_are_one: ["offer", "if offers.next().is_some() {", "if false {"],
   two_digests_name_an_offer: ["offer", "if named != Some(offer.sha256.as_str()) {", "if false {"],
   records_are_read_after_ono: ["handoff", `    let now = ono.now();
-    let whole = match store.read_through(&task, &wakes, now) {`, `    let early = store.read(&task, &wakes, Timestamp(0)).map(|latest| ask(&latest, ono));
-    let mut ask = |_: &Latest, _: &mut _| early.unwrap_or(Err(Refused::Moved));
+    let whole = match store.read_through(&task, &wakes, now) {`, `    let early = store.read(&task, &wakes, Timestamp(0)).map(|latest| {
+        let said = AboutTask::ask(&latest, adapter, ono);
+        ask(&latest, &said, ono)
+    });
+    let mut ask = |_: &Latest, _: &AboutTask, _: &mut _| early.unwrap_or(Err(Refused::Moved));
     let whole = match store.read_through(&task, &wakes, Timestamp(0)) {`],
-  nobody_asked_and_the_texts_match: ["handoff", "unasked(ContentFact::Unknown)", "Observed { fact: ContentFact::Matches, asked_at: Timestamp(u64::MAX), answered_at: Timestamp(u64::MAX) }"],
-  nobody_asked_and_nothing_was_begun: ["handoff", "vec![unasked(ActionFact::Unknown(Why::Unread))]", "vec![Observed { fact: ActionFact::NotStarted, asked_at: Timestamp(u64::MAX), answered_at: Timestamp(u64::MAX) }]"],
-  unknown_tasks_are_dropped: ["handoff", "unasked(WorkFact::Unknown)", "Observed { fact: WorkFact::Over, asked_at: Timestamp(u64::MAX), answered_at: Timestamp(u64::MAX) }"],
+  nobody_asked_and_the_texts_match: ["handoffProject", "Err(why) => (unseen(ContentFact::Unknown, read_at), Some(why)),", "Err(why) => (Observed { fact: ContentFact::Matches, asked_at: Timestamp(u64::MAX), answered_at: Timestamp(u64::MAX) }, Some(why)),"],
+  nobody_asked_and_nothing_was_begun: ["handoffProject", "vec![unseen(ActionFact::Unknown(Why::NotAnswered), read_at)]", "vec![Observed { fact: ActionFact::NotStarted, asked_at: Timestamp(u64::MAX), answered_at: Timestamp(u64::MAX) }]"],
+  unknown_tasks_are_dropped: ["handoffProject", "self.unanswered.borrow_mut().insert(scope, why);\n            unseen(WorkFact::Unknown, self.began)", "Observed { fact: WorkFact::Over, asked_at: Timestamp(u64::MAX), answered_at: Timestamp(u64::MAX) }"],
   held_tasks_are_dropped: ["handoffView", "let tasks = found.tasks.into_iter().map(", "let tasks = found.tasks.into_iter().filter(|of| !matches!(of.state, pending::State::Held(_))).map("],
   status_ignores_the_wake: ["handoff", "store.read_through(&task, &wakes, now)", "store.read_through(&task, &[], now)"],
   pending_ignores_the_wake: ["handoff", "pending::rebuild_of(project, store, &wakes,", "pending::rebuild_of(project, store, &[],"],
@@ -525,6 +531,7 @@ if (isOfOno) {
 } else if (["handoff_reads", "a_prompt_is_out", "a_revision_is_lost"].includes(model)) {
   copy("crates/onod/examples/handoff_reads.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/records.rs");
+  copy("crates/onod/tests/common/adapters.rs");
 } else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing", "orchestrator_autocompact", "report_tool", "ws_backpressure"].includes(model) ? model : model === "launch_policy" ? "orchestrator_autocompact" : ["agy_start", "agy_waits", "agy_answers_late", "agy_asks", "a_start_without_a_prompt", "another_harness"].includes(model) ? "agy_start" : model === "beside_shells" ? "resting" : ["heard", "shared", "shared_same"].includes(model) ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");
