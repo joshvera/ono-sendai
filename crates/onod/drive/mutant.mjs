@@ -67,6 +67,7 @@ const files = {
 // [module, unique expression, replacement]
 const rules = {
   keeps_the_abandoned_assignment: ["parts", "s.forget_injected();", "() ;"],
+  agy_trusts_abandoned_steps: ["agy", "step.step_index >= index", "false"],
   // RFD 0017, host side of the role inbox.
   one_bad_task_loses_the_list: ["inbox", "entries.iter().any(|e| e[\"damaged\"] == true)", "true"],
   forgets_newer_offer: ["inbox", "InboxStatus::Accepted | InboxStatus::Returned", "InboxStatus::Accepted"],
@@ -702,7 +703,7 @@ if (isOfOno) {
   copy("crates/onod/examples/inbox_link.rs", "crates/onod/examples/" + example + ".rs");
 } else if (model === "handoff_callers") {
   copy("crates/onod/examples/handoff_callers.rs", "crates/onod/examples/" + example + ".rs");
-} else if (model === "assignment_rewind") {
+} else if (model === "assignment_rewind" || model === "agy") {
   copy("crates/onod/examples/assignment_rewind.rs", "crates/onod/examples/" + example + ".rs");
 } else if (model === "handoff_line") {
   copy("crates/onod/examples/handoff_line.rs", "crates/onod/examples/" + example + ".rs");

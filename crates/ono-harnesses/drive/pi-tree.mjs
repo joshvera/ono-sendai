@@ -2,8 +2,15 @@
 import { createInterface } from "node:readline";
 import { start } from "../tests/pi.mjs";
 
+function ignoreTree(source) {
+  const handler = 'pi.on("session_tree", () => {\n    starts += 1;\n  });';
+  if (source.split(handler).length !== 2) throw new Error("stale session_tree mutation");
+  return source.replace(handler, "");
+}
+
 const cleanup = [];
-const pi = await start({ after: fn => cleanup.push(fn) });
+const mutate = process.argv[2] === "ignore_tree" ? ignoreTree : undefined;
+const pi = await start({ after: fn => cleanup.push(fn) }, { mutate });
 let held, asked;
 try {
   for await (const line of createInterface({ input: process.stdin })) {
