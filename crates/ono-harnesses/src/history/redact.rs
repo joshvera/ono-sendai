@@ -223,7 +223,9 @@ impl Secrets {
     }
 
     /// A line of JSON. Any other is taken for a text.
-    pub fn gather_line(&mut self, line: &str) {
+    /// Returns true only when the set used to redact other lines grew.
+    pub fn gather_line(&mut self, line: &str) -> bool {
+        let before = self.known.count();
         match line::strings(line) {
             Some(strings) => {
                 for string in strings {
@@ -231,13 +233,17 @@ impl Secrets {
                     self.gather(&text, &string.marked(&text));
                 }
             }
-            None => self.gather_text(line),
+            None => return self.gather_text(line),
         }
+        self.known.count() != before
     }
 
     /// The whole of a long result.
-    pub fn gather_text(&mut self, text: &str) {
+    /// Returns true only when the set used to redact other lines grew.
+    pub fn gather_text(&mut self, text: &str) -> bool {
+        let before = self.known.count();
         self.gather(text, &marked(text));
+        self.known.count() != before
     }
 
     fn gather(&mut self, text: &str, marked: &Marked) {

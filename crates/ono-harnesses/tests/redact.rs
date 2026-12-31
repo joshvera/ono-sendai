@@ -12,7 +12,9 @@ const WORDS: &str = "correct-horse-battery-staple";
 /// Gathers all of them first, as `recalld` has to.
 fn lines(lines: &[String]) -> Vec<String> {
     let mut secrets = Secrets::new();
-    lines.iter().for_each(|line| secrets.gather_line(line));
+    for line in lines {
+        secrets.gather_line(line);
+    }
     let lines = lines.iter().map(|line| secrets.redact_line(line));
     lines.map(Cow::into_owned).collect()
 }
@@ -1233,4 +1235,16 @@ fn a_tab_and_a_bracket_do_not_clear_a_raw_credential() {
     for value in ["a1B2c3d4\t[e5F6g7H8]", "a1B2c3d4\t(e5F6g7H8)"] {
         hides_and_remembers("Authorization", "", value, "", "named-secret");
     }
+}
+
+#[test]
+fn gathering_reports_only_new_cross_line_secrets() {
+    let mut secrets = Secrets::new();
+    let line = json!({"password":"a1B2c3d4e5", "other":"tail"}).to_string();
+    assert!(secrets.gather_line(&line));
+    assert!(!secrets.gather_line(&line));
+    assert!(!secrets.gather_text("password=a1B2c3d4e5"));
+    assert!(secrets.gather_text("Cookie: id=correct-horse-battery-staple"));
+    assert!(!secrets.gather_line("Cookie: id=correct-horse-battery-staple"));
+    assert!(!secrets.gather_text("password=swordfishes"));
 }

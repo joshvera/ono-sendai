@@ -1,0 +1,126 @@
+use crate::{Record,Result,files,parts};
+use ono_harnesses::history::redact::RULES;
+use rusqlite::{OptionalExtension,params};
+use serde::{Serialize,Deserialize};
+use sha2::{Sha256,Digest};
+use std::{collections::HashSet,ffi::OsString,os::unix::ffi::OsStringExt,path::PathBuf};
+
+#[derive(Serialize,Deserialize,Debug)]
+pub struct Family {
+    pub recorded:bool,
+    pub names:Vec<String>,
+    pub paths:Vec<String>,
+}
+
+fn hash(name:&str)->[u8;32]{Sha256::digest(name).into()}
+
+impl Record{
+    pub(crate) fn forgotten(&self,name:&str)->Result<bool>{
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM forgotten WHERE hash=?)",[hash(name)],|r|r.get(0))?)
+    }
+
+    fn family_names(&self,root:&str)->Result<Vec<String>>{
+        Ok(self.db.prepare("WITH RECURSIVE tree(name) AS (
+            VALUES(?) UNION SELECT s.name FROM session s JOIN tree t ON s.parent=t.name)
+            SELECT name FROM tree")?.query_map([root],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn family(&self,name:&str)->Result<Family>{
+        if !name.split_once('-').is_some_and(|(h,id)|matches!(h,"claude"|"codex"|"pi"|"agy") &&
+            (files::valid_id(id) || h=="claude" && id.split_once('.').is_some_and(|(a,b)|files::valid_id(a)&&files::valid_id(b)))){
+            return Err("expected a harness, a hyphen and a session ID".into());
+        }
+        let mut seen=HashSet::new();
+        let mut top=name.to_owned();
+        let mut recorded=false;
+        loop {
+            if !seen.insert(top.clone()){return Err("cycle in session parents".into());}
+            let row:Option<Option<String>>=self.db.query_row("SELECT parent FROM session WHERE name=?",[&top],|r|r.get(0)).optional()?;
+            recorded|=row.is_some();
+            let Some(parent)=row.flatten() else{break;};
+            top=parent;
+        }
+        if top!=name{return Err(format!("forget the whole family with recalld forget {top}").into());}
+        let names=self.family_names(name)?;
+        let mut paths=Vec::new();
+        let mut query=self.db.prepare("SELECT path FROM source WHERE session=(SELECT id FROM session WHERE name=?)")?;
+        for id in &names {
+            for path in query.query_map([id],|r|r.get::<_,Vec<u8>>(0))?{
+                paths.push(PathBuf::from(OsString::from_vec(path?)).display().to_string());
+            }
+        }
+        Ok(Family{recorded,names,paths})
+    }
+
+    pub fn forget(&mut self,name:&str)->Result<()>{
+        let family=self.family(name)?;
+        self.erase(&family.names)
+    }
+
+    pub(crate) fn inherit_forget(&mut self,name:&str)->Result<()>{
+        self.erase(&self.family_names(name)?)
+    }
+
+    fn erase(&mut self,names:&[String])->Result<()>{
+        for name in names{self.sessions.remove(name);}
+        // Even a duplicate or a file that is still waiting must be checked anew.
+        self.skipped.clear();
+        let tx=self.db.transaction()?;
+        for name in names{
+            tx.execute("INSERT OR IGNORE INTO forgotten(hash) VALUES(?)",[hash(name)])?;
+        }
+        tx.commit()?;
+        self.delete(names)?;
+        self.checkpoint()?;
+        Ok(())
+    }
+
+    fn delete(&mut self,names:&[String])->Result<()>{
+        let tx=self.db.transaction()?;
+        for name in names{tx.execute("DELETE FROM session WHERE name=?",[name])?;}
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn recover(&mut self)->Result<()>{
+        let mut pending=Vec::new();
+        {
+            let mut stmt=self.db.prepare("SELECT name FROM session")?;
+            for row in stmt.query_map([],|r|r.get::<_,String>(0))?{
+                let name=row?;
+                if self.forgotten(&name)?{pending.push(name);}
+            }
+        }
+        if !pending.is_empty(){self.delete(&pending)?;}
+        self.checkpoint()?;
+        Ok(())
+    }
+
+    /// A committed deletion is not a completed request while an older snapshot
+    /// pins the WAL. The socket worker waits for true before replying.
+    pub fn checkpoint(&mut self)->Result<bool>{
+        let busy:i64=self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)",[],|r|r.get(0))?;
+        self.progress.waiting_for_readers=busy!=0;
+        Ok(busy==0)
+    }
+
+    pub(crate) fn older(&self,name:&str)->Result<bool>{
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM part p JOIN source f ON p.source=f.id
+            JOIN session s ON f.session=s.id WHERE s.name=? AND p.rules<?)",params![name,RULES],|r|r.get(0))?)
+    }
+
+    pub fn redact(&mut self,between:&mut dyn FnMut(&Self)->Result<()>)->Result<usize>{
+        let names=self.db.prepare("SELECT DISTINCT s.name FROM session s JOIN source f ON s.id=f.session
+            JOIN part p ON p.source=f.id WHERE p.rules<?")?.query_map([RULES],|r|r.get::<_,String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut changed=0;
+        for name in names{
+            let mut memory=self.sessions.remove(&name).unwrap_or_default();
+            changed+=parts::clean(&mut self.db,&name,&mut memory.secrets)?;
+            self.sessions.insert(name,memory);
+            between(self)?;
+        }
+        self.checkpoint()?;
+        Ok(changed)
+    }
+}

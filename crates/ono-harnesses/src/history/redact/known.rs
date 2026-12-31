@@ -31,6 +31,10 @@ pub(super) struct Known {
 }
 
 impl Known {
+    pub(super) fn count(&self) -> usize {
+        self.words.len() + self.large.len()
+    }
+
     pub(super) fn has(&self, secret: &str) -> bool {
         self.words.contains_key(secret) || self.large.contains_key(secret)
     }

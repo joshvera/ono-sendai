@@ -106,7 +106,7 @@ impl Piece {
         match self.kind {
             Kind::InLine => secrets.gather_line(&written),
             Kind::InResult => secrets.gather_text(&written),
-        }
+        };
     }
 
     /// Whether all of the value is gone and nothing else, or nothing at all.
