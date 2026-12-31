@@ -41,8 +41,17 @@ pub enum Standing {
     NoRecord,
     /// Something has to be cleared up first.
     Held,
-    /// `ono-handoff` found nothing that holds it. That cannot be as long as nobody asks the project.
+    /// [`Recorded::holds`] is empty. That cannot be as long as nobody asks the project.
     NothingHolds,
+}
+impl Standing {
+    /// By what the caller is told, so that the two never disagree.
+    fn by(holds: &[HeldBy]) -> Self {
+        match holds {
+            [] => Self::NothingHolds,
+            _ => Self::Held,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,17 +275,13 @@ impl Status {
             starts: starts
                 .map(|(start, state)| started(whole, start, state))
                 .collect(),
-            holds: holds(found),
+            holds: found.holds.iter().map(held_by).collect(),
         };
         let unanswered = unanswered.map(|why| {
             format!("ono was not asked, or did not answer: {why}. What only ono knows is unknown.")
         });
-        let state = match found.holds.is_empty() {
-            true => Standing::NothingHolds,
-            false => Standing::Held,
-        };
         Self {
-            state,
+            state: Standing::by(&recorded.holds),
             record: Some(recorded),
             notes: notes(&[NOT_VERIFIED, NOBODY_ASKED, NO_PERMISSION])
                 .into_iter()
@@ -400,7 +405,7 @@ fn because(why: &Why) -> &'static str {
         Why::EndedUnknown => "the session ended, and an agent may have had it before that",
         Why::Busy => "it was refused as busy, and that does not prove that it was never typed",
         Why::NotFound => {
-            "ono knows no such agent or prompt, and that does not prove that it was never sent"
+            "ono knows no such agent in this project, or no such prompt to it, and that does not prove that it was never sent"
         }
         Why::Unread => "ono was not asked, or did not answer",
         Why::AboutAnother => "ono answered about something else",
@@ -410,23 +415,6 @@ fn because(why: &Why) -> &'static str {
         Why::NotAnswered => "the project gave no proper answer",
         Why::MatchedInPart(_) => "something matches it in part",
     }
-}
-
-/// What `ono-handoff` holds, and every start that the project has not answered about. The crate clears a prompt by ono's word that
-/// an agent took it. Whoever reads this could take such a start for settled, and nobody has looked (RFD 0016, section 10).
-fn holds(found: &Assessment) -> Vec<HeldBy> {
-    let mut holds: Vec<_> = found.holds.iter().map(held_by).collect();
-    let starts = found.record.contents().starts.iter().zip(&found.starts);
-    let unasked = starts.filter(|(_, state)| state.action.fact == ActionFact::Unknown(Why::Unread));
-    for (start, _) in unasked {
-        let start = HeldBy::Start {
-            id: start.id.clone(),
-        };
-        if !holds.contains(&start) {
-            holds.push(start);
-        }
-    }
-    holds
 }
 
 fn held_by(hold: &Hold) -> HeldBy {

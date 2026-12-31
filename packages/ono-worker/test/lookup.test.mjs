@@ -75,6 +75,91 @@ test("only a session of this host that is in the project now is answered, and th
   assert.equal(await lookUp(onod, worker.session, other.id, PROJECT), null);
 });
 
+/** Another agent, on any host and in any project or none, with a prompt that it has finished. */
+async function working({ worker: cloud }, onod, name, projectId) {
+  const { agent } = await cloud.tool("agents_create", {
+    idempotencyKey: `create-${name}`, harness: "claude-code", workspace: `file://${onod.host}/w`, name, ...(projectId && { projectId }),
+  });
+  const tab = onod.tab(agent.id.slice(agent.id.indexOf(":") + 1));
+  tab.ready();
+  await finished(cloud, onod, tab);
+  return tab;
+}
+async function finished(cloud, onod, tab) {
+  await cloud.tool("agents_prompt", { agentId: tab.agentId, requestId: "the-prompt", text: "build it" });
+  await eventually(() => tab.turn !== null, "the prompt to be taken");
+  tab.finish();
+  await acknowledged(onod);
+  // Not with agents_submission, which stores a record of the turn.
+  await eventually(async () => (await cloud.stored("submissions")).some(({ key, outcome }) =>
+    key.session === tab.session && outcome === "completed"), "the turn to be over");
+}
+const aboutAgent = ({ agentId }) => ({ tool: "agents_get", agentId });
+const aboutPrompt = ({ agentId }) => ({ tool: "agents_submission", agentId, submissionId: "the-prompt" });
+
+test("an agent outside of the project is as unknown as one that is not there, and so are its prompts, on every host", async t => {
+  const all = await team(t);
+  const { worker: cloud, onod, crew: [worker] } = all;
+  const id = await projectOf(cloud);
+  const { project: other } = await cloud.tool("projects_create", { name: "Other", instructions: "Theirs." });
+  const linux = await cloud.host("linux");
+  const ask = (...tabs) => lookUp(onod, worker.session, id, ...tabs.flatMap(tab => [aboutAgent(tab), aboutPrompt(tab)]));
+  const unknown = { error: { code: "unknownAgent" } };
+  const nobody = { agentId: "mac:nobody" };
+  const foreign = [
+    await working(all, onod, "near", other.id), await working(all, linux, "far", other.id),
+    await working(all, onod, "alone", null), await working(all, linux, "far-alone", null),
+  ];
+  assert.deepEqual(await ask(nobody, ...foreign), [nobody, ...foreign].flatMap(() => [unknown, unknown]));
+
+  // Where its tab is does not matter, and neither does whether it lives.
+  const mate = await working(all, linux, "mate", id);
+  const told = status => [
+    { agent: { id: mate.agentId, status } },
+    { submission: { agentId: mate.agentId, requestId: "the-prompt", delivery: "followUp", state: "completed" } },
+  ];
+  assert.deepEqual(await ask(mate), told("idle"));
+  mate.end();
+  await acknowledged(linux);
+  assert.deepEqual(await ask(mate), told("unavailable"));
+  await cloud.tool("agents_delete", { agentId: mate.agentId, mode: "archive" });
+  assert.deepEqual(await ask(mate), told("archived"));
+  await cloud.tool("projects_move", { sessions: [mate.agentId], projectId: other.id });
+  assert.deepEqual(await ask(mate), [unknown, unknown]);
+});
+
+test("a look-up stores nothing, whoever asks", async t => {
+  const { worker: cloud, onod, crew: [worker] } = await team(t);
+  const id = await projectOf(cloud);
+  const { project: other } = await cloud.tool("projects_create", { name: "Other", instructions: "Theirs." });
+  await finished(cloud, onod, worker);
+  const before = await cloud.everything();
+  for (const [session, project] of [["nobody", id], [worker.session, other.id], [worker.session, id]]) {
+    const answers = await lookUp(onod, session, project, PROJECT, aboutAgent(worker), aboutPrompt(worker));
+    assert.equal(answers?.[2].submission.state, project === id && session === worker.session ? "completed" : undefined);
+    assert.deepEqual(await cloud.everything(), before, `${session} in ${project}`);
+  }
+});
+
+test("a session that has ended is told nothing, also if nobody has archived it", async t => {
+  const { worker: cloud, onod, crew: [worker] } = await team(t);
+  const id = await projectOf(cloud);
+  assert.equal((await lookUp(onod, worker.session, id, PROJECT)).length, 1);
+  worker.end();
+  await acknowledged(onod);
+  assert.equal((await cloud.tool("agents_get", { agentId: worker.agentId })).agent.status, "unavailable");
+  assert.equal(await lookUp(onod, worker.session, id, PROJECT), null);
+});
+
+test("one question has a limit, and nothing of a longer one is looked at", () => {
+  // onod keeps to the same one: see a_record_with_many_starts_is_asked_about_in_parts in crates/onod/tests/handoff.rs.
+  const read = count => parseHostMessage(JSON.stringify({
+    type: "look_up", request: "r", session: "s", project: "p", wanted: Array.from({ length: count }, () => PROJECT),
+  }));
+  assert.equal(read(100).wanted.length, 100);
+  assert.throws(() => read(101), /message\.wanted must be a list of at most 100/);
+});
+
 test("onod is told that this worker takes the question, and can ask with nothing but these tools", () => {
   const read = message => parseHostMessage(JSON.stringify({ type: "look_up", request: "r", session: "s", project: "p", ...message }));
   assert.deepEqual(read({ wanted: [{ ...PROJECT, projectId: "q" }] }), { type: "look_up", request: "r", session: "s", project: "p", wanted: [PROJECT] });

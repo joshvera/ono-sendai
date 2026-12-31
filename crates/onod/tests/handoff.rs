@@ -25,7 +25,7 @@ use onod::{
     process::ProcessIdentity,
     worker::WorkerStatus,
 };
-use records::{OTHER, PROJECT, Repository, SCOPE, offer, text};
+use records::{OTHER, PROJECT, Repository, SCOPE, offer, prompt, text};
 use rex_server::RexServer;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -276,6 +276,55 @@ fn an_answer_that_breaks_off_leaves_the_rest_unknown_and_says_why() {
     let status = status(&repository, &mut short).unwrap();
     let prompt = status.record.unwrap().starts.remove(0).prompt.unwrap();
     assert_eq!(prompt.state, PromptState::Unknown);
+}
+
+/// The worker takes a hundred at once, and hangs up on the whole host if there are more.
+#[test]
+fn a_record_with_many_starts_is_asked_about_in_parts() {
+    let dir = Directory::create();
+    let repository = Repository::new(&dir.0.join("records.git"));
+    let starts = (1..=250).map(|number| prompt(1, number, "mac:s")).collect();
+    repository
+        .publish_with(&id(PROJECT), 1, vec![], starts)
+        .unwrap();
+    let answers = |numbers: std::ops::RangeInclusive<u32>| -> Vec<Value> {
+        let answer = |number| {
+            let mut answer = submission("completed");
+            answer["submission"]["requestId"] = json!(format!("prompt-{number}"));
+            answer
+        };
+        numbers.map(answer).collect()
+    };
+    let states = |status: Status| -> Vec<PromptState> {
+        let starts = status.record.unwrap().starts.into_iter();
+        starts.map(|start| start.prompt.unwrap().state).collect()
+    };
+
+    let (first, second, third) = (answers(1..=100), answers(101..=200), answers(201..=250));
+    let mut ono = Script::new(vec![
+        Ok(vec![project()]),
+        Ok(first.clone()),
+        Ok(second),
+        Ok(third),
+    ]);
+    let all = states(status(&repository, &mut ono).unwrap());
+    let sizes: Vec<_> = ono.asked.iter().map(Vec::len).collect();
+    assert_eq!(sizes, [1, 100, 100, 50]);
+    assert_eq!(all, [PromptState::TurnEnded; 250]);
+
+    // What was answered before the connection broke stays known, and no more is asked.
+    let broke = Err(Unanswered::Because("the connection broke".into()));
+    let mut ono = Script::new(vec![Ok(vec![project()]), Ok(first.clone()), broke]);
+    let part = status(&repository, &mut ono).unwrap();
+    assert!(part.notes.iter().any(|note| note.contains("broke")));
+    let part = states(part);
+    assert_eq!(part[..100], [PromptState::TurnEnded; 100]);
+    assert_eq!(part[100..], [PromptState::Unknown; 150]);
+    assert_eq!(ono.asked.len(), 3);
+
+    let mut ono = Script::new(vec![Ok(vec![project()]), Ok(first), Err(Unanswered::Moved)]);
+    let moved = status(&repository, &mut ono).unwrap_err();
+    assert_eq!(moved, Untold::Refused(Refused::Moved));
 }
 
 /// ono goes on naming a session that has ended.

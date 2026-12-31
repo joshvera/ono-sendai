@@ -29,6 +29,17 @@ pub fn text(locator: &str, sha256: Digest) -> ContentRef {
     let locator = Locator::try_from(locator).unwrap();
     ContentRef { locator, sha256 }
 }
+/// A start of this revision, by a prompt with this number.
+pub fn prompt(revision: u32, number: u32, session: &str) -> Start {
+    Start {
+        id: StartId::try_from(format!("start-{number}")).unwrap(),
+        against: Revision::new(revision).unwrap(),
+        how: How::Prompt {
+            session: SessionAddress::try_from(session).unwrap(),
+            request: RequestId::try_from(format!("prompt-{number}")).unwrap(),
+        },
+    }
+}
 pub fn task(project: &ProjectId) -> Task {
     Task {
         project: project.clone(),
@@ -79,6 +90,17 @@ impl Repository {
         offers: Vec<ContentRef>,
         prompts: Option<&str>,
     ) -> Result<Receipt, String> {
+        let new = prompts.map(|session| prompt(revision, revision, session));
+        self.publish_with(project, revision, offers, new.into_iter().collect())
+    }
+    /// The same with any number of new starts.
+    pub fn publish_with(
+        &self,
+        project: &ProjectId,
+        revision: u32,
+        offers: Vec<ContentRef>,
+        new: Vec<Start>,
+    ) -> Result<Receipt, String> {
         let store = self.store();
         let task = task(project);
         let before = match store.read(&task, &[], Timestamp(1)) {
@@ -90,16 +112,7 @@ impl Repository {
             .as_ref()
             .map(|latest| latest.record.contents().starts.clone())
             .unwrap_or_default();
-        if let Some(session) = prompts {
-            starts.push(Start {
-                id: StartId::try_from(format!("start-{revision}")).unwrap(),
-                against: Revision::new(revision).unwrap(),
-                how: How::Prompt {
-                    session: SessionAddress::try_from(session).unwrap(),
-                    request: RequestId::try_from(format!("prompt-{revision}")).unwrap(),
-                },
-            });
-        }
+        starts.extend(new);
         let note = text("notes/evidence.md", offer(9));
         let next = Contents {
             owner: Role::Orchestrator,

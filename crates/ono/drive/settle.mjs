@@ -6,6 +6,7 @@
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { breaking } from "../../../packages/ono-worker/test/support/breaking.mjs";
 import { Onod } from "../../../packages/ono-worker/test/support/onod.ts";
 import { accessFor, bundled, eventually, tokenOf, Worker } from "../../../packages/ono-worker/test/support/worker.mjs";
 
@@ -36,23 +37,7 @@ const size = models[model];
 if (!size) throw new Error("unknown model " + model);
 const inWorker = broken[fault];
 
-const breaking = ([path, before, after]) => ({
-  name: "break-a-rule",
-  setup(build) {
-    let isBroken = false;
-    build.onLoad({ filter: /\.ts$/ }, ({ path: found }) => {
-      if (!found.endsWith("/" + path)) return undefined;
-      const source = readFileSync(found, "utf8");
-      if (source.split(before).length !== 2) throw new Error("stale mutation " + fault);
-      isBroken = true;
-      return { contents: source.replace(before, () => after), loader: "ts" };
-    });
-    build.onEnd(() => {
-      if (!isBroken) throw new Error("nothing was broken for " + fault);
-    });
-  },
-});
-const script = await bundled("../../src/index.ts", inWorker ? [breaking(inWorker)] : []);
+const script = await bundled("../../src/index.ts", inWorker ? [breaking(fault, inWorker)] : []);
 
 // ─── The programs ────────────────────────────────────────────────────────────
 

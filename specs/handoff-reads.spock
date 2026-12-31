@@ -1,7 +1,8 @@
 // What an agent is told by `status` and `pending`, the two reading tools of `ono_handoff` (RFD 0016, section 6, and RFD 0017,
 // section 3). The code is `onod::handoff` and `Store::read_through` in crates/ono-handoff. How the history of a task is checked is
 // specs/handoff-store.spock, and what an answer of ono proves is specs/handoff-recovery.spock and specs/handoff-answers.spock.
-// Both are taken from there. This is about what the tools add:
+// Both are taken from there. Whom ono-worker answers, and about which agents, is specs/handoff-lookups.spock. This is about what the
+// tools add:
 //
 // - whose call is answered, and about which project
 // - for which offer a start was made: the one that its own revision names, and not that of the latest

@@ -4,7 +4,7 @@ import type {
   ActiveHold, AttemptKey, AttemptState, BusyState, Clear, Commands, ContractError, DeliveryResult, Effect, Event, FailureCause,
   FoundAgent, Harness, HoldKey, HostFeature, HostReport, HostResult, Input, Lifecycle, ReportState, RestartAnswer, StopResult, Unresolved, Written,
 } from "ono-otp/contract";
-import { count, flag, integer, isRecord, json, list, Malformed, nullable, object, oneOf, optional, record, text } from "#worker/parse";
+import { atMost, count, flag, integer, isRecord, json, list, Malformed, nullable, object, oneOf, optional, record, text } from "#worker/parse";
 import type { Parse } from "#worker/parse";
 import type { UnresolvedView } from "#worker/view";
 
@@ -22,6 +22,8 @@ export type Wanted =
   | { tool: "agents_get"; agentId: string }
   | { tool: "agents_submission"; agentId: string; submissionId: string };
 export type LookUp = { session: string; project: string; wanted: readonly Wanted[] };
+/** In one `look_up`. onod asks again for the rest: see MOST_LOOK_UPS in crates/onod/src/handoff.rs. */
+export const MOST_LOOK_UPS = 100;
 
 /** From onod. */
 export type HostMessage =
@@ -274,7 +276,7 @@ export function parseHostMessage(source: string): HostMessage {
     case "decide": return { type: from.type, ...object({ request: text, decision })(value, at) };
     case "restart": return { type: from.type, ...object({ request: text, session: text, apply: flag })(value, at) };
     case "look_up": return { type: from.type, ...object({
-      request: text, session: text, project: text, wanted: list(wanted),
+      request: text, session: text, project: text, wanted: atMost(MOST_LOOK_UPS, wanted),
     })(value, at) };
     case "elicit_result": return { type: from.type, ...object({ request: text, answer })(value, at) };
     default: throw new Malformed(`unknown message type ${JSON.stringify(from.type)}`);

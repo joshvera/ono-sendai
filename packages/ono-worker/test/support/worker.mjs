@@ -36,9 +36,9 @@ const GRANTS = [
 export const tokenOf = (account, role, host = "") => `token-${account}-${role}-${host}`;
 const sha256 = text => createHash("sha256").update(text).digest("hex");
 const accessOf = grants => JSON.stringify(grants.map(grant => ({ ...grant, sha256: sha256(tokenOf(grant.account, grant.role, grant.host)) })));
-/** For accounts of the caller's own, each with one host. */
-export const accessFor = accounts => accessOf(accounts.flatMap(account =>
-  [{ account, role: "mcp" }, { account, role: "viewer" }, { account, role: "host", host: "mac" }]));
+/** For accounts of the caller's own, each with these hosts. */
+export const accessFor = (accounts, hosts = ["mac"]) => accessOf(accounts.flatMap(account =>
+  [{ account, role: "mcp" }, { account, role: "viewer" }, ...hosts.map(host => ({ account, role: "host", host }))]));
 const ACCESS = accessOf(GRANTS);
 
 /** Rounds of `eventually` take about 10 ms. One that takes longer than this was held up. */

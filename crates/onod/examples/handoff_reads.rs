@@ -3,7 +3,7 @@
 //! Real are the configuration, the repository with its records, the log with the session, the
 //! processes that call, and all that `onod::handoff` does with them. The driver plays ono. How
 //! onod asks the worker is in `tests/handoff.rs`, and how the worker answers in
-//! `packages/ono-worker/test/lookup.test.mjs`.
+//! `specs/handoff-lookups.spock` and `packages/ono-worker/test/lookup.test.mjs`.
 #[path = "../tests/common/mod.rs"]
 mod common;
 #[path = "../tests/common/family.rs"]

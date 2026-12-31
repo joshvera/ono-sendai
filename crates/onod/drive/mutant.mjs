@@ -47,6 +47,7 @@ const files = {
   handoff: "crates/onod/src/handoff.rs",
   handoffView: "crates/onod/src/handoff/view.rs",
   offer: "crates/ono-handoff/src/offer.rs",
+  handoffFacts: "crates/ono-handoff/src/facts.rs",
   handoffStore: "crates/ono-handoff/src/store.rs",
   handoffPending: "crates/ono-handoff/src/pending.rs",
 };
@@ -73,7 +74,7 @@ const rules = {
   // Then nothing is open in it.
   a_store_that_nobody_named_is_made: ["handoff", "let store = store.ok_or_else(|| Untold::NoStore(project.clone()))?;", 'let made = state.join("made.git"); let store = store.unwrap_or(&made); let _ = std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(&made).status();'],
   a_store_that_is_gone_is_made_anew: ["handoff", "GitStore::open(store).map_err(", 'if !store.exists() { let _ = std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(store).status(); }\n    GitStore::open(store).map_err('],
-  a_taken_prompt_reads_as_cleared: ["handoffView", "if !holds.contains(&start) {", "if false {"],
+  a_taken_prompt_reads_as_cleared: ["handoffFacts", "if !has_answered || !is_clear(", "if !is_clear("],
   a_waiting_prompt_reads_as_taken: ["handoffView", "PromptFact::Queued => (PromptState::Queued,", "PromptFact::Queued => (PromptState::Taken,"],
   an_unasked_prompt_waits: ["handoffView", "PromptFact::Unknown(why) => (PromptState::Unknown,", "PromptFact::Unknown(why) => (PromptState::Queued,"],
   // What an agent reports of its turn, from RFD 0013. The last eight, and `a_blocked_turn_takes_no_report`, are not in its list of mutants: rules that it only states.

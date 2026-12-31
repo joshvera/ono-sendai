@@ -30,6 +30,10 @@ export const optional = <T>(inner: Parse<T>): Parse<T | undefined> => (value, at
 export const list = <T>(item: Parse<T>): Parse<T[]> => (value, at) =>
   Array.isArray(value) ? value.map((entry: unknown, index) => item(entry, `${at}[${index}]`)) : fail(at, "a list");
 
+/** Nothing of a longer one is looked at. */
+export const atMost = <T>(most: number, item: Parse<T>): Parse<T[]> => (value, at) =>
+  Array.isArray(value) && value.length > most ? fail(at, `a list of at most ${most}`) : list(item)(value, at);
+
 /** Fields not named here are dropped, so that a newer sender can add some. */
 export const object = <T extends object>(fields: { [K in keyof T]: Parse<T[K]> }): Parse<T> => (value, at) => {
   const from = record(value, at);

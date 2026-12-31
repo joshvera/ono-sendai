@@ -3,6 +3,8 @@
 //!
 //! There is no way to ask a project yet (section 10), so whatever only a project knows is unknown here. Every task is held then,
 //! and none leaves the list. There are no heads to compare with either (section 9), so no answer is called verified.
+#[cfg(test)]
+mod tests;
 mod view;
 
 pub use view::*;
@@ -175,10 +177,14 @@ pub enum Unanswered {
     Because(String),
 }
 
+/// How much the worker takes at once: see `MOST_LOOK_UPS` in packages/ono-worker/src/protocol.ts. It hangs up on the whole host if
+/// there is more, and a record can have any number of starts.
+const MOST_LOOK_UPS: usize = 100;
+
 /// The way to ono, for one call.
 pub trait Ono {
     fn now(&mut self) -> Timestamp;
-    /// One answer for each, in their order.
+    /// One answer for each, in their order. No more than [`MOST_LOOK_UPS`] of them.
     fn look_up(&mut self, wanted: Vec<Wanted>) -> Result<Vec<Value>, Unanswered>;
 }
 
@@ -302,13 +308,19 @@ fn ask(latest: &Latest, ono: &mut impl Ono) -> Result<(OnoFacts, Option<String>)
     });
     let (ids, prompts): (Vec<_>, Vec<_>) = prompts.unzip();
     let wanted: Vec<_> = holder.into_iter().chain(prompts).collect();
-    if wanted.is_empty() {
-        return Ok((facts, None));
+    let mut replies = Vec::new();
+    let mut unanswered = None;
+    for part in wanted.chunks(MOST_LOOK_UPS) {
+        match look_up(part.to_vec())? {
+            Ok(answered) => replies.extend(answered),
+            // What was answered before that stays known.
+            Err(why) => {
+                unanswered = Some(why);
+                break;
+            }
+        }
     }
-    let mut replies = match look_up(wanted)? {
-        Ok(replies) => replies.into_iter(),
-        Err(why) => return Ok((facts, Some(why))),
-    };
+    let mut replies = replies.into_iter();
     if has_holder {
         facts.holder = replies.next();
     }
@@ -320,5 +332,5 @@ fn ask(latest: &Latest, ono: &mut impl Ono) -> Result<(OnoFacts, Option<String>)
         busy: Busy::Unknown,
     };
     facts.starts = ids.into_iter().zip(replies.map(about)).collect();
-    Ok((facts, None))
+    Ok((facts, unanswered))
 }

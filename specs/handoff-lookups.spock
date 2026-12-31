@@ -1,0 +1,569 @@
+// Whom ono-worker answers when onod asks something for an agent that reads the record of a task (`look_up`, RFD 0017, section 3), and
+// about what. The code is `Account.#lookUp` and packages/ono-worker/src/lookup.ts. What onod does with the answer, and who may read at
+// all, is specs/handoff-reads.spock.
+//
+// Why ono-worker has rules of its own for that: a record names agents and prompts, and whoever writes one can put any address into it. onod
+// passes that on. And a host can ask whatever it likes. So neither the session that asks nor the agent that is asked about is what it
+// seems before ono-worker has looked:
+//
+// - The session is one of the host that asks. It lives, and it is in the project that the host names, by what ono-worker knows now.
+// - An agent outside of that project is as unknown as one that was never there, and so are its prompts. In the project it is known on
+//   every host, and also after it has ended or was archived, since an open task can name it.
+// - A look-up stores nothing. `agents_submission` makes an `[ono record]` of each turn that is over, which is a write.
+// - Nothing is looked at for whoever is refused.
+//
+// There are two hosts, two projects and three agents: Asker and Mate on Mac, and Far on Linux. Mate and Far can have finished a prompt.
+// A look-up is one step with one question in it. An answer is that of the last step, and `Silence` after a step without one.
+//
+// Taken for granted: a connection is that of the host that it says. Each host has a token of its own.
+//
+// Not here: several questions in one message, how many there may be, and what is left out of an answer. That is in
+// packages/ono-worker/test/lookup.test.mjs. Neither is an agent that moves while it is answered: all answers are from the one state in
+// which it was allowed to ask.
+
+type Host =
+    | Mac
+    | Linux
+
+type Project =
+    | Mine
+    | Other
+
+type Who =
+    | Asker
+    | Mate
+    | Far
+    | Nobody
+
+type Life =
+    | Lives
+    // It is archived, and its tab is still open. Only Asker is seen like that.
+    | Leaves
+    | Ended
+    | Archived
+
+struct Agent {
+    project: Option<Project>,
+    life: Life,
+    has_finished: Bool,
+}
+
+type Question =
+    | WhatProject
+    | WhichAgent(Who)
+    | WhichPrompt(Who)
+
+type Answer =
+    | Silence
+    // It is not said why.
+    | Refused
+    | IsProject(Project)
+    | UnknownAgent
+    | UnknownPrompt
+    | IsAgent(Life)
+    | HasFinished
+
+// Each is a rule of the code. A control turns one off.
+const ONLY_WHO_LIVES: Bool;
+const NOT_WHO_LEAVES: Bool;
+const ONLY_ITS_OWN_HOST: Bool;
+const ONLY_WHERE_IT_IS_NOW: Bool;
+const KEEPS_TO_THE_PROJECT: Bool;
+const KEEPS_PROMPTS_TO_THE_PROJECT: Bool;
+const KNOWS_WHOEVER_WAS_THERE: Bool;
+const ONLY_READS: Bool;
+const CHECKS_FIRST: Bool;
+// No rule: Asker neither ends nor moves. Otherwise it is soon gone in a drive, and little is seen of the others.
+const ASKER_STAYS: Bool;
+
+struct Machine {
+    asker: Agent,
+    mate: Agent,
+    far: Agent,
+    answer: Answer,
+    // Whether the last step was a look-up and changed anything that ono-worker has stored.
+    has_stored: Bool,
+    // Only for the rules below: the call that `answer` is to.
+    host: Host,
+    by: Who,
+    of: Project,
+    question: Question,
+}
+
+impl Machine {
+    action init() -> Machine {
+        Machine {
+            asker: Agent { project: Some(Mine), life: Lives, has_finished: false },
+            mate: Agent { project: Some(Mine), life: Lives, has_finished: false },
+            far: Agent { project: Some(Other), life: Lives, has_finished: false },
+            answer: Silence,
+            has_stored: false,
+            host: Mac,
+            by: Nobody,
+            of: Mine,
+            question: WhatProject,
+        }
+    }
+
+    fn quiet(self) -> Machine {
+        Machine {
+            ..self,
+            answer: Silence,
+            has_stored: false,
+            host: Mac,
+            by: Nobody,
+            of: Mine,
+            question: WhatProject,
+        }
+    }
+
+    fn agent(self, who: Who) -> Option<Agent> {
+        match who {
+            Asker => Some(self.asker),
+            Mate => Some(self.mate),
+            Far => Some(self.far),
+            Nobody => None,
+        }
+    }
+
+    fn with(self, who: Who, agent: Agent) -> Machine {
+        match who {
+            Asker => Machine {
+                ..self.quiet(),
+                asker: agent,
+            },
+            Mate => Machine {
+                ..self.quiet(),
+                mate: agent,
+            },
+            Far => Machine {
+                ..self.quiet(),
+                far: agent,
+            },
+            Nobody => self.quiet(),
+        }
+    }
+
+    // Also one that has ended: that changes what may be said of it.
+    action moves(self, who: Who, to: Option<Project>) -> Machine {
+        match self.agent(who) {
+            None => {
+                require false;
+                self
+            }
+            Some(agent) => {
+                require agent.project != to && !(ASKER_STAYS && who == Asker);
+                self.with(
+                    who,
+                    Agent {
+                        ..agent,
+                        project: to,
+                    }
+                )
+            }
+        }
+    }
+
+    action finishes_a_prompt(self, who: Who) -> Machine {
+        match self.agent(who) {
+            None => {
+                require false;
+                self
+            }
+            Some(agent) => {
+                require who != Asker && agent.life == Lives && !agent.has_finished;
+                self.with(
+                    who,
+                    Agent {
+                        ..agent,
+                        has_finished: true,
+                    }
+                )
+            }
+        }
+    }
+
+    action ends(self, who: Who) -> Machine {
+        match self.agent(who) {
+            None => {
+                require false;
+                self
+            }
+            Some(agent) => {
+                require (agent.life == Lives || agent.life == Leaves)
+                && !(ASKER_STAYS && who == Asker);
+                self.with(
+                    who,
+                    Agent {
+                        ..agent,
+                        life: if agent.life == Leaves { Archived } else { Ended },
+                    }
+                )
+            }
+        }
+    }
+
+    action is_archived(self, who: Who) -> Machine {
+        match self.agent(who) {
+            None => {
+                require false;
+                self
+            }
+            Some(agent) => {
+                require (agent.life == Lives || agent.life == Ended)
+                && !(ASKER_STAYS && who == Asker);
+                self.with(
+                    who,
+                    Agent {
+                        ..agent,
+                        life: if who == Asker && agent.life == Lives { Leaves } else { Archived },
+                    }
+                )
+            }
+        }
+    }
+
+    fn host_of(self, who: Who) -> Host {
+        if who == Far { Linux } else { Mac }
+    }
+
+    // Whether this session may ask about this project from this host, as the code has it.
+    fn may_ask(self, host: Host, by: Who, of: Project) -> Bool {
+        match self.agent(by) {
+            None => false,
+            Some(agent) => (self.host_of(by) == host || !ONLY_ITS_OWN_HOST)
+            && (
+                agent.life == Lives || agent.life == Leaves && !NOT_WHO_LEAVES
+                || agent.life == Ended && !ONLY_WHO_LIVES
+            )
+            && (agent.project == Some(of) || !ONLY_WHERE_IT_IS_NOW),
+        }
+    }
+
+    // None if it is as if it was not there.
+    fn known(self, who: Who, of: Project, keeps_to_it: Bool) -> Option<Agent> {
+        match self.agent(who) {
+            None => None,
+            Some(agent) => if keeps_to_it
+            && agent.project != Some(of)
+            || !KNOWS_WHOEVER_WAS_THERE && agent.life != Lives {
+                None
+            } else {
+                Some(agent)
+            },
+        }
+    }
+
+    fn found(self, of: Project, question: Question) -> Answer {
+        match question {
+            WhatProject => IsProject(of),
+            WhichAgent(who) => match self.known(who, of, KEEPS_TO_THE_PROJECT) {
+                None => UnknownAgent,
+                // Of one that leaves no more is said than that it is archived.
+                Some(agent) => IsAgent(if agent.life == Leaves { Archived } else { agent.life }),
+            },
+            WhichPrompt(who) => match self.known(who, of, KEEPS_PROMPTS_TO_THE_PROJECT) {
+                None => UnknownAgent,
+                Some(agent) => if agent.has_finished { HasFinished } else { UnknownPrompt },
+            },
+        }
+    }
+
+    // Of one session of a team there is nothing new to see in another, so Mate does not ask.
+    action asks(self, host: Host, by: Who, of: Project, question: Question) -> Machine {
+        require by != Mate;
+        let may = self.may_ask(host, by, of);
+        let found = self.found(of, question);
+        Machine {
+            ..self,
+            answer: if may { found } else { Refused },
+            has_stored: !ONLY_READS && (may || !CHECKS_FIRST) && found == HasFinished,
+            host,
+            by,
+            of,
+            question,
+        }
+    }
+
+    // As onod asks as long as nothing has changed behind its back. In a drive few of the calls above are answered at all.
+    action asker_asks(self, question: Question) -> Machine {
+        match self.asker.project {
+            None => {
+                require false;
+                self
+            }
+            Some(of) => self.asks(Mac, Asker, of, question),
+        }
+    }
+
+    action next(self) -> Machine {
+        any {
+            any question: Question {
+                self.asker_asks(question)
+            },
+            any who: Who {
+                any to: Option<Project> {
+                    self.moves(who, to)
+                },
+                self.finishes_a_prompt(who),
+                self.ends(who),
+                self.is_archived(who),
+            },
+            any host: Host {
+                any by: Who {
+                    any of: Project {
+                        any question: Question {
+                            self.asks(host, by, of, question)
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    fn is_answered(self) -> Bool {
+        self.answer != Silence && self.answer != Refused
+    }
+
+    fn asked_about(self) -> Option<Agent> {
+        match self.question {
+            WhatProject => None,
+            WhichAgent(who) => self.agent(who),
+            WhichPrompt(who) => self.agent(who),
+        }
+    }
+
+    // ─── What always holds ───
+
+    fn only_a_living_agent_of_that_host_and_project_is_answered(self) -> Bool {
+        !self.is_answered()
+        || self.host_of(self.by) == self.host
+        && match self.agent(self.by) {
+            None => false,
+            Some(agent) => agent.life == Lives && agent.project == Some(self.of),
+        }
+    }
+
+    // `UnknownPrompt` says that there is such an agent.
+    fn nothing_is_said_of_an_agent_elsewhere(self) -> Bool {
+        !self.is_answered()
+        || self.answer == UnknownAgent
+        || match self.asked_about() {
+            None => self.answer == IsProject(self.of),
+            Some(agent) => agent.project == Some(self.of),
+        }
+    }
+
+    // Otherwise its starts would be held for no reason.
+    fn whoever_is_in_the_project_is_known(self) -> Bool {
+        self.answer != UnknownAgent
+        || match self.asked_about() {
+            None => true,
+            Some(agent) => agent.project != Some(self.of),
+        }
+    }
+
+    fn nothing_is_stored(self) -> Bool {
+        !self.has_stored
+    }
+
+    // Weaker than the one before. It is what is left if a look-up does write.
+    fn whoever_is_refused_leaves_no_trace(self) -> Bool {
+        self.answer != Refused || !self.has_stored
+    }
+
+    // ─── What is claimed never to happen, and does ───
+
+    fn nobody_is_known_on_another_host(self) -> Bool {
+        self.question != WhichPrompt(Far) || self.by != Asker || self.answer != HasFinished
+    }
+
+    fn nobody_is_known_after_the_end(self) -> Bool {
+        self.answer != IsAgent(Ended) && self.answer != IsAgent(Archived)
+    }
+}
+
+model look_ups {
+    const ONLY_WHO_LIVES = true;
+    const NOT_WHO_LEAVES = true;
+    const ONLY_ITS_OWN_HOST = true;
+    const ONLY_WHERE_IT_IS_NOW = true;
+    const KEEPS_TO_THE_PROJECT = true;
+    const KEEPS_PROMPTS_TO_THE_PROJECT = true;
+    const KNOWS_WHOEVER_WAS_THERE = true;
+    const ONLY_READS = true;
+    const CHECKS_FIRST = true;
+    const ASKER_STAYS = false;
+    init = Machine::init;
+    next = Machine::next;
+    invariants = [
+        Machine::only_a_living_agent_of_that_host_and_project_is_answered,
+        Machine::nothing_is_said_of_an_agent_elsewhere,
+        Machine::whoever_is_in_the_project_is_known,
+        Machine::nothing_is_stored,
+        Machine::whoever_is_refused_leaves_no_trace,
+    ];
+    deadlock = false;
+}
+
+model look_ups_by_one_who_stays {
+    ..look_ups;
+    const ASKER_STAYS = true;
+}
+
+// Each drops one rule.
+
+model an_ended_session_is_answered {
+    ..look_ups;
+    const ONLY_WHO_LIVES = false;
+    expect = invariant(Machine::only_a_living_agent_of_that_host_and_project_is_answered);
+}
+
+model an_archived_session_is_answered {
+    ..look_ups;
+    const NOT_WHO_LEAVES = false;
+    expect = invariant(Machine::only_a_living_agent_of_that_host_and_project_is_answered);
+}
+
+model any_host_asks_for_any_session {
+    ..look_ups;
+    const ONLY_ITS_OWN_HOST = false;
+    expect = invariant(Machine::only_a_living_agent_of_that_host_and_project_is_answered);
+}
+
+model a_session_asks_about_any_project {
+    ..look_ups;
+    const ONLY_WHERE_IT_IS_NOW = false;
+    expect = invariant(Machine::only_a_living_agent_of_that_host_and_project_is_answered);
+}
+
+model any_agent_is_known {
+    ..look_ups;
+    const KEEPS_TO_THE_PROJECT = false;
+    expect = invariant(Machine::nothing_is_said_of_an_agent_elsewhere);
+}
+
+model any_prompt_is_known {
+    ..look_ups;
+    const KEEPS_PROMPTS_TO_THE_PROJECT = false;
+    expect = invariant(Machine::nothing_is_said_of_an_agent_elsewhere);
+}
+
+model whoever_has_ended_is_unknown {
+    ..look_ups;
+    const KNOWS_WHOEVER_WAS_THERE = false;
+    expect = invariant(Machine::whoever_is_in_the_project_is_known);
+}
+
+model a_look_up_makes_a_record {
+    ..look_ups;
+    const ONLY_READS = false;
+    expect = invariant(Machine::nothing_is_stored);
+}
+
+// As long as nothing is written, the order cannot be seen from outside. So this takes two faults at once.
+model a_look_up_comes_before_the_check {
+    ..look_ups;
+    const ONLY_READS = false;
+    const CHECKS_FIRST = false;
+    invariants = [Machine::whoever_is_refused_leaves_no_trace];
+    expect = invariant(Machine::whoever_is_refused_leaves_no_trace);
+}
+
+// With the first of the two alone, whoever is refused still leaves nothing.
+model a_record_only_for_whoever_may_ask {
+    ..look_ups;
+    const ONLY_READS = false;
+    invariants = [Machine::whoever_is_refused_leaves_no_trace];
+}
+
+// Each shows that a case is reached.
+
+model an_agent_on_another_host_is_known {
+    ..look_ups;
+    invariants = [Machine::nobody_is_known_on_another_host];
+    expect = invariant(Machine::nobody_is_known_on_another_host);
+}
+
+model an_agent_that_has_ended_is_known {
+    ..look_ups;
+    invariants = [Machine::nobody_is_known_after_the_end];
+    expect = invariant(Machine::nobody_is_known_after_the_end);
+}
+
+// The shipped worker in workerd, with its storage. The driver has the two hosts and their tabs.
+test look_ups_drive {
+    model = look_ups;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-worker/drive/lookups.mjs";
+    args = ["look_ups"];
+    // The driver tells the answer, and whether anything was stored. The rest of the state is what it was made to be.
+    coverage = partial;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = ok;
+}
+
+test look_ups_by_one_who_stays_drive {
+    ..look_ups_drive;
+    model = look_ups_by_one_who_stays;
+    args = ["look_ups_by_one_who_stays"];
+}
+
+// Each of these breaks one rule in the worker as it is bundled (packages/ono-worker/drive/lookups.mjs).
+
+test an_ended_session_is_answered_drive {
+    ..look_ups_drive;
+    args = ["look_ups", "an_ended_session_is_answered"];
+    expect = diverges;
+}
+
+test an_archived_session_is_answered_drive {
+    ..look_ups_drive;
+    args = ["look_ups", "an_archived_session_is_answered"];
+    expect = diverges;
+}
+
+test any_host_asks_for_any_session_drive {
+    ..look_ups_drive;
+    args = ["look_ups", "any_host_asks_for_any_session"];
+    expect = diverges;
+}
+
+test a_session_asks_about_any_project_drive {
+    ..look_ups_drive;
+    args = ["look_ups", "a_session_asks_about_any_project"];
+    expect = diverges;
+}
+
+test any_agent_is_known_drive {
+    ..look_ups_drive;
+    args = ["look_ups", "any_agent_is_known"];
+    expect = diverges;
+}
+
+test any_prompt_is_known_drive {
+    ..look_ups_drive;
+    args = ["look_ups", "any_prompt_is_known"];
+    expect = diverges;
+}
+
+test whoever_has_ended_is_unknown_drive {
+    ..look_ups_by_one_who_stays_drive;
+    args = ["look_ups_by_one_who_stays", "whoever_has_ended_is_unknown"];
+    expect = diverges;
+}
+
+test a_look_up_makes_a_record_drive {
+    ..look_ups_drive;
+    args = ["look_ups", "a_look_up_makes_a_record"];
+    expect = diverges;
+}
+
+test a_look_up_comes_before_the_check_drive {
+    ..look_ups_drive;
+    args = ["look_ups", "a_look_up_comes_before_the_check"];
+    expect = diverges;
+}

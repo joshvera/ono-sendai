@@ -312,16 +312,15 @@ export class Account extends DurableObject {
   }
 
   /**
-   * For an agent that reads the record of a task. null if it is not in that project, by what is known once the answers are there:
-   * it can have gone to another one since onod was told.
+   * For an agent that reads the record of a task. null if that agent does not live or is not in that project: it can have gone to another
+   * one since onod was told. Nothing is looked at before that is known. The answers are from the same state, so they are what this
+   * agent could know at that moment, also if it moves before they are there.
    */
   async #lookUp(host: string, asked: LookUp) {
-    const refuse = { ok: false, error: { code: "unsupported", reason: "Here ono is only read." } } as const;
-    const answers = await lookUp(new AccountOtp({
-      machine: this.#machine, run: () => refuse, ask: async () => refuse, history: async () => refuse,
-    }), asked);
+    const { state } = this.#machine;
     const worker = this.#workerOn(host, asked.session);
-    return worker && !worker.archived && worker.assignment.projectId === asked.project ? answers : null;
+    if (!worker || worker.ended || worker.archived || worker.assignment.projectId !== asked.project) return null;
+    return lookUp(state, asked);
   }
 
   /** For `ono restart`. A host restarts only its own sessions, and an `mcp` token has no way here. */
