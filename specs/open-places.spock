@@ -4,6 +4,10 @@
 // and what is refused, with a number that can change at any time. `Numbers` has where the number comes from, when it ends, and who is told of
 // a raise.
 //
+// The numbers guard against miscounting, and not against going around them. A tab that is moved out of the project or gets a role frees its
+// place, and a wake, a restart, an adoption and a move are never refused. So neither a number nor the total is a bound on how many tabs are open:
+// see `creates_and_moves_go_past_the_number`.
+//
 // Each step is one step of `ono-otp`, which takes one command after the other. Two creates "at once" are two commands before `onod` has
 // answered the first.
 //
@@ -511,6 +515,9 @@ impl Places {
 
 const A_BAD_FILE_LEAVES_THE_LAST_GOOD_NUMBERS: Bool;
 const NUMBERS_RUN_OUT: Bool;
+// One that is well-formed and past its "valid until" when it is read.
+const A_FILE_PAST_ITS_TIME_REPLACES_THE_NUMBERS: Bool;
+const A_FILE_PAST_ITS_TIME_PUBLISHES_NOTHING: Bool;
 const WITHOUT_GOOD_NUMBERS_NOBODY_OPENS: Bool;
 const A_PROJECT_THAT_IS_NOT_NAMED_OPENS_NOTHING: Bool;
 const NUMBERS_ABOVE_THE_TOTAL_ARE_BAD: Bool;
@@ -559,8 +566,10 @@ struct Numbers {
     published: Option<Int>,
     // Project A's. Each waits for whoever has the role, also while that is nobody.
     unread: Map<Lead, Option<Raise>>,
-    // Only to judge by: what holds by rules 6 and 7, and for each lead the number to which the next one has to be compared.
+    // Only to judge by: what holds by rules 6 and 7, the last number that was valid when it was read, and for each lead the number to which the
+    // next one has to be compared.
     holds: Kept,
+    valid: Option<Int>,
     known: Map<Lead, Option<Int>>,
     // What the last step did: a file was published for the source, or a signal was read.
     publishes: Option<Int>,
@@ -577,6 +586,7 @@ impl Numbers {
                 published: None,
                 unread: {l -> None for l: Lead},
                 holds: NeverGood,
+                valid: None,
                 known: {l -> None for l: Lead},
                 publishes: None,
                 reads: None,
@@ -610,6 +620,7 @@ impl Numbers {
             published: None,
             unread: {l -> None for l: Lead},
             holds: NeverGood,
+            valid: None,
             known: {l -> None for l: Lead},
         }
     }
@@ -633,6 +644,17 @@ impl Numbers {
             }
         } else {
             Numbers { ..self.quiet(), kept: if A_BAD_FILE_LEAVES_THE_LAST_GOOD_NUMBERS { self.kept } else { NeverGood } }
+        }
+    }
+
+    // It is what the source says now, so no new tab. The next number is compared with the last one that was valid.
+    action a_file_past_its_time_is_read(self, said: Said) -> Numbers {
+        require self.source != None && self.number(said.a) + self.number(said.b) <= TOTAL;
+        Numbers {
+            ..self.quiet(),
+            kept: if A_FILE_PAST_ITS_TIME_REPLACES_THE_NUMBERS { RanOut(said) } else { self.kept },
+            holds: RanOut(said),
+            published: if A_FILE_PAST_ITS_TIME_PUBLISHES_NOTHING || said.a == None { self.published } else { said.a },
         }
     }
 
@@ -694,6 +716,7 @@ impl Numbers {
         Numbers {
             ..self,
             published: Some(n),
+            valid: Some(n),
             publishes: Some(n),
             unread: {l -> if self.is_told(l) { before.then_waits(l, n) } else { None } for l: Lead},
             known: {l -> match before.known[l] {
@@ -708,7 +731,7 @@ impl Numbers {
         Numbers {
             ..self.quiet(),
             unread: self.unread.update(l, None),
-            known: self.known.update(l, self.published),
+            known: self.known.update(l, self.valid),
             reads: Some(l),
         }
     }
@@ -725,10 +748,13 @@ impl Numbers {
                 self.a_machine_names_a_source(m)
             },
             any a in 0..=TOTAL, b in 0..=TOTAL {
+                self.a_file_past_its_time_is_read(Said { a: Some(a), b: Some(b) }),
                 self.a_file_is_read(Said { a: Some(a), b: Some(b) }, true)
             },
             any n in 0..=TOTAL {
+                self.a_file_past_its_time_is_read(Said { a: None, b: Some(n) }),
                 self.a_file_is_read(Said { a: None, b: Some(n) }, true),
+                self.a_file_past_its_time_is_read(Said { a: Some(n), b: None }),
                 self.a_file_is_read(Said { a: Some(n), b: None }, true),
             },
         }
@@ -776,7 +802,7 @@ impl Numbers {
     // Rule 8. Whoever is told has a raise to hear of if and only if the newest number is above the one that they know.
     fn whoever_should_hear_of_a_raise_does(self) -> Bool {
         all l: Lead {
-            self.is_told(l) ==> match (self.known[l], self.published) {
+            self.is_told(l) ==> match (self.known[l], self.valid) {
                 (Some(k), Some(n)) => if n > k { self.unread[l] == Some(Raise { from: k, to: n }) } else { self.unread[l] == None },
                 (_, _) => self.unread[l] == None,
             }
@@ -786,7 +812,7 @@ impl Numbers {
     // A signal comes only with a number that is above the one before it.
     fn only_a_raise_tells(self, next: Numbers) -> Bool {
         all l: Lead {
-            self.unread[l] == None && next.unread[l] != None ==> match (self.published, next.published) {
+            self.unread[l] == None && next.unread[l] != None ==> match (self.valid, next.valid) {
                 (Some(old), Some(new)) => new > old,
                 (_, _) => false,
             }
@@ -815,7 +841,14 @@ impl Numbers {
 
     fn no_numbers_come_back(self, next: Numbers) -> Bool {
         match (self.holds, next.holds) {
-            (RanOut(old), Good(new)) => !(old == new && old.a == Some(1)),
+            (RanOut(old), Good(new)) => !(old == new && old.a == Some(1) && self.valid == Some(1)),
+            (_, _) => true,
+        }
+    }
+
+    fn no_file_past_its_time_replaces_good_numbers(self, next: Numbers) -> Bool {
+        match (self.holds, next.holds) {
+            (Good(old), RanOut(new)) => !(old != new && old.a == Some(1) && self.unread != {l -> None for l: Lead}),
             (_, _) => true,
         }
     }
@@ -857,6 +890,8 @@ model places {
     // Of `Numbers`.
     const A_BAD_FILE_LEAVES_THE_LAST_GOOD_NUMBERS = true;
     const NUMBERS_RUN_OUT = true;
+    const A_FILE_PAST_ITS_TIME_REPLACES_THE_NUMBERS = true;
+    const A_FILE_PAST_ITS_TIME_PUBLISHES_NOTHING = true;
     const WITHOUT_GOOD_NUMBERS_NOBODY_OPENS = true;
     const A_PROJECT_THAT_IS_NOT_NAMED_OPENS_NOTHING = true;
     const NUMBERS_ABOVE_THE_TOTAL_ARE_BAD = true;
@@ -1049,6 +1084,22 @@ model a_bad_file_ends_the_numbers {
     expect = invariant(Numbers::the_limit_is_what_was_said_last);
 }
 
+model a_file_past_its_time_lets_older_numbers_go_on {
+    ..numbers;
+    const A_FILE_PAST_ITS_TIME_REPLACES_THE_NUMBERS = false;
+    invariants = [Numbers::the_limit_is_what_was_said_last];
+    step_properties = [];
+    expect = invariant(Numbers::the_limit_is_what_was_said_last);
+}
+
+model a_file_past_its_time_counts_as_published {
+    ..numbers;
+    const A_FILE_PAST_ITS_TIME_PUBLISHES_NOTHING = false;
+    invariants = [];
+    step_properties = [Numbers::only_a_raise_tells];
+    expect = step_property(Numbers::only_a_raise_tells);
+}
+
 model numbers_never_run_out {
     ..numbers;
     const NUMBERS_RUN_OUT = false;
@@ -1205,7 +1256,8 @@ model a_restart_in_a_full_project {
     expect = step_property(Places::no_restart_in_a_full_project);
 }
 
-// Rule 5: "a new tab counts until it gets the role". So nobody can open one for a vacant lead here.
+// Rule 5: "a new tab counts until it gets the role". So nobody can create one for a vacant lead here. The last holder can be
+// restarted, a tab that is there can get the role, and a person can open one that is adopted.
 model a_full_project_is_without_a_chief {
     ..places_with_roles;
     invariants = [];
@@ -1263,4 +1315,12 @@ model everybody_waits_for_a_first_good_file {
     invariants = [Numbers::nobody_waits_for_a_first_good_file];
     step_properties = [];
     expect = invariant(Numbers::nobody_waits_for_a_first_good_file);
+}
+
+// Also while a raise is unread, which stays.
+model a_file_past_its_time_replaces_good_numbers {
+    ..numbers;
+    invariants = [];
+    step_properties = [Numbers::no_file_past_its_time_replaces_good_numbers];
+    expect = step_property(Numbers::no_file_past_its_time_replaces_good_numbers);
 }
