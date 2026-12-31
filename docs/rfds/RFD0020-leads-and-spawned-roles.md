@@ -161,7 +161,7 @@ Every place that knows only `{ orchestratorOf }` as a role:
 | `restart.ts`, `upgrade.ts` | The orchestrator's lead counts as one role with two texts |
 | `timers.ts`, `silence.ts`, `wakes.ts` | Take the lead as a reader |
 | `applyRolePatch` (`projects.ts`) | `projects_update` cannot delete a role that is a lead, or add one with the name of a template |
-| `toldWaits`, and `told` and `follow` in `stuck.ts` | They remember what a *project* was told. It has to be the reader's role, or a new lead never hears of a prompt that the old one knew of. The entry of a prompt for a role also has to follow its holder |
+| `toldWaits`, and `told` and `follow` in `stuck.ts` | They remember what a *project* was told. It has to be the reader's role, or a new lead never hears of a prompt that the old one knew of. The entry of a prompt for a role also has to follow its holder. What was told of a stuck prompt stays for each pair of holder and reader, so nobody is told again when a former holder gets the lead back |
 | `supervision.ts`, `agents.ts` in `ono-mcp` | Show and compare the new target |
 | `view.ts` in `ono-worker` | Take `team` out, since the rest of a project is passed on as it is, and count each lead's waiting mail |
 
