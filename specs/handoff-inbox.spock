@@ -1,7 +1,7 @@
 // RFD 0017: an agent offers a task to a role, and whoever holds the role accepts it, declines it or returns a result.
 // Whoever works on it hands in what it did. The rules are those of docs/rfds/RFD0017-role-inbox.md, sections 2 and 9, as they are
-// at 90e6899, and with several roles on one session (RFD 0018). The letters (a) to (l), (r) and (s) are those of its section 4, and
-// (m) to (q) those of section 9.
+// at 90e6899, and with several roles on one session (RFD 0018). The letters (a) to (l) and (r) to (t) are those of its section 4,
+// and (m) to (q) those of section 9.
 //
 // Begins with: no task and no entry. One session holds Research and another one Eng, or nobody does (`BEGINS_VACANT`). With
 // `HAS_A_THIRD_ROLE` the third session holds Ops. Whoever has none of these roles is a worker.
@@ -20,9 +20,9 @@
 // Entries are named by their digests. Here a name is the place in the task's order, from 1, and 0 if there is no entry. That is the
 // same thing as long as no two entries have one digest (`no_two_entries_have_one_digest`).
 //
-// Bounds: three sessions, two or three roles, two tasks, up to six entries for a task, two challenges, three deliveries, two
-// ended sessions, one damage. Not all of these at once: each model names its own. An operation ID is a number, and a new one is the
-// least that is free.
+// Bounds: three sessions (four in one model), two or three roles, two tasks, up to six entries for a task, two challenges, three
+// deliveries, two ended sessions, two changes of a conversation, one damage. Not all of these at once: each model names its own. An
+// operation ID is a number, and a new one is the least that is free.
 // `inbox` shows the ten tasks closed last, and here it is `CLOSED_THAT_SHOW`. A session can deliver ten times for a task, and here it
 // is `DELIVERIES_OF_ONE`. Nothing is claimed beyond.
 //
@@ -32,15 +32,21 @@
 //   connection cannot be overtaken by its earlier self. If it could, one that was refused could still count later.
 // - A session loses its roles in the step that moves it to another project (`refile` in projects.ts). Since RFD 0018 it can have
 //   several (`promote`, `assignRole`), and here it can with `ROLES_COMPOSE`.
-// - A session that goes on with another one's conversation, after `ono restart`, a wake or `agents_create` with its ID, says which
-//   (`resumedFrom`). An erased session is gone from the state, and a chain of these ends there. So `conversation` is new.
+// - `onod` opens a session that goes on with another one only if it has the file of that one and it has ended, and files its ID with
+//   the new one (`resumed` and `follow` in engine.rs, read at 0ba99f8). v0.1.0 did so too.
+// - `agents_delete` with `erase` takes a session out of `ono-otp`. `onod` hears of it only if the session still ran (`remove` in
+//   agents.ts). Then it forgets the file once the end is acknowledged, and that of an agent that a person started a minute after its
+//   end (`sweep`, `forget_the_ended`). It forgets no other. That it keeps those that others go on with is new.
+// - A resume goes on under the same ID of the harness. A copy, `/clear` and `/new` get a new one.
 // - A custom role went on naming a session that has ended, and the orchestrator's became vacant with the end (`end` in roles.ts). Since
 //   RFD 0018 both become vacant. Here the binding always stays, and `role_becomes_vacant` can come next. That has all of it in it.
 // - A session whose deletion fails is not archived any more (`hostResult`), and a project can come back too.
 // - A role that is bound can not be deleted (`applyRolePatch`). That one with open tasks can not either is new.
 //
-// Not here: how `onod` tells agents and processes apart (`TheCaller`), which gets a spec of its own. The bytes of an entry and of a
-// digest, Git, how many entries are kept, and requests with a field too many or too few. No model says that anything ever happens.
+// Not here: how `onod` tells agents and processes apart (`TheCaller`) and how it knows the conversation of a call. That gets a spec
+// of its own. A copy can write here, and so can a conversation that a person has resumed by hand. Section 3 of the RFD refuses some
+// of these. The bytes of an entry and of a digest, Git, how many entries are kept, and requests with a field too many or too few are
+// not here either. No model says that anything ever happens.
 // Of the handoff records of RFD 0016 only their operation IDs are here, and not whether work was started. `Accepted` says who
 // took up which version, a result and a delivery are what somebody says, and nothing more. What a new holder has to find out before
 // a start, and for which offer the work was really done, is not checked by any model here.
@@ -77,8 +83,15 @@ const SESSIONS_CHANGE_PROJECT: Bool;
 // A session can have several roles. Then a new offer and a challenge say in whose name they are (`Paper.role`). Without it nobody
 // has two, the role follows from the session, and it is left out.
 const ROLES_COMPOSE: Bool;
-// A session that has ended goes on in another one, and can be erased before or after that.
+// A session that has ended goes on in others, and sessions are erased and forgotten.
 const SESSIONS_ARE_REPLACED: Bool;
+// How often a session gets another conversation: a new one, a copy, or that of another session.
+const CHANGES: Int;
+// No conversation is copied that sessions of two lines have written in, and no copy gets into another line. There is no rule for
+// these, and in one model it happens.
+const COPIES_STAY_IN_THEIR_LINE: Bool;
+// The older `onod` has no inbox. It is there at first, or comes back after a rollback.
+const HAS_AN_OLDER_ONOD: Bool;
 // A new offer or a challenge can come without its role.
 const LEAVES_THE_ROLE_OUT: Bool;
 const DAMAGES: Int;
@@ -107,13 +120,22 @@ const NOBODY_WRITES_IN_AN_ARCHIVED_PROJECT: Bool;
 const OFFERS_ONLY_TO_A_ROLE_OF_THE_PROJECT: Bool;
 const OFFERS_ONLY_TO_ANOTHER_ROLE: Bool;
 const NOBODY_TAKES_UP_ITS_OWN_OFFER: Bool;
-const AN_OFFER_IS_ALSO_THAT_OF_A_SUCCESSOR: Bool;
-// Each session has the conversation that it belongs to. Otherwise it is found by going back from one session to the one before.
-const THE_CONVERSATION_IS_STORED: Bool;
-// And so has an entry, that of its writer, who can be erased.
-const AN_ENTRY_HAS_THE_CONVERSATION: Bool;
-// It goes on with a session that ono does not know any more, so nobody knows whose offers are its own.
-const THE_UNKNOWN_TAKE_UP_NOTHING: Bool;
+// Its own is what the same line of sessions has offered,
+const COMPARES_THE_FIRST_SESSION: Bool;
+// and what was offered in the same conversation, whichever session had that.
+const COMPARES_THE_CONVERSATION: Bool;
+// That is the one of the call, and not the one that the tab is in when `ono-otp` takes it.
+const TAKES_THE_CONVERSATION_FROM_THE_CALL: Bool;
+// An entry keeps both. Otherwise they are looked up when somebody accepts.
+const AN_ENTRY_KEEPS_WHO_WROTE_IT: Bool;
+// `onod` finds the first session in its own files. Otherwise `ono-otp` does, among the sessions that it has.
+const GOES_BACK_THROUGH_THE_FILES_OF_ONOD: Bool;
+// `onod` forgets no session that another one goes on with.
+const KEEPS_WHOM_OTHERS_GO_ON_WITH: Bool;
+// If one is missing on the way, nobody knows the first. Otherwise the last that is named is taken for it.
+const REFUSES_IF_ONE_IS_MISSING: Bool;
+// No rule but a fact, on which the upgrade rests: an older `onod` files whom a session goes on with too.
+const AN_OLDER_ONOD_FILES_IT_TOO: Bool;
 const REFUSES_WITHOUT_A_ROLE: Bool;
 const WRITES_IN_THE_ROLE_THAT_IS_NAMED: Bool;
 // If the caller has several that could, it is the one that was asked.
@@ -186,6 +208,13 @@ const A_ROLE_IS_KEPT_THAT: Set<Part>;
 // ─── What there is ───────────────────────────────────────────────────────────
 
 type Session;
+
+// A conversation has an ID that its harness gave it. Here it is named by the session in which it began, and counted there. The one
+// that a session begins with is 0.
+struct Talk {
+    of: Session,
+    nth: 0..=CHANGES,
+}
 
 type Role =
     | Research
@@ -276,11 +305,16 @@ struct Paper {
 
 struct Request {
     session: Session,
+    // The conversation that it is made in.
+    talk: Talk,
     paper: Paper,
 }
 
 struct Entry {
     by: Session,
+    // The one that `by` goes on from, and the conversation in which it was written.
+    first: Session,
+    talk: Talk,
     // The one that it had then.
     role: Role,
     paper: Paper,
@@ -313,6 +347,8 @@ struct Book {
 
 type Why =
     | HasEnded
+    | HasNoInbox
+    | ItsFirstSessionIsUnknown
     | NoConnection
     | NamedTwice
     | NamesBothKinds
@@ -430,13 +466,29 @@ struct Inbox {
     holder: Map<Role, Option<Session>>,
     life: Map<Session, Life>,
     project: Map<Session, Project>,
-    // Whose conversation it goes on with.
+    // Whom it goes on with, in the files of `onod`.
     replaces: Map<Session, Option<Session>>,
-    // The first session of its conversation, or None if that is unknown.
-    conversation: Map<Session, Option<Session>>,
+    // `ono-otp` does not have these any more.
     erased: Set<Session>,
-    // All that it goes on with, whatever was erased.
-    #came_from: Map<Session, Set<Session>>,
+    // `onod` is to forget these once they have ended,
+    leaving: Set<Session>,
+    // and it has no file of these.
+    forgotten: Set<Session>,
+    // The conversation that it is in now, and how many have begun in it since its first.
+    talk: Map<Session, Talk>,
+    begun: Map<Session, 0..=CHANGES>,
+    changes: 0..=CHANGES,
+    is_older: Bool,
+    // All that it goes on with, whatever is on file, and which conversations are copies. No rule asks for these two, only what can
+    // happen and what has to hold.
+    came_from: Map<Session, Set<Session>>,
+    copies: Set<Talk>,
+    // The conversation in which each entry was called for, by task and place, whatever the entry says.
+    #called_in: Map<(Task, Int), Talk>,
+    // The entries that a copy has from the conversation that it was made of.
+    #copied: Set<(Talk, Task, Int)>,
+    // An older `onod` opened it, to go on with a session, when something had been offered.
+    #opened_after_a_rollback: Set<Session>,
     project_is_archived: Bool,
     is_connected: Bool,
     hints: Map<Role, Hint>,
@@ -509,9 +561,18 @@ impl Inbox {
             life: {s -> Live for s: Session},
             project: {s -> Here for s: Session},
             replaces: {s -> None for s: Session},
-            conversation: {s -> Some(s) for s: Session},
             erased: {},
-            #came_from: {s -> {} for s: Session},
+            leaving: {},
+            forgotten: {},
+            talk: {s -> Talk { of: s, nth: 0 } for s: Session},
+            begun: {s -> 0 for s: Session},
+            changes: 0,
+            is_older: HAS_AN_OLDER_ONOD,
+            came_from: {s -> {} for s: Session},
+            copies: {},
+            #called_in: {},
+            #copied: {},
+            #opened_after_a_rollback: {},
             project_is_archived: false,
             is_connected: true,
             hints: {r -> NoHint for r: Role},
@@ -707,28 +768,37 @@ impl Inbox {
         }
     }
 
-    // Whether the latest offer was made in the conversation of this session, or may have been.
-    fn offered_it(self, book: Book, s: Session) -> Bool {
-        let by = Inbox::entry(book, book.offer).by;
-        by == s
-        || AN_OFFER_IS_ALSO_THAT_OF_A_SUCCESSOR
-        && if THE_CONVERSATION_IS_STORED {
-            match self.conversation[s] {
-                Some(first) => self.conversation[by] == Some(first)
-                && (AN_ENTRY_HAS_THE_CONVERSATION || !(by in self.erased)),
-                None => THE_UNKNOWN_TAKE_UP_NOTHING,
-            }
+    // Whether the latest offer is that of whoever makes this request.
+    fn offered_it(self, book: Book, r: Request) -> Bool {
+        let offer = Inbox::entry(book, book.offer);
+        let first = if AN_ENTRY_KEEPS_WHO_WROTE_IT {
+            Some(offer.first)
         } else {
-            self.goes_on_with(s, by)
-        }
+            self.first_of(offer.by)
+        };
+        let talk = if AN_ENTRY_KEEPS_WHO_WROTE_IT { offer.talk } else { self.talk[offer.by] };
+        // This follows from the next one, and is for the control without the other two.
+        offer.by == r.session
+        || COMPARES_THE_FIRST_SESSION && first == self.first_of(r.session)
+        || COMPARES_THE_CONVERSATION && talk == r.talk
     }
 
-    // Only in a control. Three sessions at most, so two steps back are all. Of an erased one nobody knows whom it went on with.
-    fn goes_on_with(self, s: Session, earlier: Session) -> Bool {
+    // Back from each session to the one that it goes on with. None if one of them is missing.
+    fn first_of(self, s: Session) -> Option<Session> {
+        let missing = if GOES_BACK_THROUGH_THE_FILES_OF_ONOD {
+            self.forgotten
+        } else {
+            self.erased
+        };
         match self.replaces[s] {
-            Some(before) => before == earlier
-            || !(before in self.erased) && self.replaces[before] == Some(earlier),
-            None => false,
+            None => Some(s),
+            Some(before) => if !(before in missing) {
+                self.first_of(before)
+            } else if REFUSES_IF_ONE_IS_MISSING {
+                None
+            } else {
+                Some(before)
+            },
         }
     }
 
@@ -806,13 +876,15 @@ impl Inbox {
         } else {
             match self.role_of(r) {
                 None => Some(Refused(NotTheRole)),
-                Some(role) => self.objection(book, r.session, role, paper),
+                Some(role) => self.objection(book, r, role),
             }
         }
     }
 
     // To a write by whoever may.
-    fn objection(self, book: Book, s: Session, role: Role, paper: Paper) -> Option<Told> {
+    fn objection(self, book: Book, r: Request, role: Role) -> Option<Told> {
+        let s = r.session;
+        let paper = r.paper;
         let challenges = Inbox::of_kinds(book, {Challenges});
         let delivered = Inbox::of_kinds(book, {Delivers});
         let named = Inbox::deliveries_in(paper);
@@ -839,7 +911,7 @@ impl Inbox {
             Some(Refused(Stale))
         } else if NOBODY_TAKES_UP_ITS_OWN_OFFER
         && paper.kind in {Accepts, Declines}
-        && self.offered_it(book, s) {
+        && self.offered_it(book, r) {
             Some(Refused(ItsOwnOffer))
         } else if A_RESULT_IS_FOR_THE_ACCEPTED_OFFER
         && paper.kind == Returns
@@ -903,12 +975,18 @@ impl Inbox {
         paper.kind == Answers && paper.answers != {} && Inbox::deliveries_in(paper) != {}
     }
 
-    fn booked(book: Book, by: Session, role: Role, paper: Paper, closings: Int) -> Book {
+    fn booked(book: Book, entry: Entry, closings: Int) -> Book {
+        let paper = entry.paper;
+        let role = entry.role;
         let kind = paper.kind;
         let n = book.entries.len() + 1;
         let stays_accepted = book.status == Accepted && AN_AMENDMENT_LEAVES_IT_ACCEPTED;
         Book {
-            entries: book.entries.push(Entry { by, role, paper: Inbox::sorted(paper) }),
+            entries:
+                book.entries.push(Entry {
+                    ..entry,
+                    paper: Inbox::sorted(paper),
+                }),
             offering: if book.status == Missing { role } else { book.offering },
             home:
                 match paper.home {
@@ -986,11 +1064,22 @@ impl Inbox {
         (turn | asked) - {role}
     }
 
-    action commits(self, s: Session, role: Role, paper: Paper) -> Inbox {
+    fn written(self, r: Request, role: Role) -> Entry {
+        let first = match self.first_of(r.session) {
+            Some(first) => first,
+            // `onod` has refused it.
+            None => r.session,
+        };
+        Entry { by: r.session, first, talk: r.talk, role, paper: r.paper }
+    }
+
+    action commits(self, r: Request, role: Role) -> Inbox {
+        let s = r.session;
+        let paper = r.paper;
         let i = paper.task;
         let book = self.books[i];
         let closings = {j for j: Task if self.books[j].closed > 0}.len();
-        let next = Inbox::booked(book, s, role, paper, closings);
+        let next = Inbox::booked(book, self.written(r, role), closings);
         let concerned = if HAS_HINTS { Inbox::concerned(book, role, paper) } else { {} };
         let turn = Inbox::whose_turn(next);
         let hinted = if HINTS_TO_EVERY_ROLE_CONCERNED {
@@ -1003,6 +1092,7 @@ impl Inbox {
             ..self,
             books: self.books.update(i, next),
             hints,
+            #called_in: self.#called_in.update((i, next.entries.len()), r.talk),
             #a_false_one_wrote:
                 self.#a_false_one_wrote
                 || paper.kind != Delivers
@@ -1137,7 +1227,11 @@ impl Inbox {
         || REUSES_IDS && paper.operation in self.used(paper.task);
         Self {
             ..self,
-            call: Some(Call { request: Request { session: s, paper }, step: Rests }),
+            call:
+                Some(Call {
+                    request: Request { session: s, talk: self.talk[s], paper },
+                    step: Rests,
+                }),
             #caller: caller,
             #was_whole: false,
             #was_put_right: false,
@@ -1190,6 +1284,10 @@ impl Inbox {
     fn is_refused_by_onod(self, r: Request) -> Option<Why> {
         if REFUSES_AN_ENDED_SESSION_AT_ONCE && self.life[r.session] == Ended {
             Some(HasEnded)
+        } else if self.is_older {
+            Some(HasNoInbox)
+        } else if self.first_of(r.session) == None {
+            Some(ItsFirstSessionIsUnknown)
         } else if REFUSES_WHAT_IS_NAMED_TWICE && r.paper.spelling == OneTwice {
             Some(NamedTwice)
         } else if ONE_ANSWER_IS_FOR_ONE_KIND && Inbox::names_both_kinds(r.paper) {
@@ -1212,7 +1310,11 @@ impl Inbox {
     // Under its digest. If it is whole, nothing happens. If it is damaged or gone, it is written anew.
     action onod_stores(self) -> Inbox {
         require let Some(call) = self.call;
-        let r = call.request;
+        // It can have been made again since, in another conversation.
+        let r = Request {
+            ..call.request,
+            talk: self.talk[call.request.session],
+        };
         require call.step == Rests && self.is_refused_by_onod(r) == None;
         let digest = Inbox::digest(r.paper);
         let stays_broken = digest in self.broken
@@ -1246,7 +1348,8 @@ impl Inbox {
             Stored
         };
         Self {
-            ..after.stepped(next),
+            ..after,
+            call: Some(Call { request: r, step: next }),
             #a_receipt_was_wrong: self.#a_receipt_was_wrong || !is_refused && !self.is_connected,
         }
     }
@@ -1325,7 +1428,14 @@ impl Inbox {
     action otp_takes(self) -> Inbox {
         require let Some(call) = self.call;
         require call.step == Stored && self.is_connected;
-        let r = call.request;
+        let r = if TAKES_THE_CONVERSATION_FROM_THE_CALL {
+            call.request
+        } else {
+            Request {
+                ..call.request,
+                talk: self.talk[call.request.session],
+            }
+        };
         match self.answer(r) {
             Some(told) => {
                 let after = self.answers(r, told);
@@ -1336,10 +1446,11 @@ impl Inbox {
                 require let Some(role) = self.role_of(r);
                 if CHECKS_AND_COMMITS_IN_ONE_STEP {
                     let n = self.books[r.paper.task].entries.len() + 1;
-                    let after = self.commits(r.session, role, r.paper);
+                    let after = self.commits(r, role);
                     Self {
                         ..after,
                         call: after.stepped(Replied(Receipt(n))).call,
+                        #called_in: after.#called_in.update((r.paper.task, n), call.request.talk),
                     }
                 } else {
                     self.stepped(Checked(role))
@@ -1355,7 +1466,7 @@ impl Inbox {
         let paper = call.request.paper;
         require self.has_room(paper);
         let n = self.books[paper.task].entries.len() + 1;
-        let after = self.commits(call.request.session, role, paper);
+        let after = self.commits(call.request, role);
         Self {
             ..after,
             call: after.stepped(Replied(Receipt(n))).call,
@@ -1405,6 +1516,7 @@ impl Inbox {
                         Request {
                             ..call.request,
                             session: s,
+                            talk: self.talk[s],
                         },
                 }),
         }
@@ -1445,7 +1557,7 @@ impl Inbox {
         require self.is_connected && self.is_a_write(paper) && self.has_room(paper);
         require paper.operation == self.new_operation(paper.task)
         || REUSES_IDS && paper.operation in self.of_the_call(paper.task);
-        let r = Request { session: s, paper };
+        let r = Request { session: s, talk: self.talk[s], paper };
         require self.is_refused_by_onod(r) == None && self.answer(r) == None;
         require let Some(role) = self.role_of(r);
         require if paper.kind == Delivers {
@@ -1461,7 +1573,7 @@ impl Inbox {
             #was_whole: true,
             #caller: TheAgent,
         };
-        let after = stored.commits(s, role, paper);
+        let after = stored.commits(r, role);
         Self {
             ..after,
             // These are about the slow call.
@@ -1502,8 +1614,17 @@ impl Inbox {
         };
         Self {
             ..self,
-            books: self.books.update(Two, Inbox::booked(self.books[Two], s, Research, paper, 0)),
+            books:
+                self.books.update(
+                    Two,
+                    Inbox::booked(
+                        self.books[Two],
+                        self.written(Request { session: s, talk: self.talk[s], paper }, Research),
+                        0
+                    )
+                ),
             whole: self.whole | {Inbox::digest(paper)},
+            #called_in: self.#called_in.update((Two, 1), self.talk[s]),
         }
     }
 
@@ -1551,44 +1672,151 @@ impl Inbox {
         }
     }
 
-    // `ono restart`, a wake, or `agents_create` with its ID, which can also be that of an erased one. The new one has written nothing yet
-    // and has no role. It can be given those of the other one. Two can go on with the same one, one after the other.
+    // `ono restart`, a wake, `ono open --resume`, or `agents_create` with its ID, also if `ono-otp` has erased it. `onod` opens it only
+    // if it has the file of the other one, and that one has ended. Several can go on with the same one, at the same time too.
     action session_goes_on_in(self, earlier: Session, s: Session) -> Inbox {
         require SESSIONS_ARE_REPLACED && self.life[earlier] == Ended && self.life[s] == Live;
-        require self.replaces[s] == None
-        && all other: Session {
-            self.replaces[other] == Some(earlier) ==> self.life[other] == Ended
-        };
-        require all r: Role {
-            self.holder[r] != Some(s)
-        };
-        require all i: Task {
-            all n in Inbox::places(self.books[i]) {
-                Inbox::entry(self.books[i], n).by != s
-            }
-        };
-        // Nobody goes on with it so far, or it would not be the first of its conversation.
-        require all other: Session {
-            self.replaces[other] != Some(s)
-        };
+        require !(earlier in self.forgotten) && self.is_new(s);
         Self {
             ..self,
-            replaces: self.replaces.update(s, Some(earlier)),
-            conversation:
-                self.conversation.update(
+            replaces:
+                self.replaces.update(
                     s,
-                    if earlier in self.erased { None } else { self.conversation[earlier] }
+                    if self.is_older && !AN_OLDER_ONOD_FILES_IT_TOO { None } else { Some(earlier) }
                 ),
-            #came_from: self.#came_from.update(s, self.#came_from[earlier] | {earlier}),
+            talk: self.talk.update(s, self.talk[earlier]),
+            came_from: self.came_from.update(s, self.came_from[earlier] | {earlier}),
+            #opened_after_a_rollback:
+                if self.is_older && self.books[One].entries != [] {
+                    self.#opened_after_a_rollback | {s}
+                } else {
+                    self.#opened_after_a_rollback
+                },
         }
     }
 
-    // `agents_delete` with `erase`.
+    // It has no role and has done nothing. It can be given those of the other one later.
+    fn is_new(self, s: Session) -> Bool {
+        self.replaces[s] == None
+        && self.talk[s] == Talk { of: s, nth: 0 }
+        && self.begun[s] == 0
+        && all r: Role {
+            self.holder[r] != Some(s)
+        }
+        && all i: Task {
+            all n in Inbox::places(self.books[i]) {
+                Inbox::entry(self.books[i], n).by != s
+            }
+        }
+        && match self.call {
+            Some(call) => call.request.session != s,
+            None => true,
+        }
+        // Nobody goes on with it so far, or has its conversation.
+        && all other: Session {
+            self.replaces[other] != Some(s) && (other == s || self.talk[other].of != s)
+        }
+    }
+
+    // `agents_delete` with `erase`, of one that has ended. `onod` does not hear of it.
     action session_is_erased(self, s: Session) -> Inbox {
         require SESSIONS_ARE_REPLACED && self.life[s] == Ended && !(s in self.erased);
         Self {
             ..self,
             erased: self.erased | {s},
+        }
+    }
+
+    // The same of one that runs. `onod` closes its tab, and forgets it a moment later.
+    action session_is_erased_while_it_runs(self, s: Session) -> Inbox {
+        let ended = {other for other: Session if self.life[other] == Ended};
+        require SESSIONS_ARE_REPLACED && self.life[s] == Live && ended.len() < ENDS;
+        Self {
+            ..self,
+            life: self.life.update(s, Ended),
+            erased: self.erased | {s},
+            leaving: self.leaving | {s},
+        }
+    }
+
+    // It also forgets one that a person started, a minute after its end. That one goes on with nobody.
+    action onod_forgets(self, s: Session) -> Inbox {
+        require SESSIONS_ARE_REPLACED && self.life[s] == Ended && !(s in self.forgotten);
+        require s in self.leaving || self.replaces[s] == None;
+        require KEEPS_WHOM_OTHERS_GO_ON_WITH
+        && !self.is_older
+        ==> all other: Session {
+            self.replaces[other] != Some(s)
+        };
+        Self {
+            ..self,
+            forgotten: self.forgotten | {s},
+        }
+    }
+
+    // `/clear` or `/new`. The tab stays, and the session with it.
+    action conversation_begins_anew(self, s: Session) -> Inbox {
+        self.has_begun(s)
+    }
+
+    // It is moved to the background, which makes a copy, and a restart opens that one. Or somebody types `/fork`.
+    action conversation_is_copied(self, s: Session) -> Inbox {
+        let old = self.talk[s];
+        require COPIES_STAY_IN_THEIR_LINE
+        ==> self.are_one_line(old.of, s)
+        && all i in TASKS,
+        n in 1..=ENTRIES {
+            n <= self.books[i].entries.len()
+            && Inbox::entry(self.books[i], n).talk == old
+            ==> self.are_one_line(Inbox::entry(self.books[i], n).by, s)
+        };
+        let after = self.has_begun(s);
+        Self {
+            ..after,
+            copies: after.copies | {after.talk[s]},
+            #copied:
+                after.#copied | {
+                    (after.talk[s], i, n) for i in TASKS,
+                    n in 1..=ENTRIES if n <= self.books[i].entries.len() && self.knows(old, i, n)
+                },
+        }
+    }
+
+    action has_begun(self, s: Session) -> Inbox {
+        require self.life[s] == Live && self.changes < CHANGES;
+        let nth = self.begun[s] + 1;
+        Self {
+            ..self,
+            talk: self.talk.update(s, Talk { of: s, nth }),
+            begun: self.begun.update(s, nth),
+            changes: self.changes + 1,
+        }
+    }
+
+    // `/resume` in its tab. Or a person resumed that conversation in a tab of their own, and the session was adopted.
+    action conversation_is_taken_along(self, talk: Talk, s: Session) -> Inbox {
+        require self.life[s] == Live && self.changes < CHANGES && self.talk[s] != talk;
+        require talk.nth <= self.begun[talk.of];
+        require !COPIES_STAY_IN_THEIR_LINE
+        || !(talk in self.copies)
+        || self.are_one_line(talk.of, s);
+        Self {
+            ..self,
+            talk: self.talk.update(s, talk),
+            changes: self.changes + 1,
+        }
+    }
+
+    // An upgrade, or a rollback.
+    action onod_is_another_version(self) -> Inbox {
+        require HAS_AN_OLDER_ONOD
+        && match self.call {
+            Some(call) => call.step == Rests,
+            None => true,
+        };
+        Self {
+            ..self,
+            is_older: !self.is_older,
         }
     }
 
@@ -1715,6 +1943,7 @@ impl Inbox {
             self.project_is_archived_or_comes_back(),
             self.connection_breaks(),
             self.connection_is_back(),
+            self.onod_is_another_version(),
             any spelling: Spelling {
                 self.list_is_spelled_otherwise(spelling)
             },
@@ -1728,6 +1957,14 @@ impl Inbox {
                 self.session_changes_project(s),
                 self.session_ends(s),
                 self.session_is_erased(s),
+                self.session_is_erased_while_it_runs(s),
+                self.onod_forgets(s),
+                self.conversation_begins_anew(s),
+                self.conversation_is_copied(s),
+                any of: Session,
+                nth in 0..=CHANGES {
+                    self.conversation_is_taken_along(Talk { of, nth }, s)
+                },
                 any earlier: Session {
                     self.session_goes_on_in(earlier, s)
                 },
@@ -2120,17 +2357,22 @@ impl Inbox {
     }
 
     // The two are one session, or one goes on with the other, or both with a third.
-    fn are_one_conversation(self, a: Session, b: Session) -> Bool {
-        (self.#came_from[a] | {a}) & (self.#came_from[b] | {b}) != {}
+    fn are_one_line(self, a: Session, b: Session) -> Bool {
+        (self.came_from[a] | {a}) & (self.came_from[b] | {b}) != {}
+    }
+
+    // What was written in it, or in the one that it is a copy of, before it was copied.
+    fn knows(self, talk: Talk, i: Task, n: Int) -> Bool {
+        self.#called_in[(i, n)] == talk || (talk, i, n) in self.#copied
     }
 
     // It must not take up the latest offer.
-    fn really_offered_it(self, book: Book, s: Session) -> Bool {
-        let offer = Inbox::last_of(book, {Offers});
+    fn really_offered_it(self, i: Task, s: Session, talk: Talk) -> Bool {
+        let offer = Inbox::last_of(self.books[i], {Offers});
         offer > 0
         && (
-            self.are_one_conversation(s, Inbox::entry(book, offer).by)
-            || self.conversation[s] == None
+            self.are_one_line(s, Inbox::entry(self.books[i], offer).by)
+            || self.knows(talk, i, offer)
         )
     }
 
@@ -2140,8 +2382,18 @@ impl Inbox {
             let book = self.books[i];
             all n in Inbox::of_kinds(book, {Accepts, Declines}) {
                 let offer = {o for o in Inbox::of_kinds(book, {Offers}) if o < n}.max();
-                !self.are_one_conversation(Inbox::entry(book, n).by, Inbox::entry(book, offer).by)
+                let entry = Inbox::entry(book, n);
+                !self.are_one_line(entry.by, Inbox::entry(book, offer).by)
+                && !self.knows(self.#called_in[(i, n)], i, offer)
             }
+        }
+    }
+
+    // (t). Otherwise it could write nothing, whatever role it is given.
+    fn everybody_has_a_first_session(self) -> Bool {
+        HAS_AN_OLDER_ONOD
+        || all s: Session {
+            self.first_of(s) != None
         }
     }
 
@@ -2305,7 +2557,7 @@ impl Inbox {
             let book = self.books[i];
             let waits = Inbox::waits_for(book) == Some(role);
             // Whoever wrote the latest offer cannot take it up. Then the task waits for another one in this role.
-            let is_own = self.really_offered_it(book, s);
+            let is_own = self.really_offered_it(i, s, self.talk[s]);
             let ways = match Inbox::real_status(book) {
                 Offered => if is_own { {} } else { {Accepts, Declines} },
                 Accepted => if is_own { {Returns} } else { {Accepts, Returns} },
@@ -2332,9 +2584,11 @@ impl Inbox {
                     others,
                     spelling: InOrder,
                 };
-                self.answer(Request { session: s, paper }) == None
+                self.answer(Request { session: s, talk: self.talk[s], paper }) == None
             };
+            // `onod` refuses all that somebody writes whose first session is unknown. See `everybody_has_a_first_session`.
             self.really_holds(s, role)
+            && self.first_of(s) != None
             ==> (
                 waits
                 ==> all kind in ways {
@@ -2799,17 +3053,50 @@ impl Inbox {
         !self.is_told(Refused(ItsOwnOffer), {Accepts, Declines})
     }
 
-    // The first offered, the second was erased, and the third is refused.
+    // The first offered, the second went on with it and was erased, and the third, which goes on with the second, is refused.
     fn no_offer_is_kept_from_the_third_session(self) -> Bool {
         match self.call {
             Some(call) => !(
                 call.step == Replied(Refused(ItsOwnOffer))
-                && self.replaces[call.request.session] != Some(self.books[One].entries[0].by)
-                && self.replaces[call.request.session] != None
-                && self.erased != {}
-                && self.conversation[call.request.session] != None
+                && match self.replaces[call.request.session] {
+                    Some(second) => second in self.erased
+                    && self.replaces[second] == Some(self.books[One].entries[0].by),
+                    None => false,
+                }
             ),
             None => true,
+        }
+    }
+
+    // It goes on with nobody, but it has the conversation in which the offer was made.
+    fn no_conversation_is_found_elsewhere(self) -> Bool {
+        match self.call {
+            Some(call) => !(
+                call.step == Replied(Refused(ItsOwnOffer))
+                && !self.are_one_line(call.request.session, self.books[One].entries[0].by)
+            ),
+            None => true,
+        }
+    }
+
+    // Something was offered. Then an older `onod` came back and opened a session that goes on with an erased one, and after the
+    // upgrade that one accepts.
+    fn nobody_goes_on_after_a_rollback(self) -> Bool {
+        let book = self.books[One];
+        !(
+            Inbox::kinds_of(book) == [Offers, Accepts]
+            && book.entries[1].by in self.#opened_after_a_rollback
+            && match self.replaces[book.entries[1].by] {
+                Some(before) => before in self.erased,
+                None => false,
+            }
+        )
+    }
+
+    // An older `onod` has forgotten a session that another one goes on with.
+    fn no_first_session_is_unknown(self) -> Bool {
+        all s: Session {
+            self.life[s] == Live ==> self.first_of(s) != None
         }
     }
 
@@ -3197,6 +3484,9 @@ model agreement {
     const SESSIONS_CHANGE_PROJECT = false;
     const ROLES_COMPOSE = false;
     const SESSIONS_ARE_REPLACED = false;
+    const CHANGES = 0;
+    const COPIES_STAY_IN_THEIR_LINE = true;
+    const HAS_AN_OLDER_ONOD = false;
     const LEAVES_THE_ROLE_OUT = false;
     const DAMAGES = 0;
     const HAS_HINTS = false;
@@ -3217,10 +3507,14 @@ model agreement {
     const OFFERS_ONLY_TO_A_ROLE_OF_THE_PROJECT = true;
     const OFFERS_ONLY_TO_ANOTHER_ROLE = true;
     const NOBODY_TAKES_UP_ITS_OWN_OFFER = true;
-    const AN_OFFER_IS_ALSO_THAT_OF_A_SUCCESSOR = true;
-    const THE_CONVERSATION_IS_STORED = true;
-    const AN_ENTRY_HAS_THE_CONVERSATION = true;
-    const THE_UNKNOWN_TAKE_UP_NOTHING = true;
+    const COMPARES_THE_FIRST_SESSION = true;
+    const COMPARES_THE_CONVERSATION = true;
+    const TAKES_THE_CONVERSATION_FROM_THE_CALL = true;
+    const AN_ENTRY_KEEPS_WHO_WROTE_IT = true;
+    const GOES_BACK_THROUGH_THE_FILES_OF_ONOD = true;
+    const KEEPS_WHOM_OTHERS_GO_ON_WITH = true;
+    const REFUSES_IF_ONE_IS_MISSING = true;
+    const AN_OLDER_ONOD_FILES_IT_TOO = true;
     const REFUSES_WITHOUT_A_ROLE = true;
     const WRITES_IN_THE_ROLE_THAT_IS_NAMED = true;
     const WRITES_IN_THE_ROLE_THAT_IS_ASKED = true;
@@ -3298,6 +3592,7 @@ model agreement {
         Inbox::a_task_is_offered_to_a_role_that_there_is,
         Inbox::a_task_has_two_roles,
         Inbox::nobody_takes_up_its_own_offer,
+        Inbox::everybody_has_a_first_session,
         Inbox::an_entry_is_in_the_role_that_it_names,
         Inbox::an_ended_session_gets_nothing,
         Inbox::an_operation_has_one_effect,
@@ -3629,14 +3924,50 @@ model roles_compose_and_deliver {
     const DELIVERIES = 1;
 }
 
-// A session offers, ends, and goes on in another one.
+// Sessions end and go on in others, with their conversation, a new one, a copy, or that of somebody else. They are erased, and
+// `onod` forgets some.
 model own_offers {
     ..holders;
     const ENTRIES = 3;
     const HAS_A_SLOW_CALL = false;
     const ROLES_COMPOSE = true;
     const SESSIONS_ARE_REPLACED = true;
+    const CHANGES = 1;
     const ENDS = 2;
+}
+
+// Two such changes, one after the other.
+model own_offers_and_more_changes {
+    ..own_offers;
+    const ENTRIES = 2;
+    const KINDS = {Offers, Accepts};
+    const CHANGES = 2;
+}
+
+// Two branches from one session, and one of them has somebody in between.
+model own_offers_of_four {
+    ..own_offers;
+    type Session = {s1, s2, s3, s4};
+    const ENTRIES = 2;
+    const KINDS = {Offers, Accepts};
+}
+
+// The same during a call, which can be made again in another conversation.
+model own_offers_meanwhile {
+    ..own_offers;
+    const HAS_A_SLOW_CALL = true;
+    const ANYBODY_CALLS = false;
+    const ENTRIES = 2;
+    const KINDS = {Offers, Accepts};
+    const ROLES_THAT_MOVE = {Eng};
+    const ENDS = 1;
+}
+
+// It begins with an `onod` that has no inbox. The upgrade comes, and the older one can come back at any time.
+model own_offers_and_versions {
+    ..own_offers;
+    const ENTRIES = 2;
+    const HAS_AN_OLDER_ONOD = true;
 }
 
 // Controls. In each one a rule is off, and what it protects has to fail.
@@ -3720,32 +4051,96 @@ model takes_up_its_own_offer {
     expect = invariant(Inbox::nobody_takes_up_its_own_offer);
 }
 
+// Only the session is compared.
 model a_successor_takes_up_its_own_offer {
     ..own_offers;
-    const AN_OFFER_IS_ALSO_THAT_OF_A_SUCCESSOR = false;
+    const COMPARES_THE_FIRST_SESSION = false;
+    const COMPARES_THE_CONVERSATION = false;
+    const CHANGES = 0;
     invariants = [Inbox::nobody_takes_up_its_own_offer];
     expect = invariant(Inbox::nobody_takes_up_its_own_offer);
 }
 
-// The one in between was erased, so nobody finds the way back.
-model goes_back_from_session_to_session {
+// Its conversation began anew or is a copy, and then it goes on in another session.
+model compares_only_the_conversation {
     ..own_offers;
-    const THE_CONVERSATION_IS_STORED = false;
+    const COMPARES_THE_FIRST_SESSION = false;
     invariants = [Inbox::nobody_takes_up_its_own_offer];
     expect = invariant(Inbox::nobody_takes_up_its_own_offer);
 }
 
-// Whoever offered was erased.
-model an_erased_offerer_is_forgotten {
+// A person takes the conversation to another session.
+model compares_only_the_first_session {
     ..own_offers;
-    const AN_ENTRY_HAS_THE_CONVERSATION = false;
+    const COMPARES_THE_CONVERSATION = false;
     invariants = [Inbox::nobody_takes_up_its_own_offer];
     expect = invariant(Inbox::nobody_takes_up_its_own_offer);
 }
 
-model an_unknown_conversation_takes_it_up {
+// The caller's conversation begins anew after it has called.
+model takes_the_conversation_of_the_tab {
+    ..own_offers_meanwhile;
+    const CHANGES = 2;
+    const TAKES_THE_CONVERSATION_FROM_THE_CALL = false;
+    invariants = [Inbox::nobody_takes_up_its_own_offer];
+    expect = invariant(Inbox::nobody_takes_up_its_own_offer);
+}
+
+// Whoever offered is in another conversation by now.
+model looks_up_later_who_offered {
+    ..own_offers_and_more_changes;
+    const AN_ENTRY_KEEPS_WHO_WROTE_IT = false;
+    invariants = [Inbox::nobody_takes_up_its_own_offer];
+    expect = invariant(Inbox::nobody_takes_up_its_own_offer);
+}
+
+// `ono-otp` goes back through its sessions, and one in between was erased. If it takes the last that is named for the first, one line
+// becomes two.
+model goes_back_through_the_sessions_of_ono_otp {
     ..own_offers;
-    const THE_UNKNOWN_TAKE_UP_NOTHING = false;
+    const GOES_BACK_THROUGH_THE_FILES_OF_ONOD = false;
+    const REFUSES_IF_ONE_IS_MISSING = false;
+    invariants = [Inbox::nobody_takes_up_its_own_offer];
+    expect = invariant(Inbox::nobody_takes_up_its_own_offer);
+}
+
+// And if it refuses, whoever goes on with an erased one is locked out.
+model is_locked_out_by_an_erase {
+    ..own_offers;
+    const GOES_BACK_THROUGH_THE_FILES_OF_ONOD = false;
+    invariants = [Inbox::everybody_has_a_first_session];
+    expect = invariant(Inbox::everybody_has_a_first_session);
+}
+
+// The same two, if `onod` forgets a session with which another one goes on.
+model takes_the_last_that_is_named {
+    ..own_offers;
+    const KEEPS_WHOM_OTHERS_GO_ON_WITH = false;
+    const REFUSES_IF_ONE_IS_MISSING = false;
+    invariants = [Inbox::nobody_takes_up_its_own_offer];
+    expect = invariant(Inbox::nobody_takes_up_its_own_offer);
+}
+
+model forgets_whom_others_go_on_with {
+    ..own_offers;
+    const KEEPS_WHOM_OTHERS_GO_ON_WITH = false;
+    invariants = [Inbox::everybody_has_a_first_session];
+    expect = invariant(Inbox::everybody_has_a_first_session);
+}
+
+// Without this fact an upgrade would have something to put right.
+model an_older_onod_files_nothing {
+    ..own_offers_and_versions;
+    const AN_OLDER_ONOD_FILES_IT_TOO = false;
+    invariants = [Inbox::nobody_takes_up_its_own_offer];
+    expect = invariant(Inbox::nobody_takes_up_its_own_offer);
+}
+
+// No control but a limit: a copy has an ID of its own, and nothing says what it is a copy of. That matters if sessions of two lines
+// have written in the conversation, or if the copy itself gets into another line. Both take a person who opens it there.
+model a_copy_in_another_line_takes_it_up {
+    ..own_offers_and_more_changes;
+    const COPIES_STAY_IN_THEIR_LINE = false;
     invariants = [Inbox::nobody_takes_up_its_own_offer];
     expect = invariant(Inbox::nobody_takes_up_its_own_offer);
 }
@@ -3819,17 +4214,37 @@ model an_own_offer_is_refused {
 }
 
 model goes_on_with_somebody_who_was_erased {
-    ..own_offers;
-    const HAS_A_SLOW_CALL = true;
-    const ENTRIES = 2;
+    ..own_offers_meanwhile;
+    const CHANGES = 0;
+    const ENDS = 2;
     invariants = [Inbox::no_offer_is_kept_from_the_third_session];
     expect = invariant(Inbox::no_offer_is_kept_from_the_third_session);
 }
 
+model a_conversation_is_found_elsewhere {
+    ..own_offers_meanwhile;
+    const ENDS = 0;
+    invariants = [Inbox::no_conversation_is_found_elsewhere];
+    expect = invariant(Inbox::no_conversation_is_found_elsewhere);
+}
+
+model goes_on_after_a_rollback {
+    ..own_offers_and_versions;
+    const CHANGES = 0;
+    invariants = [Inbox::nobody_goes_on_after_a_rollback];
+    expect = invariant(Inbox::nobody_goes_on_after_a_rollback);
+}
+
+// This is what `ItsFirstSessionIsUnknown` is for.
+model an_older_onod_forgets_one {
+    ..own_offers_and_versions;
+    invariants = [Inbox::no_first_session_is_unknown];
+    expect = invariant(Inbox::no_first_session_is_unknown);
+}
+
 model a_successor_is_refused_its_own_offer {
-    ..own_offers;
-    const HAS_A_SLOW_CALL = true;
-    const ENTRIES = 2;
+    ..own_offers_meanwhile;
+    const CHANGES = 0;
     const ENDS = 1;
     invariants = [Inbox::no_successor_is_refused_its_own_offer];
     expect = invariant(Inbox::no_successor_is_refused_its_own_offer);
