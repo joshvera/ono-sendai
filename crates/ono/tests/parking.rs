@@ -495,24 +495,40 @@ fn a_wakeup_made_after_a_stop_hook_said_to_go_on_keeps_the_tab_open() {
     assert_eq!(refusal(&rig, &id), NO_ENTRY);
 }
 
-/// Of the subagents that Claude Code has, only a fork can set one. The tab's own `Stop` of
-/// the last turn lists it.
-#[test]
-#[ignore = "needs rex, node and claude"]
-fn a_cron_that_a_subagent_made_in_an_earlier_turn_keeps_the_tab_open() {
-    let (rig, id) = tab();
+/// Of the subagents that Claude Code has, only a fork can set one. Returns once the turn that
+/// started it is over.
+fn have_a_subagent_make_a_cron(rig: &Rig, id: &str) {
     let prompt = "Work of the subagent.";
     rig.call_tool(&json!({"name": "Agent", "arguments": {
         "description": "side job", "prompt": prompt, "subagent_type": "fork",
     }}));
     let made = rig.subagent_calls(prompt, &json!([[find("CronCreate")], [cron(false)]]));
-    rig.say(&id, "Start one.");
+    rig.say(id, "Start one.");
     until("the subagent's cron", Duration::from_secs(30), || {
         made.exists().then_some(())
     });
-    until_rested(&rig, &id);
+    until_rested(rig, id);
+}
+
+/// The tab's own `Stop` of the last turn lists it.
+#[test]
+#[ignore = "needs rex, node and claude"]
+fn a_cron_that_a_subagent_made_in_an_earlier_turn_keeps_the_tab_open() {
+    let (rig, id) = tab();
+    have_a_subagent_make_a_cron(&rig, &id);
     for prompt in ["A second turn.", "A third turn."] {
         ask(&rig, &id, prompt);
         assert_eq!(refusal(&rig, &id), NO_ENTRY);
     }
+}
+
+/// Claude Code goes on when a hook fails. What the turn before said is no permission.
+#[test]
+#[ignore = "needs rex, node and claude"]
+fn a_subagents_cron_keeps_the_tab_open_if_no_hook_of_its_turn_is_heard() {
+    let (rig, id) = tab();
+    ask(&rig, &id, "The first prompt.");
+    assert!(rig.session(&id, |s| s.clean_stop().is_some()));
+    rig.out_of_reach(|| have_a_subagent_make_a_cron(&rig, &id));
+    assert_eq!(refusal(&rig, &id), NO_ENTRY);
 }

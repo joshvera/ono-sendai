@@ -987,7 +987,12 @@ fn only_two_empty_lists_say_that_a_stop_left_nothing_behind() {
         let hook = parse(&Claude::default(), &stop);
         assert_eq!(hook.left_nothing(), left_nothing, "{crons:?} {jobs:?}");
     }
-    let mut subagents = case("hooks-claude.jsonl", "stop");
-    subagents.payload["agent_id"] = json!("a5d2664228f937b02");
-    assert!(!parse(&Claude::default(), &subagents).left_nothing());
+    // A main agent that was started with `--agent` has a type too, and only a subagent an ID.
+    let mut stop = case("hooks-claude.jsonl", "stop");
+    stop.payload["session_crons"] = json!([]);
+    stop.payload["background_tasks"] = json!([]);
+    stop.payload["agent_type"] = json!("reviewer");
+    assert!(parse(&Claude::default(), &stop).left_nothing());
+    stop.payload["agent_id"] = json!("a5d2664228f937b02");
+    assert!(!parse(&Claude::default(), &stop).left_nothing());
 }
