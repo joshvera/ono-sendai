@@ -39,7 +39,8 @@ export const parkingRules = {
   a_change_during_a_resume_is_kept_back: ["draft", 'if (session.ended || session.compute === "parked")', 'if (session.ended || session.compute === "resuming" || session.compute === "parked")'],
   a_new_tab_has_no_assignment: ["parking", 'draft.send(id, { type: "assign", session: id, assignment });', ""],
   a_tab_that_never_was_is_resumed: ["host", "dropTab(draft, worker, session);", ""],
-  a_woken_worker_is_parked_again: ["tabs", "done: _done, opening: _opening,", "opening: _opening,"],
+  // Both, since `done` counts only with the lastTurn that it was stored with.
+  a_woken_worker_is_parked_again: ["tabs", "done: _done, opening: _opening, parkAt: _parkAt,\n    lastTurn: _lastTurn,", "opening: _opening, parkAt: _parkAt,"],
   an_early_end_ends_the_worker: ["parking", 'if (compute === "resuming" && !session.archived)', "if (false)"],
   a_typed_prompt_counts_as_failed: ["parking", 'if (compute === "resuming" && !session.archived)', 'if ((compute === "resuming" || (!compute && session.tabs && draft.next.inFlight.some(p => p.key.session === id))) && !session.archived)'],
   a_tab_that_a_person_closes_parks_the_worker: ["parking", 'if (compute === "resuming" && !session.archived)', 'if ((compute === "resuming" || (!compute && session.tabs && !session.lastTurn)) && !session.archived)'],
