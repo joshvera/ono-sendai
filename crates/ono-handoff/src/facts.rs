@@ -469,6 +469,16 @@ pub fn assess(latest: &Latest, ono: &OnoFacts, product: &impl ProductFacts) -> A
     }
 }
 
+/// The session about which `agents_get` has to be asked for [`OnoFacts::holder`], by the answer about the project. None if the answer
+/// about the project is enough, or says nothing.
+pub fn whom_to_ask(record: &Record, project: &Reply) -> Option<SessionAddress> {
+    let role = &record.contents().owner;
+    match replies::holder(&project.content, &record.task().project, role).0 {
+        Named::IfItLives(session) => Some(session),
+        Named::Known(_) => None,
+    }
+}
+
 fn holder(record: &Record, ono: &OnoFacts, read_at: Timestamp) -> (Observed<Holder>, Option<u64>) {
     let unread = Holder::Unknown(WhyNoHolder::Unread);
     let project = match &ono.project {

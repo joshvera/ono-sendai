@@ -4,13 +4,16 @@ use crate::{
     config::{self, Config, DEFAULT_GROUP},
     decision::{Decision, Undecided},
     engine::{self, Action},
+    handoff::Wanted,
     ipc::{OpenTab, Placement},
 };
+use ono_handoff::names::ProjectId;
 use ono_harnesses::event::{
     Assignment, Clear, Delivery, DeliveryResult, Effort, Event, Harness, HostReport, Role, Settle,
     Stop, Unresolved,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Serialize)]
@@ -56,6 +59,14 @@ pub(super) enum Own {
         session: String,
         apply: bool,
     },
+    /// What ono knows of a task, for the agent of this tab, which has asked `ono_handoff`. The
+    /// worker answers only if that agent is in this project.
+    LookUp {
+        request: String,
+        session: String,
+        project: ProjectId,
+        wanted: Vec<Wanted>,
+    },
 }
 impl From<HostReport> for HostMessage {
     fn from(report: HostReport) -> Self {
@@ -96,6 +107,11 @@ pub(super) enum WorkerMessage {
     DecideResult {
         request: String,
         error: Option<String>,
+    },
+    LookUpResult {
+        request: String,
+        /// One for each question. None if the session is not in that project.
+        answers: Option<Vec<Value>>,
     },
     /// What an agent is called, and how many renames of its tab the worker has taken.
     Name {
@@ -344,6 +360,7 @@ mod tests {
             path: Some(dir.to_str().unwrap().into()),
             trusted_roots: Vec::new(),
             history: Default::default(),
+            handoffs: Default::default(),
         }
     }
 

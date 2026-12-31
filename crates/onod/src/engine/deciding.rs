@@ -4,22 +4,38 @@
 use super::*;
 use crate::{
     decision::{Decision, Undecided},
+    handoff::Wanted,
     ipc::Holder,
 };
+use ono_handoff::names::ProjectId;
 use serde::Deserialize;
+use serde_json::Value;
 
 /// What onod asks the worker for `ono`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Question {
-    Prompts { session: String },
+    Prompts {
+        session: String,
+    },
     Decide(Decision),
-    Restart { session: String, apply: bool },
+    Restart {
+        session: String,
+        apply: bool,
+    },
+    /// For the agent of this session, which is in this project as far as onod knows.
+    LookUp {
+        session: String,
+        project: ProjectId,
+        wanted: Vec<Wanted>,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Told {
     Prompts(Vec<Undecided>),
     Settled,
     Restart(Restarted),
+    /// None if the session is not in that project any more.
+    Found(Option<Vec<Value>>),
 }
 
 /// What the worker says of a restart.
@@ -50,6 +66,8 @@ pub(super) struct Questions {
     takes_restarts: bool,
     /// The same for what agents report of their turns.
     pub(super) takes_reports: bool,
+    /// The same for what an agent asks of a task.
+    pub(super) takes_lookups: bool,
     posed: BTreeMap<String, Posed>,
 }
 
@@ -75,12 +93,21 @@ impl Engine {
             let refusal = "onod is not connected to a worker, see `ono daemon status`";
             return Ok(Err(refusal.into()));
         }
-        if matches!(question, Question::Restart { .. }) {
-            if !self.questions.takes_restarts {
-                return Ok(Err("the worker is too old to restart a session".into()));
-            }
-        } else if !self.questions.is_known {
-            let refusal = "the worker is too old to settle a prompt from here: use ono-web";
+        let (is_known, refusal) = match question {
+            Question::Restart { .. } => (
+                self.questions.takes_restarts,
+                "the worker is too old to restart a session",
+            ),
+            Question::LookUp { .. } => (
+                self.questions.takes_lookups,
+                "the ono-worker that onod is connected to is too old for this question",
+            ),
+            Question::Prompts { .. } | Question::Decide(_) => (
+                self.questions.is_known,
+                "the worker is too old to settle a prompt from here: use ono-web",
+            ),
+        };
+        if !is_known {
             return Ok(Err(refusal.into()));
         }
         let request = new_id()?;
@@ -127,10 +154,13 @@ impl Engine {
         self.questions.is_known = false;
         self.questions.takes_restarts = false;
         self.questions.takes_reports = false;
+        self.questions.takes_lookups = false;
         for posed in self.questions.posed.values_mut() {
             posed.told.get_or_insert_with(|| {
                 Err(match posed.question {
-                    Question::Prompts { .. } | Question::Restart { .. } => {
+                    Question::Prompts { .. }
+                    | Question::Restart { .. }
+                    | Question::LookUp { .. } => {
                         "the connection to the worker broke"
                     }
                     Question::Decide(_) => {

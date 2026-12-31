@@ -16,6 +16,13 @@ export type Adopt = { type: "adopt"; request: string; session: string; name: str
 /** A person's answer for a message that nobody could confirm. */
 export type Decision = Extract<Input, { type: "settle" }>["settle"];
 
+/** What onod can ask. Each is the tool of that name, and the project is that of the agent. */
+export type Wanted =
+  | { tool: "projects_get" }
+  | { tool: "agents_get"; agentId: string }
+  | { tool: "agents_submission"; agentId: string; submissionId: string };
+export type LookUp = { session: string; project: string; wanted: readonly Wanted[] };
+
 /** From onod. */
 export type HostMessage =
   | HostReport
@@ -29,6 +36,8 @@ export type HostMessage =
   // `ono restart` (RFD 0010), which onod does only with an administrator's approval. Without apply it
   // only asks whether the session can be restarted. With it, the session has ended.
   | { type: "restart"; request: string; session: string; apply: boolean }
+  // What ono knows of a task, for the agent of this tab (RFD 0017). It is answered only while that agent is in this project.
+  | { type: "look_up"; request: string } & LookUp
   | { type: "elicit_result"; request: string; answer: Answer };
 
 /** To onod. */
@@ -43,6 +52,8 @@ export type WorkerMessage =
   | { type: "unresolved_list"; request: string; prompts: readonly UnresolvedView[] | null }
   | { type: "decide_result"; request: string; error: string | null }
   | { type: "restart_result"; request: string } & RestartAnswer
+  // One for each question, or null: the session is not in that project.
+  | { type: "look_up_result"; request: string; answers: readonly Record<string, unknown>[] | null }
   // This event was not stored. After sequence_gap, send again from `expected`. After not_found the
   // session does not exist here, and no repeat will change that.
   | { type: "refused"; session: string; id: string; error: ContractError };
@@ -220,6 +231,15 @@ export const answer: Parse<Answer> = (value, at) => {
   };
 };
 
+const wanted: Parse<Wanted> = (value, at) => {
+  const tool = oneOf("projects_get", "agents_get", "agents_submission")(record(value, at).tool, `${at}.tool`);
+  switch (tool) {
+    case "projects_get": return { tool };
+    case "agents_get": return { tool, ...object({ agentId: text })(value, at) };
+    case "agents_submission": return { tool, ...object({ agentId: text, submissionId: text })(value, at) };
+  }
+};
+
 export function parseHostMessage(source: string): HostMessage {
   const value = json(source);
   const from = record(value, "message");
@@ -253,6 +273,9 @@ export function parseHostMessage(source: string): HostMessage {
     case "ask_unresolved": return { type: from.type, ...object({ request: text, session: text })(value, at) };
     case "decide": return { type: from.type, ...object({ request: text, decision })(value, at) };
     case "restart": return { type: from.type, ...object({ request: text, session: text, apply: flag })(value, at) };
+    case "look_up": return { type: from.type, ...object({
+      request: text, session: text, project: text, wanted: list(wanted),
+    })(value, at) };
     case "elicit_result": return { type: from.type, ...object({ request: text, answer })(value, at) };
     default: throw new Malformed(`unknown message type ${JSON.stringify(from.type)}`);
   }
@@ -260,7 +283,7 @@ export function parseHostMessage(source: string): HostMessage {
 
 /**
  * The sessions a message speaks for. A host may only name its own. ono-otp filters the lists of a whole host,
- * and adopt, ask_unresolved and decide answer with an error, since a person can mistype a session.
+ * adopt, ask_unresolved and decide answer with an error, since a person can mistype a session, and look_up answers null.
  */
 export function sessionsOf(message: HostMessage): readonly string[] {
   switch (message.type) {
@@ -278,6 +301,7 @@ export function sessionsOf(message: HostMessage): readonly string[] {
     case "ask_unresolved":
     case "decide":
     case "restart":
+    case "look_up":
     case "elicit_result": return [];
     default: return [message.key.session];
   }

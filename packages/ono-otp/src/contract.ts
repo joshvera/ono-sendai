@@ -22,7 +22,8 @@ export type HostFeature = "effort" | "names" | "recovery" | "adopt" | "park";
 // activity: when the agents last wrote to their transcripts.
 // continued: `continued`, which takes back the `ready` of an agent that rested beside its background jobs.
 // reports: `reported`, what an agent says of its turn, which is told to whoever supervises it.
-export type OwnFeature = HostFeature | "causes" | "settle" | "activity" | "restart" | "continued" | "reports";
+// lookups: `look_up`, what onod asks for an agent that reads the record of a task.
+export type OwnFeature = HostFeature | "causes" | "settle" | "activity" | "restart" | "continued" | "reports" | "lookups";
 export type Host = { id: string; online: boolean; features?: readonly HostFeature[] };
 export type Project = {
   id: string;

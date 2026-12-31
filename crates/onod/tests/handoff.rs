@@ -1,0 +1,470 @@
+//! `status` and `pending`, as onod answers them: who may read, and what it asks a worker that a
+//! test plays. `examples/handoff_reads.rs` replays the rules, and `crates/ono/tests/cloud.rs`
+//! has the real worker.
+mod common;
+#[path = "common/machine.rs"]
+mod machine;
+#[path = "common/records.rs"]
+mod records;
+#[path = "common/rex_server.rs"]
+mod rex_server;
+use common::*;
+use machine::*;
+use ono_handoff::names::{ProjectId, Scope, Timestamp};
+use ono_harnesses::event::{Assignment, Harness, Role};
+use onod::{
+    caller::{Caller, Refusal, Roots},
+    config::{self, Config},
+    handoff::{
+        self, HeldBy, Offer, Ono, PromptState, Refused, Standing, Status, TextState, Unanswered,
+        Untold, Wanted, WorkState,
+    },
+    ipc::{self, Receiver, Request, Response},
+    log::Log,
+    names::Names,
+    process::ProcessIdentity,
+    worker::WorkerStatus,
+};
+use records::{OTHER, PROJECT, Repository, SCOPE, offer, text};
+use rex_server::RexServer;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    fs,
+    net::TcpStream,
+    os::unix::net::UnixStream,
+    path::PathBuf,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use tungstenite::{Message, WebSocket};
+
+fn id(project: &str) -> ProjectId {
+    ProjectId::try_from(project).unwrap()
+}
+fn scope() -> Scope {
+    Scope::try_from(SCOPE).unwrap()
+}
+fn assigned(project: Option<&str>) -> Assignment {
+    Assignment {
+        role: Role::Worker,
+        project_id: project.map(str::to_owned),
+        project_name: None,
+        instructions: String::new(),
+        revision: 1,
+    }
+}
+/// The process that has started this test, as the agent of a tab has started `ono mcp`.
+fn parent() -> ProcessIdentity {
+    ProcessIdentity::of(std::os::unix::process::parent_id()).unwrap()
+}
+fn me() -> Caller {
+    Caller::of(ProcessIdentity::of(std::process::id()).unwrap())
+}
+
+// ─── Who may read ────────────────────────────────────────────────────────────
+
+#[test]
+fn any_agent_of_a_project_may_read_and_its_assignment_says_which_project() {
+    for harness in [Harness::Claude, Harness::Codex, Harness::Agy, Harness::Pi] {
+        let mut host = Host::new(harness);
+        let roots = Roots::from([("s".into(), parent())]);
+        let whose = |host: &Host| {
+            handoff::whose(&host.log, &roots, &me()).map(|(session, project)| {
+                assert_eq!(session, "s");
+                project
+            })
+        };
+        assert_eq!(whose(&host), Err(Refused::NoProject), "no assignment");
+        host.log.assign("s", assigned(None)).unwrap();
+        assert_eq!(whose(&host), Err(Refused::NoProject));
+        host.log.assign("s", assigned(Some(PROJECT))).unwrap();
+        assert_eq!(whose(&host), Ok(id(PROJECT)));
+        host.log.assign("s", assigned(Some(OTHER))).unwrap();
+        assert_eq!(whose(&host), Ok(id(OTHER)));
+
+        let no_roots = Roots::new();
+        let nobody = handoff::whose(&host.log, &no_roots, &me());
+        assert_eq!(nobody, Err(Refused::Caller(Refusal::NoTab)));
+        let gone = handoff::whose(&host.log, &roots, &Caller::default());
+        assert_eq!(gone, Err(Refused::Caller(Refusal::Unidentified)));
+    }
+}
+
+#[test]
+fn an_agent_that_nobody_adopted_is_in_no_project() {
+    let mut host = Host::with_agent(Harness::Claude, Some(parent()));
+    host.log.assign("s", assigned(Some(PROJECT))).unwrap();
+    let roots = Roots::from([("s".into(), parent())]);
+    let whose = |host: &Host| handoff::whose(&host.log, &roots, &me()).map(|(_, project)| project);
+    assert_eq!(whose(&host), Err(Refused::NotAdopted));
+    host.log.adopt("s", Names::adopted(None, None)).unwrap();
+    // Only the worker says where it is from now on.
+    assert_eq!(whose(&host), Err(Refused::NoProject));
+    host.log.assign("s", assigned(Some(PROJECT))).unwrap();
+    assert_eq!(whose(&host), Ok(id(PROJECT)));
+}
+
+// ─── Where the records are ───────────────────────────────────────────────────
+
+#[test]
+fn a_project_without_a_store_of_its_own_gets_no_other_and_none_is_made() {
+    let dir = Directory::create();
+    let repository = Repository::new(&dir.0.join("records.git"));
+    let named = |path: &std::path::Path| Config {
+        handoffs: [(id(PROJECT), path.to_owned())].into(),
+        ..Config::default()
+    };
+    named(repository.path()).save(&dir.0).unwrap();
+    assert!(handoff::open(&dir.0, &id(PROJECT)).is_ok());
+    let without = handoff::open(&dir.0, &id(OTHER)).unwrap_err();
+    assert_eq!(without, Untold::NoStore(id(OTHER)));
+    assert!(without.to_string().contains("config.json"), "{without}");
+
+    let missing = dir.0.join("missing.git");
+    // It leads to the store from here, and onod can run anywhere.
+    let here = std::env::current_dir().unwrap();
+    let up: PathBuf = here.components().skip(1).map(|_| "..").collect();
+    let whole = repository.path().canonicalize().unwrap();
+    let relative = up.join(whole.strip_prefix("/").unwrap());
+    assert!(relative.is_dir());
+    for path in [&missing, &relative] {
+        named(path).save(&dir.0).unwrap();
+        let refused = handoff::open(&dir.0, &id(PROJECT)).unwrap_err();
+        assert!(matches!(refused, Untold::Store(_)), "{refused:?}");
+    }
+    assert!(!missing.exists());
+    for broken in ["{", r#"{"handoffs":{"":"/x"}}"#, r#"{"handoffs":null}"#] {
+        fs::write(config::file(&dir.0), broken).unwrap();
+        let refused = handoff::open(&dir.0, &id(PROJECT)).unwrap_err();
+        assert!(
+            matches!(refused, Untold::Config(_)),
+            "{broken}: {refused:?}"
+        );
+    }
+}
+
+/// An onod from before the key refuses a file with it.
+#[test]
+fn a_config_has_the_key_only_if_a_person_wrote_it() {
+    let text = serde_json::to_string(&Config::default()).unwrap();
+    assert!(!text.contains("handoffs"), "{text}");
+}
+
+// ─── What ono is asked ───────────────────────────────────────────────────────
+
+/// Gives these answers in turn, and then no more.
+struct Script {
+    clock: u64,
+    asked: Vec<Vec<Wanted>>,
+    answers: VecDeque<Result<Vec<Value>, Unanswered>>,
+}
+impl Script {
+    fn new(answers: Vec<Result<Vec<Value>, Unanswered>>) -> Self {
+        Self {
+            clock: 0,
+            asked: vec![],
+            answers: answers.into(),
+        }
+    }
+}
+impl Ono for Script {
+    fn now(&mut self) -> Timestamp {
+        self.clock += 1;
+        Timestamp(self.clock)
+    }
+    fn look_up(&mut self, wanted: Vec<Wanted>) -> Result<Vec<Value>, Unanswered> {
+        self.asked.push(wanted);
+        let none = || Err(Unanswered::Because("nobody is there".into()));
+        self.answers.pop_front().unwrap_or_else(none)
+    }
+}
+fn project() -> Value {
+    json!({"revision": 1, "project": {
+        "id": PROJECT, "orchestrator": {"id": "mac:boss", "host": "mac"},
+        "roleBindings": {}, "workerRoles": {},
+    }})
+}
+fn submission(state: &str) -> Value {
+    json!({"submission": {
+        "agentId": "mac:s", "requestId": "prompt-1", "delivery": "queue", "state": state,
+    }})
+}
+fn stored() -> (Directory, Repository) {
+    let dir = Directory::create();
+    let repository = Repository::new(&dir.0.join("records.git"));
+    let named = text(&format!("ono-offer:{}", offer(1)), offer(1));
+    repository
+        .publish(&id(PROJECT), 1, vec![named], Some("mac:s"))
+        .unwrap();
+    (dir, repository)
+}
+fn status(repository: &Repository, ono: &mut Script) -> Result<Status, Untold> {
+    handoff::status(&repository.store(), &id(PROJECT), &scope(), vec![], ono)
+}
+
+#[test]
+fn what_only_the_project_knows_is_unknown_and_holds_the_task() {
+    let (_dir, repository) = stored();
+    let mut ono = Script::new(vec![Ok(vec![project()]), Ok(vec![submission("completed")])]);
+    let status = status(&repository, &mut ono).unwrap();
+    assert_eq!((status.state, status.verified), (Standing::Held, false));
+    let record = status.record.unwrap();
+    assert_eq!(record.holder.session.unwrap().as_str(), "mac:boss");
+    assert!(
+        record
+            .texts
+            .iter()
+            .all(|text| text.state == TextState::Unknown)
+    );
+    let [start] = &record.starts[..] else {
+        panic!("{:?}", record.starts);
+    };
+    // The end of a turn is not the end of the work, and says nothing of a beginning either.
+    let prompt = start.prompt.as_ref().unwrap();
+    assert_eq!(prompt.state, PromptState::TurnEnded);
+    assert_eq!(start.work.state, WorkState::Unknown);
+    let id = start.id.clone();
+    assert!(
+        record.holds.contains(&HeldBy::Start { id }),
+        "{:?}",
+        record.holds
+    );
+    assert!(matches!(&start.offer, Offer::Named { digest, .. } if *digest == offer(1)));
+    let texts = record
+        .holds
+        .iter()
+        .filter(|hold| matches!(hold, HeldBy::Text { .. }));
+    assert_eq!(texts.count(), 4, "{:?}", record.holds);
+    assert!(
+        status
+            .notes
+            .iter()
+            .any(|note| note.starts_with("Not verified"))
+    );
+    assert!(
+        status
+            .notes
+            .iter()
+            .any(|note| note.starts_with("Nobody has asked the project"))
+    );
+}
+
+#[test]
+fn an_answer_that_breaks_off_leaves_the_rest_unknown_and_says_why() {
+    let (_dir, repository) = stored();
+    let away = || Err(Unanswered::Because("the connection broke".into()));
+    for (answers, knows_the_holder) in [
+        (vec![Ok(vec![project()]), away()], true),
+        (vec![away()], false),
+    ] {
+        let status = status(&repository, &mut Script::new(answers)).unwrap();
+        let record = status.record.unwrap();
+        assert_eq!(record.holder.session.is_some(), knows_the_holder);
+        let prompt = record.starts[0].prompt.as_ref().unwrap();
+        assert_eq!((prompt.state, prompt.seen), (PromptState::Unknown, None));
+        assert!(
+            status
+                .notes
+                .iter()
+                .any(|note| note.contains("the connection broke"))
+        );
+    }
+    // Too few answers could be about anything.
+    let mut short = Script::new(vec![Ok(vec![project()]), Ok(vec![])]);
+    let status = status(&repository, &mut short).unwrap();
+    let prompt = status.record.unwrap().starts.remove(0).prompt.unwrap();
+    assert_eq!(prompt.state, PromptState::Unknown);
+}
+
+/// ono goes on naming a session that has ended.
+#[test]
+fn the_holder_of_a_role_of_the_projects_own_is_asked_about_too() {
+    let (_dir, repository) = stored();
+    let mut answers = project();
+    answers["project"]["orchestrator"] = json!("vacant");
+    let mut ono = Script::new(vec![Ok(vec![answers]), Ok(vec![submission("queued")])]);
+    let vacant = status(&repository, &mut ono).unwrap().record.unwrap();
+    assert_eq!(vacant.holder.session, None);
+    assert_eq!(vacant.holder.why.as_deref(), Some("nobody has the role"));
+    assert!(vacant.holds.contains(&HeldBy::Holder));
+    assert_eq!(ono.asked[0], [Wanted::ProjectsGet]);
+    assert!(matches!(
+        &ono.asked[1][..],
+        [Wanted::AgentsSubmission { .. }]
+    ));
+}
+
+// ─── onod itself ─────────────────────────────────────────────────────────────
+
+/// What it asks the worker, as it stands on the wire.
+#[derive(Debug, Deserialize)]
+struct LookUp {
+    request: String,
+    session: String,
+    project: String,
+    wanted: Value,
+}
+
+/// Its worker, and a tab whose agent is whoever has started this test.
+struct Served {
+    socket: WebSocket<TcpStream>,
+    machine: Machine,
+    _rex: RexServer,
+    _repository: Repository,
+}
+impl Served {
+    fn new(features: &[&str]) -> Self {
+        let mut machine = Machine::new(None);
+        let mut log = Log::open(machine.state().join("sessions")).unwrap();
+        let place = rex_server::place(&machine.dir.0);
+        log.place("s", Harness::Claude, "boot", place, Names::default(), None)
+            .unwrap();
+        log.assign("s", assigned(Some(PROJECT))).unwrap();
+        drop(log);
+        let repository = Repository::new(&machine.dir.0.join("records.git"));
+        let named = text(&format!("ono-offer:{}", offer(1)), offer(1));
+        repository
+            .publish(&id(PROJECT), 1, vec![named], Some("mac:s"))
+            .unwrap();
+        let rex = RexServer::start(short(), parent().pid);
+        machine.rex = rex.socket.clone();
+        let link = machine.link(TOKEN);
+        machine.approve(&link);
+        link.save(&machine.state()).unwrap();
+        machine.start();
+        let mut socket = tungstenite::accept(machine.knock()).unwrap();
+        // Only now: with a config onod also connects for transcripts, and could do so first.
+        let config = Config {
+            handoffs: [(id(PROJECT), repository.path().to_owned())].into(),
+            ..Config::default()
+        };
+        config.save(&machine.state()).unwrap();
+        let hello = json!({"type": "hello", "features": features, "adopted": []});
+        socket.send(Message::text(hello.to_string())).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        let is_there = |machine: &Machine| {
+            let daemon = machine.daemon.as_ref().unwrap();
+            daemon
+                .with(|e| Ok(!e.log().session("s")?.closing()))
+                .unwrap()
+        };
+        while !is_there(&machine) {
+            assert!(Instant::now() < deadline, "{}", machine.journal());
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Before that it says that there is no connection.
+        machine.until("connection", |s| {
+            matches!(s, WorkerStatus::Connected { .. })
+        });
+        Self {
+            socket,
+            machine,
+            _rex: rex,
+            _repository: repository,
+        }
+    }
+
+    fn ask(&self, request: Request) -> JoinHandle<Response> {
+        let onod = UnixStream::connect(ipc::socket(&self.machine.state())).unwrap();
+        thread::spawn(move || {
+            ipc::send(&onod, &request).unwrap();
+            Receiver::new(&onod).receive().unwrap().unwrap()
+        })
+    }
+    fn status(&self) -> JoinHandle<Response> {
+        self.ask(Request::HandoffStatus {
+            task: scope(),
+            wakes: vec![],
+        })
+    }
+    fn hears(&mut self) -> LookUp {
+        loop {
+            let said: Value =
+                serde_json::from_str(self.socket.read().unwrap().to_text().unwrap()).unwrap();
+            if said["type"] == "look_up" {
+                return serde_json::from_value(said).unwrap();
+            }
+        }
+    }
+    fn answers(&mut self, request: &str, answers: &Value) {
+        let answer = json!({"type": "look_up_result", "request": request, "answers": answers});
+        self.socket.send(Message::text(answer.to_string())).unwrap();
+    }
+}
+fn found(asked: JoinHandle<Response>) -> Status {
+    match asked.join().unwrap() {
+        Response::HandoffStatus { status } => *status,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn onod_asks_the_worker_for_the_agent_that_asks_and_for_no_more_than_the_record_names() {
+    let mut served = Served::new(&["lookups"]);
+    let asked = served.status();
+    let first = served.hears();
+    assert_eq!((&*first.session, &*first.project), ("s", PROJECT));
+    assert_eq!(first.wanted, json!([{"tool": "projects_get"}]));
+    // An answer to somebody else is not taken for this one.
+    served.answers("other", &json!([]));
+    served.answers(&first.request, &json!([project()]));
+    let second = served.hears();
+    let wanted =
+        json!([{"tool": "agents_submission", "agentId": "mac:s", "submissionId": "prompt-1"}]);
+    assert_eq!(second.wanted, wanted);
+    served.answers(&second.request, &json!([submission("running")]));
+    let record = found(asked).record.unwrap();
+    let prompt = record.starts[0].prompt.as_ref().unwrap();
+    assert_eq!(prompt.state, PromptState::Taken);
+    assert!(prompt.seen.is_some());
+
+    let wakes = vec![];
+    match served
+        .ask(Request::HandoffPending { wakes })
+        .join()
+        .unwrap()
+    {
+        Response::HandoffPending { pending } => {
+            assert_eq!(pending.tasks.len(), 1);
+            assert_eq!(pending.tasks[0].state, handoff::ListedState::Unknown);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_session_that_the_worker_has_elsewhere_is_told_nothing() {
+    let mut served = Served::new(&["lookups"]);
+    let asked = served.status();
+    let question = served.hears();
+    served.answers(&question.request, &Value::Null);
+    match asked.join().unwrap() {
+        Response::Error { message } => assert_eq!(message, Refused::Moved.to_string()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// It would close the connection of the whole host over a message that it does not know.
+#[test]
+fn an_older_worker_is_asked_nothing_and_a_lost_one_leaves_its_part_unknown() {
+    let served = Served::new(&["names", "reports", "settle", "restart"]);
+    let status = found(served.status());
+    let notes = status.notes.join(" ");
+    assert!(notes.contains("too old"), "{notes}");
+    assert_eq!(status.record.unwrap().holder.session, None);
+
+    let mut served = Served::new(&["lookups"]);
+    let asked = served.status();
+    served.hears();
+    served
+        .socket
+        .get_ref()
+        .shutdown(std::net::Shutdown::Both)
+        .unwrap();
+    let status = found(asked);
+    let notes = status.notes.join(" ");
+    assert!(notes.contains("connection to the worker broke"), "{notes}");
+    assert_eq!(status.state, Standing::Held);
+}

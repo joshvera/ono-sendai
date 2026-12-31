@@ -265,6 +265,7 @@ impl Connection {
                 engine.worker_takes_decisions(features.iter().any(|f| f == "settle"));
                 engine.worker_takes_restarts(features.iter().any(|f| f == "restart"));
                 engine.worker_takes_reports(features.iter().any(|f| f == "reports"));
+                engine.worker_takes_lookups(features.iter().any(|f| f == "lookups"));
                 self.outgoing().greeted(engine, &features);
                 Ok(())
             }),
@@ -284,6 +285,10 @@ impl Connection {
             }),
             WorkerMessage::DecideResult { request, error } => change(&self.shared, |engine| {
                 engine.tell(&request, error.map_or(Ok(Told::Settled), Err));
+                Ok(())
+            }),
+            WorkerMessage::LookUpResult { request, answers } => change(&self.shared, |engine| {
+                engine.tell(&request, Ok(Told::Found(answers)));
                 Ok(())
             }),
             WorkerMessage::Name {

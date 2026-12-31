@@ -1,12 +1,19 @@
 //! What `ono` and onod say to each other: one JSON line per message over a Unix
 //! socket that only its owner can open.
 //!
-//! `ReportStatus` only says something of the caller's own turn (RFD 0013).
+//! `ReportStatus` only says something of the caller's own turn (RFD 0013). `HandoffStatus` and
+//! `HandoffPending` only read, and only of the caller's own project (RFD 0017).
 //!
 //! There is no request to deliver, clear, stop or approve. Those come from the worker,
 //! which knows the person. An agent can run `ono` too (RFD 0001, section 6). So `Settle`
 //! does nothing unless an administrator has approved the same decision.
-use crate::{decision::Undecided, report::Mark, worker::WorkerStatus};
+use crate::{
+    decision::Undecided,
+    handoff::{self, Known, KnownOf},
+    report::Mark,
+    worker::WorkerStatus,
+};
+use ono_handoff::names::Scope;
 use ono_harnesses::event::{
     BusyState, Effort, Event, Harness, HostResult, ReportState, Role, Settle,
 };
@@ -80,6 +87,16 @@ pub enum Request {
         state: ReportState,
         summary: String,
         marks: Vec<Mark>,
+    },
+    /// The record of a task, for the agent that runs `ono mcp`. It names no project, since that
+    /// is the agent's own. An older onod hangs up on this.
+    HandoffStatus {
+        task: Scope,
+        wakes: Vec<Known>,
+    },
+    /// The tasks of that project which are not known to be over.
+    HandoffPending {
+        wakes: Vec<KnownOf>,
     },
     /// Which sessions `ono restart` means, and why any of them cannot be restarted.
     RestartPlan {
@@ -181,6 +198,12 @@ pub enum Response {
         result: HostResult,
     },
     Done,
+    HandoffStatus {
+        status: Box<handoff::Status>,
+    },
+    HandoffPending {
+        pending: handoff::Pending,
+    },
     Adopted {
         session: String,
     },

@@ -98,6 +98,15 @@ impl History {
         Ok((entry.record.clone(), entry.tip.clone()))
     }
 
+    /// Those before the latest one, from the first on.
+    pub(crate) fn earlier(&self) -> Vec<Record> {
+        let before = self
+            .entries
+            .split_last()
+            .map_or(&[][..], |(_, before)| before);
+        before.iter().map(|entry| entry.record.clone()).collect()
+    }
+
     /// What becomes of a request by this history. The same before anything is written and after that: nobody knows here whether
     /// the request was tried before.
     pub(crate) fn verdict(&self, request: &Request) -> Verdict {

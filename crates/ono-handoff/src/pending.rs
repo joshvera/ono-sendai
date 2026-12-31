@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::facts::{ProductFacts, WorkFact};
-use crate::names::{Revision, Timestamp};
+use crate::names::{ProjectId, Revision, Timestamp};
 use crate::record::Task;
 use crate::store::{Listed, Store, Tip, Trouble, Wake};
 
@@ -49,14 +49,38 @@ pub fn rebuild(
     product: &impl ProductFacts,
     now: Timestamp,
 ) -> Result<Pending, Trouble> {
+    rebuild_where(store, wakes, product, now, |_| true)
+}
+
+/// The same for one project. Neither the tasks of others in this store are read, nor the wakes of others heeded. What has no name of
+/// a task is in the list whosever it is, since nobody can tell.
+pub fn rebuild_of(
+    project: &ProjectId,
+    store: &impl Store,
+    wakes: &[Wake],
+    product: &impl ProductFacts,
+    now: Timestamp,
+) -> Result<Pending, Trouble> {
+    rebuild_where(store, wakes, product, now, |task| task.project == *project)
+}
+
+fn rebuild_where(
+    store: &impl Store,
+    wakes: &[Wake],
+    product: &impl ProductFacts,
+    now: Timestamp,
+    is_meant: impl Fn(&Task) -> bool,
+) -> Result<Pending, Trouble> {
     // Whether the store has it.
     let mut known: BTreeMap<Task, bool> = wakes
         .iter()
+        .filter(|wake| is_meant(&wake.task))
         .map(|wake| (wake.task.clone(), false))
         .collect();
     let mut unnamed = BTreeSet::new();
     for listed in store.tasks()? {
         match listed {
+            Listed::Task(task) if !is_meant(&task) => {}
             Listed::Task(task) => {
                 known.insert(task, true);
             }

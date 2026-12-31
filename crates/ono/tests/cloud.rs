@@ -7,14 +7,21 @@
 //!
 //!     cargo test -p ono --test cloud -- --ignored
 #![cfg(unix)]
+#[path = "../../onod/tests/common/records.rs"]
+mod records;
 mod support;
 
+use ono_handoff::names::ProjectId;
 use ono_harnesses::{
     Moment,
     event::{Harness, HostReport, Lifecycle, SettleAction},
 };
 use ono_rex::{MuxDriver, RexDriver, TabId};
-use onod::decision::{Decision, Undecided};
+use onod::{
+    config::Config,
+    decision::{Decision, Undecided},
+};
+use records::{Repository, offer, text};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -23,7 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 use support::{
-    Rig,
+    ONO, Rig,
     team::{PATIENCE, SIGNAL_PATIENCE, Team, session},
     until,
 };
@@ -1020,4 +1027,100 @@ fn codex_with_only_an_effort_uses_the_model_that_a_plain_resume_would() {
             thought(&team.rig, &format!("Start of {name}-last.")).0
         });
     assert_eq!(thinking, plain);
+}
+
+/// From the record in the repository, through onod and the worker, to the agent.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires Rex CLI")]
+fn an_agent_reads_the_record_of_its_projects_task_and_a_script_of_it_does_not() {
+    let team = Team::new();
+    let boss = team.orchestrator();
+    let worker = team.open("builder");
+    let project = ProjectId::try_from(&*team.project).unwrap();
+    let repository = Repository::new(&team.rig.file("records.git"));
+    let named = text(&format!("ono-offer:{}", offer(1)), offer(1));
+    let first = repository
+        .publish(&project, 1, vec![named], Some(&worker))
+        .unwrap();
+    repository.publish(&project, 2, vec![], None).unwrap();
+
+    let answers = || -> Vec<Value> {
+        let said = fs::read_to_string(team.rig.file("reads.jsonl")).unwrap_or_default();
+        said.lines().flat_map(serde_json::from_str).collect()
+    };
+    let read = |request: &str, tool: &str, args: Value, command: &str| {
+        let before = answers().len();
+        team.prompt(&boss, request, &format!("READ {tool} {args} {command}"));
+        let answer = until("the answer to a call", PATIENCE, || {
+            answers().into_iter().nth(before)
+        });
+        team.until_state(&boss, request, "completed");
+        team.until_status(&boss, "idle");
+        let result = &answer["result"];
+        let said = result["content"][0]["text"].as_str().unwrap().to_owned();
+        (result["isError"] == true, said)
+    };
+    let server = format!("{ONO} mcp handoff");
+    let task = json!({"task": records::SCOPE});
+
+    let (is_error, said) = read("before", "pending", json!({}), &server);
+    assert!(
+        is_error && said.contains("nobody has set up a store"),
+        "{said}"
+    );
+    assert!(said.contains("says nothing about any task"), "{said}");
+
+    let state = team.rig.settings().state;
+    let mut config = Config::load(&state).unwrap();
+    let path = repository.path().to_owned();
+    config.handoffs.insert(project, path);
+    config.save(&state).unwrap();
+
+    team.prompt(&worker, "1", "build it");
+    team.until_state(&worker, "1", "completed");
+    let (is_error, said) = read("status", "status", task.clone(), &server);
+    assert!(!is_error, "{said}");
+    let status: Value = serde_json::from_str(&said).unwrap();
+    assert_eq!(
+        (&status["state"], &status["verified"]),
+        (&json!("held"), &json!(false))
+    );
+    let record = &status["record"];
+    assert_eq!(
+        (&record["revision"], &record["holder"]["session"]),
+        (&json!(2), &json!(boss))
+    );
+    let start = &record["starts"][0];
+    assert_eq!(
+        (&start["prompt"]["state"], &start["work"]["state"]),
+        (&json!("turn_ended"), &json!("unknown"))
+    );
+    // Its turn is over, and the project has not said what came of it.
+    let held = json!({"on": "start", "id": start["id"]});
+    let holds = record["holds"].as_array().unwrap();
+    assert!(holds.contains(&held), "{record}");
+    let offered = json!({"state": "named", "digest": offer(1), "entry": "unknown"});
+    assert_eq!(start["offer"], offered, "{start}");
+
+    // A wake for a revision that there is changes nothing, and one for a lost one holds the task.
+    let wake = |revision: u32| {
+        let record = &first.tip.record;
+        json!({"wakes": [{"task": records::SCOPE, "revision": revision, "record": record}]})
+    };
+    for (request, revision, state) in [("listed", 1, "unknown"), ("lost", 3, "held")] {
+        let (is_error, said) = read(request, "pending", wake(revision), &server);
+        assert!(!is_error, "{said}");
+        let pending: Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(pending["tasks"].as_array().unwrap().len(), 1, "{said}");
+        assert_eq!(pending["tasks"][0]["state"], state, "{said}");
+    }
+
+    let script = team.rig.file("server");
+    fs::write(&script, format!("#!/bin/sh\n{server}\n:\n")).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let (is_error, said) = read("script", "status", task, &script.display().to_string());
+    assert!(
+        is_error && said.contains("has not started this itself"),
+        "{said}"
+    );
 }

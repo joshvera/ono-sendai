@@ -10,6 +10,7 @@
 //   APPROVE it asks for an approval, and has it once the file `finish` exists
 //   RUN     the agent runs the rest of the prompt in a shell
 //   REPORT  the agent itself starts the rest of the prompt as an MCP server, and reports through it
+//   READ    the same with a tool of its choice: `READ <tool> <arguments without a space> <command>`
 // Its transcript is as Claude Code writes it, the prompt after its hook and the answer before `done`.
 // `/compact` and `/clear` start the conversation again, the second one with a new ID.
 import { spawn, spawnSync } from "node:child_process";
@@ -45,19 +46,25 @@ function hook(event, fields) {
 const state = (name) => process.stdout.write(`\x1b]7501;state=${name}:app=claude-code\x07`);
 
 // The server ends with its input, and takes back what is not answered by then.
-async function report(command) {
+async function call(command, params, answers) {
   const [program, ...args] = command.split(" ");
   const server = spawn(program, args, { stdio: ["pipe", "pipe", "inherit"] });
-  const params = {
-    name: "report_status",
-    arguments: { state: "blocked", summary: "No write access to the release bucket." },
-    _meta: { "claudecode/toolUseId": "toolu_1" },
-  };
   server.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params })}\n`);
   for await (const line of createInterface({ input: server.stdout })) {
-    appendFileSync("reports.jsonl", `${line}\n`);
+    appendFileSync(answers, `${line}\n`);
     server.stdin.end();
   }
+}
+
+const report = command => call(command, {
+  name: "report_status",
+  arguments: { state: "blocked", summary: "No write access to the release bucket." },
+  _meta: { "claudecode/toolUseId": "toolu_1" },
+}, "reports.jsonl");
+
+function read(rest) {
+  const [name, args, ...command] = rest.split(" ");
+  return call(command.join(" "), { name, arguments: JSON.parse(args) }, "reads.jsonl");
 }
 
 async function turn(prompt) {
@@ -82,6 +89,9 @@ async function turn(prompt) {
   if (command) spawnSync("/bin/sh", ["-c", command]);
   const [, server] = prompt.split("REPORT ");
   if (server) await report(server);
+  const [, reading] = prompt.split("READ ");
+  // ono ends its prompts with a line of its own.
+  if (reading) await read(reading.split("\n")[0].trim());
   if (prompt.includes("APPROVE")) {
     state("blocked:kind=approval");
     while (!existsSync("finish")) await sleep(20);

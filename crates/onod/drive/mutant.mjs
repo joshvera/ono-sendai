@@ -43,9 +43,39 @@ const files = {
   clean: "crates/onod/src/delivery/clean_stop.rs",
   park: "crates/onod/src/park.rs",
   parking: "crates/onod/src/engine/parking.rs",
+  // What an agent reads of its project's tasks.
+  handoff: "crates/onod/src/handoff.rs",
+  handoffView: "crates/onod/src/handoff/view.rs",
+  offer: "crates/ono-handoff/src/offer.rs",
+  handoffStore: "crates/ono-handoff/src/store.rs",
+  handoffPending: "crates/ono-handoff/src/pending.rs",
 };
 // [module, unique expression, replacement]
 const rules = {
+  // The reading tools for handoffs, from specs/handoff-reads.spock.
+  anything_in_the_tab_reads_records: ["handoff", "caller::started_by(caller, roots)", "caller::session_of(caller, roots)"],
+  an_ended_session_reads_records: ["handoff", ".filter(|s| !s.ended())", ""],
+  the_whole_store_is_listed: ["handoff", "pending::rebuild_of(project, store,", "pending::rebuild(store,"],
+  a_moved_session_is_told_the_rest: ["handoff", "Err(Unanswered::Moved) => return Err(Refused::Moved),", 'Err(Unanswered::Moved) => return Ok(Err("it has moved".into())),'],
+  the_latest_revision_names_the_offer: ["handoffStore", "self.at(start.against)", "self.at(self.latest.tip.revision)"],
+  several_offers_are_one: ["offer", "if offers.next().is_some() {", "if false {"],
+  two_digests_name_an_offer: ["offer", "if named != Some(offer.sha256.as_str()) {", "if false {"],
+  records_are_read_after_ono: ["handoff", `    let now = ono.now();
+    let whole = match store.read_through(&task, &wakes, now) {`, `    let early = store.read(&task, &wakes, Timestamp(0)).map(|latest| ask(&latest, ono));
+    let mut ask = |_: &Latest, _: &mut _| early.unwrap_or(Err(Refused::Moved));
+    let whole = match store.read_through(&task, &wakes, Timestamp(0)) {`],
+  nobody_asked_and_the_texts_match: ["handoff", "unasked(ContentFact::Unknown)", "Observed { fact: ContentFact::Matches, asked_at: Timestamp(u64::MAX), answered_at: Timestamp(u64::MAX) }"],
+  nobody_asked_and_nothing_was_begun: ["handoff", "vec![unasked(ActionFact::Unknown(Why::Unread))]", "vec![Observed { fact: ActionFact::NotStarted, asked_at: Timestamp(u64::MAX), answered_at: Timestamp(u64::MAX) }]"],
+  unknown_tasks_are_dropped: ["handoff", "unasked(WorkFact::Unknown)", "Observed { fact: WorkFact::Over, asked_at: Timestamp(u64::MAX), answered_at: Timestamp(u64::MAX) }"],
+  held_tasks_are_dropped: ["handoffView", "let tasks = found.tasks.into_iter().map(", "let tasks = found.tasks.into_iter().filter(|of| !matches!(of.state, pending::State::Held(_))).map("],
+  status_ignores_the_wake: ["handoff", "store.read_through(&task, &wakes, now)", "store.read_through(&task, &[], now)"],
+  pending_ignores_the_wake: ["handoff", "pending::rebuild_of(project, store, &wakes,", "pending::rebuild_of(project, store, &[],"],
+  // Then nothing is open in it.
+  a_store_that_nobody_named_is_made: ["handoff", "let store = store.ok_or_else(|| Untold::NoStore(project.clone()))?;", 'let made = state.join("made.git"); let store = store.unwrap_or(&made); let _ = std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(&made).status();'],
+  a_store_that_is_gone_is_made_anew: ["handoff", "GitStore::open(store).map_err(", 'if !store.exists() { let _ = std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(store).status(); }\n    GitStore::open(store).map_err('],
+  a_taken_prompt_reads_as_cleared: ["handoffView", "if !holds.contains(&start) {", "if false {"],
+  a_waiting_prompt_reads_as_taken: ["handoffView", "PromptFact::Queued => (PromptState::Queued,", "PromptFact::Queued => (PromptState::Taken,"],
+  an_unasked_prompt_waits: ["handoffView", "PromptFact::Unknown(why) => (PromptState::Unknown,", "PromptFact::Unknown(why) => (PromptState::Queued,"],
   // What an agent reports of its turn, from RFD 0013. The last eight, and `a_blocked_turn_takes_no_report`, are not in its list of mutants: rules that it only states.
   any_process_in_the_tab_reports: ["saying", "caller::started_by(caller, roots)", "caller::session_of(caller, roots)"],
   a_report_goes_by_the_pid_alone: ["caller", "|(_, root)| **root == a.process", "|(_, root)| root.pid == a.process.pid"],
@@ -277,7 +307,7 @@ const rules = {
   any_answer_is_approved: ["decision", "(found.settle() == *settle).then_some(found)", "{ let mine = Decision { action: settle.action, ..found }; (mine.settle() == *settle).then_some(mine) }"],
   the_approval_forgets_what_was_shown: ["decision", "(found.settle() == *settle).then_some(found)", "(found.settle() == *settle).then_some(Decision { seen: u32::MAX, ..found })"],
   ono_settles_without_a_password: ["prompt", "if !machine.asks_for_a_password()? {", "if false {"],
-  an_older_worker_is_asked: ["deciding", "if !self.questions.is_known {", "if false {"],
+  an_older_worker_is_asked: ["deciding", "                self.questions.is_known,\n", "                true,\n"],
   onod_does_not_wait_for_the_hello: ["daemon", "    wait_for_hello(shared)?;\n    let late", "    let late"],
   the_last_worker_counts_for_the_next: ["deciding", "self.questions.is_known = false;", ""],
   a_lost_connection_is_a_yes: ["deciding", "\"the connection to the worker broke, so it is not known whether the prompt was settled: run this again\"", "return Ok(Told::Settled)"],
@@ -465,6 +495,14 @@ if (["table", "kinds", "control", "agy", "claude", "context", "tool", "tab", "pa
   manifest = manifest.replace(/^ono-harnesses = .*$/m,
     'ono-harnesses = { package = "table-' + fault + '", path = "../ono-harnesses" }');
 }
+if (target.startsWith("crates/ono-handoff/")) {
+  const store = "crates/ono-handoff";
+  put(store + "/Cargo.toml", read(store + "/Cargo.toml")
+    .replace('name = "ono-handoff"', 'name = "handoff-' + fault + '"') + '\n[lib]\nname = "ono_handoff"\n');
+  tree(store + "/src").forEach(path => copy(path));
+  manifest = manifest.replace(/^ono-handoff = .*$/m,
+    'ono-handoff = { package = "handoff-' + fault + '", path = "../ono-handoff" }');
+}
 put("crates/onod/Cargo.toml", manifest + '\n[lib]\nname = "onod"\n');
 tree("crates/onod/src").forEach(path => copy(path));
 if (isOfOno) {
@@ -483,6 +521,9 @@ if (isOfOno) {
 } else if (["stops", "turns_alone", "switches", "files", "files_alone", "steps", "closes", "resumes"].includes(model)) {
   copy("crates/onod/examples/park.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/rex_server.rs");
+} else if (["handoff_reads", "a_prompt_is_out", "a_revision_is_lost"].includes(model)) {
+  copy("crates/onod/examples/handoff_reads.rs", "crates/onod/examples/" + example + ".rs");
+  copy("crates/onod/tests/common/records.rs");
 } else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing", "orchestrator_autocompact", "report_tool", "ws_backpressure"].includes(model) ? model : model === "launch_policy" ? "orchestrator_autocompact" : ["agy_start", "agy_waits", "agy_answers_late", "agy_asks", "a_start_without_a_prompt", "another_harness"].includes(model) ? "agy_start" : model === "beside_shells" ? "resting" : ["heard", "shared", "shared_same"].includes(model) ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");

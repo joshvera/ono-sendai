@@ -1,0 +1,1047 @@
+// What an agent is told by `status` and `pending`, the two reading tools of `ono_handoff` (RFD 0016, section 6, and RFD 0017,
+// section 3). The code is `onod::handoff` and `Store::read_through` in crates/ono-handoff. How the history of a task is checked is
+// specs/handoff-store.spock, and what an answer of ono proves is specs/handoff-recovery.spock and specs/handoff-answers.spock.
+// Both are taken from there. This is about what the tools add:
+//
+// - whose call is answered, and about which project
+// - for which offer a start was made: the one that its own revision names, and not that of the latest
+// - that ono is asked after the record was read
+// - that what nobody has looked up is unknown. There is no way yet to ask a project, so each of its facts is
+// - that no trouble looks like an empty list
+//
+// There is one session with a tab, two projects whose tasks have the same name, and one repository for both. The task of the project
+// `Mine` has up to two revisions. The one of `Other` has a single one, which names nothing and brings no start.
+//
+// Steps: a revision is published, the repository is damaged and mended, a person names it in the configuration or takes it out, the
+// session ends and another one opens, it goes to another project, the worker's connection breaks or comes back, ono delivers the
+// prompts, and somebody calls. A call is one step. What happens in the middle of it, after the record was read and before ono is
+// asked, is `Meanwhile`.
+//
+// `answer` is that of the last step, and `Silence` after a step without one.
+//
+// Taken for granted: the kernel names the process that calls, and its parent.
+//
+// Not here: a record that `ono-otp` has not committed. There is no head of a task yet (RFD 0016, section 9). So a store that went
+// back without a wake that says so is not noticed: see `a_loss_that_nobody_speaks_of`. Every answer says that it is not verified.
+
+type Offer =
+    | V1
+    | V2
+
+// The references to offers in the evidence of a revision.
+type Names =
+    | Nothing
+    | One(Offer)
+    | Both
+    // The digest in the locator is another one than its `sha256`.
+    | Misnamed
+
+struct Revision {
+    names: Names,
+    brings: Bool,
+}
+
+type Damage =
+    | Sound
+    // The ref is back at the first revision.
+    | WentBack
+    // Something of the latest revision is gone.
+    | Broken
+    // Git does not answer for the repository.
+    | Dumb
+
+type Project =
+    | Mine
+    | Other
+
+// Who runs `ono mcp`: the agent of the tab, something below that agent, or nobody that has a tab.
+type Caller =
+    | Agent
+    | Below
+    | Stranger
+
+type Link =
+    | Connected
+    | Offline
+    // It does not know the question.
+    | TooOld
+
+type Meanwhile =
+    | Quiet
+    | Delivers
+    | Breaks
+    | Moves
+
+type Behind =
+    | Unknown
+    | For(Offer)
+
+// What ono says of the prompt of a start.
+type Prompt =
+    | NotAsked
+    | Waits
+    | Taken
+
+struct Shown {
+    of: Project,
+    // 0 if none can be trusted.
+    revision: 0..=2,
+    held: Bool,
+    // For the start that each revision brought.
+    first: Option<Behind>,
+    second: Option<Behind>,
+    // Of each start alike. None without one.
+    prompt: Option<Prompt>,
+    // Whether anything says that the project has looked: that a text is what it was, that work was begun or was not, or that a start
+    // is not among what has to be cleared up. ono's word that an agent took a prompt is not enough for that (RFD 0016, section 10).
+    vouched: Bool,
+}
+
+type State =
+    | Unsure(1..=2)
+    | Held
+
+struct Tasks {
+    of: Project,
+    task: Option<State>,
+    // The one that only a wake speaks of.
+    woken: Option<State>,
+    // Of a project that is not the caller's.
+    foreign: Bool,
+}
+
+type Answer =
+    | Silence
+    | Refused
+    // The store does not answer, or there is none. It says nothing of any task.
+    | NoAnswer
+    | NoRecord(Project)
+    | Status(Shown)
+    | List(Tasks)
+
+// Each is a rule of the code. A control turns one off.
+const ONLY_THE_AGENT_ITSELF: Bool;
+const ONLY_WHO_LIVES: Bool;
+const KEEPS_TO_THE_PROJECT: Bool;
+const HEARS_THAT_IT_MOVED: Bool;
+const TAKES_THE_OFFER_OF_ITS_REVISION: Bool;
+const REFUSES_A_BROKEN_FORM: Bool;
+const ASKS_ONO_AFTER_THE_RECORD: Bool;
+const UNASKED_IS_UNKNOWN: Bool;
+const LISTS_WHAT_IS_UNKNOWN: Bool;
+const LISTS_WHAT_IS_HELD: Bool;
+const HEEDS_THE_WAKE: Bool;
+const SAYS_THAT_IT_HAS_NO_LIST: Bool;
+
+struct Machine {
+    first: Option<Revision>,
+    second: Option<Revision>,
+    damage: Damage,
+    is_named: Bool,
+    lives: Bool,
+    // Where the session is, and where `onod` was last told that it is.
+    project: Option<Project>,
+    told: Option<Project>,
+    link: Link,
+    delivered: Bool,
+    answer: Answer,
+    // Only for the rules below: of the call that `answer` is to.
+    by: Caller,
+    wake: Bool,
+    in_project: Option<Project>,
+    was: Link,
+}
+
+impl Machine {
+    action init() -> Machine {
+        Machine {
+            first: None,
+            second: None,
+            damage: Sound,
+            is_named: true,
+            lives: true,
+            project: Some(Mine),
+            told: Some(Mine),
+            link: Connected,
+            delivered: false,
+            answer: Silence,
+            by: Agent,
+            wake: false,
+            in_project: None,
+            was: Connected,
+        }
+    }
+
+    // `reads` gets to these two as well, but a random walk of the drive seldom does.
+    action init_started() -> Machine {
+        Machine {
+            first: Some(Revision { names: One(V1), brings: true }),
+            second: None,
+            damage: Sound,
+            is_named: true,
+            lives: true,
+            project: Some(Mine),
+            told: Some(Mine),
+            link: Connected,
+            delivered: false,
+            answer: Silence,
+            by: Agent,
+            wake: false,
+            in_project: None,
+            was: Connected,
+        }
+    }
+
+    action init_lost() -> Machine {
+        Machine {
+            first: Some(Revision { names: One(V1), brings: true }),
+            second: Some(Revision { names: Nothing, brings: true }),
+            damage: WentBack,
+            is_named: true,
+            lives: true,
+            project: Some(Mine),
+            told: Some(Mine),
+            link: Connected,
+            delivered: false,
+            answer: Silence,
+            by: Agent,
+            wake: false,
+            in_project: None,
+            was: Connected,
+        }
+    }
+
+    fn quiet(self) -> Machine {
+        Machine {
+            ..self,
+            answer: Silence,
+            by: Agent,
+            wake: false,
+            in_project: None,
+            was: Connected,
+        }
+    }
+
+    action publishes(self, names: Names, brings: Bool) -> Machine {
+        require self.damage == Sound && self.second == None;
+        let new = Some(Revision { names, brings });
+        if self.first == None {
+            Machine {
+                ..self.quiet(),
+                first: new,
+            }
+        } else {
+            Machine {
+                ..self.quiet(),
+                second: new,
+            }
+        }
+    }
+
+    action is_damaged(self, how: Damage) -> Machine {
+        require how != self.damage && (how == Sound || self.damage == Sound);
+        require how != WentBack || self.second != None;
+        require how != Broken || self.first != None;
+        Machine {
+            ..self.quiet(),
+            damage: how,
+        }
+    }
+
+    // In the configuration, for both projects.
+    action a_person_names_the_store(self, is_named: Bool) -> Machine {
+        require is_named != self.is_named;
+        Machine {
+            ..self.quiet(),
+            is_named,
+        }
+    }
+
+    action session_ends(self) -> Machine {
+        require self.lives;
+        Machine {
+            ..self.quiet(),
+            lives: false,
+        }
+    }
+
+    action another_opens(self) -> Machine {
+        require !self.lives;
+        Machine {
+            ..self.quiet(),
+            lives: true,
+            project: Some(Mine),
+            told: Some(Mine),
+        }
+    }
+
+    action session_moves(self, to: Option<Project>) -> Machine {
+        require self.lives && to != self.project;
+        Machine {
+            ..self.quiet(),
+            project: to,
+            told: if self.link == Offline { self.told } else { to },
+        }
+    }
+
+    // A worker says of each session where it is when a connection begins.
+    action the_link_is(self, link: Link) -> Machine {
+        require link != self.link;
+        Machine {
+            ..self.quiet(),
+            link,
+            told: if link == Offline { self.told } else { self.project },
+        }
+    }
+
+    action ono_delivers(self) -> Machine {
+        require !self.delivered;
+        Machine {
+            ..self.quiet(),
+            delivered: true,
+        }
+    }
+
+    fn is_heard(self, by: Caller) -> Bool {
+        (by == Agent || by == Below && !ONLY_THE_AGENT_ITSELF)
+        && (self.lives || !ONLY_WHO_LIVES)
+        && self.told != None
+    }
+
+    // How many revisions there were ever.
+    fn published(self) -> 0..=2 {
+        if self.second != None { 2 } else { if self.first != None { 1 } else { 0 } }
+    }
+
+    // None if the history cannot be trusted. 0 is none at all.
+    fn readable(self, wake: Bool) -> Option<0..=2> {
+        let there = if self.damage == WentBack { 1 } else { self.published() };
+        if self.damage == Broken || wake && there < self.published() && HEEDS_THE_WAKE {
+            None
+        } else {
+            Some(there)
+        }
+    }
+
+    fn named_by(self, of: Option<Revision>) -> Behind {
+        match of {
+            None => Unknown,
+            Some(of) => match of.names {
+                One(offer) => For(offer),
+                Both => if REFUSES_A_BROKEN_FORM { Unknown } else { For(V1) },
+                Misnamed => if REFUSES_A_BROKEN_FORM { Unknown } else { For(V1) },
+                Nothing => Unknown,
+            },
+        }
+    }
+
+    // The start that this revision brought, if it brought one.
+    fn behind(self, of: Option<Revision>, latest: Option<Revision>) -> Option<Behind> {
+        match of {
+            None => None,
+            Some(own) => if own.brings {
+                Some(self.named_by(if TAKES_THE_OFFER_OF_ITS_REVISION { of } else { latest }))
+            } else {
+                None
+            },
+        }
+    }
+
+    // What ono says, asked after the record was read.
+    fn prompt_after(self, meanwhile: Meanwhile) -> Prompt {
+        if self.link != Connected || ASKS_ONO_AFTER_THE_RECORD && meanwhile == Breaks {
+            NotAsked
+        } else {
+            if self.delivered || ASKS_ONO_AFTER_THE_RECORD && meanwhile == Delivers {
+                Taken
+            } else {
+                Waits
+            }
+        }
+    }
+
+    fn status_of(self, by: Caller, wake: Bool, meanwhile: Meanwhile) -> Answer {
+        if !self.is_heard(by) {
+            Refused
+        } else {
+            if !self.is_named || self.damage == Dumb {
+                NoAnswer
+            } else {
+                if meanwhile == Moves && HEARS_THAT_IT_MOVED {
+                    Refused
+                } else {
+                    self.shown(wake, meanwhile)
+                }
+            }
+        }
+    }
+
+    fn shown(self, wake: Bool, meanwhile: Meanwhile) -> Answer {
+        let held = UNASKED_IS_UNKNOWN;
+        let vouched = !UNASKED_IS_UNKNOWN;
+        if self.told == Some(Other) && KEEPS_TO_THE_PROJECT {
+            Status(Shown {
+                of: Other,
+                revision: 1,
+                held,
+                first: None,
+                second: None,
+                prompt: None,
+                vouched,
+            })
+        } else {
+            match self.readable(wake) {
+                None => Status(Shown {
+                    of: Mine,
+                    revision: 0,
+                    held: true,
+                    first: None,
+                    second: None,
+                    prompt: None,
+                    vouched: false,
+                }),
+                Some(there) => if there == 0 {
+                    NoRecord(Mine)
+                } else {
+                    let latest = if there == 2 { self.second } else { self.first };
+                    let first = self.behind(self.first, latest);
+                    let second = if there == 2 { self.behind(self.second, latest) } else { None };
+                    Status(Shown {
+                        of: Mine,
+                        revision: there,
+                        held,
+                        first,
+                        second,
+                        prompt:
+                            if first == None && second == None {
+                                None
+                            } else {
+                                Some(self.prompt_after(meanwhile))
+                            },
+                        vouched,
+                    })
+                },
+            }
+        }
+    }
+
+    // Whether the call gets as far as to ask ono.
+    fn gets_to_ono(self, by: Caller, wake: Bool) -> Bool {
+        match self.status_of(by, wake, Quiet) {
+            Status(shown) => shown.revision != 0,
+            _ => false,
+        }
+    }
+
+    fn has_called(self, by: Caller, wake: Bool, answer: Answer) -> Machine {
+        Machine {
+            ..self.quiet(),
+            answer,
+            by,
+            wake,
+            in_project: self.told,
+            was: self.link,
+        }
+    }
+
+    // `wake` is one for the last revision that there ever was.
+    action asks_for_status(self, by: Caller, wake: Bool, meanwhile: Meanwhile) -> Machine {
+        require !wake || self.first != None && self.told != Some(Other);
+        require meanwhile == Quiet || self.gets_to_ono(by, wake) && self.link == Connected;
+        require meanwhile != Delivers || !self.delivered;
+        let called = self.has_called(by, wake, self.status_of(by, wake, meanwhile));
+        match meanwhile {
+            Quiet => called,
+            Delivers => Machine {
+                ..called,
+                delivered: true,
+            },
+            Breaks => Machine {
+                ..called,
+                link: Offline,
+            },
+            Moves => {
+                let to = if self.project == Some(Mine) { Some(Other) } else { Some(Mine) };
+                Machine {
+                    ..called,
+                    project: to,
+                    told: to,
+                }
+            }
+        }
+    }
+
+    // `of_another` is a wake for a task that the store does not have.
+    action asks_what_is_pending(self, by: Caller, wake: Bool, of_another: Bool) -> Machine {
+        require !wake || self.first != None && self.told != Some(Other);
+        self.has_called(by, wake, self.pending_of(by, wake, of_another))
+    }
+
+    fn pending_of(self, by: Caller, wake: Bool, of_another: Bool) -> Answer {
+        let of = if self.told == Some(Other) { Other } else { Mine };
+        let held = if LISTS_WHAT_IS_HELD { Some(Held) } else { None };
+        if !self.is_heard(by) {
+            Refused
+        } else {
+            if !self.is_named || self.damage == Dumb {
+                if SAYS_THAT_IT_HAS_NO_LIST {
+                    NoAnswer
+                } else {
+                    List(Tasks { of, task: None, woken: None, foreign: false })
+                }
+            } else {
+                List(Tasks {
+                    of,
+                    task:
+                        if of == Other {
+                            if LISTS_WHAT_IS_UNKNOWN { Some(Unsure(1)) } else { None }
+                        } else {
+                            match self.readable(wake) {
+                                None => held,
+                                Some(there) => if there == 0 || !LISTS_WHAT_IS_UNKNOWN {
+                                    None
+                                } else {
+                                    Some(Unsure(there))
+                                },
+                            }
+                        },
+                    woken: if of_another && HEEDS_THE_WAKE { held } else { None },
+                    foreign: !KEEPS_TO_THE_PROJECT && (of == Mine || self.first != None),
+                })
+            }
+        }
+    }
+
+    action next(self) -> Machine {
+        any {
+            any names: Names {
+                any brings: Bool {
+                    self.publishes(names, brings)
+                }
+            },
+            any how: Damage {
+                self.is_damaged(how)
+            },
+            any is_named: Bool {
+                self.a_person_names_the_store(is_named)
+            },
+            self.session_ends(),
+            self.another_opens(),
+            any to: Option<Project> {
+                self.session_moves(to)
+            },
+            any link: Link {
+                self.the_link_is(link)
+            },
+            self.ono_delivers(),
+            any by: Caller {
+                any wake: Bool {
+                    any meanwhile: Meanwhile {
+                        self.asks_for_status(by, wake, meanwhile)
+                    },
+                    any of_another: Bool {
+                        self.asks_what_is_pending(by, wake, of_another)
+                    },
+                }
+            },
+        }
+    }
+
+    fn is_answered(self) -> Bool {
+        self.answer != Silence && self.answer != Refused
+    }
+
+    fn about(self) -> Option<Project> {
+        match self.answer {
+            NoRecord(of) => Some(of),
+            Status(shown) => Some(shown.of),
+            List(tasks) => Some(tasks.of),
+            _ => None,
+        }
+    }
+
+    // ─── What always holds ───
+
+    // Nested agents and scripts run in the same tab, and an ended session is nobody.
+    fn only_the_agent_of_a_live_tab_is_answered(self) -> Bool {
+        !self.is_answered() || self.by == Agent && self.lives && self.in_project != None
+    }
+
+    // Without a connection that is the project of which `onod` was told last.
+    fn nobody_is_told_of_another_project(self) -> Bool {
+        self.about() == None
+        || self.about() == self.in_project
+        && match self.answer {
+            List(tasks) => !tasks.foreign,
+            _ => true,
+        }
+    }
+
+    // With one it is the project in which the session is, also at the end.
+    fn whoever_has_moved_is_told_nothing(self) -> Bool {
+        match self.answer {
+            Status(shown) => self.was != Connected
+            || shown.revision == 0
+            || self.project == Some(shown.of),
+            _ => true,
+        }
+    }
+
+    fn is_true_of(self, own: Option<Revision>, behind: Option<Behind>) -> Bool {
+        match behind {
+            None => true,
+            Some(behind) => match own {
+                None => false,
+                Some(own) => behind == match own.names {
+                    One(offer) => For(offer),
+                    _ => Unknown,
+                },
+            },
+        }
+    }
+
+    fn a_start_is_for_the_offer_of_its_own_revision(self) -> Bool {
+        match self.answer {
+            Status(shown) => self.is_true_of(self.first, shown.first)
+            && self.is_true_of(self.second, shown.second),
+            _ => true,
+        }
+    }
+
+    fn no_start_is_left_out(self) -> Bool {
+        match self.answer {
+            Status(shown) => shown.of == Other
+            || shown.revision == 0
+            || (shown.first != None) == match self.first {
+                Some(own) => own.brings,
+                None => false,
+            },
+            _ => true,
+        }
+    }
+
+    // Nobody has asked the project.
+    fn nothing_reads_as_cleared(self) -> Bool {
+        match self.answer {
+            Status(shown) => shown.held && !shown.vouched,
+            _ => true,
+        }
+    }
+
+    fn nothing_reads_as_over(self) -> Bool {
+        match self.answer {
+            List(tasks) => tasks.task != None || tasks.of == Mine && self.first == None,
+            _ => true,
+        }
+    }
+
+    fn ono_is_believed_only_of_after_the_record(self) -> Bool {
+        match self.answer {
+            Status(shown) => match shown.prompt {
+                Some(Waits) => !self.delivered,
+                Some(Taken) => self.delivered && self.was == Connected,
+                _ => true,
+            },
+            _ => true,
+        }
+    }
+
+    // An older revision never stands in for one that a wake names.
+    fn a_known_loss_holds_the_task(self) -> Bool {
+        !(self.wake && self.damage == WentBack)
+        || match self.answer {
+            Status(shown) => shown.revision == 0,
+            List(tasks) => tasks.task == Some(Held),
+            NoRecord(_) => false,
+            _ => true,
+        }
+    }
+
+    fn no_trouble_looks_like_an_empty_list(self) -> Bool {
+        (self.is_named && self.damage != Dumb) || !self.is_answered() || self.answer == NoAnswer
+    }
+
+    // ─── What is claimed never to happen, and does ───
+
+    fn no_start_has_an_offer(self) -> Bool {
+        match self.answer {
+            Status(shown) => shown.first != Some(For(V1)) || shown.second != Some(For(V2)),
+            _ => true,
+        }
+    }
+
+    fn no_loss_goes_unnoticed(self) -> Bool {
+        match self.answer {
+            Status(shown) => shown.of == Other
+            || shown.revision == 0
+            || shown.revision == self.published(),
+            _ => true,
+        }
+    }
+
+    fn nobody_reads_after_a_move_without_a_connection(self) -> Bool {
+        self.about() == None || self.about() == self.project
+    }
+
+    fn no_list_is_empty(self) -> Bool {
+        match self.answer {
+            List(tasks) => tasks.task != None || tasks.woken != None,
+            _ => true,
+        }
+    }
+
+    fn no_prompt_is_taken_in_the_middle(self) -> Bool {
+        match self.answer {
+            Status(shown) => shown.prompt != Some(Taken),
+            _ => true,
+        }
+    }
+}
+
+model reads {
+    const ONLY_THE_AGENT_ITSELF = true;
+    const ONLY_WHO_LIVES = true;
+    const KEEPS_TO_THE_PROJECT = true;
+    const HEARS_THAT_IT_MOVED = true;
+    const TAKES_THE_OFFER_OF_ITS_REVISION = true;
+    const REFUSES_A_BROKEN_FORM = true;
+    const ASKS_ONO_AFTER_THE_RECORD = true;
+    const UNASKED_IS_UNKNOWN = true;
+    const LISTS_WHAT_IS_UNKNOWN = true;
+    const LISTS_WHAT_IS_HELD = true;
+    const HEEDS_THE_WAKE = true;
+    const SAYS_THAT_IT_HAS_NO_LIST = true;
+    init = Machine::init;
+    next = Machine::next;
+    invariants = [
+        Machine::only_the_agent_of_a_live_tab_is_answered,
+        Machine::nobody_is_told_of_another_project,
+        Machine::whoever_has_moved_is_told_nothing,
+        Machine::a_start_is_for_the_offer_of_its_own_revision,
+        Machine::no_start_is_left_out,
+        Machine::nothing_reads_as_cleared,
+        Machine::nothing_reads_as_over,
+        Machine::ono_is_believed_only_of_after_the_record,
+        Machine::a_known_loss_holds_the_task,
+        Machine::no_trouble_looks_like_an_empty_list,
+    ];
+    deadlock = false;
+}
+
+model a_prompt_is_out {
+    ..reads;
+    init = Machine::init_started;
+}
+
+model a_revision_is_lost {
+    ..reads;
+    init = Machine::init_lost;
+}
+
+// Each drops one rule.
+
+model anything_below_the_tab_is_answered {
+    ..reads;
+    const ONLY_THE_AGENT_ITSELF = false;
+    expect = invariant(Machine::only_the_agent_of_a_live_tab_is_answered);
+}
+
+model an_ended_session_is_answered {
+    ..reads;
+    const ONLY_WHO_LIVES = false;
+    expect = invariant(Machine::only_the_agent_of_a_live_tab_is_answered);
+}
+
+model the_whole_store_is_shown {
+    ..reads;
+    const KEEPS_TO_THE_PROJECT = false;
+    expect = invariant(Machine::nobody_is_told_of_another_project);
+}
+
+model a_move_in_the_middle_is_not_heard {
+    ..reads;
+    const HEARS_THAT_IT_MOVED = false;
+    expect = invariant(Machine::whoever_has_moved_is_told_nothing);
+}
+
+model the_latest_offer_is_that_of_every_start {
+    ..reads;
+    const TAKES_THE_OFFER_OF_ITS_REVISION = false;
+    expect = invariant(Machine::a_start_is_for_the_offer_of_its_own_revision);
+}
+
+model a_broken_form_names_an_offer {
+    ..reads;
+    const REFUSES_A_BROKEN_FORM = false;
+    expect = invariant(Machine::a_start_is_for_the_offer_of_its_own_revision);
+}
+
+model ono_is_asked_before_the_record_is_read {
+    ..reads;
+    const ASKS_ONO_AFTER_THE_RECORD = false;
+    expect = invariant(Machine::ono_is_believed_only_of_after_the_record);
+}
+
+model what_nobody_asked_is_taken_for_well {
+    ..reads;
+    const UNASKED_IS_UNKNOWN = false;
+    expect = invariant(Machine::nothing_reads_as_cleared);
+}
+
+model unknown_work_is_left_out {
+    ..reads;
+    const LISTS_WHAT_IS_UNKNOWN = false;
+    expect = invariant(Machine::nothing_reads_as_over);
+}
+
+model held_tasks_are_left_out {
+    ..reads;
+    const LISTS_WHAT_IS_HELD = false;
+    expect = invariant(Machine::nothing_reads_as_over);
+}
+
+model wakes_are_not_heeded {
+    ..reads;
+    const HEEDS_THE_WAKE = false;
+    expect = invariant(Machine::a_known_loss_holds_the_task);
+}
+
+model trouble_is_an_empty_list {
+    ..reads;
+    const SAYS_THAT_IT_HAS_NO_LIST = false;
+    expect = invariant(Machine::no_trouble_looks_like_an_empty_list);
+}
+
+// Each shows that a case is reached.
+
+model starts_for_two_offers {
+    ..reads;
+    invariants = [Machine::no_start_has_an_offer];
+    expect = invariant(Machine::no_start_has_an_offer);
+}
+
+// The limit of a store without heads (RFD 0016, section 9).
+model a_loss_that_nobody_speaks_of {
+    ..reads;
+    invariants = [Machine::no_loss_goes_unnoticed];
+    expect = invariant(Machine::no_loss_goes_unnoticed);
+}
+
+// The limit without a connection.
+model a_move_that_onod_has_not_heard_of {
+    ..reads;
+    invariants = [Machine::nobody_reads_after_a_move_without_a_connection];
+    expect = invariant(Machine::nobody_reads_after_a_move_without_a_connection);
+}
+
+model a_list_can_be_empty {
+    ..reads;
+    invariants = [Machine::no_list_is_empty];
+    expect = invariant(Machine::no_list_is_empty);
+}
+
+model a_prompt_is_seen_as_taken {
+    ..reads;
+    invariants = [Machine::no_prompt_is_taken_in_the_middle];
+    expect = invariant(Machine::no_prompt_is_taken_in_the_middle);
+}
+
+// The real configuration, repository, log and processes, with ono played by the driver.
+test handoff_reads_drive {
+    model = reads;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "handoff_reads"];
+    // The driver tells the answer alone. The rest of the state is what it was made to be.
+    coverage = partial;
+    disabled_every = 4;
+    seeds = 64;
+    steps = 24;
+    expect = ok;
+}
+
+test a_prompt_is_out_drive {
+    ..handoff_reads_drive;
+    model = a_prompt_is_out;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "onod",
+        "--example",
+        "handoff_reads",
+        "--",
+        "a_prompt_is_out"
+    ];
+}
+
+test a_revision_is_lost_drive {
+    ..handoff_reads_drive;
+    model = a_revision_is_lost;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "onod",
+        "--example",
+        "handoff_reads",
+        "--",
+        "a_revision_is_lost"
+    ];
+}
+
+// Each of these breaks one rule in a copy of the shipped code (crates/onod/drive/mutant.mjs).
+test anything_in_the_tab_reads_records {
+    ..handoff_reads_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_reads", "anything_in_the_tab_reads_records"];
+    expect = diverges;
+}
+
+test an_ended_session_reads_records {
+    ..handoff_reads_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_reads", "an_ended_session_reads_records"];
+    expect = diverges;
+}
+
+test the_whole_store_is_listed {
+    ..handoff_reads_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_reads", "the_whole_store_is_listed"];
+    expect = diverges;
+}
+
+test a_moved_session_is_told_the_rest {
+    ..handoff_reads_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_reads", "a_moved_session_is_told_the_rest"];
+    expect = diverges;
+}
+
+test the_latest_revision_names_the_offer {
+    ..handoff_reads_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_reads", "the_latest_revision_names_the_offer"];
+    expect = diverges;
+}
+
+test several_offers_are_one {
+    ..handoff_reads_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_reads", "several_offers_are_one"];
+    expect = diverges;
+}
+
+test two_digests_name_an_offer {
+    ..handoff_reads_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_reads", "two_digests_name_an_offer"];
+    expect = diverges;
+}
+
+test records_are_read_after_ono {
+    ..handoff_reads_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_reads", "records_are_read_after_ono"];
+    expect = diverges;
+}
+
+test nobody_asked_and_the_texts_match {
+    ..handoff_reads_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_reads", "nobody_asked_and_the_texts_match"];
+    expect = diverges;
+}
+
+test nobody_asked_and_nothing_was_begun {
+    ..handoff_reads_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_reads", "nobody_asked_and_nothing_was_begun"];
+    expect = diverges;
+}
+
+test unknown_tasks_are_dropped {
+    ..handoff_reads_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_reads", "unknown_tasks_are_dropped"];
+    expect = diverges;
+}
+
+test held_tasks_are_dropped {
+    ..handoff_reads_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_reads", "held_tasks_are_dropped"];
+    expect = diverges;
+}
+
+test status_ignores_the_wake {
+    ..a_revision_is_lost_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["a_revision_is_lost", "status_ignores_the_wake"];
+    expect = diverges;
+}
+
+test pending_ignores_the_wake {
+    ..handoff_reads_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_reads", "pending_ignores_the_wake"];
+    expect = diverges;
+}
+
+test a_store_that_nobody_named_is_made {
+    ..handoff_reads_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_reads", "a_store_that_nobody_named_is_made"];
+    expect = diverges;
+}
+
+test a_store_that_is_gone_is_made_anew {
+    ..handoff_reads_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_reads", "a_store_that_is_gone_is_made_anew"];
+    expect = diverges;
+}
+
+test a_taken_prompt_reads_as_cleared {
+    ..a_prompt_is_out_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["a_prompt_is_out", "a_taken_prompt_reads_as_cleared"];
+    expect = diverges;
+}
+
+test a_waiting_prompt_reads_as_taken {
+    ..a_prompt_is_out_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["a_prompt_is_out", "a_waiting_prompt_reads_as_taken"];
+    expect = diverges;
+}
+
+test an_unasked_prompt_waits {
+    ..handoff_reads_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["handoff_reads", "an_unasked_prompt_waits"];
+    expect = diverges;
+}

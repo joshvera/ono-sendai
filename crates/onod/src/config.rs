@@ -1,7 +1,8 @@
 //! `config.json` beside onod's state: the Rex server, and each harness's
-//! configuration directory. `ono` writes it, except for `history`, which only a person
-//! adds or changes. onod reads it for the tabs that the worker opens and for each
+//! configuration directory. `ono` writes it, except for `history` and `handoffs`, which only
+//! a person adds or changes. onod reads it for the tabs that the worker opens and for each
 //! transcript that somebody asks for.
+use ono_handoff::names::ProjectId;
 use ono_harnesses::{event::Harness, history::HistoryReader};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
@@ -64,6 +65,10 @@ pub struct Config {
         deserialize_with = "said"
     )]
     pub history: Option<HistoryExport>,
+    /// By project, the bare repository with the records of its handoffs, by absolute path. As
+    /// with `history`, no command changes it and an onod from before the key refuses it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub handoffs: BTreeMap<ProjectId, PathBuf>,
 }
 
 /// Not `null`, which could be meant as a no.

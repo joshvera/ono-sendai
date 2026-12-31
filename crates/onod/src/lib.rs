@@ -10,6 +10,7 @@ pub mod daemon;
 pub mod decision;
 pub mod delivery;
 pub mod engine;
+pub mod handoff;
 mod history;
 pub mod ipc;
 mod link;

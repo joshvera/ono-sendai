@@ -157,6 +157,16 @@ impl Outgoing {
                     session,
                     apply,
                 },
+                Question::LookUp {
+                    session,
+                    project,
+                    wanted,
+                } => Own::LookUp {
+                    request,
+                    session,
+                    project,
+                    wanted,
+                },
             };
             self.queue.push_back(asked.into());
         }

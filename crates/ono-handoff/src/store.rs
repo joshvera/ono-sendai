@@ -5,7 +5,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::names::{Digest, OperationId, Position, Revision, StartId, Timestamp};
-use crate::record::{Contents, Invalid, Record, Task};
+use crate::offer::{self, NoOffer};
+use crate::record::{Contents, Invalid, Record, Start, Task};
 
 /// Keeps every revision of every task. A revision is never changed, and each task goes on by itself.
 pub trait Store {
@@ -24,6 +25,10 @@ pub trait Store {
     ///
     /// It is the latest one also if every wake names an earlier one. `now` is when the caller began: see [`Latest::read_at`].
     fn read(&self, task: &Task, wakes: &[Wake], now: Timestamp) -> Result<Latest, Trouble>;
+
+    /// The same as [`read`](Self::read), with every revision that led to the latest one. All of it is from one look, so an earlier
+    /// revision is of the very history that the latest one ends.
+    fn read_through(&self, task: &Task, wakes: &[Wake], now: Timestamp) -> Result<Whole, Trouble>;
 
     /// Every task that has anything in the store, also one that cannot be read. An error if the list may lack one.
     fn tasks(&self) -> Result<Vec<Listed>, Trouble>;
@@ -90,6 +95,31 @@ pub struct Latest {
     pub tip: Tip,
     /// What was asked before this, or in the same millisecond, does not count for it.
     pub read_at: Timestamp,
+}
+
+/// The latest revision of a task, and those before it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Whole {
+    pub latest: Latest,
+    /// From the first one on, without the latest.
+    pub(crate) earlier: Vec<Record>,
+}
+
+impl Whole {
+    /// None if there is no such revision.
+    pub fn at(&self, revision: Revision) -> Option<&Record> {
+        self.earlier
+            .iter()
+            .chain([&self.latest.record])
+            .find(|record| record.revision() == revision)
+    }
+
+    /// For which offer a start of the latest revision was made: see [`crate::offer`].
+    pub fn offer_behind(&self, start: &Start) -> Result<Digest, NoOffer> {
+        self.at(start.against)
+            .ok_or(NoOffer::NoRevision)
+            .and_then(offer::named_by)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

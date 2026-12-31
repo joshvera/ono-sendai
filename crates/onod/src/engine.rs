@@ -48,10 +48,12 @@ mod adoption;
 pub(crate) use adoption::Adopted;
 mod deciding;
 mod parking;
+mod reading;
 mod reporting;
 mod restarting;
 pub(crate) use deciding::{Question, Restarted, Told};
 pub use parking::{Park, ParkStep};
+pub(crate) use reading::Reader;
 pub(crate) use restarting::{CloseOf, Refused};
 
 const NOT_CONNECTED: &str = "Rex is not connected";

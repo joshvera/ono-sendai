@@ -5,7 +5,7 @@ use std::fs;
 use ono_handoff::facts::WorkFact;
 use ono_handoff::git::{GitStore, NAMESPACE, ref_of};
 use ono_handoff::names::Timestamp;
-use ono_handoff::pending::{Pending, PendingTask, State, rebuild};
+use ono_handoff::pending::{Pending, PendingTask, State, rebuild, rebuild_of};
 use ono_handoff::record::Task;
 use ono_handoff::store::{Damage, Receipt, Store, Trouble, Wake};
 
@@ -130,4 +130,34 @@ fn a_list_that_may_lack_a_task_is_no_list() {
     let found = list(&store, &[], &Product::default());
     common::writable(&dir, 0o755);
     assert!(matches!(found, Err(Trouble::Unavailable(_))), "{found:?}");
+}
+
+#[test]
+fn a_list_for_one_project_has_nothing_of_another_but_every_ref_without_a_name() {
+    let repository = Repository::new();
+    let store = GitStore::open(&repository.0).unwrap();
+    let (own, other) = (task("p", "same"), task("q", "same"));
+    let tip = publish(&store, &own, 1, None).tip;
+    let others = publish(&store, &other, 1, None).tip;
+    let strange = format!("{NAMESPACE}strange");
+    repository.git(&["update-ref", &strange, others.position.as_str()], b"");
+    let gone = |task: Task| Wake {
+        task,
+        revision: revision(2),
+        record: tip.record.clone(),
+    };
+    let wakes = [gone(task("p", "gone")), gone(task("q", "gone"))];
+    let product = Product::default();
+    let found = rebuild_of(&own.project, &store, &wakes, &product, Timestamp(NOW)).unwrap();
+    let lost = Trouble::Lost {
+        known: revision(2),
+        readable: None,
+    };
+    let expected = [
+        pending(&task("p", "gone"), State::Held(lost)),
+        pending(&own, State::Unknown(tip.clone())),
+    ];
+    assert_eq!(found.tasks, expected);
+    assert_eq!(found.unnamed, [strange]);
+    assert_eq!(list(&store, &wakes, &product).unwrap().tasks.len(), 4);
 }

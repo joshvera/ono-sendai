@@ -1,5 +1,6 @@
 //! `ono mcp report` as a harness runs it: against an onod that a test scripts, and at the end
-//! against the real one, below an agent that has a tab in Rex.
+//! against the real one, below an agent that has a tab in Rex. `ono mcp handoff` is the same
+//! server with other tools, so only what differs is here. `cloud.rs` has it with the real onod.
 #![cfg(unix)]
 mod support;
 
@@ -40,7 +41,10 @@ struct Mcp {
 }
 impl Mcp {
     fn start() -> Self {
-        let (mut mcp, output) = Self::unheard();
+        Self::serving("report")
+    }
+    fn serving(job: &str) -> Self {
+        let (mut mcp, output) = Self::unheard_of(job);
         let (tell, said) = mpsc::channel();
         thread::spawn(move || {
             for line in output.lines() {
@@ -55,6 +59,9 @@ impl Mcp {
     }
     /// It says nothing more once the pipe is full, until the test reads.
     fn unheard() -> (Self, BufReader<ChildStdout>) {
+        Self::unheard_of("report")
+    }
+    fn unheard_of(job: &str) -> (Self, BufReader<ChildStdout>) {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         // A socket's path must be short.
         let (id, next) = (std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
@@ -62,7 +69,7 @@ impl Mcp {
         let onod = UnixListener::bind(&socket).unwrap();
         onod.set_nonblocking(true).unwrap();
         let mut child = Command::new(ONO)
-            .args(["mcp", "report"])
+            .args(["mcp", job])
             .env("ONO_SOCKET", &socket)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -533,4 +540,123 @@ fn an_agent_in_a_tab_reports_and_a_script_below_a_shell_does_not() {
     assert_eq!(result["isError"], false, "{result}");
     ended(3);
     assert_eq!(reported().len(), 2);
+}
+
+// ─── ono mcp handoff ─────────────────────────────────────────────────────────
+
+fn reads(id: u32, tool: &str, arguments: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+        "name": tool, "arguments": arguments,
+    }})
+}
+
+#[test]
+fn the_server_for_handoffs_has_two_tools_that_only_read() {
+    let mut mcp = Mcp::serving("handoff");
+    let params = json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {}});
+    let result = &mcp.ask(1, "initialize", params)["result"];
+    assert_eq!(result["serverInfo"]["name"], "ono_handoff");
+    let tools = mcp.ask(2, "tools/list", json!({}))["result"]["tools"].clone();
+    let tools = tools.as_array().unwrap();
+    let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
+    assert_eq!(names, ["status", "pending"]);
+    for tool in tools {
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["additionalProperties"], false);
+        // The project is the caller's own, and no fact is taken from a caller.
+        let properties = schema["properties"].as_object().unwrap().keys();
+        assert!(
+            properties
+                .into_iter()
+                .all(|name| ["task", "wakes"].contains(&&**name))
+        );
+    }
+    // Neither server has the tools of the other.
+    mcp.say(&call(3, "done"));
+    assert_eq!(mcp.hear()["error"]["code"], -32602);
+    let mut report = Mcp::start();
+    report.say(&reads(1, "pending", json!({})));
+    assert_eq!(report.hear()["error"]["code"], -32602);
+}
+
+#[test]
+fn a_read_passes_on_the_task_and_the_wakes_and_nothing_else() {
+    let mut mcp = Mcp::serving("handoff");
+    let record = "ab".repeat(32);
+    let wake = json!({"revision": 2, "record": record});
+    let of_task = json!({"task": "t", "revision": 2, "record": record});
+    mcp.say(&reads(1, "status", json!({"task": "t", "wakes": [wake]})));
+    match Receiver::new(&mcp.accept()).receive().unwrap().unwrap() {
+        Request::HandoffStatus { task, wakes } => {
+            assert_eq!((task.as_str(), wakes[0].revision.get()), ("t", 2));
+            assert_eq!(wakes[0].record.as_str(), record);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(mcp.told(1).0, "onod hung up");
+    for (id, arguments, count) in [
+        (2, json!({"wakes": [of_task]}), 1),
+        (3, json!({}), 0),
+        // Some harnesses send this if there are no arguments.
+        (4, Value::Null, 0),
+    ] {
+        mcp.say(&reads(id, "pending", arguments));
+        match Receiver::new(&mcp.accept()).receive().unwrap().unwrap() {
+            Request::HandoffPending { wakes } => assert_eq!(wakes.len(), count),
+            other => panic!("{other:?}"),
+        }
+        assert!(mcp.told(id).0, "onod hung up");
+    }
+    // A model that names a project, or says what it knows, is not left to think that it counted.
+    for (tool, arguments, why) in [
+        ("status", json!({}), "task"),
+        ("status", json!({"task": "t", "project": "p"}), "project"),
+        ("status", json!({"task": "t", "facts": []}), "facts"),
+        ("status", json!({"task": "t", "wakes": [of_task]}), "task"),
+        (
+            "status",
+            json!({"task": "t", "wakes": [{"revision": 0, "record": record}]}),
+            "0",
+        ),
+        ("pending", json!({"wakes": [wake]}), "task"),
+        ("pending", json!({"project": "p"}), "project"),
+    ] {
+        mcp.say(&reads(9, tool, arguments));
+        let (is_error, text) = mcp.told(9);
+        assert!(is_error && text.contains(why), "{text}");
+        assert!(text.starts_with("Nothing was read: "), "{text}");
+    }
+    mcp.nobody_asks_onod();
+}
+
+/// Or a model could take an empty hand for an empty list.
+#[test]
+fn no_failure_of_a_read_says_that_nothing_is_open() {
+    let mut mcp = Mcp::serving("handoff");
+    let refused = |mcp: &Mcp, id: u32, why: &str| {
+        let (is_error, text) = mcp.told(id);
+        assert!(is_error && text.contains(why), "{text}");
+        assert!(text.contains("says nothing about any task"), "{text}");
+    };
+    let asks = |mcp: &mut Mcp, id: u32| {
+        mcp.say(&reads(id, "pending", json!({})));
+        let onod = mcp.accept();
+        Receiver::new(&onod).receive::<Request>().unwrap().unwrap();
+        onod
+    };
+    let message = "the store is away".to_owned();
+    ipc::send(&asks(&mut mcp, 1), &Response::Error { message }).unwrap();
+    refused(&mcp, 1, "the store is away");
+    ipc::send(&asks(&mut mcp, 2), &Response::Done).unwrap();
+    refused(&mcp, 2, "does not belong to this call");
+    drop(asks(&mut mcp, 3));
+    refused(&mcp, 3, "too old for this tool");
+
+    // onod can take longer for a read than for a report.
+    let slow = asks(&mut mcp, 4);
+    thread::sleep(Duration::from_secs(6));
+    let message = "at last".to_owned();
+    ipc::send(&slow, &Response::Error { message }).unwrap();
+    refused(&mcp, 4, "at last");
 }

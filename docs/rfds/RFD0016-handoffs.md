@@ -3,7 +3,7 @@
 - Status: Draft, for review. The code of the first step is on `main` and was reviewed, and so was this text. Nothing uses the crate live yet
 - Date: 2026-12-30
 - Code: [`crates/ono-handoff`](../../crates/ono-handoff)
-- Models: [`specs/handoff-recovery.spock`](../../specs/handoff-recovery.spock), [`specs/handoff-answers.spock`](../../specs/handoff-answers.spock), [`specs/handoff-store.spock`](../../specs/handoff-store.spock)
+- Models: [`specs/handoff-recovery.spock`](../../specs/handoff-recovery.spock), [`specs/handoff-answers.spock`](../../specs/handoff-answers.spock), [`specs/handoff-store.spock`](../../specs/handoff-store.spock), [`specs/handoff-reads.spock`](../../specs/handoff-reads.spock)
 - Research: [the models](../research/2026-12-30-handoff-models.md), [what ono answers a new holder](../research/2026-12-30-what-ono-answers-a-new-holder.md), [Git as a store](../research/2026-12-30-git-as-a-store.md). They have the evidence and every rule. This RFD says what it is for and what was decided
 - Checked against `main` at `c95ed6c`
 
@@ -15,7 +15,7 @@ A project has work that goes on for weeks, and agents that last for hours. Today
 
 | Step | What it gives | State |
 |---|---|---|
-| 1. Handoffs | A new holder learns what counts, what was started and what is not known, without the old transcript | The library is built, sections 2 to 5. Agents have no tool for it yet, section 6 |
+| 1. Handoffs | A new holder learns what counts, what was started and what is not known, without the old transcript | The library is built, sections 2 to 5, and so are two tools that read, `status` and `pending`. No harness starts their server yet, and nothing writes a record, section 6 |
 | 2. A role's inbox | An agent offers a task to a role and not to a session. ono knows who writes, and refuses a former holder | In design, an RFD of its own |
 | 3. Shared coordination | What several projects need for engineering, such as shared machines and landing | Not designed |
 
@@ -102,7 +102,12 @@ How it was checked: models with controls and witnesses, drives that replay them 
 
 ## 6. Before live use
 
-1. **Tools for agents.** Today `ono-handoff` is a library that nothing in ono calls. An agent needs MCP tools for that. They are in the local server `ono_handoff`, together with those of the inbox (RFD 0017): `record` publishes a revision, `status` reads the record with its assessment, and `pending` lists the tasks that are not known to be over. (`read` is about the inbox.) They need the caller's identity from step 2 for every write, and section 9 says how a write counts. Reading can come before.
+1. **Tools for agents.** An agent needs MCP tools for the records. They are in the local server `ono_handoff`, together with those of the inbox (RFD 0017): `record` publishes a revision, `status` reads the record with its assessment, and `pending` lists the tasks that are not known to be over. (`read` is about the inbox.) They need the caller's identity from step 2 for every write, and section 9 says how a write counts. Reading can come before.
+   - **Built: `status` and `pending`**, in `ono mcp handoff`. No harness is told to start it yet. The model is [`specs/handoff-reads.spock`](../../specs/handoff-reads.spock).
+     - The project is the one that the caller's session is assigned to in `onod`. No tool takes a project.
+     - A person names each project's store on each machine, in `config.json`: `"handoffs": { "<project ID>": "/absolute/path" }`. It is a Git repository that is there already. ono makes none, and a project without one gets an error and no empty list.
+     - `onod` asks the worker for ono's own facts over its connection (`look_up`), and gets IDs and states without any text. A worker that does not know the question leaves them unknown, and the answer says why.
+     - There is no adapter yet, so all that only the project knows is `Unknown`. So `status` names every start among what holds the task, also one whose prompt an agent took: the library clears that by ono's word alone, and section 10 will not. Section 9 is not built either, so every answer says that it is not verified: a later revision, or a whole task, can be missing.
    - **The reading tools take no facts from the caller**, only a task and wakes. An agent that could say "this was never started" could clear a hold by a mistake. A wake can only add a hold.
    - ono asks for its own facts after the record was read. The facts of the project come from an adapter that the project provides and a person has set up, also asked after that (section 10). **Without an adapter every fact of the project is `Unknown`.** Then every task is held, since nobody vouches for its texts, and none leaves the list. That is enough to look at, and not to work with.
    - **A record says for which offer a start is made.** This is about **ordinary** starts, those that are published before their attempt. `evidence` is a list of references without a meaning of their own, so one gets a form: the locator `ono-offer:<digest of the entry>`, with that same digest as its `sha256`. It counts in `evidence` only.
@@ -111,7 +116,7 @@ How it was checked: models with controls and witnesses, drives that replay them 
      - A revision without a new ordinary start may have one such reference or none. It says nothing about any start, and is not compared with the inbox.
      - Later revisions may name another offer. That changes nothing for an earlier start, whose `against` leads to the revision that brought it.
      - `onod` refuses what breaks the form: two of them, a digest that differs, one in `decision` or `acceptance`. `ono-otp` checks the rest, in the commit (section 9, step 5).
-   - `status` shows for each start that offer, from the revision that brought it, or "unknown". The library cannot give that yet: `read` checks the whole history and returns only the latest record. `status` also says whether the entry of each such offer is whole. Only `onod` can answer that, and the project is not asked. For the latest record it counts like every text that the record names. For an earlier one it is only shown, and holds nothing.
+   - `status` shows for each start that offer, from the revision that brought it, or "unknown". `status` also says whether the entry of each such offer is whole. Only `onod` can answer that, and the project is not asked. Until there is an inbox it is unknown. For the latest record it counts like every text that the record names. For an earlier one it is only shown, and holds nothing.
    - No tool starts, repeats or admits anything, or says that work is done.
 2. **Reading at the start.** A new holder has to be shown its open tasks when it starts or takes over a role, and not only be told in its instructions to look.
 3. **Clear a proven start whose session ended while its prompt was unconfirmed.** The crate does that for a prompt with delivery `turn`, and holds every other one for good. The model is [`specs/handoff-unconfirmed-start.spock`](../../specs/handoff-unconfirmed-start.spock), with a drive. Whoever calls `assess` has to ask ono for the session of the start as well (`AboutPrompt::session`), and nothing in ono does so yet.
@@ -317,7 +322,7 @@ Three things about a task only its project knows: whether the texts that a recor
 - **In a folder that has only its copy**, one for each project. It finds the project by a path of its own.
 - **In a process group of its own.** At the end of a call, for whatever reason, `onod` ends the whole group and waits for the adapter itself. What it writes to its error output is read all the time, so that it cannot block, and only the last 4 KB are kept, in `onod`'s log. **`onod` waits for neither output to close.** A child that began a session of its own is not in the group and can keep both open. Once the adapter itself is gone, `onod` logs what it has read so far, closes its ends and answers.
 - **If `onod` ends during a run**, launchd does not end the adapter, which has a group of its own. Its input is closed then, so it should end by itself. One that does not is left over, and the next `onod` does not know of it. It does no harm but the load: it only reads, and nobody hears its answers.
-- **`ono mcp` waits longer for `status` and `pending`** than the limit of a call. Today it gives up after five seconds.
+- **`ono mcp` waits longer for `status` and `pending`** than the limit of a call. Today it gives up after 40 seconds, and after five for a report.
 
 ### Who may set it
 

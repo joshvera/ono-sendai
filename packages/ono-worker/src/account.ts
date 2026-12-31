@@ -10,13 +10,14 @@ import { introduced, RECHECK_HEADER } from "#worker/access";
 import type { Principal } from "#worker/access";
 import { beginning, following, LONGEST_CURSOR, nextCursor, parseHistoryReply, placeIn, Reads } from "#worker/history";
 import type { Reading } from "#worker/history";
+import { lookUp } from "#worker/lookup";
 import { Machine } from "#worker/machine";
 import type { Applied } from "#worker/machine";
 import { handleMcp } from "#worker/mcp";
 import { AccountOtp } from "#worker/otp";
 import { json, Malformed } from "#worker/parse";
 import { answer, clear, CLOSE, decision, FEATURES_HEADER, featuresOf, parseHostMessage, sessionsOf, SILENCE_MS } from "#worker/protocol";
-import type { Adopt, Answer, Decision, HostMessage, WorkerMessage } from "#worker/protocol";
+import type { Adopt, Answer, Decision, HostMessage, LookUp, WorkerMessage } from "#worker/protocol";
 import { Questions } from "#worker/questions";
 import type { Question } from "#worker/questions";
 import { Store } from "#worker/store";
@@ -275,6 +276,10 @@ export class Account extends DurableObject {
       send(socket, { type: "restart_result", request: message.request, ...answer });
       return;
     }
+    if (message.type === "look_up") {
+      void this.#lookUp(host, message).then(answers => send(socket, { type: "look_up_result", request: message.request, answers }));
+      return;
+    }
     const result = this.#apply(message, socket);
     // Reports are never refused, only events are.
     if (!result.ok && message.type === "event") {
@@ -304,6 +309,19 @@ export class Account extends DurableObject {
     if (!worker) return "There is no such session on this machine.";
     const { ok } = this.#apply({ type: "settle", settle: { ...settle, session: worker.id } });
     return ok ? null : "Nobody has to decide about this prompt any more.";
+  }
+
+  /**
+   * For an agent that reads the record of a task. null if it is not in that project, by what is known once the answers are there:
+   * it can have gone to another one since onod was told.
+   */
+  async #lookUp(host: string, asked: LookUp) {
+    const refuse = { ok: false, error: { code: "unsupported", reason: "Here ono is only read." } } as const;
+    const answers = await lookUp(new AccountOtp({
+      machine: this.#machine, run: () => refuse, ask: async () => refuse, history: async () => refuse,
+    }), asked);
+    const worker = this.#workerOn(host, asked.session);
+    return worker && !worker.archived && worker.assignment.projectId === asked.project ? answers : null;
   }
 
   /** For `ono restart`. A host restarts only its own sessions, and an `mcp` token has no way here. */

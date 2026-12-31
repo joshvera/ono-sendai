@@ -27,7 +27,9 @@ use crate::git::objects::{Chain, Failure, Id, Raw};
 use crate::history::{History, Verdict};
 use crate::names::{Digest, OperationId, Position, ProjectId, Revision, Scope, Timestamp};
 use crate::record::{Record, Task, stored};
-use crate::store::{Damage, Latest, Listed, PublishError, Receipt, Request, Store, Trouble, Wake};
+use crate::store::{
+    Damage, Latest, Listed, PublishError, Receipt, Request, Store, Trouble, Wake, Whole,
+};
 
 /// Every ref of this crate is below it, and nothing else is.
 pub const NAMESPACE: &str = "refs/ono-handoff/v1/";
@@ -437,11 +439,19 @@ impl Store for GitStore {
     }
 
     fn read(&self, task: &Task, wakes: &[Wake], now: Timestamp) -> Result<Latest, Trouble> {
-        let (record, tip) = self.history(task)?.latest(wakes)?;
-        Ok(Latest {
-            record,
-            tip,
-            read_at: now,
+        Ok(self.read_through(task, wakes, now)?.latest)
+    }
+
+    fn read_through(&self, task: &Task, wakes: &[Wake], now: Timestamp) -> Result<Whole, Trouble> {
+        let history = self.history(task)?;
+        let (record, tip) = history.latest(wakes)?;
+        Ok(Whole {
+            latest: Latest {
+                record,
+                tip,
+                read_at: now,
+            },
+            earlier: history.earlier(),
         })
     }
 

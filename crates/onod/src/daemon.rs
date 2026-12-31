@@ -3,6 +3,7 @@
 use crate::{
     caller::{self, Caller},
     engine::{Action, Engine, HookAnswer, HostCommand, Next, Question, Settings, Told, new_id},
+    handoff,
     ipc::{self, Patience, Receiver, Request, Response},
     report::{BadSummary, Mark, Refused, Summary},
     worker::{self, WorkerStatus},
@@ -25,6 +26,7 @@ use std::{
 };
 
 mod park;
+mod reading;
 mod restart;
 
 /// How long a hook waits for its tab to become known. It still has to be
@@ -333,6 +335,32 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             };
             ipc::send(stream, &response)
         }
+        Request::HandoffStatus { task, wakes } => {
+            let found = reading::read(shared, stream, &caller, |store, project, ono| {
+                handoff::status(store, project, &task, wakes, ono)
+            })?;
+            let response = match found {
+                Ok(status) => Response::HandoffStatus {
+                    status: Box::new(status),
+                },
+                Err(why) => Response::Error {
+                    message: why.to_string(),
+                },
+            };
+            ipc::send(stream, &response)
+        }
+        Request::HandoffPending { wakes } => {
+            let found = reading::read(shared, stream, &caller, |store, project, ono| {
+                handoff::pending(store, project, wakes, ono)
+            })?;
+            let response = match found {
+                Ok(pending) => Response::HandoffPending { pending },
+                Err(why) => Response::Error {
+                    message: why.to_string(),
+                },
+            };
+            ipc::send(stream, &response)
+        }
         Request::RestartPlan { targets } => {
             let sessions = restart::plan(shared, &targets, &caller)?;
             ipc::send(stream, &Response::RestartPlan { sessions })
@@ -378,7 +406,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             let told = ask_worker(shared, stream, Question::Prompts { session })?;
             let response = match told {
                 Ok(Told::Prompts(prompts)) => Response::Undecided { prompts },
-                Ok(Told::Settled | Told::Restart(_)) => Response::Done,
+                Ok(Told::Settled | Told::Restart(_) | Told::Found(_)) => Response::Done,
                 Err(message) => Response::Error { message },
             };
             ipc::send(stream, &response)
@@ -507,7 +535,7 @@ fn adopt(
     Ok(Err("nobody waits for it".into()))
 }
 
-/// For `ono settle`.
+/// For `ono settle`, and for what an agent reads of a task.
 fn ask_worker(
     shared: &Shared,
     stream: &UnixStream,
@@ -515,6 +543,7 @@ fn ask_worker(
 ) -> io::Result<Result<Told, String>> {
     wait_for_hello(shared)?;
     let late = match question {
+        Question::LookUp { .. } => "the worker did not answer in time",
         Question::Prompts { .. } | Question::Restart { .. } => {
             "the worker did not answer in time: run this again"
         }
