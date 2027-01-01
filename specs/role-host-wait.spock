@@ -1,18 +1,19 @@
 // M2 of REVIEW-role-worker.md: the `#hostAnswer` wait contract in `packages/ono-worker/src/otp.ts`.
 //
 // `AccountOtp.#hostAnswer` waits for the `host_result` of a command that `ono-otp` sent to `onod`.
-// Two distinct call patterns exist among its callers, and mixing them causes real bugs:
+// Five callers share this wait mechanism across two distinct call patterns:
 //
-// 1. Delete (`agents_delete`, both `archive` and `erase`):
+// 1. Effect-scoped callers (`agents_delete` archive/erase, `agents_configure`):
 //    - On a live session, each call emits its own `host_command` in `applied.value.effects`.
 //      The caller waits ONLY for that emitted request (matched by `request` AND `pending.session`, the tab).
-//    - On an ended session, `ono-otp` completes locally (`archiveEnded` or `erase` + `settleDeletes`) and
-//      emits NO `host_command`. The caller MUST return immediately, even while earlier live deletes remain
-//      unconfirmed in `pendingHostCommands`.
+//      Overlapping live calls (two deletes, or two configures) isolate by their own emitted request ID.
+//    - On an ended session, `agents_delete` completes locally (`archiveEnded` or `erase` + `settleDeletes`)
+//      and emits NO `host_command`. The caller MUST return immediately, even while earlier live deletes
+//      remain unconfirmed in `pendingHostCommands`.
 //    - Shipped code at 18b85324 uses `pendingHostCommands.findLast(...)`, so ended `archive` AND ended
 //      `erase` hang waiting for an earlier live delete and report its failure as their own (`shipped_find_last`).
 //
-// 2. Idempotent replays (`agents_adopt`, `agents_wake`, and similarly `agents_create`):
+// 2. Idempotent replay callers (`agents_adopt`, `agents_wake`, `agents_create`):
 //    - A first call emits a `host_command` and waits for it.
 //    - An idempotent replay while that command is still unconfirmed emits NO `host_command`, yet MUST
 //      join the wait for the in-flight pending command so the caller observes `ok` (settled state), `failed`,
@@ -20,22 +21,24 @@
 //      (multi-tab `agents_wake` replay) and Probes M2-1/M2-2/M2-3.
 //    - Naively switching ALL `#hostAnswer` callers to effects-only breaks those replays (`replay_effects_only`).
 //
-// 3. `HOST_WAIT_MS` (30 s) timeout:
+// 3. `HOST_WAIT_MS` (30 s) timeout — Option A (independently approved):
 //    - Existing contract (`packages/ono-worker/README.md:226-227`, `otp.ts:1-2`): giving up waiting never
 //      removes the command from `pendingHostCommands`; the command stays in force.
 //    - Returning `unavailable` (`retry: "safe"` in MCP, `Refused(ByWorker)` in `role_change`) on timeout is
-//      WRONG (`delete_timeout_as_failure`, `replay_timeout_as_failure`): the host command is still pending.
+//      WRONG (`readme_delete_timeout_as_failure`, `delete_timeout_as_failure`, `replay_timeout_as_failure`,
+//      `configure_timeout_as_failure`): the host command is still pending.
 //    - For `agents_adopt` / `agents_wake` / `agents_create`, timeout returns the session with visible
 //      `status: "starting"` (`StillStarting`), accurately reporting that it is still pending.
-//    - For live `agents_delete`, shipped `otp.ts` returns `ok(undefined)` (`Confirmed`), indistinguishable
-//      from a confirmed close/erase even though a late `failed` will unarchive the session and restore roles
-//      (`shipped_delete_timeout_is_confirmed`). Model `delete_wait` requires an explicit `StillPending`
-//      outcome on delete timeout; `delete_wait_shipped_timeout` records the current README contract without
-//      requiring `Confirmed` to imply host confirmation after timeout.
+//    - For live `agents_delete` and `agents_configure`, Option A preserves the existing 30 s
+//      accepted-while-pending return (`delete_wait_readme_timeout`, `configure_wait`), including `erase`
+//      returning `{}` and WS `role_change_result` returning `{ error: null }` (late failure risk is
+//      documented; `onod`'s 10 s timeout fires first for normal `change_role` callers).
+//    - Model `delete_wait` (strict `StillPending` on delete timeout) is kept beside `delete_wait_readme_timeout`
+//      to document the Option A vs Option B distinction.
 //
 // Every verdict compares each caller's outcome against ground truth (`real` / `phase`), never a fault flag.
 // Real code: packages/ono-worker/src/otp.ts, packages/ono-otp/src/{host,agents,adoption,tabs}.ts.
-// Drive plan: docs/research/2027-01-01-role-host-wait.md.
+// Research & drive plan: docs/research/2027-01-01-role-host-wait.md.
 
 type DeleteFault =
     | DelSound
@@ -57,9 +60,9 @@ type DeleteFault =
     | ChecksPresenceBeforeResult
 
 type DeleteTimeoutMode =
-    // Strict: live delete timeout returns explicit StillPending (uncertain/in-force), never Confirmed or HostFailed.
+    // Strict (Option B): live delete timeout returns explicit StillPending, never Confirmed or HostFailed.
     | StrictPending
-    // Shipped at 18b85324: live delete timeout returns ok(undefined) (Confirmed) while still pending.
+    // Approved Option A (README): live delete timeout returns ok(undefined) (Confirmed) while still pending.
     | ShippedConfirmed
     // Broken fix: live delete timeout returns unavailable / HostFailed while still pending.
     | BrokenFailure
@@ -77,12 +80,23 @@ type ReplayFault =
     // Broken fix: open/adopt timeout returns unavailable / HostFailed while still pending.
     | RepTimeoutAsFailure
 
+type ConfigureFault =
+    | CfgSound
+    | CfgAnswersEarly
+    | CfgFailureIsSuccess
+    | CfgWaitsForFirst
+    | CfgIgnoresTab
+    | CfgChecksWorkerNotTab
+    | CfgTimeoutAsFailure
+
 const DEL_FAULT: DeleteFault;
 const DEL_TIMEOUT: DeleteTimeoutMode;
 const ALLOW_END_BEFORE_ANSWER: Bool;
 
 const REP_FAULT: ReplayFault;
 const REP_OPS: Set<ReplayOp>;
+
+const CFG_FAULT: ConfigureFault;
 
 type Tab = | Tab1 | Tab2
 type Mode = | Archiving | Erasing
@@ -118,7 +132,7 @@ struct DeleteWait {
     mark: Bool,
     // Ground truth: what the host actually did for each request. No rule reads this.
     real: Map<DelReq, RealDel>,
-    // Callers (slot 0 and slot 1) that invoke live or ended archive/erase.
+    // Callers (slots 0, 1, and 2) that invoke live or ended archive/erase.
     callers: Map<DelCaller, Waiter>,
     // History flags for witnesses only.
     saw_timeout_then_restore: Bool,
@@ -258,6 +272,8 @@ impl DeleteWait {
         }
     }
 
+    // L3: non-adoption commands do NOT trigger the `"too old to adopt"` vanish fallback;
+    // only `ChecksPresenceBeforeResult` wrongly inspects `!pendingHostCommands.has(req)` first.
     fn notify_waiter(self, w: Waiter, r: DelReq, tab: Tab, ok: Bool) -> Waiter {
         match w.waiting_for {
             None => w,
@@ -274,9 +290,6 @@ impl DeleteWait {
                 } else if matched_result {
                     let out = if ok || DEL_FAULT == DelFailureIsSuccess { Confirmed } else { HostFailed };
                     Waiter { ..w, waiting_for: None, outcome: out }
-                } else if gone {
-                    // Entry vanished without matching host_result (the L2 adoption-vanish fallback).
-                    Waiter { ..w, waiting_for: None, outcome: HostFailed }
                 } else {
                     w
                 }
@@ -379,7 +392,7 @@ impl DeleteWait {
         }
     }
 
-    // A live delete reported as Confirmed must have been confirmed by the host for its OWN request.
+    // Strict Option B: a live delete reported as Confirmed must have been confirmed by the host for its OWN request.
     fn confirmed_live_delete_was_confirmed(self) -> Bool {
         all c: DelCaller {
             let w = self.callers[c];
@@ -423,7 +436,7 @@ impl DeleteWait {
         }
     }
 
-    // Under the shipped README contract, a live delete may return Confirmed only if host confirmed OR it timed out.
+    // Approved Option A (README): a live delete returns Confirmed only if host confirmed OR it timed out.
     fn confirmed_or_timed_out(self) -> Bool {
         all c: DelCaller {
             let w = self.callers[c];
@@ -497,12 +510,13 @@ impl DeleteWait {
     }
 }
 
-// ─── Part 2: Replay wait (`agents_adopt` and `agents_wake`) ──────────────────
+// ─── Part 2: Replay wait (`agents_adopt`, `agents_wake`, `agents_create`) ────
 
 // Adopt: by-hand agent on Tab1; can fail via host OR via older onod without `adopt`.
 // WakeNew: waking an ended session opens a new session on Tab1.
 // WakeTab: waking a multi-tab worker whose Tab2 is already being opened (`tabs.test.mjs:233-262`).
-type ReplayOp = | Adopt | WakeNew | WakeTab
+// Create: `agents_create` with matching idempotencyKey + digest on Tab1; failure clears `creations`.
+type ReplayOp = | Adopt | WakeNew | WakeTab | Create
 type OpPhase = | Idle | Pending | Done | FailedByHost | FailedOldOnod
 type RepOutcome = | RepNone | RepWaiting | Ready | StillStarting | RepFailed
 
@@ -585,6 +599,7 @@ impl ReplayWait {
         }
     }
 
+    // L3: vanish fallback is scoped to `self.op == Adopt` (`pending.command.name === "agents_adopt"`).
     fn settle_caller(self, c: RepCaller, tab: Tab, ok: Bool, still_in_pending: Bool) -> RepCaller {
         if !c.waiting {
             c
@@ -597,7 +612,7 @@ impl ReplayWait {
             if listener_tab_ok {
                 let out = if ok || REP_FAULT == RepFailureIsSuccess { Ready } else { RepFailed };
                 RepCaller { ..c, waiting: false, outcome: out }
-            } else if !still_in_pending && REP_FAULT != IgnoresVanish {
+            } else if self.op == Adopt && !still_in_pending && REP_FAULT != IgnoresVanish {
                 RepCaller { ..c, waiting: false, outcome: RepFailed }
             } else {
                 c
@@ -716,15 +731,162 @@ impl ReplayWait {
     }
 }
 
+// ─── Part 3: Overlapping `agents_configure` wait ─────────────────────────────
+
+type CfgReal = | CfgUnasked | CfgPending | CfgDone | CfgFailed
+
+struct CfgWaiter {
+    called: Bool,
+    waiting_for: Option<DelReq>,
+    outcome: DelOutcome,
+    timed_out: Bool,
+}
+
+struct ConfigureWait {
+    tab: Tab,
+    stored: Map<DelReq, Bool>,
+    stored_tab: Map<DelReq, Tab>,
+    real: Map<DelReq, CfgReal>,
+    callers: Map<DelReq, CfgWaiter>,
+}
+
+fn empty_cfg_waiter() -> CfgWaiter {
+    CfgWaiter { called: false, waiting_for: None, outcome: DelNone, timed_out: false }
+}
+
+impl ConfigureWait {
+    action init() -> ConfigureWait {
+        let tab = one_of({Tab1, Tab2});
+        ConfigureWait {
+            tab,
+            stored: { r -> false for r: DelReq },
+            stored_tab: { r -> tab for r: DelReq },
+            real: { r -> CfgUnasked for r: DelReq },
+            callers: { r -> empty_cfg_waiter() for r: DelReq },
+        }
+    }
+
+    fn first_pending(self) -> Option<DelReq> {
+        if self.stored[0] { Some(0) } else if self.stored[1] { Some(1) } else { None }
+    }
+
+    action call_configure(self, r: DelReq) -> ConfigureWait {
+        require self.real[r] == CfgUnasked;
+        require all q: DelReq { q < r ==> self.real[q] != CfgUnasked };
+        let next = Self {
+            ..self,
+            stored: self.stored.update(r, true),
+            stored_tab: self.stored_tab.update(r, self.tab),
+            real: self.real.update(r, CfgPending),
+        };
+        let picked = match CFG_FAULT {
+            CfgAnswersEarly => None,
+            CfgWaitsForFirst => next.first_pending(),
+            _ => Some(r),
+        };
+        let w = match picked {
+            None => CfgWaiter { called: true, waiting_for: None, outcome: Confirmed, timed_out: false },
+            Some(req) => CfgWaiter { called: true, waiting_for: Some(req), outcome: Waiting, timed_out: false },
+        };
+        Self { ..next, callers: next.callers.update(r, w) }
+    }
+
+    fn notify_cfg(self, w: CfgWaiter, r: DelReq, tab: Tab, ok: Bool) -> CfgWaiter {
+        match w.waiting_for {
+            None => w,
+            Some(req) => {
+                let listener_tab_ok = match CFG_FAULT {
+                    CfgIgnoresTab => true,
+                    CfgChecksWorkerNotTab => tab == Tab1,
+                    _ => tab == self.stored_tab[req],
+                };
+                if req == r && listener_tab_ok {
+                    let out = if ok || CFG_FAULT == CfgFailureIsSuccess { Confirmed } else { HostFailed };
+                    CfgWaiter { ..w, waiting_for: None, outcome: out }
+                } else {
+                    w
+                }
+            },
+        }
+    }
+
+    action host_answers(self, r: DelReq, tab: Tab, ok: Bool) -> ConfigureWait {
+        require self.real[r] != CfgUnasked;
+        let otp_acts = tab == self.stored_tab[r] && self.stored[r];
+        let real = if !otp_acts { self.real } else { self.real.update(r, if ok { CfgDone } else { CfgFailed }) };
+        let stored = if otp_acts { self.stored.update(r, false) } else { self.stored };
+        let after = Self { ..self, stored, real };
+        let callers = { c -> after.notify_cfg(after.callers[c], r, tab, ok) for c: DelReq };
+        Self { ..after, callers }
+    }
+
+    action host_timeout(self, r: DelReq) -> ConfigureWait {
+        let w = self.callers[r];
+        require w.outcome == Waiting;
+        let out = if CFG_FAULT == CfgTimeoutAsFailure { HostFailed } else { Confirmed };
+        Self { ..self, callers: self.callers.update(r, CfgWaiter { ..w, waiting_for: None, outcome: out, timed_out: true }) }
+    }
+
+    action next(self) -> ConfigureWait {
+        any {
+            any r: DelReq { self.call_configure(r) },
+            any r: DelReq { any tab: Tab { any ok: Bool { self.host_answers(r, tab, ok) } } },
+            any r: DelReq { self.host_timeout(r) },
+        }
+    }
+
+    // ─── Ground-truth invariants for ConfigureWait ───────────────────────────
+
+    fn cfg_confirmed_or_timed_out(self) -> Bool {
+        all r: DelReq {
+            let w = self.callers[r];
+            w.outcome == Confirmed ==> (self.real[r] == CfgDone || w.timed_out)
+        }
+    }
+
+    fn cfg_failed_means_own_request_failed(self) -> Bool {
+        all r: DelReq {
+            self.callers[r].outcome == HostFailed ==> self.real[r] == CfgFailed
+        }
+    }
+
+    fn cfg_no_stuck_waiter_after_host_answer(self) -> Bool {
+        all r: DelReq {
+            (self.real[r] == CfgDone || self.real[r] == CfgFailed) ==> self.callers[r].outcome != Waiting
+        }
+    }
+
+    fn cfg_timeout_keeps_command_in_force(self) -> Bool {
+        all r: DelReq {
+            (self.callers[r].timed_out && self.real[r] == CfgPending) ==> self.stored[r]
+        }
+    }
+
+    // ─── ConfigureWait witnesses (each must be broken) ───────────────────────
+
+    fn never_isolates_overlapping_configures(self) -> Bool {
+        !(self.callers[0].outcome == HostFailed && self.callers[1].outcome == Confirmed)
+    }
+
+    fn never_configures_on_second_tab(self) -> Bool {
+        !(self.tab == Tab2 && self.callers[0].outcome == Confirmed && self.real[0] == CfgDone)
+    }
+
+    fn never_times_out_configure_while_pending(self) -> Bool {
+        !(self.callers[0].timed_out && self.stored[0] && self.callers[0].outcome == Confirmed)
+    }
+}
+
 // ─── Safe models ─────────────────────────────────────────────────────────────
 
-// Strict delete wait contract: effect-scoped waits, explicit StillPending on timeout.
+// Strict Option B delete wait contract (kept to contrast with approved Option A).
 model delete_wait {
     const DEL_FAULT = DelSound;
     const DEL_TIMEOUT = StrictPending;
     const ALLOW_END_BEFORE_ANSWER = true;
     const REP_FAULT = RepSound;
     const REP_OPS = {Adopt};
+    const CFG_FAULT = CfgSound;
     init = DeleteWait::init;
     next = DeleteWait::next;
     invariants = [
@@ -739,7 +901,7 @@ model delete_wait {
     deadlock = false;
 }
 
-// Existing README timeout contract (confirmed OR timed out) with effect-scoped delete fix applied.
+// Approved Option A (README timeout contract) with effect-scoped delete fix applied.
 model delete_wait_readme_timeout {
     ..delete_wait;
     const DEL_TIMEOUT = ShippedConfirmed;
@@ -753,13 +915,14 @@ model delete_wait_readme_timeout {
     ];
 }
 
-// Idempotent replay wait contract for Adopt, WakeNew, and WakeTab (multi-tab).
+// Idempotent replay wait contract for Adopt, WakeNew, WakeTab (multi-tab), and Create.
 model replay_wait {
     const DEL_FAULT = DelSound;
     const DEL_TIMEOUT = StrictPending;
     const ALLOW_END_BEFORE_ANSWER = false;
     const REP_FAULT = RepSound;
-    const REP_OPS = {Adopt, WakeNew, WakeTab};
+    const REP_OPS = {Adopt, WakeNew, WakeTab, Create};
+    const CFG_FAULT = CfgSound;
     init = ReplayWait::init;
     next = ReplayWait::next;
     invariants = [
@@ -772,18 +935,37 @@ model replay_wait {
     deadlock = false;
 }
 
+// Overlapping live `agents_configure` wait contract (Option A README timeout).
+model configure_wait {
+    const DEL_FAULT = DelSound;
+    const DEL_TIMEOUT = ShippedConfirmed;
+    const ALLOW_END_BEFORE_ANSWER = false;
+    const REP_FAULT = RepSound;
+    const REP_OPS = {Adopt};
+    const CFG_FAULT = CfgSound;
+    init = ConfigureWait::init;
+    next = ConfigureWait::next;
+    invariants = [
+        ConfigureWait::cfg_confirmed_or_timed_out,
+        ConfigureWait::cfg_failed_means_own_request_failed,
+        ConfigureWait::cfg_no_stuck_waiter_after_host_answer,
+        ConfigureWait::cfg_timeout_keeps_command_in_force,
+    ];
+    deadlock = false;
+}
+
 // ─── Witnesses: DeleteWait ───────────────────────────────────────────────────
 
-model can_confirm_live_archive { ..delete_wait; invariants = [DeleteWait::never_confirms_live_archive]; expect = invariant(DeleteWait::never_confirms_live_archive); }
-model can_confirm_live_erase { ..delete_wait; invariants = [DeleteWait::never_confirms_live_erase]; expect = invariant(DeleteWait::never_confirms_live_erase); }
-model can_fail_live_delete { ..delete_wait; invariants = [DeleteWait::never_fails_live_delete]; expect = invariant(DeleteWait::never_fails_live_delete); }
-model can_answer_ended_archive_while_live_pending { ..delete_wait; invariants = [DeleteWait::never_answers_ended_archive_while_live_pending]; expect = invariant(DeleteWait::never_answers_ended_archive_while_live_pending); }
-model can_answer_ended_erase_while_live_pending { ..delete_wait; invariants = [DeleteWait::never_answers_ended_erase_while_live_pending]; expect = invariant(DeleteWait::never_answers_ended_erase_while_live_pending); }
-model can_answer_ended_erase_with_two_live_pending { ..delete_wait; invariants = [DeleteWait::never_answers_ended_erase_with_two_live_pending]; expect = invariant(DeleteWait::never_answers_ended_erase_with_two_live_pending); }
-model can_isolate_overlapping_live_deletes { ..delete_wait; invariants = [DeleteWait::never_isolates_overlapping_live_deletes]; expect = invariant(DeleteWait::never_isolates_overlapping_live_deletes); }
-model can_confirm_live_erase_after_ended { ..delete_wait; invariants = [DeleteWait::never_confirms_live_erase_after_ended]; expect = invariant(DeleteWait::never_confirms_live_erase_after_ended); }
-model can_timeout_live_delete_and_later_restore { ..delete_wait; invariants = [DeleteWait::never_times_out_and_later_restores]; expect = invariant(DeleteWait::never_times_out_and_later_restores); }
-model can_delete_on_second_tab { ..delete_wait; invariants = [DeleteWait::never_deletes_on_second_tab]; expect = invariant(DeleteWait::never_deletes_on_second_tab); }
+model can_confirm_live_archive { ..delete_wait_readme_timeout; invariants = [DeleteWait::never_confirms_live_archive]; expect = invariant(DeleteWait::never_confirms_live_archive); }
+model can_confirm_live_erase { ..delete_wait_readme_timeout; invariants = [DeleteWait::never_confirms_live_erase]; expect = invariant(DeleteWait::never_confirms_live_erase); }
+model can_fail_live_delete { ..delete_wait_readme_timeout; invariants = [DeleteWait::never_fails_live_delete]; expect = invariant(DeleteWait::never_fails_live_delete); }
+model can_answer_ended_archive_while_live_pending { ..delete_wait_readme_timeout; invariants = [DeleteWait::never_answers_ended_archive_while_live_pending]; expect = invariant(DeleteWait::never_answers_ended_archive_while_live_pending); }
+model can_answer_ended_erase_while_live_pending { ..delete_wait_readme_timeout; invariants = [DeleteWait::never_answers_ended_erase_while_live_pending]; expect = invariant(DeleteWait::never_answers_ended_erase_while_live_pending); }
+model can_answer_ended_erase_with_two_live_pending { ..delete_wait_readme_timeout; invariants = [DeleteWait::never_answers_ended_erase_with_two_live_pending]; expect = invariant(DeleteWait::never_answers_ended_erase_with_two_live_pending); }
+model can_isolate_overlapping_live_deletes { ..delete_wait_readme_timeout; invariants = [DeleteWait::never_isolates_overlapping_live_deletes]; expect = invariant(DeleteWait::never_isolates_overlapping_live_deletes); }
+model can_confirm_live_erase_after_ended { ..delete_wait_readme_timeout; invariants = [DeleteWait::never_confirms_live_erase_after_ended]; expect = invariant(DeleteWait::never_confirms_live_erase_after_ended); }
+model can_timeout_live_delete_and_later_restore { ..delete_wait_readme_timeout; invariants = [DeleteWait::never_times_out_and_later_restores]; expect = invariant(DeleteWait::never_times_out_and_later_restores); }
+model can_delete_on_second_tab { ..delete_wait_readme_timeout; invariants = [DeleteWait::never_deletes_on_second_tab]; expect = invariant(DeleteWait::never_deletes_on_second_tab); }
 
 // ─── Witnesses: ReplayWait ───────────────────────────────────────────────────
 
@@ -794,36 +976,128 @@ model can_replay_wake_new_and_succeed { ..replay_wait; const REP_OPS = {WakeNew}
 model can_replay_wake_new_and_fail { ..replay_wait; const REP_OPS = {WakeNew}; invariants = [ReplayWait::never_replay_fails_with_first]; expect = invariant(ReplayWait::never_replay_fails_with_first); }
 model can_replay_wake_tab_and_succeed { ..replay_wait; const REP_OPS = {WakeTab}; invariants = [ReplayWait::never_replay_ready_after_pending]; expect = invariant(ReplayWait::never_replay_ready_after_pending); }
 model can_replay_wake_tab_and_fail { ..replay_wait; const REP_OPS = {WakeTab}; invariants = [ReplayWait::never_replay_fails_with_first]; expect = invariant(ReplayWait::never_replay_fails_with_first); }
+model can_replay_create_and_succeed { ..replay_wait; const REP_OPS = {Create}; invariants = [ReplayWait::never_replay_ready_after_pending]; expect = invariant(ReplayWait::never_replay_ready_after_pending); }
+model can_replay_create_and_fail { ..replay_wait; const REP_OPS = {Create}; invariants = [ReplayWait::never_replay_fails_with_first]; expect = invariant(ReplayWait::never_replay_fails_with_first); }
 model can_replay_after_done { ..replay_wait; invariants = [ReplayWait::never_replay_after_done]; expect = invariant(ReplayWait::never_replay_after_done); }
 model can_timeout_open_as_starting_then_done { ..replay_wait; invariants = [ReplayWait::never_timeout_as_starting_then_done]; expect = invariant(ReplayWait::never_timeout_as_starting_then_done); }
+
+// ─── Witnesses: ConfigureWait ────────────────────────────────────────────────
+
+model can_isolate_overlapping_configures { ..configure_wait; invariants = [ConfigureWait::never_isolates_overlapping_configures]; expect = invariant(ConfigureWait::never_isolates_overlapping_configures); }
+model can_configure_on_second_tab { ..configure_wait; invariants = [ConfigureWait::never_configures_on_second_tab]; expect = invariant(ConfigureWait::never_configures_on_second_tab); }
+model can_timeout_configure_while_pending { ..configure_wait; invariants = [ConfigureWait::never_times_out_configure_while_pending]; expect = invariant(ConfigureWait::never_times_out_configure_while_pending); }
 
 // ─── Negative controls (mutants): DeleteWait ─────────────────────────────────
 
 // Shipped at 18b85324: ended archive AND erase wait for earlier unconfirmed delete.
-model shipped_find_last { ..delete_wait; const DEL_FAULT = ShippedFindLast; expect = invariant(DeleteWait::ended_delete_never_waits); }
-model shipped_ended_archive_waits { ..delete_wait; const DEL_FAULT = EndedArchiveWaits; expect = invariant(DeleteWait::ended_delete_never_waits); }
-model shipped_ended_erase_waits { ..delete_wait; const DEL_FAULT = EndedEraseWaits; expect = invariant(DeleteWait::ended_delete_never_waits); }
-// Shipped at 18b85324: timeout on live delete returns Confirmed while still pending (caught by strict contract).
+model shipped_find_last { ..delete_wait_readme_timeout; const DEL_FAULT = ShippedFindLast; expect = invariant(DeleteWait::ended_delete_never_waits); }
+model shipped_ended_archive_waits { ..delete_wait_readme_timeout; const DEL_FAULT = EndedArchiveWaits; expect = invariant(DeleteWait::ended_delete_never_waits); }
+model shipped_ended_erase_waits { ..delete_wait_readme_timeout; const DEL_FAULT = EndedEraseWaits; expect = invariant(DeleteWait::ended_delete_never_waits); }
+// Direct BrokenFailure control on approved Option A (`delete_wait_readme_timeout`): returning unavailable on timeout is wrong.
+model readme_delete_timeout_as_failure { ..delete_wait_readme_timeout; const DEL_TIMEOUT = BrokenFailure; expect = invariant(DeleteWait::failed_means_own_request_failed); }
+// Contrast with Option B strict contract.
 model shipped_delete_timeout_is_confirmed { ..delete_wait; const DEL_TIMEOUT = ShippedConfirmed; expect = invariant(DeleteWait::confirmed_live_delete_was_confirmed); }
-// Bad naive fix: returning unavailable/HostFailed on timeout while command is still in force.
 model delete_timeout_as_failure { ..delete_wait; const DEL_TIMEOUT = BrokenFailure; expect = invariant(DeleteWait::failed_means_own_request_failed); }
-model delete_answers_early { ..delete_wait; const DEL_FAULT = DeleteAnswersEarly; expect = invariant(DeleteWait::confirmed_live_delete_was_confirmed); }
-model delete_failure_is_success { ..delete_wait; const DEL_FAULT = DelFailureIsSuccess; expect = invariant(DeleteWait::confirmed_live_delete_was_confirmed); }
-model delete_waits_for_first { ..delete_wait; const DEL_FAULT = WaitsForFirstDelete; expect = invariant(DeleteWait::failed_means_own_request_failed); }
-model delete_ignores_tab_on_failed { ..delete_wait; const DEL_FAULT = DelIgnoresTab; invariants = [DeleteWait::failed_means_own_request_failed]; expect = invariant(DeleteWait::failed_means_own_request_failed); }
-model delete_ignores_tab_on_ok { ..delete_wait; const DEL_FAULT = DelIgnoresTab; invariants = [DeleteWait::confirmed_live_delete_was_confirmed]; expect = invariant(DeleteWait::confirmed_live_delete_was_confirmed); }
-model delete_checks_worker_not_tab { ..delete_wait; const DEL_FAULT = DelChecksWorkerNotTab; expect = invariant(DeleteWait::failed_means_own_request_failed); }
-model delete_checks_presence_before_result { ..delete_wait; const DEL_FAULT = ChecksPresenceBeforeResult; expect = invariant(DeleteWait::failed_means_own_request_failed); }
+model delete_answers_early { ..delete_wait_readme_timeout; const DEL_FAULT = DeleteAnswersEarly; expect = invariant(DeleteWait::confirmed_or_timed_out); }
+model delete_failure_is_success { ..delete_wait_readme_timeout; const DEL_FAULT = DelFailureIsSuccess; expect = invariant(DeleteWait::confirmed_or_timed_out); }
+model delete_waits_for_first { ..delete_wait_readme_timeout; const DEL_FAULT = WaitsForFirstDelete; expect = invariant(DeleteWait::failed_means_own_request_failed); }
+model delete_ignores_tab_on_failed { ..delete_wait_readme_timeout; const DEL_FAULT = DelIgnoresTab; invariants = [DeleteWait::failed_means_own_request_failed]; expect = invariant(DeleteWait::failed_means_own_request_failed); }
+model delete_ignores_tab_on_ok { ..delete_wait_readme_timeout; const DEL_FAULT = DelIgnoresTab; invariants = [DeleteWait::confirmed_or_timed_out]; expect = invariant(DeleteWait::confirmed_or_timed_out); }
+model delete_checks_worker_not_tab { ..delete_wait_readme_timeout; const DEL_FAULT = DelChecksWorkerNotTab; expect = invariant(DeleteWait::failed_means_own_request_failed); }
+model delete_checks_worker_not_tab_stalls { ..delete_wait_readme_timeout; const DEL_FAULT = DelChecksWorkerNotTab; invariants = [DeleteWait::no_stuck_waiter_after_host_answer]; expect = invariant(DeleteWait::no_stuck_waiter_after_host_answer); }
+model delete_checks_presence_before_result { ..delete_wait_readme_timeout; const DEL_FAULT = ChecksPresenceBeforeResult; expect = invariant(DeleteWait::failed_means_own_request_failed); }
 
 // ─── Negative controls (mutants): ReplayWait ─────────────────────────────────
 
-// Naive effects-only change breaks idempotent replay of Adopt, WakeNew, and WakeTab.
+// Naive effects-only change breaks idempotent replay of Adopt, WakeNew, WakeTab, and Create.
 model replay_effects_only { ..replay_wait; const REP_FAULT = ReplayEffectsOnly; expect = invariant(ReplayWait::still_starting_only_after_timeout); }
 model adopt_replay_effects_only { ..replay_wait; const REP_OPS = {Adopt}; const REP_FAULT = ReplayEffectsOnly; expect = invariant(ReplayWait::still_starting_only_after_timeout); }
 model wake_replay_effects_only { ..replay_wait; const REP_OPS = {WakeNew, WakeTab}; const REP_FAULT = ReplayEffectsOnly; expect = invariant(ReplayWait::still_starting_only_after_timeout); }
+model create_replay_effects_only { ..replay_wait; const REP_OPS = {Create}; const REP_FAULT = ReplayEffectsOnly; expect = invariant(ReplayWait::still_starting_only_after_timeout); }
 model replay_failure_is_success { ..replay_wait; const REP_FAULT = RepFailureIsSuccess; expect = invariant(ReplayWait::ready_means_confirmed); }
 model replay_ignores_tab_on_failed { ..replay_wait; const REP_FAULT = RepIgnoresTab; invariants = [ReplayWait::failed_means_actually_failed]; expect = invariant(ReplayWait::failed_means_actually_failed); }
 model replay_ignores_tab_on_ok { ..replay_wait; const REP_FAULT = RepIgnoresTab; invariants = [ReplayWait::ready_means_confirmed]; expect = invariant(ReplayWait::ready_means_confirmed); }
 model replay_checks_worker_not_tab { ..replay_wait; const REP_FAULT = RepChecksWorkerNotTab; expect = invariant(ReplayWait::failed_means_actually_failed); }
+model replay_checks_worker_not_tab_stalls { ..replay_wait; const REP_FAULT = RepChecksWorkerNotTab; invariants = [ReplayWait::no_stuck_waiter_after_resolution]; expect = invariant(ReplayWait::no_stuck_waiter_after_resolution); }
 model replay_ignores_vanish { ..replay_wait; const REP_FAULT = IgnoresVanish; expect = invariant(ReplayWait::no_stuck_waiter_after_resolution); }
 model replay_timeout_as_failure { ..replay_wait; const REP_FAULT = RepTimeoutAsFailure; expect = invariant(ReplayWait::failed_means_actually_failed); }
+
+// ─── Negative controls (mutants): ConfigureWait ──────────────────────────────
+
+model configure_answers_early { ..configure_wait; const CFG_FAULT = CfgAnswersEarly; expect = invariant(ConfigureWait::cfg_confirmed_or_timed_out); }
+model configure_failure_is_success { ..configure_wait; const CFG_FAULT = CfgFailureIsSuccess; expect = invariant(ConfigureWait::cfg_confirmed_or_timed_out); }
+model configure_waits_for_first { ..configure_wait; const CFG_FAULT = CfgWaitsForFirst; expect = invariant(ConfigureWait::cfg_failed_means_own_request_failed); }
+model configure_ignores_tab_on_failed { ..configure_wait; const CFG_FAULT = CfgIgnoresTab; invariants = [ConfigureWait::cfg_failed_means_own_request_failed]; expect = invariant(ConfigureWait::cfg_failed_means_own_request_failed); }
+model configure_ignores_tab_on_ok { ..configure_wait; const CFG_FAULT = CfgIgnoresTab; invariants = [ConfigureWait::cfg_confirmed_or_timed_out]; expect = invariant(ConfigureWait::cfg_confirmed_or_timed_out); }
+model configure_checks_worker_not_tab { ..configure_wait; const CFG_FAULT = CfgChecksWorkerNotTab; expect = invariant(ConfigureWait::cfg_failed_means_own_request_failed); }
+model configure_checks_worker_not_tab_stalls { ..configure_wait; const CFG_FAULT = CfgChecksWorkerNotTab; invariants = [ConfigureWait::cfg_no_stuck_waiter_after_host_answer]; expect = invariant(ConfigureWait::cfg_no_stuck_waiter_after_host_answer); }
+model configure_timeout_as_failure { ..configure_wait; const CFG_FAULT = CfgTimeoutAsFailure; expect = invariant(ConfigureWait::cfg_failed_means_own_request_failed); }
+
+// ─── Real Miniflare drives (`packages/ono-worker/drive/role-host-wait.mjs`) ──
+
+test delete_wait_drive {
+    model = delete_wait_readme_timeout;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-worker/drive/role-host-wait.mjs";
+    args = ["delete"];
+    seeds = 24;
+    steps = 10;
+    coverage = strict;
+    disabled_every = 3;
+    expect = ok;
+}
+
+test drive_shipped_find_last { ..delete_wait_drive; args = ["delete", "shipped_find_last"]; expect = diverges; }
+test drive_shipped_ended_archive_waits { ..delete_wait_drive; args = ["delete", "shipped_ended_archive_waits"]; expect = diverges; }
+test drive_shipped_ended_erase_waits { ..delete_wait_drive; args = ["delete", "shipped_ended_erase_waits"]; expect = diverges; }
+test drive_readme_delete_timeout_as_failure { ..delete_wait_drive; args = ["delete", "readme_delete_timeout_as_failure"]; expect = diverges; }
+test drive_delete_answers_early { ..delete_wait_drive; args = ["delete", "delete_answers_early"]; expect = diverges; }
+test drive_delete_failure_is_success { ..delete_wait_drive; args = ["delete", "delete_failure_is_success"]; expect = diverges; }
+test drive_delete_waits_for_first { ..delete_wait_drive; args = ["delete", "delete_waits_for_first"]; expect = diverges; }
+test drive_delete_ignores_tab { ..delete_wait_drive; args = ["delete", "delete_ignores_tab"]; expect = diverges; }
+test drive_delete_checks_worker_not_tab { ..delete_wait_drive; args = ["delete", "delete_checks_worker_not_tab"]; expect = diverges; }
+test drive_delete_checks_presence_before_result { ..delete_wait_drive; args = ["delete", "delete_checks_presence_before_result"]; seeds = 64; expect = diverges; }
+
+test replay_wait_drive {
+    model = replay_wait;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-worker/drive/role-host-wait.mjs";
+    args = ["replay"];
+    seeds = 24;
+    steps = 8;
+    coverage = strict;
+    disabled_every = 3;
+    expect = ok;
+}
+
+test drive_replay_effects_only { ..replay_wait_drive; args = ["replay", "replay_effects_only"]; expect = diverges; }
+test drive_adopt_replay_effects_only { ..replay_wait_drive; args = ["replay", "adopt_replay_effects_only"]; expect = diverges; }
+test drive_wake_replay_effects_only { ..replay_wait_drive; args = ["replay", "wake_replay_effects_only"]; expect = diverges; }
+test drive_create_replay_effects_only { ..replay_wait_drive; args = ["replay", "create_replay_effects_only"]; expect = diverges; }
+test drive_replay_failure_is_success { ..replay_wait_drive; args = ["replay", "replay_failure_is_success"]; expect = diverges; }
+test drive_replay_ignores_tab { ..replay_wait_drive; args = ["replay", "replay_ignores_tab"]; expect = diverges; }
+test drive_replay_checks_worker_not_tab { ..replay_wait_drive; args = ["replay", "replay_checks_worker_not_tab"]; expect = diverges; }
+test drive_replay_ignores_vanish { ..replay_wait_drive; args = ["replay", "replay_ignores_vanish"]; expect = diverges; }
+test drive_replay_timeout_as_failure { ..replay_wait_drive; args = ["replay", "replay_timeout_as_failure"]; expect = diverges; }
+
+test configure_wait_drive {
+    model = configure_wait;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-worker/drive/role-host-wait.mjs";
+    args = ["configure"];
+    seeds = 16;
+    steps = 8;
+    coverage = strict;
+    disabled_every = 3;
+    expect = ok;
+}
+
+test drive_configure_answers_early { ..configure_wait_drive; args = ["configure", "configure_answers_early"]; expect = diverges; }
+test drive_configure_failure_is_success { ..configure_wait_drive; args = ["configure", "configure_failure_is_success"]; expect = diverges; }
+test drive_configure_waits_for_first { ..configure_wait_drive; args = ["configure", "configure_waits_for_first"]; expect = diverges; }
+test drive_configure_ignores_tab { ..configure_wait_drive; args = ["configure", "configure_ignores_tab"]; expect = diverges; }
+test drive_configure_checks_worker_not_tab { ..configure_wait_drive; args = ["configure", "configure_checks_worker_not_tab"]; expect = diverges; }
+test drive_configure_timeout_as_failure { ..configure_wait_drive; args = ["configure", "configure_timeout_as_failure"]; expect = diverges; }
