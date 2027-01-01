@@ -1,0 +1,762 @@
+// What a test can see of a clear: in ono-worker's storage and view, at onod, and on the page.
+//
+// The rules are those of specs/clear-retry.spock, which also has what nobody can see. Every field here is read from
+// the real thing, and no field counts or remembers for the model's sake:
+//   now, online      GET /api/view
+//   pending, failed, count, elsewhere      the rows that the Account has stored
+//   heard            the clears that onod got on this connection
+//   given            the last real event that the page was given
+//   answer           the real answer to the page's POST, which is held back
+//   page             the document
+//
+// Whoever drives this holds back the page's events and its answer, and is onod. An event that is given brings all
+// those before it in one piece, so the page sees only the last. The page is not told what it has missed.
+//
+// Attempts are dirty here. One that is only submitted waits a minute on the page, which is ono-web's own test.
+
+type DecisionKey =
+// Shipped.
+    | ClearOnly
+    | ClearAndFailed
+    | ClearAndCount
+
+type Clearing =
+// Shipped.
+    | AnyOfTheSession
+    | AnyPart
+    | SameKind
+    | ItsRow
+
+const KEY: DecisionKey;
+const CLEARING: Clearing;
+const REPLAY: Bool;
+const SAYS_SENT: Bool;
+// How many clears are accepted.
+const ASKS: Int;
+// What is in the tab beside an attempt at the start.
+const START_HOLD: Int;
+
+// The body of a clear. 0 is none. The worker says the state of an attempt only while the machine is online,
+// since it forgets what the machine knows.
+struct Key {
+    attempt: 0..=2,
+    hold: 0..=2,
+    says_dirty: Bool,
+}
+
+const NOTHING: Key = Key { attempt: 0, hold: 0, says_dirty: false };
+
+// The tab's row in a view. Without an attempt and a hold there is none, and the rest is false and 0.
+struct Row {
+    // What the row offers to clear, which is all that is in the tab.
+    clear: Key,
+    clearing: Bool,
+    failed: Bool,
+    count: Int,
+}
+
+impl Row {
+    fn has_decision(self) -> Bool {
+        self.clear != NOTHING && !self.clearing
+    }
+
+    fn same_decision(self, next: Row) -> Bool {
+        match KEY {
+            ClearOnly => self.clear == next.clear,
+            ClearAndFailed => self.clear == next.clear && self.failed == next.failed,
+            ClearAndCount => self.clear == next.clear && self.count == next.count,
+        }
+    }
+}
+
+type Step =
+    | NoRow
+    | Clearing
+    // The machine is offline, and the page says so.
+    | Waits
+    | Offers
+    // Whether every box is ticked.
+    | Asks(Bool)
+    | Sends
+    | Sent
+    | WasRefused
+    | HasNoAnswer
+
+struct Page {
+    step: Step,
+    // "The last clear could not empty the composer."
+    says_failed: Bool,
+    attempt: 0..=2,
+    hold: 0..=2,
+}
+
+type Answer =
+    | NoRequest
+    | Done
+    | Refused
+
+struct State {
+    now: Row,
+    online: Bool,
+    pending: Set<Key>,
+    failed: 0..=2,
+    count: Int,
+    // The count of another tab.
+    elsewhere: 0..=1,
+    heard: Set<Key>,
+    given: Row,
+    given_online: Bool,
+    answer: Answer,
+    page: Page,
+}
+
+impl State {
+    action init() -> State {
+        let clear = Key { attempt: 1, hold: START_HOLD, says_dirty: true };
+        let row = Row { clear, clearing: false, failed: false, count: 0 };
+        State {
+            now: row,
+            online: true,
+            pending: {},
+            failed: 0,
+            count: 0,
+            elsewhere: 0,
+            heard: {},
+            given: row,
+            given_online: true,
+            answer: NoRequest,
+            page: Page { step: Offers, says_failed: false, attempt: 1, hold: START_HOLD },
+        }
+    }
+
+    // ─── ono-worker ──────────────────────────────────────────────────────────
+
+    fn is_meant(self, k: Key, attempt: Int, hold: Int) -> Bool {
+        let same_attempt = attempt != 0 && k.attempt == attempt;
+        let same_hold = hold != 0 && k.hold == hold;
+        match CLEARING {
+            AnyOfTheSession => true,
+            AnyPart => same_attempt || same_hold,
+            SameKind => same_attempt || k.attempt == 0 && same_hold,
+            ItsRow => if k.attempt != 0 && attempt != 0 { same_attempt } else { same_hold },
+        }
+    }
+
+    // The view, once this is in the tab and the rest is stored.
+    fn shows(self, attempt: Int, hold: Int) -> State {
+        let has_row = attempt != 0 || hold != 0;
+        let clearing = has_row
+        && exists k in self.pending {
+            self.is_meant(k, attempt, hold)
+        };
+        State {
+            ..self,
+            now:
+                Row {
+                    clear: Key { attempt, hold, says_dirty: attempt != 0 && self.online },
+                    clearing,
+                    failed: !clearing && self.failed != 0 && self.failed == attempt,
+                    count: if has_row { self.count } else { 0 },
+                },
+        }
+    }
+
+    // The same tab, with something else stored.
+    fn is_shown(self) -> State {
+        self.shows(self.now.clear.attempt, self.now.clear.hold)
+    }
+
+    fn lifts(self, attempt: Int, hold: Int) -> State {
+        let tab = self.now.clear;
+        State {
+            ..self,
+            failed: if attempt != 0 && self.failed == attempt { 0 } else { self.failed },
+        }.shows(
+            if attempt == tab.attempt { 0 } else { tab.attempt },
+            if hold == tab.hold { 0 } else { tab.hold },
+        )
+    }
+
+    // What is still there of it, in a key of now.
+    fn meaning(self, attempt: Int, hold: Int) -> Key {
+        let tab = self.now.clear;
+        let has_attempt = attempt != 0 && attempt == tab.attempt;
+        Key {
+            attempt: if has_attempt { attempt } else { 0 },
+            hold: if hold == tab.hold { hold } else { 0 },
+            says_dirty: has_attempt && self.online,
+        }
+    }
+
+    fn accepts(self, k: Key) -> State {
+        State {
+            ..self,
+            pending: self.pending | {k},
+            count: self.count + 1,
+            failed: if k.attempt != 0 && self.failed == k.attempt { 0 } else { self.failed },
+            heard: if self.online { self.heard | {k} } else { self.heard },
+        }.is_shown()
+    }
+
+    // ─── The page ────────────────────────────────────────────────────────────
+
+    action asks_first(self) -> State {
+        require self.page.step in {Offers, WasRefused, HasNoAnswer};
+        Self {
+            ..self,
+            page:
+                Page {
+                    ..self.page,
+                    step: Asks(false),
+                },
+        }
+    }
+
+    action ticks(self) -> State {
+        require self.page.step == Asks(false);
+        Self {
+            ..self,
+            page:
+                Page {
+                    ..self.page,
+                    step: Asks(true),
+                },
+        }
+    }
+
+    // The worker has it at once, and the page does not know that yet.
+    action confirms(self) -> State {
+        require self.page.step == Asks(true) && self.answer == NoRequest && self.count < ASKS;
+        let k = self.meaning(self.page.attempt, self.page.hold);
+        let s = if k == NOTHING { self } else { self.accepts(k) };
+        Self {
+            ..s,
+            answer: if k == NOTHING { Refused } else { Done },
+            page:
+                Page {
+                    ..self.page,
+                    step: Sends,
+                },
+        }
+    }
+
+    // It changes nothing if its Decision has gone.
+    action answer_arrives(self) -> State {
+        require self.answer != NoRequest;
+        let step = if self.page.step != Sends {
+            self.page.step
+        } else if self.answer == Refused {
+            WasRefused
+        } else if SAYS_SENT {
+            Sent
+        } else {
+            Offers
+        };
+        Self {
+            ..self,
+            answer: NoRequest,
+            page:
+                Page {
+                    ..self.page,
+                    step,
+                },
+        }
+    }
+
+    action answer_is_lost(self) -> State {
+        require self.answer != NoRequest;
+        let step = if self.page.step == Sends { HasNoAnswer } else { self.page.step };
+        Self {
+            ..self,
+            answer: NoRequest,
+            page:
+                Page {
+                    ..self.page,
+                    step,
+                },
+        }
+    }
+
+    fn sees_now(self) -> State {
+        let stays = self.given.has_decision() && self.given.same_decision(self.now);
+        let step = if self.now.clear == NOTHING {
+            NoRow
+        } else if self.now.clearing {
+            if self.online { Clearing } else { Waits }
+        } else if stays {
+            self.page.step
+        } else {
+            Offers
+        };
+        State {
+            ..self,
+            given: self.now,
+            given_online: self.online,
+            page:
+                Page {
+                    step,
+                    says_failed: self.now.failed,
+                    attempt: self.now.clear.attempt,
+                    hold: self.now.clear.hold,
+                },
+        }
+    }
+
+    action view_arrives(self) -> State {
+        require self.given != self.now || self.given_online != self.online;
+        self.sees_now()
+    }
+
+    // ─── Somebody else ───────────────────────────────────────────────────────
+
+    action another_page_clears(self, attempt: Int, hold: Int) -> State {
+        let k = self.meaning(attempt, hold);
+        require self.count < ASKS && k != NOTHING && k.attempt == attempt && k.hold == hold;
+        self.accepts(k)
+    }
+
+    action another_tab_is_cleared(self) -> State {
+        require self.online && self.elsewhere == 0;
+        Self {
+            ..self,
+            elsewhere: 1,
+        }
+    }
+
+    // ─── onod ────────────────────────────────────────────────────────────────
+
+    action clear_works(self, k: Key) -> State {
+        require self.online && k in self.pending;
+        Self {
+            ..self,
+            pending: self.pending - {k},
+        }.lifts(k.attempt, k.hold)
+    }
+
+    // Also one that has been answered, or that is about what has gone. Then it changes nothing, and no state shows it:
+    // that a late failure is ignored is for the drive to find, and for specs/clear-retry.spock.
+    action clear_fails(self, k: Key) -> State {
+        require self.online && k in self.heard;
+        let counts = k.attempt != 0 && k.attempt == self.now.clear.attempt;
+        Self {
+            ..self,
+            pending: self.pending - {k},
+            failed: if counts { k.attempt } else { self.failed },
+        }.is_shown()
+    }
+
+    action attempt_goes(self) -> State {
+        require self.online && self.now.clear.attempt != 0;
+        self.lifts(self.now.clear.attempt, 0)
+    }
+
+    action attempt_comes(self, n: Int) -> State {
+        require self.online && self.now.clear.attempt == 0;
+        self.shows(n, self.now.clear.hold)
+    }
+
+    action hold_goes(self) -> State {
+        require self.online && self.now.clear.hold != 0;
+        self.lifts(0, self.now.clear.hold)
+    }
+
+    action hold_comes(self, n: Int) -> State {
+        require self.online && self.now.clear.hold == 0;
+        self.shows(self.now.clear.attempt, n)
+    }
+
+    action connection_drops(self) -> State {
+        require self.online;
+        Self {
+            ..self,
+            online: false,
+            heard: {},
+        }.is_shown()
+    }
+
+    // It says first what is left in the tab. An answer that it gave in between is lost.
+    action connection_returns(self, is_empty: Bool) -> State {
+        require !self.online;
+        let s = Self {
+            ..self,
+            online: true,
+            heard: if REPLAY { self.pending } else { {} },
+        };
+        if is_empty { s.shows(0, 0) } else { s.is_shown() }
+    }
+
+    action next(self) -> State {
+        any {
+            self.asks_first(),
+            self.ticks(),
+            self.confirms(),
+            self.answer_arrives(),
+            self.answer_is_lost(),
+            self.view_arrives(),
+            any attempt in {0, self.now.clear.attempt},
+            hold in {0, self.now.clear.hold} {
+                self.another_page_clears(attempt, hold)
+            },
+            self.another_tab_is_cleared(),
+            any k in self.pending {
+                self.clear_works(k)
+            },
+            any k in self.heard {
+                self.clear_fails(k)
+            },
+            self.attempt_goes(),
+            any n in 1..=2 {
+                self.attempt_comes(n)
+            },
+            self.hold_goes(),
+            any n in 1..=2 {
+                self.hold_comes(n)
+            },
+            self.connection_drops(),
+            any is_empty in {true, false} {
+                self.connection_returns(is_empty)
+            },
+        }
+    }
+
+    // A random walk through everything seldom gets far in one matter. These stay with theirs.
+
+    action page_next(self) -> State {
+        any {
+            self.asks_first(),
+            self.ticks(),
+            self.confirms(),
+            self.answer_arrives(),
+            self.answer_is_lost(),
+            self.view_arrives(),
+            any k in self.pending {
+                self.clear_works(k)
+            },
+            any k in self.heard {
+                self.clear_fails(k)
+            },
+            any n in 1..=2 {
+                self.attempt_comes(n)
+            },
+        }
+    }
+
+    // The hold stays, whatever becomes of the attempt beside it.
+    action beside_next(self) -> State {
+        any {
+            self.view_arrives(),
+            any attempt in {0, self.now.clear.attempt},
+            hold in {0, self.now.clear.hold} {
+                self.another_page_clears(attempt, hold)
+            },
+            any k in self.heard {
+                self.clear_fails(k)
+            },
+            self.attempt_goes(),
+            any n in 1..=2 {
+                self.attempt_comes(n)
+            },
+        }
+    }
+
+    action parts_next(self) -> State {
+        any {
+            self.view_arrives(),
+            any attempt in {0, self.now.clear.attempt},
+            hold in {0, self.now.clear.hold} {
+                self.another_page_clears(attempt, hold)
+            },
+            any k in self.pending {
+                self.clear_works(k)
+            },
+            any k in self.heard {
+                self.clear_fails(k)
+            },
+            self.attempt_goes(),
+            any n in 1..=2 {
+                self.attempt_comes(n)
+            },
+            self.hold_goes(),
+            any n in 1..=2 {
+                self.hold_comes(n)
+            },
+        }
+    }
+
+    // ─── What must hold ──────────────────────────────────────────────────────
+
+    // There always is one: an accepted clear has changed the count, or the row has gone.
+    fn sent_ends_with_the_next_view(self) -> Bool {
+        self.page.step == Sent ==> self.given != self.now && self.sees_now().page.step != Sent
+    }
+
+    fn a_pending_clear_was_heard(self) -> Bool {
+        self.online
+        ==> all k in self.pending {
+            k in self.heard
+        }
+    }
+
+    fn clearing_is_about_this_row(self) -> Bool {
+        let tab = self.now.clear;
+        self.now.clearing
+        ==> exists k in self.pending {
+            if k.attempt != 0 && tab.attempt != 0 {
+                k.attempt == tab.attempt
+            } else {
+                k.hold != 0 && k.hold == tab.hold
+            }
+        }
+    }
+
+    fn what_was_asked_for_is_clearing(self) -> Bool {
+        let tab = self.now.clear;
+        let covers = exists k in self.pending {
+            (tab.attempt == 0 || k.attempt == tab.attempt) && (tab.hold == 0 || k.hold == tab.hold)
+        };
+        tab != NOTHING && covers ==> self.now.clearing
+    }
+
+    // `done` closes the question until a view comes.
+    fn done_says_sent(self, next: State) -> Bool {
+        self.page.step == Sends
+        && self.answer == Done
+        && next.answer == NoRequest
+        ==> next.page.step in {Sent, HasNoAnswer}
+    }
+
+    // Only the view ends "Sent.", and only a view that names something else or counts one more closes a question.
+    fn a_decision_stays(self, next: State) -> Bool {
+        let same = self.given.clear == next.given.clear
+        && self.given.count == next.given.count
+        && !next.given.clearing;
+        (self.page.step == Sent ==> next.page.step == Sent || self.given != next.given)
+        && (self.page.step == Asks(true) && same ==> next.page.step in {Asks(true), Sends})
+    }
+
+    // ─── Witnesses ───────────────────────────────────────────────────────────
+
+    fn no_second_failure_unseen(self) -> Bool {
+        !(
+            self.page.step == Sent && self.given.failed && self.given.count == 1 && self.now.failed
+            && self.now.count == 2
+        )
+    }
+
+    fn no_view_before_the_answer(self) -> Bool {
+        !(self.answer == Done && self.page.step == Offers && self.page.says_failed)
+    }
+
+    fn no_failure_after_no_answer(self) -> Bool {
+        !(
+            self.page.step == HasNoAnswer && self.now.failed && self.now.count == 1
+            && self.given.count == 0
+        )
+    }
+
+    // Stored while the machine was away, and sent when it came back.
+    fn no_clear_heard_only_later(self) -> Bool {
+        !(
+            self.online && self.page.step == Waits && self.count == 1
+            && self.heard == {Key { attempt: 1, hold: 0, says_dirty: false }}
+        )
+    }
+
+    fn waits_for_both(self) -> Bool {
+        self.pending == {Key { attempt: 1, hold: 1, says_dirty: true }}
+    }
+
+    fn no_hold_left_of_both(self) -> Bool {
+        !(
+            self.page.step == Clearing && self.page.attempt == 0 && self.page.hold == 1
+            && self.waits_for_both()
+        )
+    }
+
+    fn no_newer_attempt_beside_the_hold(self) -> Bool {
+        !(
+            self.page.step == Offers && self.page.attempt == 2 && self.page.hold == 1
+            && self.waits_for_both()
+        )
+    }
+
+    fn no_failure_beside_a_hold(self) -> Bool {
+        !(
+            self.page.says_failed
+            && self.page.step == Offers
+            && self.now == self.given
+            && self.pending == {}
+            && Key { attempt: 0, hold: 1, says_dirty: false } in self.heard
+        )
+    }
+
+    // Asked for once more while the machine was away. To the worker that is another clear.
+    fn no_two_keys_for_one_attempt(self) -> Bool {
+        !(
+            self.online
+            && self.heard == {
+                Key { attempt: 1, hold: 0, says_dirty: true },
+                Key { attempt: 1, hold: 0, says_dirty: false },
+            }
+            && self.pending == self.heard
+        )
+    }
+}
+
+model clear_retry_view {
+    const KEY = ClearAndCount;
+    const CLEARING = ItsRow;
+    const REPLAY = true;
+    const SAYS_SENT = true;
+    const ASKS = 2;
+    const START_HOLD = 0;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::sent_ends_with_the_next_view,
+        State::a_pending_clear_was_heard,
+        State::clearing_is_about_this_row,
+        State::what_was_asked_for_is_clearing,
+    ];
+    step_properties = [
+        State::done_says_sent,
+        State::a_decision_stays,
+    ];
+    deadlock = false;
+}
+
+model clear_retry_view_page {
+    ..clear_retry_view;
+    const ASKS = 4;
+    next = State::page_next;
+}
+
+model clear_retry_view_parts {
+    ..clear_retry_view;
+    const ASKS = 4;
+    const START_HOLD = 1;
+    next = State::parts_next;
+}
+
+model clear_retry_view_beside {
+    ..clear_retry_view_parts;
+    next = State::beside_next;
+}
+
+// ─── One rule broken at a time ───────────────────────────────────────────────
+
+// Shipped.
+model the_key_is_the_clear {
+    ..clear_retry_view;
+    const KEY = ClearOnly;
+    invariants = [State::sent_ends_with_the_next_view];
+    step_properties = [];
+    expect = invariant(State::sent_ends_with_the_next_view);
+}
+
+model the_key_has_failed {
+    ..clear_retry_view;
+    const KEY = ClearAndFailed;
+    invariants = [State::sent_ends_with_the_next_view];
+    step_properties = [];
+    expect = invariant(State::sent_ends_with_the_next_view);
+}
+
+model sent_is_not_said {
+    ..clear_retry_view;
+    const SAYS_SENT = false;
+    invariants = [];
+    step_properties = [State::done_says_sent];
+    expect = step_property(State::done_says_sent);
+}
+
+// Shipped.
+model clearing_is_of_the_session {
+    ..clear_retry_view;
+    const CLEARING = AnyOfTheSession;
+    invariants = [State::clearing_is_about_this_row];
+    step_properties = [];
+    expect = invariant(State::clearing_is_about_this_row);
+}
+
+model clearing_is_of_any_part {
+    ..clear_retry_view;
+    const CLEARING = AnyPart;
+    invariants = [State::clearing_is_about_this_row];
+    step_properties = [];
+    expect = invariant(State::clearing_is_about_this_row);
+}
+
+model clearing_is_of_the_same_kind {
+    ..clear_retry_view;
+    const CLEARING = SameKind;
+    invariants = [State::what_was_asked_for_is_clearing];
+    step_properties = [];
+    expect = invariant(State::what_was_asked_for_is_clearing);
+}
+
+model nothing_is_sent_again {
+    ..clear_retry_view;
+    const REPLAY = false;
+    invariants = [State::a_pending_clear_was_heard];
+    step_properties = [];
+    expect = invariant(State::a_pending_clear_was_heard);
+}
+
+// ─── What the model does reach ───────────────────────────────────────────────
+
+model a_second_failure_unseen {
+    ..clear_retry_view;
+    invariants = [State::no_second_failure_unseen];
+    step_properties = [];
+    expect = invariant(State::no_second_failure_unseen);
+}
+
+model a_view_before_the_answer {
+    ..clear_retry_view;
+    invariants = [State::no_view_before_the_answer];
+    step_properties = [];
+    expect = invariant(State::no_view_before_the_answer);
+}
+
+model a_failure_after_no_answer {
+    ..clear_retry_view;
+    invariants = [State::no_failure_after_no_answer];
+    step_properties = [];
+    expect = invariant(State::no_failure_after_no_answer);
+}
+
+model a_clear_heard_only_later {
+    ..clear_retry_view;
+    invariants = [State::no_clear_heard_only_later];
+    step_properties = [];
+    expect = invariant(State::no_clear_heard_only_later);
+}
+
+model the_hold_is_left_of_both {
+    ..clear_retry_view;
+    invariants = [State::no_hold_left_of_both];
+    step_properties = [];
+    expect = invariant(State::no_hold_left_of_both);
+}
+
+model a_newer_attempt_beside_the_hold {
+    ..clear_retry_view;
+    invariants = [State::no_newer_attempt_beside_the_hold];
+    step_properties = [];
+    expect = invariant(State::no_newer_attempt_beside_the_hold);
+}
+
+model a_failure_beside_a_hold {
+    ..clear_retry_view;
+    invariants = [State::no_failure_beside_a_hold];
+    step_properties = [];
+    expect = invariant(State::no_failure_beside_a_hold);
+}
+
+model two_keys_for_one_attempt {
+    ..clear_retry_view;
+    invariants = [State::no_two_keys_for_one_attempt];
+    step_properties = [];
+    expect = invariant(State::no_two_keys_for_one_attempt);
+}
