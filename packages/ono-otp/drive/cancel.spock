@@ -246,6 +246,28 @@ impl Cancel {
         }
     }
 
+    // The walks below take only the steps that their control needs, and every one of those that is allowed.
+    action driven_to_a_refused_stop(self) -> Cancel {
+        any {
+            self.turn_starts(),
+            self.cancel_whatever_is_open(),
+            any t: Turn {
+                self.stop_is_answered(t, Refused),
+            },
+        }
+    }
+
+    action driven_to_a_replaced_turn(self) -> Cancel {
+        any {
+            self.gate_opens(),
+            self.turn_starts(),
+            self.turn_ends(),
+            any t: Turn {
+                self.link_arrives(t),
+            },
+        }
+    }
+
     // A stop that may have been pressed is never asked for again.
     fn escape_is_asked_for_once(self, next: Cancel) -> Bool {
         all t in next.sent {
@@ -262,6 +284,17 @@ model cancel {
     deadlock = false;
 }
 
+// A walk of `cancel` seldom asks again after a refusal, or ends the turn that replaced a linked one.
+model driven_refused_stop {
+    ..cancel;
+    next = Cancel::driven_to_a_refused_stop;
+}
+
+model driven_replaced_turn {
+    ..cancel;
+    next = Cancel::driven_to_a_replaced_turn;
+}
+
 test cancel_drive {
     model = cancel;
     mode = drive;
@@ -273,6 +306,19 @@ test cancel_drive {
     coverage = strict;
     disabled_every = 4;
     expect = ok;
+}
+
+// Random, because the default walk takes other steps for the same seed from one version of Spock to the next.
+test refused_stop_drive {
+    ..cancel_drive;
+    model = driven_refused_stop;
+    strategy = random;
+}
+
+test replaced_turn_drive {
+    ..cancel_drive;
+    model = driven_replaced_turn;
+    strategy = random;
 }
 
 // Each control breaks one rule in the shipped code as it loads (mutations.mjs).
@@ -296,7 +342,7 @@ test escape_is_pressed_twice {
 }
 
 test refused_stop_is_final {
-    ..cancel_drive;
+    ..refused_stop_drive;
     args = ["cancel", "refused_stop_is_final"];
     expect = diverges;
 }
@@ -320,7 +366,7 @@ test unlinked_submission_settles_on_the_next_turn_ended {
 }
 
 test a_replaced_turn_takes_the_new_turns_outcome {
-    ..cancel_drive;
+    ..replaced_turn_drive;
     args = ["cancel", "a_replaced_turn_takes_the_new_turns_outcome"];
     expect = diverges;
 }
