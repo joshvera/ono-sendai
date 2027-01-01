@@ -1,3 +1,4 @@
+import * as parking from "#otp/parking";
 import type { Event, Session, State } from "./contract";
 import { notFound, without, type Draft, type Refusal } from "#otp/draft";
 import { finish } from "#otp/outcomes";
@@ -24,7 +25,11 @@ export function ingest(draft: Draft, event: Event): Refusal {
   draft.next.seenEvents = new Set(draft.next.seenEvents).add(event.id);
   const { type } = event.event;
   const isTurn = type === "working" || type === "turn_ended" || type === "gap" || type === "continued";
-  draft.session(session.id, { sequence: expected, ...(isTurn && { lastTurn: expected }) });
+  const done = parking.currentDone(session);
+  draft.session(session.id, {
+    sequence: expected, ...(isTurn && { lastTurn: expected }),
+    ...(session.done && { done: done && { ...done, through: expected } }),
+  });
   if (!session.ended) apply(draft, session, event);
   ack();
   return undefined;
@@ -32,6 +37,14 @@ export function ingest(draft: Draft, event: Event): Refusal {
 
 function apply(draft: Draft, session: Session, { id, sequence, event }: Event): void {
   const worker = session.id;
+  parking.life(draft, session, event);
+  if (event.type === "working" || event.type === "gap") {
+    // An older ono-worker leaves `opening` as it is, but counts the turn.
+    const isFirst = event.type === "working" && session.opening === true && session.lastTurn === undefined;
+    draft.session(worker, { done: undefined, opening: isFirst ? id : undefined });
+  } else if (event.type === "continued" || event.type === "blocked" || event.type === "resting" || event.type === "subagents_ended") {
+    draft.session(worker, { done: undefined });
+  }
   if (event.type === "failure_explained") {
     causes.explain(draft, session, id, event);
     return;
@@ -100,11 +113,18 @@ function apply(draft: Draft, session: Session, { id, sequence, event }: Event): 
     case "ended":
       replaceBlocks(draft, worker, undefined);
       silence.over(draft, worker);
+      if (parking.tabEnded(draft, session, id, event.reason)) return;
       break;
   }
   const turn = "turn" in event ? event.turn : session.activeTurn;
   const key = JSON.stringify([worker, turn]);
   const origin = draft.next.origins.get(key);
+  if (event.type === "turn_ended") {
+    const prompted = session.opening === event.turn || origin !== undefined;
+    const done: Session["done"] = event.outcome === "completed" && event.subagents === 0 && !event.asked
+      ? { turn: event.turn, prompted, read: false, sequence, through: sequence, ...(origin?.quiet && { quiet: true }) } : undefined;
+    draft.session(worker, { opening: undefined, done });
+  }
   const report = reportOn(event, session);
   // Trouble says more than that the turn is over, as a question does. All else follows from that.
   const plain = event.type === "turn_ended" && event.outcome === "completed"

@@ -47,12 +47,23 @@ export function waitsFor(state: State, session: string): boolean {
 }
 
 export type SessionStatus = "starting" | "idle" | "working" | "input_required" | "unavailable" | "archived";
+export type WorkerStatus = SessionStatus | NonNullable<Session["compute"]>;
 
 /** Without a setting of its project, and for a worker in none. */
 export const SILENT_AFTER_MINUTES = 30;
 
-/** The status that agents_list filters by. */
-export function sessionStatus(session: Session): SessionStatus {
+/**
+ * The status that people see, and that agents_list filters by. What ono-otp decides goes by tabStatus and by `compute`, each
+ * for itself: until onod has carried a park out, the tab is there and can be in a turn.
+ */
+export function sessionStatus(session: Session): WorkerStatus {
+  const status = tabStatus(session);
+  if (status === "archived" || status === "unavailable" || status === "input_required") return status;
+  return session.compute ?? status;
+}
+
+/** Of the tab alone. The original viewer only knows these until the rollout. */
+export function tabStatus(session: Session): SessionStatus {
   if (session.archived) return "archived";
   if (session.ended) return "unavailable";
   // onod may still say that the agent has gone.
@@ -71,7 +82,7 @@ export function sessionStatus(session: Session): SessionStatus {
  * next delivery has shut the gate. That it was open is remembered by the silence.
  */
 export function isInTurn(worker: Session): boolean {
-  const status = sessionStatus(worker);
+  const status = tabStatus(worker);
   return status === "input_required" || (status === "working" && worker.silence !== null);
 }
 
@@ -131,6 +142,7 @@ export function cancelled(state: State, agentId: string, submissionId?: string):
   if (!found.ok) return found;
   switch (found.value.status) {
     // A refused turn was never typed.
+    case "failed":
     case "busy":
     case "cancelled": return { ok: true, value: { status: "cancelled" } };
     // Still queued after the cancel: an attempt is out and may have been typed.

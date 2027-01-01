@@ -253,6 +253,8 @@ test("a cause for any but the last failure without one is only acknowledged", ()
     assert.deepEqual(a.state.mailbox, mailbox, name);
     const { sequence, ...rest } = a.state.sessions.get(a.worker);
     const { sequence: old, ...unchanged } = sessions.get(a.worker);
+    // The explanation counts as a checked event, even when it explains nothing.
+    if (unchanged.done) unchanged.done = { ...unchanged.done, through: old + 1 };
     assert.deepEqual([sequence, rest], [old + 1, unchanged], name);
   }
 });
