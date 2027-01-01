@@ -1,20 +1,27 @@
-// For the controls of a drive: the shipped Worker with one rule broken, as esbuild bundles it. No file is changed.
+// For the controls of a drive: the shipped Worker with one or more rules broken, as esbuild bundles it. No file is changed.
 import { readFileSync } from "node:fs";
 
-/** One of esbuild's plugins. A rule is [the end of a source file's path, expression that occurs once in it, replacement]. */
-export const breaking = (fault, [path, before, after]) => ({
-  name: "break-a-rule",
+/** One of esbuild's plugins. Each edit is [the end of a source file's path, expression that occurs once in it, replacement]. */
+export const patching = (label, edits) => ({
+  name: `patch-${label}`,
   setup(build) {
-    let isBroken = false;
+    const applied = new Set();
     build.onLoad({ filter: /\.ts$/ }, ({ path: found }) => {
-      if (!found.endsWith("/" + path)) return undefined;
-      const source = readFileSync(found, "utf8");
-      if (source.split(before).length !== 2) throw new Error("stale mutation " + fault);
-      isBroken = true;
-      return { contents: source.replace(before, () => after), loader: "ts" };
+      const matching = edits.map((edit, index) => [index, edit]).filter(([, [path]]) => found.endsWith("/" + path));
+      if (!matching.length) return undefined;
+      let source = readFileSync(found, "utf8");
+      for (const [index, [, before, after]] of matching) {
+        if (source.split(before).length !== 2) throw new Error(`stale mutation ${label}[${index}]`);
+        source = source.replace(before, () => after);
+        applied.add(index);
+      }
+      return { contents: source, loader: "ts" };
     });
     build.onEnd(() => {
-      if (!isBroken) throw new Error("nothing was broken for " + fault);
+      if (applied.size !== edits.length) throw new Error("nothing was broken for " + label);
     });
   },
 });
+
+/** Single-edit convenience wrapper. */
+export const breaking = (fault, edit) => patching(fault, [edit]);

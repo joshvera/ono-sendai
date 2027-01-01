@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { acknowledged, bundled, eventually, team } from "./support/worker.mjs";
-import { breaking } from "./support/breaking.mjs";
+import { breaking, patching } from "./support/breaking.mjs";
 
 async function setup(t, options) {
   const { worker: cloud, onod, project: { id: projectId }, boss, crew: [member] } = await team(t, 1, options);
@@ -83,6 +83,206 @@ test("a tab can change roles only in its own project and a closed tab loses its 
   boss.end();
   await acknowledged(onod);
   assert.match(await ask(boss.session, role(null)), /current tab/);
+});
+
+const NOT_HERE = JSON.stringify({
+  code: "forbidden", retry: "never", message: "The session does not belong to the specified project.",
+});
+const ARCHIVED = JSON.stringify({ code: "archived", retry: "never", message: "Restore this project first." });
+
+test("a tab can move own members only to null or its own project, never into another project", async t => {
+  const { worker: cloud, onod, project: { id: mineId }, boss, crew: [member, by] } = await team(t, 2);
+  await cloud.tool("projects_update", { projectId: mineId, workerRoles: { build: "Build" } });
+  await cloud.asViewer("projects_role", { projectId: mineId, role: "build", session: member.agentId });
+  const linux = await cloud.host("linux");
+  const { project: { id: otherId } } = await cloud.tool("projects_create", { name: "Other" });
+  const { agent: farAgent } = await cloud.tool("agents_create", {
+    idempotencyKey: "create-far", harness: "claude-code", workspace: "file://linux/w", name: "far", projectId: otherId,
+  });
+  const far = linux.tab(farAgent.id.slice(farAgent.id.indexOf(":") + 1));
+  far.ready();
+  await acknowledged(linux);
+  let n = 0;
+  const ask = async (session, change, host = onod, project = mineId) => {
+    const request = "dest-" + ++n;
+    host.say({ type: "role_change", session, project, request, change });
+    const reply = await eventually(() => host.heard.find(r => r.type === "role_change_result" && r.request === request));
+    return reply.error;
+  };
+  const move = (target, sessions) => ({ name: "projects_move", arguments: { projectId: target, sessions } });
+
+  // Cross-project moves from a tab are refused with exact bare forbidden (NotHere), even for roleless members or Other->Mine.
+  assert.equal(await ask(boss.session, move(otherId, [member.agentId])), NOT_HERE);
+  assert.equal(await ask(boss.session, move(otherId, [by.agentId])), NOT_HERE);
+  assert.equal(await ask(boss.session, move(otherId, [member.agentId, boss.agentId])), NOT_HERE);
+  assert.equal(await ask(boss.session, move(otherId, [by.agentId, far.agentId])), NOT_HERE);
+  assert.equal(await ask(far.session, move(mineId, [far.agentId]), linux, otherId), NOT_HERE);
+  assert.equal((await cloud.tool("projects_get", { projectId: mineId })).project.roleBindings.build.id, member.agentId);
+  assert.deepEqual((await cloud.tool("projects_get", { projectId: otherId })).project.sessions.map(s => s.id), [far.agentId]);
+
+  // Same-project no-op moves stay allowed on both Mine and Other.
+  assert.equal(await ask(boss.session, move(mineId, [member.agentId])), null);
+  assert.equal(await ask(far.session, move(otherId, [far.agentId]), linux, otherId), null);
+
+  // Archived Other: tab in Mine still gets NotHere (never leaks archived); Viewer gets archived.
+  await cloud.asViewer("projects_update", { projectId: otherId, archived: true });
+  assert.equal(await ask(boss.session, move(otherId, [member.agentId])), NOT_HERE);
+  assert.equal(await cloud.refusedAsViewer("projects_move", { projectId: otherId, sessions: [member.agentId] }), "archived");
+  await cloud.asViewer("projects_update", { projectId: otherId, archived: false });
+
+  // Archived Mine: same-project move returns archived, while Viewer and Token retain cross-project moves.
+  await cloud.asViewer("projects_update", { projectId: mineId, archived: true });
+  assert.equal(await ask(boss.session, move(mineId, [member.agentId])), ARCHIVED);
+  await cloud.asViewer("projects_update", { projectId: mineId, archived: false });
+  await cloud.tool("projects_move", { projectId: otherId, sessions: [by.agentId] });
+  await cloud.asViewer("projects_move", { projectId: otherId, sessions: [member.agentId] });
+  assert.deepEqual(
+    new Set((await cloud.tool("projects_get", { projectId: otherId })).project.sessions.map(s => s.id)),
+    new Set([far.agentId, by.agentId, member.agentId]),
+  );
+});
+
+const POST_YIELD_EDITS = [
+  [
+    "ono-worker/src/machine.ts",
+    "  get state(): State {\n    return this.#state;\n  }",
+    `  get state(): State {
+    return this.#state;
+  }
+  commitDriveState(next: State): void {
+    this.#store.commit(this.#state, next, { fired: false, asked: [] });
+    this.#state = next;
+  }`,
+  ],
+  [
+    "ono-worker/src/account.ts",
+    'import { ownerOf, tabFor, tabOf, tabsOf, workerOf } from "ono-otp/tabs";',
+    'import { addTab, ownerOf, tabFor, tabOf, tabsOf, workerOf } from "ono-otp/tabs";\nimport { Draft } from "../../ono-otp/src/draft.ts";',
+  ],
+  [
+    "ono-worker/src/account.ts",
+    "  readonly #watchers = new Set<() => void>();",
+    `  readonly #watchers = new Set<() => void>();
+  #driveGate: { release: () => void; settled: Promise<string>; finish: (why: string) => void } | null = null;
+  driveResume(workerId: string, nextTab: string): void {
+    const draft = new Draft(this.#machine.state, { now: Date.now(), inputId: "drive-resume", mailboxLimit: 50 });
+    addTab(draft, workerId, nextTab);
+    this.#machine.commitDriveState(draft.next);
+  }
+  driveGateStatus(): { waiting: boolean } {
+    return { waiting: this.#driveGate !== null };
+  }
+  async driveGateRelease(): Promise<{ why: string }> {
+    const gate = this.#driveGate;
+    if (!gate) return { why: "none" };
+    gate.release();
+    const why = await gate.settled;
+    if (this.#driveGate === gate) this.#driveGate = null;
+    return { why };
+  }`,
+  ],
+  [
+    "ono-worker/src/account.ts",
+    'void this.#changeRole(socket, host, message).then(answer, () => answer("Unknown outcome. Check the project before trying again."));',
+    'void this.#changeRole(socket, host, message).then(answer, () => answer("Unknown outcome. Check the project before trying again.")).finally(() => { this.#driveGate?.finish("done"); });',
+  ],
+  [
+    "ono-worker/src/account.ts",
+    'if (!current()) return "This is not a current tab of this project on this host.";',
+    `if (!current()) return "This is not a current tab of this project on this host.";
+    let __release!: () => void;
+    let __finish!: (why: string) => void;
+    const __held = new Promise<void>(resolve => { __release = resolve; });
+    const __settled = new Promise<string>(resolve => { __finish = resolve; });
+    this.#driveGate = { release: __release, settled: __settled, finish: __finish };
+    await __held;`,
+  ],
+];
+
+const NO_SECOND_LOOK_EDIT = [
+  "ono-worker/src/account.ts",
+  "run: command => current() && command.name === change.name && here(command)",
+  "run: command => command.name === change.name && here(command)",
+];
+
+async function parkChange(cloud, onod, projectId, session, request, change) {
+  onod.say({ type: "role_change", request, session, project: projectId, change });
+  await eventually(async () => (await (await cloud.fetch("/test/vera/gate-status")).json()).waiting, "role_change to park");
+}
+
+async function flushHost(onod, request) {
+  onod.say({ type: "ask_unresolved", request, session: "__flush__" });
+  await eventually(() => onod.heard.find(m => m.type === "unresolved_list" && m.request === request), "socket flush");
+}
+
+test("post-yield second look rejects resumed tab, ended tab, and replaced socket (4409) without sleeps", async t => {
+  const script = await bundled("../../drive/role-changes-entry.mjs", [patching("post-yield-sound", POST_YIELD_EDITS)]);
+  const { worker: cloud, onod, project: { id: projectId }, boss, crew: [member, by] } = await team(t, 2, { script });
+  await cloud.tool("projects_update", { projectId, workerRoles: { build: "Build" } });
+  await cloud.asViewer("projects_role", { projectId, role: "build", session: member.agentId });
+
+  // 1. Mid-flight resume: MemberTab becomes an older tab -> exact NotHere and build role stays held.
+  await parkChange(cloud, onod, projectId, member.session, "py-resume",
+    { name: "projects_role", arguments: { projectId, role: "build", session: null } });
+  const res = await cloud.fetch("/test/vera/resume", {
+    method: "POST", body: JSON.stringify({ workerId: member.session, nextTab: "member-next" }),
+  });
+  assert.equal(res.status, 200);
+  await cloud.fetch("/test/vera/gate-release", { method: "POST" });
+  const resumeReply = await eventually(() => onod.heard.find(r => r.type === "role_change_result" && r.request === "py-resume"));
+  assert.equal(resumeReply.error, NOT_HERE);
+  assert.equal((await cloud.tool("projects_get", { projectId })).project.roleBindings.build.id, member.agentId);
+
+  // 2. Mid-flight end: Boss ends while Move(null, [by]) is parked -> exact NotHere and by stays in project.
+  await parkChange(cloud, onod, projectId, boss.session, "py-end",
+    { name: "projects_move", arguments: { projectId: null, sessions: [by.agentId] } });
+  boss.end();
+  await acknowledged(onod);
+  await cloud.fetch("/test/vera/gate-release", { method: "POST" });
+  const endReply = await eventually(() => onod.heard.find(r => r.type === "role_change_result" && r.request === "py-end"));
+  assert.equal(endReply.error, NOT_HERE);
+  assert.ok((await cloud.tool("projects_get", { projectId })).project.sessions.some(s => s.id === by.agentId));
+
+  // 3. Mid-flight socket replacement: old socket closes 4409, neither socket gets role_change_result, project unarchived.
+  await parkChange(cloud, onod, projectId, by.session, "py-replace",
+    { name: "projects_update", arguments: { projectId, archived: true } });
+  const closesBefore = onod.closes.length;
+  await cloud.connect(onod);
+  await eventually(() => onod.closes.length > closesBefore, "replaced socket close");
+  assert.equal(onod.closes[closesBefore], 4409);
+  await cloud.fetch("/test/vera/gate-release", { method: "POST" });
+  await flushHost(onod, "py-replace-flush");
+  assert.equal(onod.heard.find(r => r.type === "role_change_result" && r.request === "py-replace"), undefined);
+  assert.equal((await cloud.tool("projects_get", { projectId })).project.archived, false);
+});
+
+test("control: omitting post-yield current() lets both resumed and ended tabs apply writes", async t => {
+  const script = await bundled("../../drive/role-changes-entry.mjs", [
+    patching("post-yield-no-second-look", [...POST_YIELD_EDITS, NO_SECOND_LOOK_EDIT]),
+  ]);
+  const { worker: cloud, onod, project: { id: projectId }, boss, crew: [member, by] } = await team(t, 2, { script });
+
+  // Resumed tab still moves roleless `by` out when current() is skipped in run().
+  await parkChange(cloud, onod, projectId, member.session, "nsl-resume",
+    { name: "projects_move", arguments: { projectId: null, sessions: [by.agentId] } });
+  await cloud.fetch("/test/vera/resume", {
+    method: "POST", body: JSON.stringify({ workerId: member.session, nextTab: "member-next" }),
+  });
+  await cloud.fetch("/test/vera/gate-release", { method: "POST" });
+  const resumeReply = await eventually(() => onod.heard.find(r => r.type === "role_change_result" && r.request === "nsl-resume"));
+  assert.equal(resumeReply.error, null);
+  assert.ok(!(await cloud.tool("projects_get", { projectId })).project.sessions.some(s => s.id === by.agentId));
+
+  // Put `by` back, then verify ended tab still moves `by` out when current() is skipped in run().
+  await cloud.asViewer("projects_move", { projectId, sessions: [by.agentId] });
+  await parkChange(cloud, onod, projectId, boss.session, "nsl-end",
+    { name: "projects_move", arguments: { projectId: null, sessions: [by.agentId] } });
+  boss.end();
+  await acknowledged(onod);
+  await cloud.fetch("/test/vera/gate-release", { method: "POST" });
+  const endReply = await eventually(() => onod.heard.find(r => r.type === "role_change_result" && r.request === "nsl-end"));
+  assert.equal(endReply.error, null);
+  assert.ok(!(await cloud.tool("projects_get", { projectId })).project.sessions.some(s => s.id === by.agentId));
 });
 
 // Run the same calls against workers with exactly one broken rule. Assert the unauthorized transition, not just a different reply.

@@ -655,6 +655,16 @@ impl Worker {
     fn a_tab_stays_in_its_project(self) -> Bool { self.verdict != Strayed }
     fn answers_are_true(self) -> Bool { self.verdict != Misled }
 
+    // Deduplicate explicit-state search without answer/rename history, while keeping both observable for drives.
+    fn without_answers(self) -> Worker {
+        Self {
+            ..self,
+            world: World { ..self.world, renamed: { p -> false for p: Project } },
+            answer: Quiet,
+        }
+    }
+    fn full_state(self) -> Worker { self }
+
     // Whoever holds a role is in the project and has not ended. The orchestrator is not being deleted either.
     fn holders_are_members(self) -> Bool {
         all r: Role {
@@ -691,11 +701,12 @@ impl Worker {
 model worker {
     const FAULT = Sound;
     const YIELDS = false;
-    const KEEPS_ANSWERS = false;
+    const KEEPS_ANSWERS = true;
     const COMMANDS = ALL_COMMANDS;
     const SPEAKERS = ALL_SPEAKERS;
     init = Worker::init;
     next = Worker::next;
+    view = Worker::without_answers;
     invariants = [
         Worker::nobody_is_wronged,
         Worker::nobody_is_overruled,
@@ -708,7 +719,7 @@ model worker {
 }
 
 // Only Member speaks.
-model alone { ..worker; const KEEPS_ANSWERS = true; const SPEAKERS = {Speaks { host: Mac, tab: MemberTab, project: Mine }}; }
+model alone { ..worker; const KEEPS_ANSWERS = true; view = Worker::full_state; const SPEAKERS = {Speaks { host: Mac, tab: MemberTab, project: Mine }}; }
 model holder_can_resign { ..alone; invariants = [Worker::never_resigns]; expect = invariant(Worker::never_resigns); }
 model holder_can_move_itself { ..alone; invariants = [Worker::never_moves_itself]; expect = invariant(Worker::never_moves_itself); }
 model holder_can_create_with_itself { ..alone; invariants = [Worker::never_creates_with_itself]; expect = invariant(Worker::never_creates_with_itself); }
@@ -738,6 +749,7 @@ model token_can_move_roleless_to_other {
 model tab_can_move_same_project {
     ..move_destinations;
     const KEEPS_ANSWERS = true;
+    view = Worker::full_state;
     const SPEAKERS = {Speaks { host: Mac, tab: BossTab, project: Mine }};
     const COMMANDS = {Move(Some(Mine), {Member})};
     invariants = [Worker::never_accepts];
@@ -753,20 +765,26 @@ model mine_tabs_cannot_move_to_other {
     };
     invariants = [Worker::never_moves_member_to_other, Worker::never_moves_by_to_other];
 }
-// Full destination matrix across Mine, Other, Nowhere and archived Mine, including Far -> Mine.
+// Full destination matrix across Mine, Other, Nowhere and archived Mine, including Far -> Mine,
+// same-project Other, orchestrator single moves, and mixed/orchestrator batches with non-null destinations.
 model move_destinations {
     ..worker;
     const COMMANDS = {
         Give(Orch, Some(Member)), Give(Build, None), Give(Build, Some(By)),
         Move(None, {Member}), Move(None, {Member, Boss}), Move(None, {By, Far}),
-        Move(Some(Mine), {Member}), Move(Some(Other), {Member}),
+        Move(Some(Mine), {Member}), Move(Some(Mine), {Boss}),
+        Move(Some(Other), {Member}), Move(Some(Other), {Boss}), Move(Some(Other), {Far}),
+        Move(Some(Other), {Member, Boss}), Move(Some(Other), {By, Far}),
         Move(Some(Other), {By}), Move(Some(Mine), {Far}),
         Create({By, Member}), Archive(Member), Archive(Boss), Shelve,
     };
 }
-model skips_here_destination_from_other {
+model move_from_other {
     ..move_destinations;
     const SPEAKERS = {Speaks { host: Linux, tab: FarTab, project: Other }};
+}
+model skips_here_destination_from_other {
+    ..move_from_other;
     const FAULT = SkipsHereDestination;
     expect = invariant(Worker::a_tab_stays_in_its_project);
 }
@@ -818,6 +836,7 @@ model can_change_hands_in_flight {
 model post_yield_not_current_is_not_here {
     ..yields;
     const KEEPS_ANSWERS = true;
+    view = Worker::full_state;
     const SPEAKERS = {Speaks { host: Mac, tab: MemberTab, project: Mine }};
     const COMMANDS = {Give(Build, None)};
     invariants = [Worker::never_answers_not_here];
@@ -826,6 +845,7 @@ model post_yield_not_current_is_not_here {
 model post_yield_not_here_when_target_moves {
     ..yields;
     const KEEPS_ANSWERS = true;
+    view = Worker::full_state;
     const SPEAKERS = {Viewer, Speaks { host: Mac, tab: BossTab, project: Mine }};
     const COMMANDS = {Move(None, {Member})};
     invariants = [Worker::never_post_yield_not_here_for_live_boss];
@@ -834,13 +854,226 @@ model post_yield_not_here_when_target_moves {
 model post_yield_replaced_is_closed {
     ..yields;
     const KEEPS_ANSWERS = true;
+    view = Worker::full_state;
     const SPEAKERS = {Speaks { host: Mac, tab: BossTab, project: Mine }};
     const COMMANDS = {Shelve};
     invariants = [Worker::never_answers_closed];
     expect = invariant(Worker::never_answers_closed);
+}
+// Focused post-yield race slices so `here_on_arrival` and `authority_on_arrival` stay repeatable across seeds.
+model yields_here_race {
+    ..yields;
+    const SPEAKERS = {Viewer, Speaks { host: Mac, tab: BossTab, project: Mine }};
+    const COMMANDS = {Move(None, {Member}), Move(Some(Mine), {Member}), Move(Some(Other), {Member})};
+}
+model yields_authority_race {
+    ..yields;
+    const SPEAKERS = {Viewer, Speaks { host: Mac, tab: BossTab, project: Mine }};
+    const COMMANDS = {Give(Orch, Some(Member)), Give(Orch, Some(Boss)), Shelve};
 }
 model no_second_look { ..yields; const FAULT = NoSecondLook; expect = invariant(Worker::a_tab_stays_in_its_project); }
 model replaced_socket_writes { ..yields; const FAULT = ReplacedSocketWrites; expect = invariant(Worker::a_tab_stays_in_its_project); }
 model here_on_arrival { ..yields; const FAULT = HereOnArrival; expect = invariant(Worker::a_tab_stays_in_its_project); }
 model skips_here_destination_in_yields { ..yields; const FAULT = SkipsHereDestination; expect = invariant(Worker::a_tab_stays_in_its_project); }
 model authority_on_arrival { ..yields; const FAULT = AuthorityOnArrival; expect = invariant(Worker::nobody_is_wronged); }
+
+// ─── Real Miniflare drives (packages/ono-worker/drive/role-changes.mjs) ──────
+//
+// `worker_drive` and `move_destinations_drive` drive the real shipped worker in Miniflare.
+// Note: `goes_on` is never enabled when `YIELDS = false`, so those two use `coverage = partial`,
+// while `yields_drive` uses `coverage = strict` across all 7 actions including deterministic pause/release.
+// `archive_waits_for_another` (M2 in packages/ono-worker/src/otp.ts) is owned by `role-host-wait`;
+// its paired mutant is deferred until M2 lands.
+
+test worker_drive {
+    model = worker;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-worker/drive/role-changes.mjs";
+    args = ["worker"];
+    seeds = 48;
+    steps = 20;
+    coverage = partial;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test move_destinations_drive {
+    ..worker_drive;
+    model = move_destinations;
+    args = ["move_destinations"];
+}
+
+test yields_drive {
+    ..worker_drive;
+    model = yields;
+    args = ["yields"];
+    coverage = strict;
+}
+
+// Paired single-occurrence source mutants against `worker`.
+
+test token_is_viewer_drive {
+    ..worker_drive;
+    args = ["worker", "token_is_viewer"];
+    expect = diverges;
+}
+
+test believes_header_drive {
+    ..worker_drive;
+    args = ["worker", "believes_header"];
+    expect = diverges;
+}
+
+test believes_argument_drive {
+    ..worker_drive;
+    args = ["worker", "believes_argument"];
+    expect = diverges;
+}
+
+test passes_no_caller_drive {
+    ..worker_drive;
+    args = ["worker", "passes_no_caller"];
+    expect = diverges;
+}
+
+test other_host_speaks_drive {
+    ..worker_drive;
+    args = ["worker", "other_host_speaks"];
+    expect = diverges;
+}
+
+test old_tab_speaks_drive {
+    ..worker_drive;
+    model = alone;
+    args = ["alone", "old_tab_speaks"];
+    expect = diverges;
+}
+
+test ended_tab_speaks_drive {
+    ..worker_drive;
+    model = alone;
+    args = ["alone", "ended_tab_speaks"];
+    expect = diverges;
+}
+
+test any_project_drive {
+    ..worker_drive;
+    args = ["worker", "any_project"];
+    expect = diverges;
+}
+
+test skips_here_project_drive {
+    ..worker_drive;
+    args = ["worker", "skips_here_project"];
+    expect = diverges;
+}
+
+test skips_here_batch_drive {
+    ..worker_drive;
+    args = ["worker", "skips_here_batch"];
+    expect = diverges;
+}
+
+test skips_here_delete_drive {
+    ..worker_drive;
+    args = ["worker", "skips_here_delete"];
+    expect = diverges;
+}
+
+test unlisted_tool_drive {
+    ..worker_drive;
+    model = alone;
+    args = ["alone", "unlisted_tool"];
+    expect = diverges;
+}
+
+test unlisted_parses_drive {
+    ..worker_drive;
+    model = alone;
+    args = ["alone", "unlisted_parses"];
+    expect = diverges;
+}
+
+test delete_answers_early_drive {
+    ..worker_drive;
+    model = alone;
+    args = ["alone", "delete_answers_early"];
+    expect = diverges;
+}
+
+test failure_is_success_drive {
+    ..worker_drive;
+    model = alone;
+    args = ["alone", "failure_is_success"];
+    expect = diverges;
+}
+
+test any_target_drive {
+    ..worker_drive;
+    args = ["worker", "any_target"];
+    expect = diverges;
+}
+
+// Paired single-occurrence source mutants against `move_destinations`.
+
+test skips_here_destination_drive {
+    ..move_destinations_drive;
+    args = ["move_destinations", "skips_here_destination"];
+    expect = diverges;
+}
+
+test skips_here_destination_from_other_drive {
+    ..move_destinations_drive;
+    model = move_from_other;
+    args = ["move_from_other", "skips_here_destination"];
+    expect = diverges;
+}
+
+test only_null_move_drive {
+    ..move_destinations_drive;
+    args = ["move_destinations", "only_null_move"];
+    expect = diverges;
+}
+
+// Paired single-occurrence source mutants against `yields` (composed with deterministic pause gate).
+
+test no_second_look_drive {
+    ..yields_drive;
+    args = ["yields", "no_second_look"];
+    expect = diverges;
+}
+
+test replaced_socket_writes_drive {
+    ..yields_drive;
+    args = ["yields", "replaced_socket_writes"];
+    expect = diverges;
+}
+
+test here_on_arrival_drive {
+    ..yields_drive;
+    model = yields_here_race;
+    args = ["yields_here_race", "here_on_arrival"];
+    strategy = random;
+    disabled_every = 0;
+    seeds = 96;
+    coverage = partial;
+    expect = diverges;
+}
+
+test skips_here_destination_in_yields_drive {
+    ..yields_drive;
+    args = ["yields", "skips_here_destination"];
+    expect = diverges;
+}
+
+test authority_on_arrival_drive {
+    ..yields_drive;
+    model = yields_authority_race;
+    args = ["yields_authority_race", "authority_on_arrival"];
+    strategy = random;
+    disabled_every = 0;
+    seeds = 96;
+    coverage = partial;
+    expect = diverges;
+}
