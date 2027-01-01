@@ -165,6 +165,10 @@ enum Order {
     Tell {
         text: String,
     },
+    /// Asks for "drained", once all that onod had to send by now has been said here.
+    Drain {
+        mark: u32,
+    },
     /// What an agent can send to onod's socket.
     Ask {
         call: u32,
@@ -235,6 +239,7 @@ fn daemon() -> Result<ExitCode, Failure> {
                 say(&json!({"run": runs, "type": "greeted"}));
             }
             Order::Tell { text } => rig.gate.tell(text),
+            Order::Drain { mark } => rig.gate.orders(ToOnod::Drain { mark }),
             Order::Ask {
                 call,
                 settle,
@@ -472,8 +477,19 @@ struct Line {
     is_open: bool,
     /// How many connections there have been.
     generation: u32,
-    current: Option<(TcpStream, Sender<String>)>,
+    current: Option<(TcpStream, Sender<ToOnod>)>,
 }
+
+/// What goes out on the connection to onod.
+enum ToOnod {
+    Text(String),
+    Drain { mark: u32 },
+}
+
+/// onod takes the questions that it has, sends them, reads, and begins again. So whatever it took together with a question that was seen
+/// here is sent before it answers one ping. A question that came up alone, after onod last took them, needs another turn, and so the
+/// second ping. Should onod read both in one turn, such a question is seen at the next step.
+const ROUNDS: u8 = 2;
 
 impl Gate {
     fn with<T>(&self, f: impl FnOnce(&mut Line) -> T) -> T {
@@ -494,9 +510,12 @@ impl Gate {
         }
     }
     fn tell(&self, text: String) {
+        self.orders(ToOnod::Text(text));
+    }
+    fn orders(&self, order: ToOnod) {
         self.with(|line| {
             if let Some((_, orders)) = &line.current {
-                let _ = orders.send(text);
+                let _ = orders.send(order);
             }
         });
     }
@@ -545,21 +564,30 @@ impl Gate {
         say(
             &json!({"run": self.run, "type": "connected", "generation": generation, "features": features}),
         );
-        let _ = carry(socket, self.run, &told);
+        let _ = carry(socket, self.run, generation, &told);
     }
 }
 
 fn carry(
     mut socket: tungstenite::WebSocket<TcpStream>,
     run: u32,
-    told: &Receiver<String>,
+    generation: u32,
+    told: &Receiver<ToOnod>,
 ) -> Result<(), Error> {
+    // Not as text: to onod, any text that is no hello comes from an older worker.
+    let ping = |mark: u32, round: u8| {
+        let [a, b, c, d] = mark.to_be_bytes();
+        Message::Ping(vec![a, b, c, d, round].into())
+    };
     socket
         .get_ref()
         .set_read_timeout(Some(Duration::from_millis(1)))?;
     loop {
-        while let Ok(text) = told.try_recv() {
-            socket.send(Message::text(text))?;
+        while let Ok(order) = told.try_recv() {
+            socket.send(match order {
+                ToOnod::Text(text) => Message::text(text),
+                ToOnod::Drain { mark } => ping(mark, 1),
+            })?;
         }
         match socket.read() {
             Ok(Message::Text(text)) if text.as_str() == "ping" => {
@@ -567,7 +595,19 @@ fn carry(
             }
             Ok(Message::Text(text)) => {
                 let message: Value = serde_json::from_str(text.as_str()).unwrap_or_default();
-                say(&json!({"run": run, "type": "said", "message": message}));
+                say(
+                    &json!({"run": run, "type": "said", "generation": generation, "message": message}),
+                );
+            }
+            Ok(Message::Pong(answer)) => {
+                if let &[a, b, c, d, round] = &answer[..] {
+                    let mark = u32::from_be_bytes([a, b, c, d]);
+                    if round < ROUNDS {
+                        socket.send(ping(mark, round + 1))?;
+                    } else {
+                        say(&json!({"run": run, "type": "drained", "mark": mark}));
+                    }
+                }
             }
             Ok(_) => {}
             Err(Error::Io(e))

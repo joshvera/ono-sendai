@@ -566,6 +566,8 @@ const rules = {
   a_lost_connection_is_a_yes: ["deciding", "\"the connection to the worker broke, so it is not known whether the prompt was settled: run this again\"", "return Ok(Told::Settled)"],
   a_lost_connection_is_a_no: ["deciding", "\"the connection to the worker broke, so it is not known whether the prompt was settled: run this again\"", "\"Nobody has to decide about this prompt any more.\""],
   a_question_outlasts_its_connection: ["deciding", "for posed in self.questions.posed.values_mut() {", "for posed in self.questions.posed.values_mut() {\n            posed.is_sent = false;\n            continue;"],
+  a_decision_goes_out_unasked: ["deciding", "self.questions.posed.insert(request.clone(), posed);", "if matches!(posed.question, Question::Decide(_)) {\n            let unasked = Posed { question: posed.question.clone(), is_sent: false, told: None };\n            self.questions.posed.insert(new_id()?, unasked);\n        }\n        self.questions.posed.insert(request.clone(), posed);"],
+  a_decision_goes_out_twice: ["outgoing", "Question::Decide(decision) => Own::Decide { request, decision },", "Question::Decide(decision) => {\n                    self.queue.push_back(Own::Decide { request: request.clone(), decision: decision.clone() }.into());\n                    Own::Decide { request, decision }\n                }"],
   any_answer_will_do: ["deciding", "self.questions.posed.get_mut(request)", "self.questions.posed.values_mut().next()"],
   ono_uses_an_approval_before_it_refuses: ["prompt", "if !machine.asks_for_a_password()? {", "if pass_on(state, &Decision::new(prompt, action).settle())? {\n        return Ok(settled(action));\n    }\n    if !machine.asks_for_a_password()? {"],
   // drive/resting.spock

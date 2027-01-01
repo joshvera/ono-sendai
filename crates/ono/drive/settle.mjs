@@ -6,6 +6,7 @@
 //
 // A state is only shown once something shows it. Silence shows nothing: whoever is said to wait was seen waiting by onod, in the same call, on
 // the same connection to the worker and at the same time of onod's clock. Without that the drive fails, which is no divergence.
+// That nobody sent anything else is silence too. So onod first answers on its connection to the worker that it has nothing left to send.
 //
 // After the fault, or the model, come conditions. None of them may change what is seen:
 //   --delayed  the call reaches onod long after it was made
@@ -152,8 +153,8 @@ async function begin() {
   // Callers that are in no state. See --beside.
   let others = [];
   const answers = new Map();
-  // By the request that onod gave them, which its looks name too.
-  const questions = new Map();
+  // What onod sent on this connection to the worker, in order, with a repeated one again. Whoever waits for one claims it.
+  let questions = [], isOpen = false, lastMark = 0, drained = 0;
   const calls = new Map();
   let lastCall = 0;
 
@@ -164,7 +165,8 @@ async function begin() {
     const call = calls.get(message.call);
     switch (message.type) {
       case "started": place = message; return;
-      case "connected": ({ features, generation } = message); order("connected"); return;
+      case "connected": ({ features, generation } = message); isOpen = true; order("connected"); return;
+      case "drained": drained = message.mark; return;
       case "ready": isConnected = true; return;
       case "greeted": isGreeted = true; return;
       case "ticked": hasTicked = true; return;
@@ -185,9 +187,11 @@ async function begin() {
         return;
       }
       case "said": {
+        // Lost with its connection.
+        if (!isOpen || message.generation !== generation) return;
         const asked = message.message;
         // The rest is about tabs, which this onod does not have.
-        if (asked.type === "ask_unresolved" || asked.type === "decide") questions.set(asked.request, { asked, answer: null, file: approval() });
+        if (asked.type === "ask_unresolved" || asked.type === "decide") questions.push({ asked, answer: null, file: approval(), isClaimed: false });
       }
     }
   };
@@ -208,10 +212,27 @@ async function begin() {
   /** onod looked for the worker's hello, for the request that this call has now, and will look again. */
   const isSeenWaiting = call => (link === "Greeting" || link === "Quiet") && call.looks.some(seen => isAbout(call, seen)
     && seen.generation === generation && seen.look.awaits.type === "hello" && seen.look.awaits.silent_ms === silence);
-  /** Its question, once onod has sent it to the worker. */
+  /** Its question, once onod has sent it to the worker. If it comes again, nobody waits for the second one. */
   const questionFor = call => {
     const seen = call?.looks.find(seen => isAbout(call, seen) && seen.generation === generation && seen.look.awaits.type === "answer");
-    return (seen && questions.get(seen.look.awaits.request)) ?? null;
+    const question = seen && questions.find(({ asked }) => asked.request === seen.look.awaits.request);
+    if (!question) return null;
+    question.isClaimed = true;
+    return question;
+  };
+  /** The decision on the wire that nobody waits for: of someone who gave up, or one that onod should not have sent. */
+  const findStray = async () => {
+    if (link === "Down") return;
+    const mark = ++lastMark;
+    order("drain", { mark });
+    await shown("all that onod had to send", () => drained === mark);
+    for (const call of calls.values()) questionFor(call);
+    for (const question of questions.filter(({ asked, isClaimed }) => asked.type === "decide" && !isClaimed)) {
+      // The state has room for one.
+      if (stray) throw new Error("nobody waits for these decisions: " + JSON.stringify([stray.asked, question.asked]));
+      question.isClaimed = true;
+      stray = question;
+    }
   };
   /** It still waits for the worker's answer, although onod knows that the connection is gone. */
   const outlastsTheConnection = call => link === "Down"
@@ -603,8 +624,9 @@ async function begin() {
       if (link === "Down" || losses >= size.losses) return false;
       losses += 1;
       link = "Down";
+      isOpen = false;
       stray = null;
-      questions.clear();
+      questions = [];
       order("break");
       tabs.disconnect();
       // onod has noticed it by then.
@@ -687,6 +709,7 @@ async function begin() {
       return await steps[action](...args) !== false;
     },
     async snapshot() {
+      await findStray();
       return {
         ...await fates(), turn, carried: some(await carried()),
         link: link === "Down" ? "Down" : { [link]: version }, losses,
@@ -702,7 +725,8 @@ async function begin() {
     async end() {
       if (others.some(({ said }) => said === null)) {
         link = "Down";
-        questions.clear();
+        isOpen = false;
+        questions = [];
         order("break");
         await shown("an answer to everybody else", () => others.every(({ said }) => said !== null), told);
       }

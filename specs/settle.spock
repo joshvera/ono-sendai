@@ -1400,6 +1400,21 @@ impl State {
         any { self.hello_is_late(), }
     }
 
+    // A person gives up with the decision on its way, and it arrives after all.
+    action driven_to_a_stray(self) -> State {
+        any {
+            self.reads_what_to_approve(),
+            self.approves_at_once(),
+            self.gives_up_with_the_decision(),
+            self.worker_hears_a_stray(),
+        }
+    }
+
+    action gives_up_with_the_decision(self) -> State {
+        require self.run.question != None;
+        any { self.run_is_stopped(), }
+    }
+
     action driven_by_a_new_worker(self) -> State {
         require self.link == Up(New);
         any {
@@ -1725,6 +1740,11 @@ model driven_given_up {
     ..settle_given_up;
     const SENDS_AT_ONCE = true;
     next = State::driven;
+}
+
+model stray_decision {
+    ..driven_given_up;
+    next = State::driven_to_a_stray;
 }
 
 model driven_without_a_password {
@@ -2604,6 +2624,34 @@ test run_beside_an_agent_does_not_wait {
     expect = diverges;
 }
 
+// At person_gives_the_password. onod sends the decision that somebody waits for, and one more: under a request of its own, or the same again.
+// Nobody waits for that one, so it is a stray, which the model does not have there.
+test a_decision_goes_out_unasked_matches_before {
+    ..agent_deadline_drive;
+    args = ["agent_deadline", "a_decision_goes_out_unasked"];
+    steps = 3;
+}
+
+test a_decision_goes_out_unasked {
+    ..a_decision_goes_out_unasked_matches_before;
+    steps = 4;
+    shrink = false;
+    expect = diverges;
+}
+
+test a_decision_goes_out_twice_matches_before {
+    ..agent_deadline_drive;
+    args = ["agent_deadline", "a_decision_goes_out_twice"];
+    steps = 3;
+}
+
+test a_decision_goes_out_twice {
+    ..a_decision_goes_out_twice_matches_before;
+    steps = 4;
+    shrink = false;
+    expect = diverges;
+}
+
 test missing_evidence_drive {
     ..run_drive;
     model = driven_without_evidence;
@@ -2637,6 +2685,15 @@ test given_up_drive {
     ..run_drive;
     model = driven_given_up;
     args = ["driven_given_up"];
+}
+
+// By chance, no seed of given_up_drive comes to worker_hears_a_stray.
+test stray_decision_drive {
+    ..given_up_drive;
+    model = stray_decision;
+    seeds = 1;
+    steps = 6;
+    disabled_every = 0;
 }
 
 test no_password_drive {
