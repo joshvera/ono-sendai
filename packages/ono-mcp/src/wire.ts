@@ -90,6 +90,14 @@ export function wireSubmission(host: string, agentId: string, submission: Submis
   return { id: address(host, id), quiet: submission.quiet ?? false, agentId, requestId, delivery, createdAt, updatedAt, ...submissionState(submission) };
 }
 
+export type RefusalState = Extract<Submission, { status: "busy" }>["state"];
+
+export function refusalMessage(state: RefusalState): string {
+  return state === "dirty"
+    ? "The tab was held for an earlier delivery (dirty). Its composer may be empty."
+    : `The agent could not take a turn (${state}).`;
+}
+
 function submissionState(submission: Submission) {
   switch (submission.status) {
     case "queued":
@@ -107,7 +115,7 @@ function submissionState(submission: Submission) {
       }
       return { state: "running" };
     case "busy":
-      return { state: "failed", error: { code: "busy", message: `The agent could not take a turn (${submission.state}).` } };
+      return { state: "failed", error: { code: "busy", message: refusalMessage(submission.state) } };
     // Not terminal, and not safe to resend: the text may already be in the tab.
     case "unconfirmed":
       return {

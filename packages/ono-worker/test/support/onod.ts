@@ -208,6 +208,8 @@ export class Tab {
     if (receipt === "taken") return { type: "delivered" };
     if (receipt === "unconfirmed") return { type: "busy", state: "unconfirmed" };
     if (this.ended) return { type: "session_ended" };
+    // As in onod, only the abandoned attempt itself gets "unconfirmed".
+    if (this.gate.state === "unconfirmed") return { type: "busy", state: "dirty" };
     if (this.gate.state !== "free") return { type: "busy", state: this.gate.state };
     if (this.hold !== null) return { type: "busy", state: "held" };
     if (this.records.size > 0) return { type: "busy", state: "blocked" };
