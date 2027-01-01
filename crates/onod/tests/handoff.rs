@@ -827,12 +827,13 @@ fn a_worker_that_does_not_answer_keeps_a_call_no_longer_than_its_limit() {
 #[test]
 fn an_inbox_call_gets_its_budget_even_after_the_worker_clock_advances() {
     let clock = WorkerClock::paused();
+    // Advance before connecting so the worker still has its full greeting window.
+    clock.advance_ms(120_000);
     let limits = Limits {
         with_ono: Duration::from_millis(1_500),
         ..Limits::USUAL
     };
     let mut served = Served::timed(&["inbox"], limits, clock.clone());
-    clock.advance_ms(120_000);
     let asked = served.ask(Request::Inbox {
         read: handoff::inbox::Read::Task { task: scope() },
     });

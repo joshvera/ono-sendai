@@ -243,7 +243,7 @@ Object.assign(mutations, {
   a_promotion_brings_no_text: ["roles", "  tell(draft, session);\n  if (old !== null) {", '  draft.assign(session, { role: "orchestrator" });\n  if (old !== null) {'],
   a_move_brings_no_text: ["projects", "draft.assign(id, assignmentFor(project, []));", 'draft.assign(id, { ...assignmentFor(project, []), instructions: project?.instructions ?? "" });'],
   a_wake_brings_no_text: ["agents", "{ ...assignmentFor(project, []), revision: 0 }", '{ ...assignmentFor(project, []), instructions: project?.instructions ?? "", revision: 0 }'],
-  every_edit_is_told_to_all: ["roles", "if (!isToldAlready(assignment, next)) draft.assign(id, next);", "draft.assign(id, next);"],
+  every_edit_is_told_to_all: ["roles", "!isToldAlready(assignment, next)", "true"],
   an_edit_takes_everybody_for_a_worker: ["projects", "if (assignment.projectId === projectId) tell(draft, id);", "if (assignment.projectId === projectId) draft.assign(id, assignmentFor(patched, []));"],
   everybody_gets_both_texts: ["assignment", '(role === "orchestrator" ? orchestratorInstructions : workerInstructions) ?? ""', '[orchestratorInstructions, workerInstructions].filter(Boolean).join(" ")'],
   a_step_sends_every_assignment: ["draft", 'this.effects.findIndex(sent => sent.type === "assign" && sent.session === id)', "-1"],
