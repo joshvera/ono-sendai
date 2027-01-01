@@ -1,0 +1,578 @@
+// RFD 0018 §4 & RFD 0016/0017 capability separation.
+// Portable Rust `ono mcp handoff` + `onod` `Request::ChangeRole` protocol,
+// startup/reconnect `wait_for_hello` ordering, cancellation before `pose`,
+// explicit-null wire deserialization, non-replay uncertainty, and harness launch wiring.
+//
+// Code under model:
+// - crates/onod/src/daemon.rs (Request::ChangeRole, ask_worker, wait_for_hello, wait_for_tab)
+// - crates/onod/src/engine/deciding.rs (takes_role_changes, pose, drain_questions, end_questions)
+// - crates/onod/src/worker/connection.rs, wire.rs (RoleChangeResult explicit null)
+// - crates/onod/src/engine.rs, crates/ono-harnesses/src/codex.rs, report.rs (launch & vouch exclusion)
+// - crates/ono/src/mcp_server.rs (change_role probe separation, schema, cancel/EOF, ROLE_UNCERTAIN)
+//
+// Planned real drives:
+// - crates/onod/drive/role-change.mjs (onod + fake worker + harness launch assertions)
+// - crates/ono/drive/role-change-mcp.mjs (ono mcp handoff stdio + scripted onod socket)
+
+type Fault =
+    | Sound
+    | ReaderBeforeHello
+    | PosesAfterGoneWhenHelloReady
+    | MissingErrorCountsAsOk
+    | ReplaysOnReconnect
+    | InheritsRoleCapAcrossReconnect
+    | InboxImpliesRoleChanges
+    | RequiresGitStore
+    | ProbesInboxOrRecordsForRole
+    | CodexGatedByReportReady
+    | VouchCapturesChangeRole
+    | AllowsExtraRoleFields
+    | LostMcpReplySilentOrRetried
+    | EofLeavesCallOpen
+
+const FAULT: Fault;
+
+// ─── Sub-model A: onod daemon + worker connection + wire + harness launch ────
+
+type Conn = | Disconnected | AwaitingHello | Ready
+type CallerKind = | ByHandUnadopted | ManagedNoProject | ManagedAssigned
+type CallPhase = | Idle | Received | WaitingHello | Posed | Sent | Finished
+type Outcome = | NoneYet | Done | RefusedNotAdopted | RefusedNoProject | RefusedCap | RefusedStore | RefusedGone | Uncertain
+type WireReply = | ExplicitNull | ExplicitError | OmittedError
+
+struct Daemon {
+    conn: Conn,
+    cap_role: Bool,
+    true_cap_role: Bool,
+    cap_inbox: Bool,
+    cap_records: Bool,
+    git_store_present: Bool,
+    caller: CallerKind,
+    // For ByHandUnadopted, Engine::open populates roots immediately so wait_for_tab returns at once.
+    tab_root_known: Bool,
+    stream_gone: Bool,
+    phase: CallPhase,
+    outcome: Outcome,
+    // Tracks an unanswered posed question that must NEVER be replayed on a new connection.
+    dropped_question_pending_replay: Bool,
+    // Harness launch & vouch invariants (preserving main 7d295c0b).
+    codex_has_handoff: Bool,
+    claude_vouch_excludes_change_role: Bool,
+    // Audit flags for sharp invariant checks.
+    posed_while_gone: Bool,
+    premature_not_adopted: Bool,
+    accepted_omitted_error: Bool,
+    accepted_without_role_cap: Bool,
+    replayed_lost_role_change: Bool,
+    refused_for_missing_store: Bool,
+}
+
+impl Daemon {
+    action init() -> Daemon {
+        Daemon {
+            conn: AwaitingHello,
+            cap_role: false,
+            true_cap_role: false,
+            cap_inbox: false,
+            cap_records: false,
+            git_store_present: false,
+            caller: ByHandUnadopted,
+            tab_root_known: true,
+            stream_gone: false,
+            phase: Idle,
+            outcome: NoneYet,
+            dropped_question_pending_replay: false,
+            codex_has_handoff: FAULT != CodexGatedByReportReady,
+            claude_vouch_excludes_change_role: FAULT != VouchCapturesChangeRole,
+            posed_while_gone: false,
+            premature_not_adopted: false,
+            accepted_omitted_error: false,
+            accepted_without_role_cap: false,
+            replayed_lost_role_change: false,
+            refused_for_missing_store: false,
+        }
+    }
+
+    // Switch caller setup before a call starts (ByHandUnadopted vs ManagedNoProject vs ManagedAssigned).
+    action choose_caller(self, kind: CallerKind) -> Daemon {
+        require self.phase == Idle && self.conn == AwaitingHello;
+        Daemon {
+            ..self,
+            caller: kind,
+            tab_root_known: kind != ManagedNoProject,
+        }
+    }
+
+    action toggle_git_store(self) -> Daemon {
+        require self.phase == Idle;
+        Daemon { ..self, git_store_present: !self.git_store_present }
+    }
+
+    // Worker sends `hello` with arbitrary independent feature flags.
+    // Note: `hello` carries `adopted` (rejoining ByHandUnadopted -> ManagedAssigned if assignment persisted),
+    // NOT `assign` (so ManagedNoProject remains ManagedNoProject until a separate `worker_assign` arrives).
+    action worker_hello(self, has_role: Bool, has_inbox: Bool, has_records: Bool) -> Daemon {
+        require self.conn == AwaitingHello;
+        let next_caller = if self.caller == ByHandUnadopted { ManagedAssigned } else { self.caller };
+        Daemon {
+            ..self,
+            conn: Ready,
+            cap_role: has_role || (FAULT == InboxImpliesRoleChanges && has_inbox),
+            true_cap_role: has_role,
+            cap_inbox: has_inbox,
+            cap_records: has_records,
+            caller: next_caller,
+            tab_root_known: true,
+        }
+    }
+
+    // Separate `WorkerMessage::Assign` frame arrives after `hello`.
+    action worker_assign(self) -> Daemon {
+        require self.conn == Ready && self.caller == ManagedNoProject;
+        Daemon { ..self, caller: ManagedAssigned, tab_root_known: true }
+    }
+
+    // Client sends `Request::ChangeRole` over Unix socket; `serve()` identifies caller and reads request.
+    action client_sends_change_role(self) -> Daemon {
+        require self.phase == Idle;
+        Daemon {
+            ..self,
+            phase: Received,
+            stream_gone: false,
+            outcome: NoneYet,
+        }
+    }
+
+    // Client cancels (`Waiting::cancel()` -> Shutdown::Both) while onod is in wait_for_tab / lock wait
+    // BEFORE `pose()`, or while waiting for worker reply.
+    action client_cancels(self) -> Daemon {
+        require (self.phase == Received || self.phase == WaitingHello || self.phase == Posed || self.phase == Sent)
+            && !self.stream_gone;
+        Daemon { ..self, stream_gone: true }
+    }
+
+    // Step 1 of `Request::ChangeRole`: `wait_for_tab` finishes, then either wait_for_hello -> reader()
+    // OR (buggy ReaderBeforeHello) reader() before wait_for_hello!
+    action enter_handler(self) -> Daemon {
+        require self.phase == Received;
+        // wait_for_tab returns immediately if tab_root_known (true for ByHandUnadopted!).
+        if FAULT == ReaderBeforeHello {
+            // Buggy path from 1a55ec90 daemon.rs:346: calls reader() BEFORE wait_for_hello!
+            if self.caller == ByHandUnadopted {
+                Daemon {
+                    ..self,
+                    phase: Finished,
+                    outcome: RefusedNotAdopted,
+                    premature_not_adopted: self.conn == AwaitingHello,
+                }
+            } else if self.caller == ManagedNoProject {
+                Daemon { ..self, phase: Finished, outcome: RefusedNoProject }
+            } else {
+                Daemon { ..self, phase: WaitingHello }
+            }
+        } else {
+            // Fixed path: wait_for_hello BEFORE reader() (matching daemon/reading.rs and daemon/inbox.rs).
+            Daemon { ..self, phase: WaitingHello }
+        }
+    }
+
+    // Step 2: `wait_for_hello` completes (once `conn != AwaitingHello` or client gone),
+    // then checks `gone(stream)`, `reader()`, and `pose(Question::RoleChange)`.
+    action wait_and_pose(self) -> Daemon {
+        require self.phase == WaitingHello;
+        // Still waiting for hello if conn == AwaitingHello and stream is still alive.
+        require self.conn != AwaitingHello || self.stream_gone;
+        if self.conn == AwaitingHello && self.stream_gone {
+            // Client cancelled while awaits_hello() was true: wait_for_hello's is_worth_it returned false.
+            Daemon { ..self, phase: Finished, outcome: RefusedGone }
+        } else if self.stream_gone && FAULT != PosesAfterGoneWhenHelloReady {
+            // Fixed path: checks gone(stream) even when awaits_hello() was already false!
+            Daemon { ..self, phase: Finished, outcome: RefusedGone }
+        } else if self.caller == ByHandUnadopted {
+            Daemon { ..self, phase: Finished, outcome: RefusedNotAdopted }
+        } else if self.caller == ManagedNoProject {
+            Daemon { ..self, phase: Finished, outcome: RefusedNoProject }
+        } else if FAULT == RequiresGitStore && !self.git_store_present {
+            Daemon {
+                ..self,
+                phase: Finished,
+                outcome: RefusedStore,
+                refused_for_missing_store: true,
+            }
+        } else if self.conn != Ready || !self.cap_role {
+            Daemon { ..self, phase: Finished, outcome: RefusedCap }
+        } else {
+            // Poses Question::RoleChange!
+            Daemon {
+                ..self,
+                phase: Posed,
+                posed_while_gone: self.posed_while_gone || self.stream_gone,
+                accepted_without_role_cap: self.accepted_without_role_cap || !self.true_cap_role,
+            }
+        }
+    }
+
+    // Worker connection thread drains posed question and writes `Own::RoleChange` onto WebSocket.
+    action worker_drains_question(self) -> Daemon {
+        require self.phase == Posed && self.conn == Ready;
+        Daemon {
+            ..self,
+            phase: Sent,
+            accepted_without_role_cap: self.accepted_without_role_cap || !self.true_cap_role,
+        }
+    }
+
+    // Worker sends `RoleChangeResult` on the wire.
+    action worker_replies(self, reply: WireReply) -> Daemon {
+        require self.phase == Sent && self.conn == Ready;
+        match reply {
+            ExplicitNull => Daemon {
+                ..self,
+                phase: Finished,
+                outcome: Done,
+                accepted_without_role_cap: self.accepted_without_role_cap || !self.true_cap_role,
+            },
+            ExplicitError => Daemon {
+                ..self,
+                phase: Finished,
+                outcome: RefusedCap,
+            },
+            OmittedError => if FAULT == MissingErrorCountsAsOk {
+                // Buggy #[serde(default)]: omitted "error" parses as None -> Done!
+                Daemon {
+                    ..self,
+                    phase: Finished,
+                    outcome: Done,
+                    accepted_omitted_error: true,
+                }
+            } else {
+                // Fixed #[serde(deserialize_with = "Option::deserialize")]: parse fails,
+                // logged as unreadable message, question never answered -> times out as Uncertain.
+                Daemon {
+                    ..self,
+                    phase: Finished,
+                    outcome: Uncertain,
+                }
+            },
+        }
+    }
+
+    // Connection drops (`worker_gone` -> `end_questions`).
+    action connection_drops(self) -> Daemon {
+        require self.conn != Disconnected;
+        let had_live_q = self.phase == Posed || self.phase == Sent;
+        Daemon {
+            ..self,
+            conn: Disconnected,
+            cap_role: if FAULT == InheritsRoleCapAcrossReconnect { self.cap_role } else { false },
+            true_cap_role: false,
+            cap_inbox: false,
+            cap_records: false,
+            phase: if had_live_q { Finished } else { self.phase },
+            outcome: if had_live_q { Uncertain } else { self.outcome },
+            dropped_question_pending_replay: self.dropped_question_pending_replay || (had_live_q && FAULT == ReplaysOnReconnect),
+        }
+    }
+
+    // Reconnects (`worker_begins`): awaits new hello, must NOT replay prior lost role_change,
+    // and must NOT inherit `takes_role_changes` from prior connection!
+    action reconnect(self) -> Daemon {
+        require self.conn == Disconnected;
+        if self.dropped_question_pending_replay {
+            Daemon {
+                ..self,
+                conn: AwaitingHello,
+                replayed_lost_role_change: true,
+                dropped_question_pending_replay: false,
+            }
+        } else if FAULT == InheritsRoleCapAcrossReconnect && self.cap_role {
+            // Reconnected BEFORE new hello, yet inherited cap_role -> poses without new hello!
+            Daemon {
+                ..self,
+                conn: Ready,
+                phase: Idle,
+                outcome: NoneYet,
+                accepted_without_role_cap: true,
+            }
+        } else {
+            Daemon {
+                ..self,
+                conn: AwaitingHello,
+                phase: if self.phase == Finished { Idle } else { self.phase },
+                outcome: if self.phase == Finished { NoneYet } else { self.outcome },
+            }
+        }
+    }
+
+    action finish_and_reset(self) -> Daemon {
+        require self.phase == Finished;
+        Daemon { ..self, phase: Idle, stream_gone: false }
+    }
+
+    action next(self) -> Daemon {
+        any {
+            any k: CallerKind { self.choose_caller(k) },
+            self.toggle_git_store(),
+            any r: Bool { any i: Bool { any rec: Bool { self.worker_hello(r, i, rec) } } },
+            self.worker_assign(),
+            self.client_sends_change_role(),
+            self.client_cancels(),
+            self.enter_handler(),
+            self.wait_and_pose(),
+            self.worker_drains_question(),
+            any rep: WireReply { self.worker_replies(rep) },
+            self.connection_drops(),
+            self.reconnect(),
+            self.finish_and_reset(),
+        }
+    }
+
+    // ─── Invariants ──────────────────────────────────────────────────────────
+
+    fn waits_for_hello_before_reader(self) -> Bool {
+        !self.premature_not_adopted
+    }
+
+    fn no_pose_for_cancelled_stream(self) -> Bool {
+        !self.posed_while_gone
+    }
+
+    fn explicit_null_required(self) -> Bool {
+        !self.accepted_omitted_error
+    }
+
+    fn role_cap_is_independent_and_fresh(self) -> Bool {
+        !self.accepted_without_role_cap && !self.refused_for_missing_store
+    }
+
+    fn lost_role_change_never_replayed(self) -> Bool {
+        !self.replayed_lost_role_change
+    }
+
+    fn harness_launch_and_vouch_exclusion(self) -> Bool {
+        self.codex_has_handoff && self.claude_vouch_excludes_change_role
+    }
+}
+
+model onod_role_change {
+    const FAULT = Sound;
+    init = Daemon::init;
+    next = Daemon::next;
+    invariants = [
+        Daemon::waits_for_hello_before_reader,
+        Daemon::no_pose_for_cancelled_stream,
+        Daemon::explicit_null_required,
+        Daemon::role_cap_is_independent_and_fresh,
+        Daemon::lost_role_change_never_replayed,
+        Daemon::harness_launch_and_vouch_exclusion,
+    ];
+    deadlock = false;
+}
+
+// ─── Sub-model B: `ono mcp handoff` stdio client protocol ────────────────────
+
+type McpTool = | ToolChangeRole | ToolChangeRoleExtraField | ToolInbox | ToolRecord
+type McpReply = | ReplyDone | ReplyError | ReplyHangup
+
+struct McpClient {
+    daemon_has_inbox: Bool,
+    daemon_has_records: Bool,
+    in_flight: Option<McpTool>,
+    conn_open: Bool,
+    probed_for_change_role: Bool,
+    bad_schema_reached_onod: Bool,
+    lost_role_not_uncertain: Bool,
+    unclosed_after_eof: Bool,
+}
+
+impl McpClient {
+    action init() -> McpClient {
+        McpClient {
+            daemon_has_inbox: false,
+            daemon_has_records: false,
+            in_flight: None,
+            conn_open: false,
+            probed_for_change_role: false,
+            bad_schema_reached_onod: false,
+            lost_role_not_uncertain: false,
+            unclosed_after_eof: false,
+        }
+    }
+
+    action set_daemon_caps(self, inbox: Bool, records: Bool) -> McpClient {
+        require self.in_flight == None;
+        McpClient { ..self, daemon_has_inbox: inbox, daemon_has_records: records }
+    }
+
+    action call_tool(self, tool: McpTool) -> McpClient {
+        require self.in_flight == None;
+        match tool {
+            ToolChangeRoleExtraField => if FAULT == AllowsExtraRoleFields {
+                McpClient { ..self, in_flight: Some(tool), conn_open: true, bad_schema_reached_onod: true }
+            } else {
+                // Rejected locally by serde(deny_unknown_fields) / RoleTool enum; never connects to onod.
+                self
+            },
+            ToolChangeRole => if FAULT == ProbesInboxOrRecordsForRole {
+                // Bug: couples change_role to status.inbox or status.records probe!
+                McpClient { ..self, probed_for_change_role: true }
+            } else {
+                // Never probes status.inbox or status.records; sends Request::ChangeRole directly.
+                McpClient { ..self, in_flight: Some(tool), conn_open: true }
+            },
+            ToolInbox => if self.daemon_has_inbox {
+                McpClient { ..self, in_flight: Some(tool), conn_open: true }
+            } else {
+                self
+            },
+            ToolRecord => if self.daemon_has_records {
+                McpClient { ..self, in_flight: Some(tool), conn_open: true }
+            } else {
+                self
+            },
+        }
+    }
+
+    action onod_replies(self, reply: McpReply) -> McpClient {
+        match self.in_flight {
+            None => { require false; self }
+            Some(tool) => {
+                let bad_loss = tool == ToolChangeRole && reply == ReplyHangup && FAULT == LostMcpReplySilentOrRetried;
+                McpClient {
+                    ..self,
+                    in_flight: None,
+                    conn_open: false,
+                    lost_role_not_uncertain: self.lost_role_not_uncertain || bad_loss,
+                }
+            }
+        }
+    }
+
+    // Harness cancels via notifications/cancelled OR closes stdin (EOF in serve()).
+    action cancel_or_eof(self) -> McpClient {
+        require self.in_flight != None && self.conn_open;
+        if FAULT == EofLeavesCallOpen {
+            McpClient { ..self, in_flight: None, unclosed_after_eof: true }
+        } else {
+            McpClient { ..self, in_flight: None, conn_open: false }
+        }
+    }
+
+    action next(self) -> McpClient {
+        any {
+            any i: Bool { any r: Bool { self.set_daemon_caps(i, r) } },
+            any t: McpTool { self.call_tool(t) },
+            any rep: McpReply { self.onod_replies(rep) },
+            self.cancel_or_eof(),
+        }
+    }
+
+    fn change_role_skips_inbox_and_records_probes(self) -> Bool {
+        !self.probed_for_change_role
+    }
+
+    fn bad_schema_never_reaches_onod(self) -> Bool {
+        !self.bad_schema_reached_onod
+    }
+
+    fn lost_reply_is_uncertain_never_replayed(self) -> Bool {
+        !self.lost_role_not_uncertain
+    }
+
+    fn cancel_and_eof_close_connection(self) -> Bool {
+        !self.unclosed_after_eof && (self.in_flight == None ==> !self.conn_open)
+    }
+}
+
+model mcp_role_change {
+    const FAULT = Sound;
+    init = McpClient::init;
+    next = McpClient::next;
+    invariants = [
+        McpClient::change_role_skips_inbox_and_records_probes,
+        McpClient::bad_schema_never_reaches_onod,
+        McpClient::lost_reply_is_uncertain_never_replayed,
+        McpClient::cancel_and_eof_close_connection,
+    ];
+    deadlock = false;
+}
+
+// ─── Negative Mutants (13 targeted protocol / capability / cancellation bugs) ──
+
+model reader_before_hello {
+    ..onod_role_change;
+    const FAULT = ReaderBeforeHello;
+    expect = invariant(Daemon::waits_for_hello_before_reader);
+}
+
+model poses_after_client_gone_when_hello_ready {
+    ..onod_role_change;
+    const FAULT = PosesAfterGoneWhenHelloReady;
+    expect = invariant(Daemon::no_pose_for_cancelled_stream);
+}
+
+model missing_error_counts_as_ok {
+    ..onod_role_change;
+    const FAULT = MissingErrorCountsAsOk;
+    expect = invariant(Daemon::explicit_null_required);
+}
+
+model replays_role_change_on_reconnect {
+    ..onod_role_change;
+    const FAULT = ReplaysOnReconnect;
+    expect = invariant(Daemon::lost_role_change_never_replayed);
+}
+
+model inherits_role_changes_across_reconnect {
+    ..onod_role_change;
+    const FAULT = InheritsRoleCapAcrossReconnect;
+    expect = invariant(Daemon::role_cap_is_independent_and_fresh);
+}
+
+model inbox_implies_role_changes {
+    ..onod_role_change;
+    const FAULT = InboxImpliesRoleChanges;
+    expect = invariant(Daemon::role_cap_is_independent_and_fresh);
+}
+
+model change_role_requires_git_store {
+    ..onod_role_change;
+    const FAULT = RequiresGitStore;
+    expect = invariant(Daemon::role_cap_is_independent_and_fresh);
+}
+
+model codex_gated_by_report_is_ready {
+    ..onod_role_change;
+    const FAULT = CodexGatedByReportReady;
+    expect = invariant(Daemon::harness_launch_and_vouch_exclusion);
+}
+
+model vouch_matcher_captures_change_role {
+    ..onod_role_change;
+    const FAULT = VouchCapturesChangeRole;
+    expect = invariant(Daemon::harness_launch_and_vouch_exclusion);
+}
+
+model change_role_probes_inbox_or_records {
+    ..mcp_role_change;
+    const FAULT = ProbesInboxOrRecordsForRole;
+    expect = invariant(McpClient::change_role_skips_inbox_and_records_probes);
+}
+
+model allows_extra_role_change_fields {
+    ..mcp_role_change;
+    const FAULT = AllowsExtraRoleFields;
+    expect = invariant(McpClient::bad_schema_never_reaches_onod);
+}
+
+model lost_mcp_reply_is_silent_or_retried {
+    ..mcp_role_change;
+    const FAULT = LostMcpReplySilentOrRetried;
+    expect = invariant(McpClient::lost_reply_is_uncertain_never_replayed);
+}
+
+model eof_does_not_cancel_waiting {
+    ..mcp_role_change;
+    const FAULT = EofLeavesCallOpen;
+    expect = invariant(McpClient::cancel_and_eof_close_connection);
+}

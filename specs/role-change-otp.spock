@@ -1,0 +1,679 @@
+// RFD 0018 §4. Focused ono-otp models for:
+// 1. Overlapping `agents_delete` (archive/erase) + confirmed archive + session end + late failure
+//    (packages/ono-otp/src/host.ts, events.ts, agents.ts).
+// 2. Restored lost controls (`holder_can_transfer`, `anybody_can_drop_a_role`) and OTP edge cases:
+//    - `agents_adopt(orchestrator: true)` (first call + idempotent retry)
+//    - `projects_create(sessions: [...])` and multi-session batch `projects_move` atomicity
+//    - combined `projects_update(archived: false, workerRoles: { build: null })` by suspended orch
+//    - multi-tab (`workerOf` vs `ownerOf`) and wrong-host caller identity
+//    - archive vs erase on ended sessions with `lastHolders`
+//
+// Planned real drives:
+// - packages/ono-otp/drive/role-change-edge.mjs (driving Overlap and Authority)
+// - restoring `holder_can_transfer` and `anybody_can_drop_a_role` in specs/custom-worker-roles.spock
+
+type Fault =
+    | Sound
+    // Overlap faults
+    | LateFailUnarchivesAfterConfirmedEnd
+    | LateFailUnarchivesAfterPostEndArchive
+    | FirstFailUnsuspendsWhilePending
+    | ArchiveStripsLastHolder
+    | UnconfirmedEraseErasesOnEnd
+    // Authority & edge-case faults
+    | HolderCanTransfer
+    | AnybodyCanDropARole
+    | SuspendedOrchDropsRoleOnRestore
+    | UncheckedOrchAdoption
+    | ProjectsCreateSkipsRemovalCheck
+    | PartialBatchOnRefusal
+    | OldTabKeepsAuthority
+    | WrongHostKeepsAuthority
+    | EraseEndedSkipsLastHolderCheck
+
+const FAULT: Fault;
+
+// ─── Sub-model A: Overlapping archive/erase deletes across session end ───────
+
+type Life = | Live | Ended | Erased
+type ReqState = | Absent | Pending | Confirmed
+
+struct Overlap {
+    life: Life,
+    archived: Bool,
+    // Confirmed via `host_result: ok` on an archive delete while live or ended.
+    confirmed_before_end: Bool,
+    // Explicitly archived via synchronous post-end `agents_delete(mode: "archive")`.
+    post_end_archived: Bool,
+    // Two overlapping archive requests + one erase request for the same session W.
+    arch1: ReqState,
+    arch2: ReqState,
+    erase_req: ReqState,
+    // Custom role `build` held by W while live, moving to `lastHolders` on end, stripped on erase.
+    stored_held: Bool,
+    last_holder: Bool,
+    erased_unconfirmed: Bool,
+}
+
+impl Overlap {
+    action init() -> Overlap {
+        Overlap {
+            life: Live,
+            archived: false,
+            confirmed_before_end: false,
+            post_end_archived: false,
+            arch1: Absent,
+            arch2: Absent,
+            erase_req: Absent,
+            stored_held: true,
+            last_holder: false,
+            erased_unconfirmed: false,
+        }
+    }
+
+    fn archive_confirmed(self) -> Bool {
+        self.confirmed_before_end || self.post_end_archived
+    }
+
+    fn has_any_delete(self) -> Bool {
+        self.arch1 != Absent || self.arch2 != Absent || self.erase_req != Absent
+    }
+
+    // Live `agents_delete(W, mode: "archive")` #1
+    action start_archive_1(self) -> Overlap {
+        require self.life == Live && self.arch1 == Absent;
+        Overlap { ..self, archived: true, arch1: Pending }
+    }
+
+    // Overlapping live `agents_delete(W, mode: "archive")` #2
+    action start_archive_2(self) -> Overlap {
+        require self.life == Live && self.arch2 == Absent && (self.arch1 != Absent || self.erase_req != Absent);
+        Overlap { ..self, archived: true, arch2: Pending }
+    }
+
+    // Overlapping live `agents_delete(W, mode: "erase")`
+    action start_erase(self) -> Overlap {
+        require self.life == Live && self.erase_req == Absent;
+        Overlap { ..self, archived: true, erase_req: Pending }
+    }
+
+    // Post-end `agents_delete(W, mode: "archive")`: synchronous, preserves `lastHolders`.
+    action post_end_archive(self) -> Overlap {
+        require self.life == Ended;
+        Overlap {
+            ..self,
+            archived: true,
+            post_end_archived: true,
+            last_holder: if FAULT == ArchiveStripsLastHolder { false } else { self.last_holder },
+        }
+    }
+
+    // Post-end `agents_delete(W, mode: "erase")`: synchronous erase, strips `lastHolders`.
+    action post_end_erase(self) -> Overlap {
+        require self.life == Ended;
+        Overlap {
+            ..self,
+            life: Erased,
+            archived: true,
+            stored_held: false,
+            last_holder: false,
+        }
+    }
+
+    // `host_result: ok` for arch1
+    action ok_arch1(self) -> Overlap {
+        require self.arch1 == Pending && self.life != Erased;
+        if self.life == Live {
+            Overlap { ..self, arch1: Confirmed, confirmed_before_end: true }
+        } else {
+            // Already ended: consume immediately, latch confirmed archive.
+            Overlap { ..self, arch1: Absent, archived: true, confirmed_before_end: true }
+        }
+    }
+
+    // `host_result: ok` for arch2
+    action ok_arch2(self) -> Overlap {
+        require self.arch2 == Pending && self.life != Erased;
+        if self.life == Live {
+            Overlap { ..self, arch2: Confirmed, confirmed_before_end: true }
+        } else {
+            Overlap { ..self, arch2: Absent, archived: true, confirmed_before_end: true }
+        }
+    }
+
+    // `host_result: ok` for erase_req
+    action ok_erase(self) -> Overlap {
+        require self.erase_req == Pending && self.life != Erased;
+        if self.life == Live {
+            Overlap { ..self, erase_req: Confirmed }
+        } else {
+            Overlap {
+                ..self,
+                life: Erased,
+                erase_req: Absent,
+                stored_held: false,
+                last_holder: false,
+            }
+        }
+    }
+
+    // Helper for `host_result: failed` on a delete command.
+    fn apply_delete_failure(self, rem_arch1: ReqState, rem_arch2: ReqState, rem_erase: ReqState) -> Overlap {
+        let other_pending = rem_arch1 != Absent || rem_arch2 != Absent || rem_erase != Absent;
+        let revert = if FAULT == FirstFailUnsuspendsWhilePending {
+            // Bug: ignores other pending/confirmed deletes!
+            self.life == Live
+        } else if other_pending {
+            false
+        } else if self.life == Ended {
+            // Finding 4 / Probe 1A & 1B:
+            // On an already-ended session, a late failure MUST NOT flip `archived` to false
+            // if an archive was already confirmed (via req1 ok before end OR post-end archive)!
+            if FAULT == LateFailUnarchivesAfterConfirmedEnd && self.confirmed_before_end {
+                true
+            } else if FAULT == LateFailUnarchivesAfterPostEndArchive && self.post_end_archived {
+                true
+            } else {
+                !self.archive_confirmed()
+            }
+        } else {
+            true
+        };
+        Overlap {
+            ..self,
+            arch1: rem_arch1,
+            arch2: rem_arch2,
+            erase_req: rem_erase,
+            archived: if revert { false } else { self.archived },
+        }
+    }
+
+    action fail_arch1(self) -> Overlap {
+        require self.arch1 == Pending && self.life != Erased;
+        self.apply_delete_failure(Absent, self.arch2, self.erase_req)
+    }
+
+    action fail_arch2(self) -> Overlap {
+        require self.arch2 == Pending && self.life != Erased;
+        self.apply_delete_failure(self.arch1, Absent, self.erase_req)
+    }
+
+    action fail_erase(self) -> Overlap {
+        require self.erase_req == Pending && self.life != Erased;
+        self.apply_delete_failure(self.arch1, self.arch2, Absent)
+    }
+
+    // `ended` event arrives: `end(draft, W)` moves held -> lastHolders, then `eraseEnded(draft, W)`
+    // consumes confirmed deletes (erasing if confirmed erase, preserving `archived` if confirmed archive).
+    action session_ends(self) -> Overlap {
+        require self.life == Live;
+        let premature_erase = FAULT == UnconfirmedEraseErasesOnEnd && self.erase_req == Pending;
+        let should_erase = self.erase_req == Confirmed || premature_erase;
+        let next_arch1 = if self.arch1 == Confirmed { Absent } else { self.arch1 };
+        let next_arch2 = if self.arch2 == Confirmed { Absent } else { self.arch2 };
+        let next_erase = if self.erase_req == Confirmed { Absent } else { self.erase_req };
+        let keep_last = !should_erase && !(FAULT == ArchiveStripsLastHolder && self.archive_confirmed());
+        Overlap {
+            ..self,
+            life: if should_erase { Erased } else { Ended },
+            arch1: next_arch1,
+            arch2: next_arch2,
+            erase_req: if should_erase { Absent } else { next_erase },
+            stored_held: false,
+            last_holder: keep_last,
+            erased_unconfirmed: self.erased_unconfirmed || premature_erase,
+        }
+    }
+
+    action next(self) -> Overlap {
+        any {
+            self.start_archive_1(),
+            self.start_archive_2(),
+            self.start_erase(),
+            self.post_end_archive(),
+            self.post_end_erase(),
+            self.ok_arch1(),
+            self.ok_arch2(),
+            self.ok_erase(),
+            self.fail_arch1(),
+            self.fail_arch2(),
+            self.fail_erase(),
+            self.session_ends(),
+        }
+    }
+
+    // ─── Overlap Invariants ──────────────────────────────────────────────────
+
+    fn confirmed_archive_never_reverts(self) -> Bool {
+        self.life != Erased && self.archive_confirmed() ==> self.archived
+    }
+
+    fn pending_delete_keeps_suspended(self) -> Bool {
+        self.life == Live && self.has_any_delete() ==> self.archived
+    }
+
+    fn ended_confirmed_erase_erases(self) -> Bool {
+        self.life == Ended ==> self.erase_req != Confirmed
+    }
+
+    fn archive_never_strips_last_holder(self) -> Bool {
+        self.life != Erased ==> (self.stored_held || self.last_holder)
+    }
+
+    fn unconfirmed_erase_never_erases(self) -> Bool {
+        !self.erased_unconfirmed && (self.life == Erased ==> !self.stored_held && !self.last_holder)
+    }
+}
+
+model otp_delete_overlap {
+    const FAULT = Sound;
+    init = Overlap::init;
+    next = Overlap::next;
+    invariants = [
+        Overlap::confirmed_archive_never_reverts,
+        Overlap::pending_delete_keeps_suspended,
+        Overlap::ended_confirmed_erase_erases,
+        Overlap::archive_never_strips_last_holder,
+        Overlap::unconfirmed_erase_never_erases,
+    ];
+    deadlock = false;
+}
+
+// ─── Sub-model B: OTP role authority, lost controls & side-door edge cases ───
+
+type Host = | Mac | Linux
+type Caller =
+    | Viewer
+    | McpToken
+    | BossTab1
+    | BossTab2
+    | BossWrongHost
+    | HolderTab
+    | BystanderTab
+
+struct Authority {
+    // Project P1 has orchestrator Boss (on Mac, tab1 -> reopened to tab2), custom holder Holder, plain Bystander.
+    // Project P2 has custom holder OtherHolder (orchestrated by nobody live here).
+    p1_archived: Bool,
+    p1_role_defined: Bool,
+    p1_orch_live: Bool,
+    p1_orch_reopened: Bool,
+    p1_custom_holder: Bool,
+    p1_custom_ended: Bool,
+    p1_custom_last: Bool,
+    p1_custom_archived: Bool,
+    p1_bystander_in_p1: Bool,
+    p2_holder_in_p2: Bool,
+    guest_adopted_as_orch: Bool,
+    new_project_count: Int,
+    // Audit flags for sharp fault isolation.
+    unauthorized_transfer: Bool,
+    unauthorized_role_drop: Bool,
+    unauthorized_orch_adopt: Bool,
+    unauthorized_create_strip: Bool,
+    partial_batch_mutation: Bool,
+    stale_tab_or_host_acted: Bool,
+    unauthorized_erase_last: Bool,
+}
+
+impl Authority {
+    action init() -> Authority {
+        Authority {
+            p1_archived: false,
+            p1_role_defined: true,
+            p1_orch_live: true,
+            p1_orch_reopened: false,
+            p1_custom_holder: true,
+            p1_custom_ended: false,
+            p1_custom_last: false,
+            p1_custom_archived: false,
+            p1_bystander_in_p1: true,
+            p2_holder_in_p2: true,
+            guest_adopted_as_orch: false,
+            new_project_count: 0,
+            unauthorized_transfer: false,
+            unauthorized_role_drop: false,
+            unauthorized_orch_adopt: false,
+            unauthorized_create_strip: false,
+            partial_batch_mutation: false,
+            stale_tab_or_host_acted: false,
+            unauthorized_erase_last: false,
+        }
+    }
+
+    // Strict check: is `c` currently the live orchestrator of P1 via current tab and matching host?
+    fn strict_is_orch(self, c: Caller) -> Bool {
+        if self.p1_archived || !self.p1_orch_live {
+            false
+        } else if self.p1_orch_reopened {
+            c == BossTab2
+        } else {
+            c == BossTab1
+        }
+    }
+
+    // Implementation under test for orchestrator identity (including multi-tab / wrong-host mutants).
+    fn impl_is_orch(self, c: Caller) -> Bool {
+        if self.p1_archived || !self.p1_orch_live {
+            false
+        } else if c == BossTab2 {
+            self.p1_orch_reopened
+        } else if c == BossTab1 {
+            !self.p1_orch_reopened || FAULT == OldTabKeepsAuthority
+        } else if c == BossWrongHost {
+            FAULT == WrongHostKeepsAuthority
+        } else {
+            false
+        }
+    }
+
+    fn strict_is_custom_holder(self, c: Caller) -> Bool {
+        !self.p1_archived && self.p1_custom_holder && !self.p1_custom_ended && c == HolderTab
+    }
+
+    // 1. Custom holder tries to transfer custom role to Bystander (lost control: `holder_can_transfer`).
+    action custom_transfer(self, c: Caller) -> Authority {
+        require self.p1_role_defined && !self.p1_archived && self.p1_custom_holder && !self.p1_custom_ended;
+        let strict_ok = c == Viewer || self.strict_is_orch(c);
+        let impl_ok = c == Viewer || self.impl_is_orch(c)
+            || (FAULT == HolderCanTransfer && self.strict_is_custom_holder(c));
+        if !impl_ok {
+            self
+        } else {
+            Authority {
+                ..self,
+                unauthorized_transfer: self.unauthorized_transfer || !strict_ok,
+                stale_tab_or_host_acted: self.stale_tab_or_host_acted || (!strict_ok && (c == BossTab1 || c == BossWrongHost)),
+            }
+        }
+    }
+
+    // 2. Vacant role with `lastHolders` deleted via `projects_update(workerRoles: { build: null })`
+    //    (lost control: `anybody_can_drop_a_role`), OR combined restore+delete while archived!
+    action drop_vacant_role(self, c: Caller, also_restore: Bool) -> Authority {
+        require self.p1_role_defined && !self.p1_custom_holder && self.p1_custom_last;
+        require !also_restore || self.p1_archived;
+        // Strict: authority comes from `draft.before` — suspended orchestrator has NO vote even when restoring!
+        let strict_ok = c == Viewer || self.strict_is_orch(c);
+        let restored_orch = also_restore && self.p1_orch_live
+            && ((self.p1_orch_reopened && c == BossTab2) || (!self.p1_orch_reopened && c == BossTab1));
+        let impl_ok = c == Viewer
+            || self.impl_is_orch(c)
+            || FAULT == AnybodyCanDropARole
+            || (FAULT == SuspendedOrchDropsRoleOnRestore && restored_orch);
+        if !impl_ok {
+            self
+        } else {
+            Authority {
+                ..self,
+                p1_role_defined: false,
+                p1_custom_last: false,
+                p1_archived: if also_restore { false } else { self.p1_archived },
+                unauthorized_role_drop: self.unauthorized_role_drop || !strict_ok,
+                stale_tab_or_host_acted: self.stale_tab_or_host_acted || (!strict_ok && (c == BossTab1 || c == BossWrongHost)),
+            }
+        }
+    }
+
+    // 3. `agents_adopt(projectId: P1, agentId: guest, orchestrator: true)` into a vacant project (or retry).
+    action adopt_orchestrator(self, c: Caller) -> Authority {
+        require !self.p1_archived && !self.p1_orch_live && !self.guest_adopted_as_orch;
+        // When vacant, only Viewer can adopt an orchestrator!
+        let strict_ok = c == Viewer;
+        let impl_ok = strict_ok || FAULT == UncheckedOrchAdoption;
+        if !impl_ok {
+            self
+        } else {
+            Authority {
+                ..self,
+                guest_adopted_as_orch: true,
+                unauthorized_orch_adopt: self.unauthorized_orch_adopt || !strict_ok,
+            }
+        }
+    }
+
+    // 4. `projects_create(name: "New", sessions: [Bystander, Holder])`: must check removal & be atomic!
+    action create_project_with_sessions(self, c: Caller) -> Authority {
+        require self.new_project_count == 0 && self.p1_bystander_in_p1 && self.p1_custom_holder;
+        let strict_ok = c == Viewer || self.strict_is_orch(c);
+        let impl_ok = c == Viewer || self.impl_is_orch(c) || FAULT == ProjectsCreateSkipsRemovalCheck;
+        if !impl_ok {
+            let partial = FAULT == PartialBatchOnRefusal;
+            Authority {
+                ..self,
+                new_project_count: if partial { 1 } else { 0 },
+                p1_bystander_in_p1: if partial { false } else { self.p1_bystander_in_p1 },
+                partial_batch_mutation: self.partial_batch_mutation || partial,
+            }
+        } else {
+            Authority {
+                ..self,
+                new_project_count: 1,
+                p1_bystander_in_p1: false,
+                p1_custom_holder: false,
+                unauthorized_create_strip: self.unauthorized_create_strip || !strict_ok,
+                stale_tab_or_host_acted: self.stale_tab_or_host_acted || (!strict_ok && (c == BossTab1 || c == BossWrongHost)),
+            }
+        }
+    }
+
+    // 5. Cross-project multi-session `projects_move(projectId: null, sessions: [Bystander(P1), OtherHolder(P2)])`:
+    //    Even P1's orchestrator lacks authority over P2's holder! Whole batch must roll back atomically!
+    action cross_project_batch_move(self, c: Caller) -> Authority {
+        require self.p1_bystander_in_p1 && self.p2_holder_in_p2;
+        let strict_ok = c == Viewer;
+        if !strict_ok {
+            let partial = FAULT == PartialBatchOnRefusal;
+            Authority {
+                ..self,
+                p1_bystander_in_p1: if partial { false } else { self.p1_bystander_in_p1 },
+                partial_batch_mutation: self.partial_batch_mutation || partial,
+            }
+        } else {
+            Authority {
+                ..self,
+                p1_bystander_in_p1: false,
+                p2_holder_in_p2: false,
+            }
+        }
+    }
+
+    // 6. `agents_delete` on ended custom holder with `lastHolders`:
+    //    `mode: "archive"` keeps `lastHolders` (open to any caller);
+    //    `mode: "erase"` strips `lastHolders` (MUST check FromAbove authority!).
+    action delete_ended_custom(self, c: Caller, is_erase: Bool) -> Authority {
+        require self.p1_custom_ended && self.p1_custom_last;
+        if !is_erase {
+            Authority { ..self, p1_custom_archived: true }
+        } else {
+            let strict_ok = c == Viewer || self.strict_is_orch(c);
+            let impl_ok = c == Viewer || self.impl_is_orch(c) || FAULT == EraseEndedSkipsLastHolderCheck;
+            if !impl_ok {
+                self
+            } else {
+                Authority {
+                    ..self,
+                    p1_custom_last: false,
+                    unauthorized_erase_last: self.unauthorized_erase_last || !strict_ok,
+                    stale_tab_or_host_acted: self.stale_tab_or_host_acted || (!strict_ok && (c == BossTab1 || c == BossWrongHost)),
+                }
+            }
+        }
+    }
+
+    // Lifecycle transitions to reach all edge states.
+    action reopen_boss_tab(self) -> Authority {
+        require self.p1_orch_live && !self.p1_orch_reopened;
+        Authority { ..self, p1_orch_reopened: true }
+    }
+
+    action end_custom_holder(self) -> Authority {
+        require self.p1_custom_holder && !self.p1_custom_ended;
+        Authority { ..self, p1_custom_holder: false, p1_custom_ended: true, p1_custom_last: true }
+    }
+
+    action end_boss(self) -> Authority {
+        require self.p1_orch_live;
+        Authority { ..self, p1_orch_live: false }
+    }
+
+    action archive_p1(self) -> Authority {
+        require !self.p1_archived;
+        Authority { ..self, p1_archived: true }
+    }
+
+    action next(self) -> Authority {
+        any {
+            any c: Caller {
+                any {
+                    self.custom_transfer(c),
+                    any r: Bool { self.drop_vacant_role(c, r) },
+                    self.adopt_orchestrator(c),
+                    self.create_project_with_sessions(c),
+                    self.cross_project_batch_move(c),
+                    any e: Bool { self.delete_ended_custom(c, e) },
+                }
+            },
+            self.reopen_boss_tab(),
+            self.end_custom_holder(),
+            self.end_boss(),
+            self.archive_p1(),
+        }
+    }
+
+    // ─── Authority Invariants ────────────────────────────────────────────────
+
+    fn custom_holder_cannot_transfer(self) -> Bool {
+        !self.unauthorized_transfer
+    }
+
+    fn vacant_role_with_last_holder_protected(self) -> Bool {
+        !self.unauthorized_role_drop
+    }
+
+    fn orchestrator_adoption_gated(self) -> Bool {
+        !self.unauthorized_orch_adopt
+    }
+
+    fn create_with_sessions_gated(self) -> Bool {
+        !self.unauthorized_create_strip
+    }
+
+    fn batches_are_atomic(self) -> Bool {
+        !self.partial_batch_mutation
+    }
+
+    fn only_current_tab_on_matching_host_has_authority(self) -> Bool {
+        !self.stale_tab_or_host_acted
+    }
+
+    fn erase_ended_protects_last_holder(self) -> Bool {
+        !self.unauthorized_erase_last
+    }
+}
+
+model otp_role_authority_edges {
+    const FAULT = Sound;
+    init = Authority::init;
+    next = Authority::next;
+    invariants = [
+        Authority::custom_holder_cannot_transfer,
+        Authority::vacant_role_with_last_holder_protected,
+        Authority::orchestrator_adoption_gated,
+        Authority::create_with_sessions_gated,
+        Authority::batches_are_atomic,
+        Authority::only_current_tab_on_matching_host_has_authority,
+        Authority::erase_ended_protects_last_holder,
+    ];
+    deadlock = false;
+}
+
+// ─── Negative Mutants: Overlap (5 mutants) ───────────────────────────────────
+
+model late_failure_unarchives_after_confirmed_archive_and_end {
+    ..otp_delete_overlap;
+    const FAULT = LateFailUnarchivesAfterConfirmedEnd;
+    expect = invariant(Overlap::confirmed_archive_never_reverts);
+}
+
+model late_failure_unarchives_after_post_end_archive {
+    ..otp_delete_overlap;
+    const FAULT = LateFailUnarchivesAfterPostEndArchive;
+    expect = invariant(Overlap::confirmed_archive_never_reverts);
+}
+
+model first_failure_unsuspends_while_second_pending {
+    ..otp_delete_overlap;
+    const FAULT = FirstFailUnsuspendsWhilePending;
+    expect = invariant(Overlap::pending_delete_keeps_suspended);
+}
+
+model archive_strips_last_holder {
+    ..otp_delete_overlap;
+    const FAULT = ArchiveStripsLastHolder;
+    expect = invariant(Overlap::archive_never_strips_last_holder);
+}
+
+model unconfirmed_erase_erases_on_end {
+    ..otp_delete_overlap;
+    const FAULT = UnconfirmedEraseErasesOnEnd;
+    expect = invariant(Overlap::unconfirmed_erase_never_erases);
+}
+
+// ─── Negative Mutants: Lost Controls & OTP Edge Cases (9 mutants) ────────────
+
+model holder_can_transfer {
+    ..otp_role_authority_edges;
+    const FAULT = HolderCanTransfer;
+    expect = invariant(Authority::custom_holder_cannot_transfer);
+}
+
+model anybody_can_drop_a_role {
+    ..otp_role_authority_edges;
+    const FAULT = AnybodyCanDropARole;
+    expect = invariant(Authority::vacant_role_with_last_holder_protected);
+}
+
+model suspended_orch_drops_role_on_restore {
+    ..otp_role_authority_edges;
+    const FAULT = SuspendedOrchDropsRoleOnRestore;
+    expect = invariant(Authority::vacant_role_with_last_holder_protected);
+}
+
+model unchecked_orchestrator_adoption {
+    ..otp_role_authority_edges;
+    const FAULT = UncheckedOrchAdoption;
+    expect = invariant(Authority::orchestrator_adoption_gated);
+}
+
+model projects_create_skips_removal_check {
+    ..otp_role_authority_edges;
+    const FAULT = ProjectsCreateSkipsRemovalCheck;
+    expect = invariant(Authority::create_with_sessions_gated);
+}
+
+model partial_batch_move_on_refusal {
+    ..otp_role_authority_edges;
+    const FAULT = PartialBatchOnRefusal;
+    expect = invariant(Authority::batches_are_atomic);
+}
+
+model old_tab_keeps_authority {
+    ..otp_role_authority_edges;
+    const FAULT = OldTabKeepsAuthority;
+    invariants = [Authority::only_current_tab_on_matching_host_has_authority];
+    expect = invariant(Authority::only_current_tab_on_matching_host_has_authority);
+}
+
+model wrong_host_keeps_authority {
+    ..otp_role_authority_edges;
+    const FAULT = WrongHostKeepsAuthority;
+    invariants = [Authority::only_current_tab_on_matching_host_has_authority];
+    expect = invariant(Authority::only_current_tab_on_matching_host_has_authority);
+}
+
+model erase_ended_skips_last_holder_check {
+    ..otp_role_authority_edges;
+    const FAULT = EraseEndedSkipsLastHolderCheck;
+    expect = invariant(Authority::erase_ended_protects_last_holder);
+}
