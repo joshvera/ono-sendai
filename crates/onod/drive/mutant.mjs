@@ -181,7 +181,7 @@ const rules = {
   credits_late_start: ["handoffStore","if start.late.is_some() {","if false {"],
   ignores_offer_damage: ["handoffProject","Err(ono_handoff::store::Trouble::Nothing) => ContentFact::Missing,","Err(ono_handoff::store::Trouble::Nothing) => ContentFact::Matches,"],
   omits_head_only_task: ["records","listed.extend(found.tasks.keys().cloned()","listed.extend(found.tasks.keys().take(0).cloned()"],
-  no_claude_vouch: ["tool","\"--event\", \"PreToolUse\"","\"--event\", \"PostToolUse\""],
+  no_claude_vouch: ["tool",'"args": ["hook", "--harness", "claude", "--event", "PreToolUse"],','"args": ["hook", "--harness", "claude", "--event", "PostToolUse"],'],
   no_codex_socket: ["codex","env_vars=[\"ONO_SOCKET\"]","env_vars=[]"],
   records_without_capability: ["records"," && features.iter().any(|name| name == \"records\")",""],
   keeps_the_abandoned_assignment: ["parts", "s.forget_injected();", "() ;"],
