@@ -488,7 +488,7 @@ const rules = {
   the_approval_forgets_what_was_shown: ["decision", "(found.settle() == *settle).then_some(found)", "(found.settle() == *settle).then_some(Decision { seen: u32::MAX, ..found })"],
   ono_settles_without_a_password: ["prompt", "if !machine.asks_for_a_password()? {", "if false {"],
   an_older_worker_is_asked: ["deciding", "                self.questions.is_known,\n", "                true,\n"],
-  onod_does_not_wait_for_the_hello: ["daemon", "    if !wait_for_hello(shared, || has_time() && (until.is_none() || !gone(stream)))? || !has_time()\n    {", "    if !has_time() {"],
+  onod_does_not_wait_for_the_hello: ["daemon", "    if !watch_for_hello(shared, watcher, is_worth_it)? || !has_time() {", "    if !has_time() {"],
   the_last_worker_counts_for_the_next: ["deciding", "self.questions.is_known = false;", ""],
   a_lost_connection_is_a_yes: ["deciding", "\"the connection to the worker broke, so it is not known whether the prompt was settled: run this again\"", "return Ok(Told::Settled)"],
   a_lost_connection_is_a_no: ["deciding", "\"the connection to the worker broke, so it is not known whether the prompt was settled: run this again\"", "\"Nobody has to decide about this prompt any more.\""],

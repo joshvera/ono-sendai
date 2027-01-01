@@ -251,6 +251,32 @@ mod tests {
         std::fs::remove_dir_all(state).unwrap();
     }
 
+    #[test]
+    fn a_silent_worker_is_waited_for_until_two_seconds_are_over() {
+        let state = std::env::temp_dir().join(format!("onod-silent-{}", std::process::id()));
+        std::fs::create_dir(&state).unwrap();
+        let mut engine = Engine::open(settings(&state, &state.join("no-rex.sock"))).unwrap();
+        let clock = crate::daemon::WorkerClock::paused();
+        // So that a deadline by the clock alone would be over already.
+        clock.advance_ms(10_000);
+        engine.worker_clock = clock.clone();
+        assert_eq!(engine.silence_before_hello(), None);
+        engine.worker_begins();
+        assert!(!engine.is_greeted());
+        clock.advance_ms(1_999);
+        assert_eq!(engine.silence_before_hello(), Some(1_999));
+        clock.advance_ms(1);
+        assert_eq!(engine.silence_before_hello(), None);
+        assert!(!engine.is_greeted());
+        engine.worker_begins();
+        assert_eq!(engine.silence_before_hello(), Some(0));
+        engine.worker_is_older();
+        assert_eq!(engine.silence_before_hello(), None);
+        assert!(engine.is_greeted());
+        drop(engine);
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
     /// `Engine::worker` still says that there is one, until the next connection is tried.
     #[test]
     fn a_lost_connection_is_not_called_an_older_worker() {

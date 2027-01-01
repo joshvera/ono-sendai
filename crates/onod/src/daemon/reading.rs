@@ -36,7 +36,7 @@ impl Ono for Worker<'_> {
         if gone(self.stream) {
             return Err(Unanswered::Because("nobody waits for the answer".into()));
         }
-        let told = ask_worker(self.shared, self.stream, question, Some(self.until))
+        let told = ask_worker(self.shared, self.stream, question, Some(self.until), None)
             .map_err(|error| Unanswered::Because(error.to_string()))?;
         match told.map_err(Unanswered::Because)? {
             Told::Found(Some(answers)) => Ok(answers),

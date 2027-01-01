@@ -20,15 +20,18 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc::Sender},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 mod inbox;
+pub mod looks;
 mod park;
 mod reading;
 mod restart;
+
+use looks::{Awaits, Look, Watcher};
 
 /// How long a hook waits for its tab to become known. It still has to be
 /// answered within a second.
@@ -268,7 +271,7 @@ fn accept(shared: &Arc<Shared>, listener: &UnixListener) {
         };
         let shared = Arc::clone(shared);
         thread::spawn(move || {
-            if let Err(error) = serve(&shared, &stream)
+            if let Err(error) = serve(&shared, &stream, None)
                 && let Ok(mut engine) = shared.engine()
             {
                 engine.note(&format!("a connection failed: {error}"));
@@ -304,7 +307,11 @@ pub fn hear(
     }
 }
 
-fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
+fn serve(
+    shared: &Arc<Shared>,
+    stream: &UnixStream,
+    looks: Option<&Sender<Look>>,
+) -> io::Result<()> {
     let caller = caller::connected(stream)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -448,7 +455,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             ipc::send(stream, &response)
         }
         Request::Undecided { session } => {
-            let told = ask_worker(shared, stream, Question::Prompts { session }, None)?;
+            let told = ask_worker(shared, stream, Question::Prompts { session }, None, looks)?;
             let response = match told {
                 Ok(Told::Prompts(prompts)) => Response::Undecided { prompts },
                 Ok(Told::Settled | Told::Restart(_) | Told::Found(_) | Told::Inbox(_)) => {
@@ -462,7 +469,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             let approved = shared.engine()?.approved(&settle);
             let response = match approved {
                 None => Response::NotApproved,
-                Some(decide) => match ask_worker(shared, stream, decide, None)? {
+                Some(decide) => match ask_worker(shared, stream, decide, None, looks)? {
                     Ok(_) => Response::Done,
                     Err(message) => Response::Error { message },
                 },
@@ -588,10 +595,13 @@ fn ask_worker(
     stream: &UnixStream,
     question: Question,
     until: Option<Instant>,
+    looks: Option<&Sender<Look>>,
 ) -> io::Result<Result<Told, String>> {
+    let watcher = looks.and_then(|looks| Watcher::of(&question, looks));
+    let watcher = watcher.as_ref();
     let has_time = || until.is_none_or(|until| shared.worker_clock.now() < until);
-    if !wait_for_hello(shared, || has_time() && (until.is_none() || !gone(stream)))? || !has_time()
-    {
+    let is_worth_it = || has_time() && (until.is_none() || !gone(stream));
+    if !watch_for_hello(shared, watcher, is_worth_it)? || !has_time() {
         return Ok(Err("the time for this call was over".into()));
     }
     let late = match question {
@@ -609,7 +619,17 @@ fn ask_worker(
     };
     let deadline = shared.worker_clock.now() + WORKER_ANSWERS;
     let limit = Some(until.map_or(deadline, |until| until.min(deadline)));
-    if let Some(told) = wait_for(shared, stream, limit, |engine| engine.told(&request))? {
+    let answer = |engine: &mut Engine| {
+        let told = engine.told(&request);
+        if let (None, Some(watcher)) = (&told, watcher) {
+            watcher.saw(Awaits::Answer {
+                request: request.clone(),
+                is_connected: engine.has_connection(),
+            });
+        }
+        told
+    };
+    if let Some(told) = wait_for(shared, stream, limit, answer)? {
         return Ok(told);
     }
     shared.engine()?.forget_question(&request);
@@ -618,7 +638,23 @@ fn ask_worker(
 
 /// A worker may still say what it knows. False if it has not, and there is no more reason to wait for it.
 fn wait_for_hello(shared: &Shared, is_worth_it: impl Fn() -> bool) -> io::Result<bool> {
-    while shared.engine()?.awaits_hello() {
+    watch_for_hello(shared, None, is_worth_it)
+}
+
+fn watch_for_hello(
+    shared: &Shared,
+    watcher: Option<&Watcher<'_>>,
+    is_worth_it: impl Fn() -> bool,
+) -> io::Result<bool> {
+    let awaits_hello = || -> io::Result<bool> {
+        let engine = shared.engine()?;
+        let silent_ms = engine.silence_before_hello();
+        if let (Some(silent_ms), Some(watcher)) = (silent_ms, watcher) {
+            watcher.saw(Awaits::Hello { silent_ms });
+        }
+        Ok(silent_ms.is_some())
+    };
+    while awaits_hello()? {
         if !is_worth_it() {
             return Ok(false);
         }

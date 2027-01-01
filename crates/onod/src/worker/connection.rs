@@ -843,7 +843,7 @@ mod tests {
             )
         };
         // Whoever wants to know what it can do need not wait for that any longer.
-        let is_waited_for = || shared.engine().unwrap().awaits_hello();
+        let is_waited_for = || shared.engine().unwrap().silence_before_hello().is_some();
         let begins = || shared.engine().unwrap().worker_begins();
         begins();
         let older = connection();
