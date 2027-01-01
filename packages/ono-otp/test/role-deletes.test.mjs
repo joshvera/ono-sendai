@@ -1,68 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { HostCommand, Lifecycle, Project, Session } from "#otp/contract";
-import { World } from "#drive/world";
-
-const ENDED: Lifecycle = { type: "ended", reason: "normal", stranded: false, evidence: null };
-
-interface Fixture {
-  w: World;
-  projectId: string;
-  lead: string;
-  worker: string;
-  askDelete: (mode: "archive" | "erase") => HostCommand;
-  hostResult: (request: string, ok: boolean, tab?: string) => void;
-  endWorker: (id?: string) => void;
-  session: () => Session | undefined;
-  project: () => Project | undefined;
-}
-
-function setup(): Fixture {
-  const w = new World();
-  w.online();
-  const projectId = w.project("Ono");
-  const lead = w.open(projectId);
-  const worker = w.open(projectId);
-  w.promote(projectId, lead);
-  w.command({ name: "projects_update", args: { projectId, workerRoles: { build: "Build" } } });
-  w.command({ name: "projects_role", args: { projectId, role: "build", session: worker } });
-  let events = 0;
-
-  const askDelete = (mode: "archive" | "erase"): HostCommand => {
-    w.command({ name: "agents_delete", args: { agentId: worker, mode } });
-    const sent = w.effects.find((effect): effect is HostCommand => effect.type === "host_command");
-    assert.ok(sent, "expected a host_command effect for live agents_delete");
-    return sent;
-  };
-
-  const hostResult = (request: string, ok: boolean, tab = worker): void => {
-    w.must({
-      type: "host_result",
-      request,
-      session: tab,
-      result: ok ? { type: "ok" } : { type: "failed", reason: "busy" },
-    });
-  };
-
-  const endWorker = (id = `ev${++events}`): void => {
-    w.hears(worker, id, ENDED);
-  };
-
-  return {
-    w,
-    projectId,
-    lead,
-    worker,
-    askDelete,
-    hostResult,
-    endWorker,
-    session: () => w.state.sessions.get(worker),
-    project: () => w.state.projects.get(projectId),
-  };
-}
+import { ENDED, setup } from "./role-deletes.ts";
 
 test("confirmed archive before end survives a late failure of an overlapping delete and then settles", () => {
-  const { w, worker, askDelete, hostResult, endWorker, session, project } = setup();
+  const { w, worker, askDelete, hostCommands, hostResult, endWorker, session, project } = setup();
   const first = askDelete("archive");
   const second = askDelete("archive");
 
@@ -78,7 +19,7 @@ test("confirmed archive before end survives a late failure of an overlapping del
   w.must({ type: "connection", host: { id: "h", online: false } });
   w.online();
   assert.deepEqual(
-    w.effects.filter((e): e is HostCommand => e.type === "host_command").map(e => e.request),
+    hostCommands().map(e => e.request),
     [second.request],
   );
 
@@ -105,13 +46,13 @@ test("confirmed archive after end survives a late failure of an overlapping dele
 });
 
 test("manual archive of an ended session while a delete is pending survives late failure without resending", () => {
-  const { w, worker, askDelete, hostResult, endWorker, session, project } = setup();
+  const { w, worker, askDelete, hostCommands, hostResult, endWorker, session, project } = setup();
   const pending = askDelete("archive");
   endWorker();
 
   // Manual archive by hand while `pending` is still unanswered.
   w.command({ name: "agents_delete", args: { agentId: worker, mode: "archive" } });
-  assert.equal(w.effects.filter(e => e.type === "host_command").length, 0);
+  assert.equal(hostCommands().length, 0);
   assert.equal(w.state.pendingHostCommands.size, 2);
 
   // Repeated manual archive must not append duplicate confirmed marks (review finding 3).
@@ -123,7 +64,7 @@ test("manual archive of an ended session while a delete is pending survives late
   w.must({ type: "connection", host: { id: "h", online: false } });
   w.online();
   assert.deepEqual(
-    w.effects.filter((e): e is HostCommand => e.type === "host_command").map(e => e.request),
+    hostCommands().map(e => e.request),
     [pending.request],
   );
 
@@ -175,20 +116,17 @@ test("manual erase of an ended session erases immediately and settles confirmed 
 });
 
 test("manual erase of an ended session settles leftover confirmed deletes when no unanswered delete remains", () => {
-  const { w, worker, askDelete, hostResult, endWorker, session, project } = setup();
+  const { w, worker, askDelete, hostResult, endWorker, session, project, pendingHostCommand, restorePendingHostCommand } = setup();
   const first = askDelete("archive");
   hostResult(first.request, true);
-  const confirmed = w.state.pendingHostCommands.get(first.request);
+  const confirmed = pendingHostCommand(first.request);
   assert.ok(confirmed?.confirmed);
   endWorker();
   // Already settled on end when no unanswered deletes exist.
   assert.equal(w.state.pendingHostCommands.size, 0);
 
   // Re-inject a leftover confirmed delete (e.g. from an older release) to verify erase settles it directly.
-  w.state = {
-    ...w.state,
-    pendingHostCommands: new Map([[first.request, confirmed]]),
-  };
+  restorePendingHostCommand(first.request, confirmed);
   w.command({ name: "agents_delete", args: { agentId: worker, mode: "erase" } });
   assert.equal(session(), undefined);
   assert.equal(project()?.lastHolders?.build, undefined);
@@ -255,14 +193,11 @@ test("a second conflicting host_result on a confirmed delete is ignored", () => 
 });
 
 test("manual archive on a resumed tab matches its worker and survives a pending delete failure", () => {
-  const { w, worker, askDelete, hostResult, session } = setup();
+  const { w, worker, askDelete, hostResult, session, setWorkerTabs } = setup();
   const current = session();
   assert.ok(current);
   // Give the worker a second tab so `tabOf(session) !== worker`.
-  w.state = {
-    ...w.state,
-    sessions: new Map(w.state.sessions).set(worker, { ...current, tabs: [worker, "tab-2"] }),
-  };
+  setWorkerTabs([worker, "tab-2"]);
 
   const pending = askDelete("archive");
   assert.equal(pending.session, "tab-2");
