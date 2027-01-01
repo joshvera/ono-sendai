@@ -63,7 +63,7 @@ export function watcher(
     if (retry !== null) {
       for (const one of APIS) pausedUntil[one] = Math.max(pausedUntil[one], retry);
       const until = Math.max(retry, reset ?? 0);
-      pausedUntil[api] = until;
+      pausedUntil[api] = Math.max(pausedUntil[api], until);
       // At expiry, let other reads go first even if this one is refused every time.
       refused.set(key, { times: 0, at: now, until });
       const longer = until > retry ? ` ${calls} calls are used up until ${iso(until)}.` : "";

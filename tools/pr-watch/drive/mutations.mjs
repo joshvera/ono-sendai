@@ -1,5 +1,5 @@
 // One broken rule each: [source file, expression that occurs once, replacement]. specs/pr-watch.spock, specs/pr-rate-limit.spock,
-// specs/pr-bundles.spock and specs/run-watch.spock name them.
+// specs/pr-retry-after.spock, specs/pr-retry-boundary.spock, specs/pr-bundles.spock and specs/run-watch.spock name them.
 // The shipped source is patched as it loads. Nothing on disk changes, and a stale mutation is an error.
 import { registerHooks } from "node:module";
 
@@ -37,6 +37,11 @@ const mutations = {
   ignores_the_hint: ["watch", "if (retry !== null) {", "if (false) {"],
   cuts_rest_short: ["watch", "const until = Math.max(retry, reset ?? 0);", "const until = retry;"],
   goes_quiet: ["watch", "return trouble(key, new Error(`GitHub Retry-After:", "return; trouble(key, new Error(`GitHub Retry-After:"],
+  accepts_zero: ["github", "return until > now && Number.isFinite(new Date(until).getTime()) ? until : null;", "return Number.isFinite(new Date(until).getTime()) ? until : null;"],
+  accepts_probe_zero: ["github", "return { retry: probe instanceof Limited ? retryAt(probe.retryAfter, clock()) : null, reset: null };", 'return { retry: probe instanceof Limited ? (probe.retryAfter === "0" ? clock() : retryAt(probe.retryAfter, clock())) : null, reset: null };'],
+  misses_the_probe: ["github", "if (retry !== null || reset !== null) return { retry, reset };", "return { retry, reset };"],
+  reports_a_zero_pause: ["watch", "return trouble(key, new Error(`GitHub's ${calls} calls of this hour are used up. What needs them is not read before ${iso(reset)}`));", "return trouble(key, new Error(`GitHub Retry-After: PR and default branch reads paused until ${iso(now)}. ${calls} calls are used up until ${iso(reset)}.`));"],
+  reports_stray_rest_pause: ["watch", 'const longer = until > retry ? ` ${calls} calls are used up until ${iso(until)}.` : "";', 'const longer = until >= retry ? ` ${calls} calls are used up until ${iso(until)}.` : "";'],
   stops_both_for_one_hour: ["watch", "pausedUntil[api] = reset;", "for (const one of APIS) pausedUntil[one] = reset;"],
   cuts_the_other_hour_short: ["watch", "Math.max(pausedUntil[one], now + PAUSE_MS)", "now + PAUSE_MS"],
   asks_for_the_wrong_hour: ["github", "fields(resources[api], api);", "fields(Object.values(resources).find(one => one.remaining === 0), api);"],

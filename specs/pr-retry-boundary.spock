@@ -167,3 +167,39 @@ test boundary_drive {
     coverage = partial;
     expect = ok;
 }
+
+test accepts_zero {
+    ..boundary_drive;
+    args = ["boundary", "accepts_zero"];
+    expect = diverges;
+}
+
+test accepts_probe_zero {
+    ..accepts_zero;
+    args = ["boundary", "accepts_probe_zero"];
+}
+
+test misses_the_probe {
+    ..accepts_zero;
+    args = ["boundary", "misses_the_probe"];
+}
+
+test reports_a_zero_pause {
+    ..accepts_zero;
+    args = ["boundary", "reports_a_zero_pause"];
+}
+
+test reports_stray_rest_pause {
+    ..accepts_zero;
+    args = ["boundary", "reports_stray_rest_pause"];
+}
+
+test asks_the_others_at_once {
+    ..accepts_zero;
+    args = ["boundary", "asks_the_others_at_once"];
+}
+
+test stops_both_for_one_hour {
+    ..accepts_zero;
+    args = ["boundary", "stops_both_for_one_hour"];
+}

@@ -69,13 +69,15 @@ class Limited extends Error {
   reset?: number;
 }
 
-// GitHub sends seconds. Also accept the HTTP date form, but not the many
-// other things Date.parse takes for dates, such as a negative number.
+// GitHub sends seconds. Only future deadlines count; non-future delays such as
+// 0 fall through to reset, quota probe, or backoff. Also accept the HTTP date
+// form, but not the many other things Date.parse takes for dates, such as a
+// negative number.
 function retryAt(value: string | undefined, now: number): number | null {
   if (!value) return null;
   if (/^\d+$/.test(value)) {
     const until = now + Number(value) * 1_000;
-    return Number.isFinite(new Date(until).getTime()) ? until : null;
+    return until > now && Number.isFinite(new Date(until).getTime()) ? until : null;
   }
   const date = new Date(value);
   return date.getTime() > now && date.toUTCString() === value ? date.getTime() : null;

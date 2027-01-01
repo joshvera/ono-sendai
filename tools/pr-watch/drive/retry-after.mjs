@@ -1,5 +1,5 @@
-// Replay pr-retry-after.spock. The only fake below the real gh adapter is the
-// subprocess. No network, sleeps, or GitHub credentials are needed.
+// Replay pr-retry-after.spock and pr-retry-boundary.spock. The only fake below
+// the real gh adapter is the subprocess. No network, sleeps, or GitHub credentials are needed.
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { createInterface } from "node:readline";
@@ -57,9 +57,11 @@ async function boundary() {
     const [line] = it.said;
     const has = n => line.includes(at(n).toISOString());
     if (it.said.length !== 1 || has(0)) return "Invalid";
-    if (line.includes("Retry-After")) return has(2) && (quota !== "HeaderReset" || has(4)) ? "Retry" : "Invalid";
-    if (line.includes("REST") && has(4)) return "RestHour";
-    return has(5) && has(10) ? "Backoff" : "Invalid";
+    if (line.includes("Retry-After")) {
+      return has(2) && (quota === "HeaderReset" ? has(4) && line.includes("REST") : !has(4) && !line.includes("REST")) ? "Retry" : "Invalid";
+    }
+    if (line.includes("REST") && has(4) && !line.includes("PR and default branch")) return "RestHour";
+    return has(5) && has(10) && !line.includes("REST") ? "Backoff" : "Invalid";
   }
 
   const snapshot = () => ({
