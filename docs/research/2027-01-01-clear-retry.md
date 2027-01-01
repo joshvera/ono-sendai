@@ -241,7 +241,7 @@ The scratchpad copy (`/private/tmp/claude-501/s/773436454882/scratchpad/copy`, *
 | `anchors.mjs` | `451/451` | all `ono-otp/drive/mutations.mjs` anchors unique |
 | `92-drive-new.json` (`sha256: 38849db5...`) | **`18/18` pass** | `spock 0.21.0` (`6a1d5781`): 4 safe drives (24 seeds, 100% action/field coverage) + 14 single-expression faults diverged |
 | `92-drive-018.json` (`sha256: 8448fb85...`) | **`17/18` pass** | `spock 0.18.0`: `the_key_is_the_count` stayed `ok` across seeds `0..23` (see seed-budget note in §6) |
-| `93-margins.txt` **(UNFINISHED — PID 40947 still running)** | `44/64` lines read | `0.21.0` completed all 32/32 lines (all 8 controls diverged across `start` ∈ `{0, 1000, 2000, 3000}`, `the_key_is_the_count` caught in 2, 14, 1, 18 seeds). `0.18.0` had 12/32 lines written: `the_key_is_the_count` missed `0..23` (`ok 24`) and hit at `start=1000` (`diverges 13`). |
+| `93-margins.txt` (`sha256: 133bca0a...`) | **`64/64` complete** | `0.21.0` completed `32/32` (all 8 controls diverged across `start` ∈ `{0, 1000, 2000, 3000}`; `the_key_is_the_count`: 2, 14, 1, 18; `clearing_is_of_the_same_kind`: 6, 1, 1, 18). `0.18.0` completed `32/32`: missed `the_key_is_the_count` at `start=0` (`ok 24`) and `clearing_is_of_the_same_kind` at `start=3000` (`ok 24`). |
 
 ---
 
@@ -275,7 +275,7 @@ For the post-review implementation lane:
 
 ## 7. Gaps, Unfinished Results & Notes for Parent
 
-1. **`margins.sh` (PID 40947) unfinished on scratch copy:** Left running undisturbed (no interrupt, duplicate, wait, or poll). Snapshot of `93-margins.txt` recorded 44/64 lines (`0.21.0` 32/32 complete; `0.18.0` 12/32 written, remaining 20 lines for `0.18.0` `1000/2000/3000` pending). Parent may collect the final `93-margins.txt` once PID 40947 finishes.
+1. **`93-margins.txt` completed (`64/64`, `sha256: 133bca0a074eedbdad3c85da79d26cd22d12e3566972c8b85f8122fb80564688`):** `0.21.0` caught all 8 controls across `start` ∈ `{0, 1000, 2000, 3000}`. `0.18.0` missed two controls at 24 seeds: `the_key_is_the_count` at `start=0` (`ok 24`) and `clearing_is_of_the_same_kind` at `start=3000` (`ok 24`). Closed on `fix/clear-retry-impl` by routing `the_key_is_the_count` to focused `clear_retry_view_key` (`v0.18.0`: `failed_seed=3`, `0.21.0`: `failed_seed=1`) and raising `seeds = 64` for `clearing_is_of_the_session`, `clearing_is_of_any_part`, and `clearing_is_of_the_same_kind`; focused `v0.18.0` re-check of `clearing_is_of_the_same_kind` at `--seed-start 3000` diverged at `failed_seed=3055` (`seeds_run=56/64`, 8 seeds of margin).
 2. **Shared Spock pin `f8222562e319597b282702a59f5b6faf97c04cf5` uncached locally:** Used cached `spock 0.21.0` (`6a1d5781`) and repo-pinned `spock 0.18.0`. No `0.18.0 --exact` run exists in the scratchpad logs (only `0.18.0` default and `0.21.0` default + `--exact`).
 3. **JSONL logs omit input SHA-256:** Logs record `spec: "specs/clear-retry.spock"` without hashing the file, and `scratchpad/copy/specs/clear-retry.spock` is absent. Exact-input match is evidenced by 45/45 & 19/19 model names, 17/17 lint line anchors, and byte-identical lines 1–762 of `clear-retry-view.spock`.
 4. **No `tools/spock/discover.mjs` edit in this commit:** Per scope constraints, `specs/clear-retry.spock` and `specs/clear-retry-view.spock` have neither `test` blocks nor `designOnly` entries yet, so `tools/spock/check.mjs` discovery will require the §6 update on the implementation lane.
