@@ -748,7 +748,10 @@ async function cleanUp() {
   for (const child of children) child.kill("SIGKILL");
   // onod's example ends with its input, also while it is held.
   host.stdin.end();
-  await Promise.race([hostIsGone, pause(WATCHDOG)]);
+  // A timer that is left would keep this process for as long as it runs.
+  let timer;
+  await Promise.race([hostIsGone, new Promise(resolve => { timer = setTimeout(resolve, WATCHDOG); })]);
+  clearTimeout(timer);
   if (host.exitCode === null && host.signalCode === null) host.kill("SIGKILL");
   for (const cleanup of cleanups.splice(0)) await cleanup();
 }
