@@ -48,9 +48,6 @@ const REFUSES_BEFORE_IT_TRIES: Bool;
 const OLDER_WORKER_IS_ASKED_NOTHING: Bool;
 const FORGETS_WHAT_THE_LAST_WORKER_KNEW: Bool;
 const WAITS_FOR_THE_HELLO: Bool;
-// Faults in the observation of hello_deadline, independent of the worker.
-const SILENCE_COUNTS: Bool;
-const ANOTHER_WAITER_COUNTS: Bool;
 const LOST_IS_NO_YES: Bool;
 const LOST_IS_NO_NO: Bool;
 const QUESTION_ENDS_WITH_ITS_CONNECTION: Bool;
@@ -1428,8 +1425,6 @@ model settle {
     const OLDER_WORKER_IS_ASKED_NOTHING = true;
     const FORGETS_WHAT_THE_LAST_WORKER_KNEW = true;
     const WAITS_FOR_THE_HELLO = true;
-    const SILENCE_COUNTS = false;
-    const ANOTHER_WAITER_COUNTS = false;
     const LOST_IS_NO_YES = true;
     const LOST_IS_NO_NO = true;
     const QUESTION_ENDS_WITH_ITS_CONNECTION = true;
@@ -1751,126 +1746,335 @@ model a_question_arrives_after_all {
     expect = step_property(State::no_stray_settles);
 }
 
-// What lets the drive report the last two steps of hello_deadline. After
-// connection_breaks and connects(Older), the clock is paused at +1999 ms.
-// The CLI has been launched. Neither that nor a quiet observation window
-// means its list request has reached wait_for_hello. No hello will arrive.
-type HelloReading = | Unseen | Waiting | Rejected
+// Observation contract for both Greeting actions. The ordinary drive still
+// takes one State step per observation. Compute its expected readings here
+// from those same actions, independently of the rig and the daemon clock.
+type RequestKind = | ListPrompts | SettlePrompt
+type Invocation = | Current | Previous
+struct Call {
+    kind: RequestKind,
+    session: Session,
+    invocation: Invocation,
+}
+
+type HelloReading = | Unseen | Waiting | Rejected | Denied
+type Boundary = 1999..=2000;
+struct Notice {
+    call: Call,
+    at_ms: Boundary,
+    reading: HelloReading,
+}
+
 type Arrival = | Promptly | Delayed | AfterTick
+type Failure = | Watching | Crashed | Watchdog
+type ObservationFault =
+    | Reliable | IgnoreKind | IgnoreSession | IgnoreInvocation | IgnoreClock
+    | GuessBefore | GuessAfter | GuessOnTimeout
 
 struct HelloProbe {
+    call: Call,
+    approved: Bool,
+    expected_before: HelloReading,
+    expected_after: HelloReading,
     limit_ms: 1..=2001,
-    elapsed_ms: 1999..=2000,
+    elapsed_ms: Boundary,
     arrival: Arrival,
-    // The daemon's decision for this request, then the drive's observations.
-    actual: HelloReading,
-    before: HelloReading,
-    after: HelloReading,
+    quiet_after_tick: Bool,
+    // The daemon has evaluated the predicate. The result may still be
+    // travelling to the driver. A different request can be waiting too.
+    checked: Option<Notice>,
+    other: Option<Notice>,
+    other_first: Bool,
+    before: Option<Notice>,
+    after: Option<Notice>,
+    failure: Failure,
 }
 
 impl HelloProbe {
+    fn reading(state: State, kind: RequestKind) -> HelloReading {
+        let cli = kind == ListPrompts;
+        let place = if cli { state.place_of_run() } else { state.place_of_agent() };
+        let said = if cli { state.run.said } else { state.agent.said };
+        if place == Some(Waits) { Waiting } else {
+            if said == Some(TooOld) { Rejected } else {
+                if said == Some(NotApproved) { Denied } else { Unseen }
+            }
+        }
+    }
+
     action init() -> HelloProbe {
-        let limit = one_of({1, 2000, 2001});
+        let kind = one_of({ListPrompts, SettlePrompt});
+        let has_file = one_of({true, false});
+        let approved = kind == ListPrompts || has_file;
+        let limit_ms = one_of({1, 2000, 2001});
+        let initial = State::init();
+        let down = initial.connection_breaks();
+        let silent = down.connects(if kind == ListPrompts { Older } else { New });
+        let with_file = State { ..silent, file: if approved {
+            Some(Approval { decision: State::about(First, Read), seen: 0, by: Root })
+        } else { None } };
+        let listed = silent.ono_settle(Builder, Read, false);
+        let settled = with_file.agent_asks_onod(Build, Builder, First, Read);
+        let asked = if kind == ListPrompts { listed } else { settled };
+        let late = asked.hello_is_late();
         Self {
-            limit_ms: limit, elapsed_ms: 1999, arrival: Promptly,
-            actual: Unseen, before: Unseen, after: Unseen,
+            call: Call { kind, session: Builder, invocation: Current }, approved,
+            expected_before: HelloProbe::reading(asked, kind),
+            expected_after: HelloProbe::reading(late, kind),
+            limit_ms, elapsed_ms: 1999,
+            arrival: Promptly, quiet_after_tick: false, checked: None, other: None, other_first: false,
+            before: None, after: None, failure: Watching,
         }
     }
 
-    // The old wall-clock window can end before the CLI runs or after onod
-    // rejects it but before its exit is observed. It never ticks onod's clock.
-    action quiet_window_ends(self) -> HelloProbe {
-        require self.arrival == Promptly && self.before == Unseen;
-        require self.actual == Unseen || SILENCE_COUNTS;
-        Self { ..self, arrival: if self.actual == Unseen { Delayed } else { Promptly },
-               before: if SILENCE_COUNTS { Waiting } else { Unseen } }
+    fn at(self, reading: HelloReading) -> Notice {
+        Notice { call: self.call, at_ms: self.elapsed_ms, reading }
+    }
+    fn before_tick(self) -> HelloReading {
+        match self.before { Some(n) => n.reading, None => Unseen }
+    }
+    fn after_tick(self) -> HelloReading {
+        match self.after { Some(n) => n.reading, None => Unseen }
+    }
+    fn awaiting(self) -> Bool {
+        if self.elapsed_ms == 1999 { self.before == None } else { self.after == None }
     }
 
-    action unrelated_wait(self) -> HelloProbe {
-        require ANOTHER_WAITER_COUNTS && self.before == Unseen;
-        Self { ..self, before: Waiting }
-    }
-
+    // A list always goes through ask_worker. An unapproved decision returns
+    // NotApproved without entering wait_for_hello, even at an expired deadline.
     action request_arrives(self) -> HelloProbe {
-        require self.actual == Unseen;
-        Self { ..self, arrival: if self.elapsed_ms == 2000 { AfterTick } else { self.arrival },
-               actual: if self.elapsed_ms < self.limit_ms { Waiting } else { Rejected } }
+        require self.checked == None;
+        let reading = if !self.approved { Denied } else {
+            if self.elapsed_ms < self.limit_ms { Waiting } else { Rejected }
+        };
+        Self { ..self, checked: Some(self.at(reading)),
+               arrival: if self.elapsed_ms == 2000 { AfterTick } else { self.arrival } }
     }
 
-    // An observation is either this list request in the daemon's wait loop
-    // or its actual TooOld result. Rejection ends the trace at ono_settle.
-    action observe(self) -> HelloProbe {
-        require self.actual != Unseen;
-        require self.before == Unseen || (self.elapsed_ms == 2000 && self.after == Unseen);
-        if self.before == Unseen {
-            Self { ..self, before: self.actual }
-        } else {
-            Self { ..self, after: self.actual }
-        }
-    }
-
+    // Order::Late changes only the clock. The old wait observation can
+    // still be delivered, even after an entire wall-clock poll window.
     action last_millisecond(self) -> HelloProbe {
-        require self.before == Waiting && self.elapsed_ms == 1999;
-        // A pending request rechecks the deadline. An unstarted one can
-        // arrive later in a broken drive and see only the expired deadline.
-        Self { ..self, elapsed_ms: 2000,
-            actual: if self.actual == Waiting && 2000 >= self.limit_ms { Rejected } else { self.actual } }
+        require self.elapsed_ms == 1999 && self.before_tick() == Waiting;
+        Self { ..self, elapsed_ms: 2000 }
+    }
+    action daemon_rechecks(self) -> HelloProbe {
+        require self.elapsed_ms == 2000;
+        require let Some(prior) = self.checked;
+        require prior.at_ms == 1999 && prior.reading == Waiting;
+        let reading = if self.elapsed_ms < self.limit_ms { Waiting } else { Rejected };
+        Self { ..self, checked: Some(self.at(reading)) }
     }
 
-    action next(self) -> HelloProbe {
+    // A second live waiter or a queued notification from an earlier call.
+    // Vary the key components independently. Sequence numbers are scoped to
+    // (kind, session) and include the run and connection generation.
+    action unrelated_wait(self, different: Call) -> HelloProbe {
+        require self.other == None;
+        require different.invocation == Previous || self.elapsed_ms < self.limit_ms;
+        require different != self.call;
+        Self { ..self, other_first: self.checked == None,
+               other: Some(Notice { call: different, at_ms: self.elapsed_ms, reading: Waiting }) }
+    }
+
+    fn record(self, notice: Notice) -> HelloProbe {
+        if self.elapsed_ms == 1999 { Self { ..self, before: Some(notice) } }
+        else { Self { ..self, after: Some(notice) } }
+    }
+
+    // Consume queued evidence. This includes a repeated pre-tick wait
+    // delivered after the tick, even if onod has since rechecked.
+    action observe(self, event: Option<Notice>, fault: ObservationFault) -> HelloProbe {
+        require self.awaiting();
+        require let Some(n) = event;
+        let mine = (n.call.kind == self.call.kind || fault == IgnoreKind)
+            && (n.call.session == self.call.session || fault == IgnoreSession)
+            && (n.call.invocation == self.call.invocation || fault == IgnoreInvocation)
+            && (n.at_ms == self.elapsed_ms || fault == IgnoreClock);
+        if mine { self.record(n) } else { self }
+    }
+
+    action quiet_window_ends(self, fault: ObservationFault) -> HelloProbe {
+        require self.awaiting();
+        let early = self.elapsed_ms == 1999;
+        let quiet = Self { ..self,
+            arrival: if early && self.checked == None { Delayed } else { self.arrival },
+            quiet_after_tick: self.quiet_after_tick || (!early && self.checked == self.before),
+        };
+        if (early && fault == GuessBefore) || (!early && fault == GuessAfter) {
+            quiet.record(self.at(Waiting))
+        } else { quiet }
+    }
+
+    // No connection, a missing recheck, and a lost reply are bounded drive
+    // failures. A client that exits without a valid reply fails immediately.
+    action fail(self, why: Failure, fault: ObservationFault) -> HelloProbe {
+        require self.awaiting() && why != Watching;
+        let failed = Self { ..self, failure: why };
+        if why == Watchdog && fault == GuessOnTimeout {
+            failed.record(self.at(Waiting))
+        } else { failed }
+    }
+
+    action events(self, fault: ObservationFault) -> HelloProbe {
+        require self.failure == Watching;
         any {
-            self.quiet_window_ends(), self.unrelated_wait(), self.request_arrives(),
-            self.observe(), self.last_millisecond(),
+            self.request_arrives(), self.last_millisecond(), self.daemon_rechecks(),
+            any k: RequestKind, s: Session, i: Invocation {
+                self.unrelated_wait(Call { kind: k, session: s, invocation: i })
+            },
+            self.observe(self.checked, fault), self.observe(self.other, fault),
+            self.observe(self.before, fault),
+            self.quiet_window_ends(fault),
+            self.fail(Crashed, fault), self.fail(Watchdog, fault),
         }
     }
 
-    fn this_request_is_waiting(self) -> Bool {
-        self.before != Waiting || self.elapsed_ms == 2000 || self.actual == Waiting
-    }
+    action next(self) -> HelloProbe { self.events(Reliable) }
+    action wrong_kind(self) -> HelloProbe { self.events(IgnoreKind) }
+    action wrong_session(self) -> HelloProbe { self.events(IgnoreSession) }
+    action wrong_invocation(self) -> HelloProbe { self.events(IgnoreInvocation) }
+    action stale_wait(self) -> HelloProbe { self.events(IgnoreClock) }
+    action quiet_before(self) -> HelloProbe { self.events(GuessBefore) }
+    action quiet_after(self) -> HelloProbe { self.events(GuessAfter) }
+    action quiet_timeout(self) -> HelloProbe { self.events(GuessOnTimeout) }
 
-    // State::ono_settle requires Waits, State::hello_is_late requires TooOld.
+    // Compare the observation to the actual evaluation *before* that step.
+    fn this_request_was_checked(self, next: HelloProbe) -> Bool {
+        (self.before == next.before || (next.before == self.checked && self.elapsed_ms == 1999))
+        && (self.after == next.after || (next.after == self.checked && self.elapsed_ms == 2000
+            && match self.checked { Some(n) => n.at_ms == 2000, None => false }))
+    }
+    fn failed_without_a_reading(self) -> Bool {
+        self.failure == Watching || self.awaiting()
+    }
     fn only_two_seconds_match(self) -> Bool {
-        (self.before == Unseen || (self.before == Waiting) == (self.limit_ms >= 2000))
-        && (self.after == Unseen || (self.after == Rejected) == (self.limit_ms == 2000))
+        let before = self.before_tick();
+        let after = self.after_tick();
+        if !self.approved {
+            self.expected_before == Denied && (before == Unseen || before == Denied) && after == Unseen
+        } else {
+            self.expected_before == Waiting && self.expected_after == Rejected
+            && (before == Unseen || before == (if self.limit_ms == 1 { Rejected } else { self.expected_before }))
+            && (after == Unseen || (before == Waiting &&
+                after == (if self.limit_ms == 2001 { Waiting } else { self.expected_after })))
+        }
     }
 
-    fn no_short_hello_slips_through_after_the_tick(self) -> Bool {
-        !(self.arrival == AfterTick && self.limit_ms == 1 && self.before == Waiting && self.after == Rejected)
+    fn no_hidden_late_rejection(self) -> Bool {
+        !(self.call.kind == ListPrompts && self.arrival == AfterTick && self.limit_ms == 1
+            && self.before_tick() == Waiting && self.after_tick() == Rejected)
     }
-
+    fn no_hidden_prompt_rejection(self) -> Bool {
+        !(self.call.kind == ListPrompts && self.arrival == Promptly && self.limit_ms == 1
+            && self.checked == Some(self.at(Rejected)) && self.before_tick() == Waiting)
+    }
+    fn no_hidden_denial(self) -> Bool {
+        !(self.call.kind == SettlePrompt && !self.approved && self.arrival == Delayed
+            && self.before_tick() == Waiting && self.checked == Some(self.at(Denied)))
+    }
     fn no_late_cli_matches(self) -> Bool {
-        !(self.arrival == Delayed && self.before == Waiting && self.after == Rejected)
+        !(self.call.kind == ListPrompts && self.arrival == Delayed && self.other_first
+            && self.quiet_after_tick && self.after_tick() == Rejected)
     }
-
     fn no_short_hello_is_caught(self) -> Bool {
-        !(self.arrival == Delayed && self.limit_ms == 1 && self.before == Rejected)
+        !(self.call.kind == ListPrompts && self.arrival == Delayed && self.other_first
+            && self.before_tick() == Rejected)
     }
-
     fn no_long_hello_is_caught(self) -> Bool {
-        !(self.arrival == Delayed && self.limit_ms == 2001 && self.after == Waiting)
+        !(self.call.kind == ListPrompts && self.arrival == Delayed && self.other_first
+            && self.quiet_after_tick && self.after_tick() == Waiting)
+    }
+    fn no_agent_waits(self) -> Bool {
+        !(self.call.kind == SettlePrompt && self.arrival == Delayed && self.other_first
+            && self.before_tick() == Waiting && self.after_tick() == Rejected)
+    }
+    fn no_agent_is_denied(self) -> Bool {
+        !(self.call.kind == SettlePrompt && self.arrival == Delayed && self.before_tick() == Denied)
+    }
+    fn no_agent_is_too_old(self) -> Bool {
+        !(self.call.kind == SettlePrompt && self.arrival == Delayed && self.before_tick() == Rejected)
+    }
+    fn no_missing_arrival(self) -> Bool { !(self.checked == None && self.failure == Watchdog) }
+    fn no_early_crash(self) -> Bool {
+        !(self.call.kind == ListPrompts && self.checked == None && self.failure == Crashed)
+    }
+    fn no_missing_recheck(self) -> Bool {
+        !(self.failure == Watchdog && self.elapsed_ms == 2000 && self.checked == self.before)
     }
 }
 
 model observing_hello {
     ..hello_deadline;
+    const HAS_AGENT = true;
     init = HelloProbe::init;
     next = HelloProbe::next;
-    invariants = [HelloProbe::this_request_is_waiting, HelloProbe::only_two_seconds_match];
-    deadlock = false;
+    invariants = [HelloProbe::only_two_seconds_match, HelloProbe::failed_without_a_reading];
+    step_properties = [HelloProbe::this_request_was_checked];
 }
 
-model silence_hides_a_short_hello {
-    ..observing_hello;
-    const SILENCE_COUNTS = true;
-    invariants = [HelloProbe::no_short_hello_slips_through_after_the_tick];
-    expect = invariant(HelloProbe::no_short_hello_slips_through_after_the_tick);
-}
-
+// Each mutant removes one part of the filter or substitutes a wall-clock
+// guess. The unrelated waiter and quiet windows exist in the sound model.
 model a_wait_for_another_request {
     ..observing_hello;
-    const ANOTHER_WAITER_COUNTS = true;
-    invariants = [HelloProbe::this_request_is_waiting];
-    expect = invariant(HelloProbe::this_request_is_waiting);
+    next = HelloProbe::wrong_kind;
+    invariants = [];
+    expect = step_property(HelloProbe::this_request_was_checked);
+}
+model a_wait_for_checker {
+    ..a_wait_for_another_request;
+    next = HelloProbe::wrong_session;
+}
+model a_wait_for_a_previous_invocation {
+    ..a_wait_for_another_request;
+    next = HelloProbe::wrong_invocation;
+}
+model an_old_wait_survives_the_tick {
+    ..a_wait_for_another_request;
+    next = HelloProbe::stale_wait;
+}
+model silence_counts_as_arrival {
+    ..a_wait_for_another_request;
+    next = HelloProbe::quiet_before;
+}
+model silence_counts_as_a_recheck {
+    ..a_wait_for_another_request;
+    next = HelloProbe::quiet_after;
+}
+model watchdog_reports_a_wait {
+    ..observing_hello;
+    next = HelloProbe::quiet_timeout;
+    invariants = [HelloProbe::failed_without_a_reading];
+    step_properties = [];
+    expect = invariant(HelloProbe::failed_without_a_reading);
+}
+
+// Follow the broken drive beyond the first bad step to show how it hides
+// both an unstarted request and a refusal already on its way.
+model silence_hides_a_short_hello {
+    ..observing_hello;
+    next = HelloProbe::quiet_before;
+    step_properties = [];
+    invariants = [HelloProbe::no_hidden_late_rejection];
+    expect = invariant(HelloProbe::no_hidden_late_rejection);
+}
+model silence_hides_a_prompt_rejection {
+    ..silence_hides_a_short_hello;
+    invariants = [HelloProbe::no_hidden_prompt_rejection];
+    expect = invariant(HelloProbe::no_hidden_prompt_rejection);
+}
+model silence_hides_an_agent_denial {
+    ..silence_hides_a_short_hello;
+    invariants = [HelloProbe::no_hidden_denial];
+    expect = invariant(HelloProbe::no_hidden_denial);
+}
+model silence_breaks_the_deadline {
+    ..silence_hides_a_short_hello;
+    invariants = [HelloProbe::only_two_seconds_match];
+    expect = invariant(HelloProbe::only_two_seconds_match);
+}
+model post_tick_silence_breaks_the_deadline {
+    ..silence_breaks_the_deadline;
+    next = HelloProbe::quiet_after;
 }
 
 model a_late_cli_can_match {
@@ -1878,17 +2082,45 @@ model a_late_cli_can_match {
     invariants = [HelloProbe::no_late_cli_matches];
     expect = invariant(HelloProbe::no_late_cli_matches);
 }
-
 model a_late_cli_catches_a_short_hello {
     ..observing_hello;
     invariants = [HelloProbe::no_short_hello_is_caught];
     expect = invariant(HelloProbe::no_short_hello_is_caught);
 }
-
 model a_late_cli_catches_a_long_hello {
     ..observing_hello;
     invariants = [HelloProbe::no_long_hello_is_caught];
     expect = invariant(HelloProbe::no_long_hello_is_caught);
+}
+model a_late_agent_waits {
+    ..observing_hello;
+    invariants = [HelloProbe::no_agent_waits];
+    expect = invariant(HelloProbe::no_agent_waits);
+}
+model a_late_agent_needs_approval {
+    ..observing_hello;
+    invariants = [HelloProbe::no_agent_is_denied];
+    expect = invariant(HelloProbe::no_agent_is_denied);
+}
+model a_late_agent_catches_a_short_hello {
+    ..observing_hello;
+    invariants = [HelloProbe::no_agent_is_too_old];
+    expect = invariant(HelloProbe::no_agent_is_too_old);
+}
+model a_missing_request_times_out {
+    ..observing_hello;
+    invariants = [HelloProbe::no_missing_arrival];
+    expect = invariant(HelloProbe::no_missing_arrival);
+}
+model a_crashed_cli_fails {
+    ..observing_hello;
+    invariants = [HelloProbe::no_early_crash];
+    expect = invariant(HelloProbe::no_early_crash);
+}
+model a_missing_recheck_times_out {
+    ..observing_hello;
+    invariants = [HelloProbe::no_missing_recheck];
+    expect = invariant(HelloProbe::no_missing_recheck);
 }
 
 // ─── The shipped code ────────────────────────────────────────────────────────
