@@ -39,7 +39,7 @@ const RESTS = "No turn is about to start.";
 
 export function Uncleared({ tab }: { tab: UnclearedView }) {
   const { view, seen, now, api } = useLive();
-  const { agentId, states, clear, clearing, failed } = tab;
+  const { agentId, states, clear, clearSeq, clearing, failed } = tab;
   const deletes = "state" in clear && clear.state === "dirty";
   const settling = settlingMs(tab, seen, now);
   const host = agentId.slice(0, agentId.indexOf(":"));
@@ -64,7 +64,7 @@ export function Uncleared({ tab }: { tab: UnclearedView }) {
           {isOnline(view, host) ? "Clearing…" : `Will be cleared once ${host} is online again.`}
         </p>
       ) : (
-        <Decision key={JSON.stringify(clear)}
+        <Decision key={JSON.stringify([clear, clearSeq])}
           blocked={settling > 0 ? `Normal for a moment. Stuck in ${Math.ceil(settling / 1_000)}s.` : null}
           choices={[{
             id: "clear", label: "Clear", shortcut: "c", checks: deletes ? [RESTS] : [EMPTY, RESTS], run: () => api.clear(clear),

@@ -1,0 +1,1746 @@
+// Clearing a tab from ono-web, and asking again after it failed.
+//
+// This file describes the design. It has histories and answers that no test can see, so it is not driven.
+// What a test can see of the same rules is in specs/clear-retry-view.spock.
+//
+// A person ticks boxes and confirms. ono-worker stores the clear and sends it to onod. onod empties the composer
+// and answers. The page hears of it in two ways that race: the answer to its own request, and the next view.
+// A view replaces the one before it, so the page can miss any of them (account.ts:132, connection.ts:155).
+//
+// Shipped, `Decision` ends at "Sent." and leaves that only when its row goes, shows `clearing`, or names
+// something else. A page that misses `clearing` stays there for good.
+//
+// The rules under test:
+//   COUNT     ono-worker counts the clears that it accepted for a session, and the view has the count.
+//   KEY       `Decision` has the count in its key. A view after an accepted clear is thus always another Decision.
+//   CLEARING  a row is being cleared if a pending clear names its attempt, or its hold if no attempt is in question.
+//   GUARD     a failure counts only for the dirty attempt that is in the tab.
+//   WIPE      a new clear takes back a failure only if it names that attempt.
+//   REPLAY    a clear without an answer is sent again on each connection.
+//
+// From onod (crates/onod/src), as shipped:
+//   - It says what has changed in the tab before it answers (log/mod.rs:160).
+//   - What it says while there is no connection is lost: a connection begins with an empty list (log/mod.rs:251).
+//   - It goes on emptying while there is no connection. A restart forgets it (delivery/mod.rs:366).
+//   - It fails a clear when it loses sight of the tab (held.rs:72), and at once while it cannot see it (held.rs:198).
+//   - A second clear with another key makes the first one fail (held.rs:177). One with the same key changes nothing.
+//   - It lifts the hold of a clear at once, also when the attempt has to wait (held.rs:192).
+//   - A clear that does not say in which state the attempt is means it in either state (held.rs:164).
+//
+// The worker forgets what onod knows while it is offline (account.ts:419). So a clear that is stored meanwhile does not
+// say the state, and is another clear than the same one from before. The row's own key changes as well, and with it
+// what the page says that will happen, so an open question closes.
+//
+// Not here: the minute that a submitted attempt settles, other sessions' rows, and a tab that ends or is replaced.
+
+type Id = 1..=2;
+
+type Attempt =
+    | NoAttempt
+    | Submitted(Id)
+    | Dirty(Id)
+
+// What keeps a tab from taking a prompt. 0 is no hold.
+struct Tab {
+    attempt: Attempt,
+    hold: 0..=2,
+}
+
+// What a clear names, and what a row offers to clear. Without a state the attempt is written as dirty.
+struct Key {
+    attempt: Attempt,
+    hold: 0..=2,
+    says_state: Bool,
+}
+
+type Report =
+    | Shows(Attempt)
+    | Holds(Id)
+    | FreesAttempt(Attempt)
+    | FreesHold(Id)
+    | Cleared(Key)
+    | Failed(Key)
+    | Snapshot(Tab)
+
+type DecisionKey =
+// Shipped.
+    | ClearOnly
+    | ClearAndFailed
+    | CountOnly
+    | ClearAndCount
+
+type Counted =
+    | WhenAccepted
+    // Once for a pending clear that is answered while its row is there.
+    | WhenAnswered
+    // One count for all sessions.
+    | ForEverybody
+
+type Clearing =
+// Shipped.
+    | AnyOfTheSession
+    | AnyPart
+    // An attempt only for an attempt, and a hold only for a clear without one.
+    | SameKind
+    | ItsRow
+
+type FailureGuard =
+// Shipped.
+    | NoGuard
+    | IfNoneYet
+    | IfInTheTab
+
+const KEY: DecisionKey;
+const COUNT: Counted;
+const CLEARING: Clearing;
+const GUARD: FailureGuard;
+const WIPE_ONLY_ITS_OWN: Bool;
+const REPLAY: Bool;
+// Goes back to the button when a view says `failed`, without forgetting the request that is under way.
+const RESET_ON_FAILED: Bool;
+const SAYS_SENT: Bool;
+const START: Tab;
+// How often this page confirms, and how many clears come from other pages.
+const ASKS: Int;
+const OTHERS: Int;
+// How often the connection drops or onod loses sight of the tab.
+const DROPS: Int;
+// Whether another attempt can take the place of the first, and holds can come.
+const ATTEMPTS: Int;
+const HOLDS: Int;
+// An onod without `recovery` does not say in which state an attempt is.
+const KNOWS_STATES: Bool;
+// The protocol allows what the shipped onod does not do: failures that come twice or late, or for what is not dirty.
+const LOOSE: Bool;
+// It fails every clear at once, as `isStubborn` in the tests' onod does.
+const STUBBORN: Bool;
+const NOTHING: Key = Key { attempt: NoAttempt, hold: 0, says_state: false };
+
+fn id_of(a: Attempt) -> Int {
+    match a {
+        NoAttempt => 0,
+        Submitted(n) => n,
+        Dirty(n) => n,
+    }
+}
+
+// A key for this. `knows` is whether the worker knows that onod tells states apart.
+fn key_for(attempt: Attempt, hold: Int, knows: Bool) -> Key {
+    Key {
+        attempt: if knows || attempt == NoAttempt { attempt } else { Dirty(id_of(attempt)) },
+        hold,
+        says_state: knows && attempt != NoAttempt,
+    }
+}
+
+fn names_attempt(k: Key, a: Attempt) -> Bool {
+    a != NoAttempt && id_of(k.attempt) == id_of(a) && (k.says_state ==> k.attempt == a)
+}
+
+fn names_hold(k: Key, hold: Int) -> Bool {
+    hold != 0 && k.hold == hold
+}
+
+fn all_of(keys: Seq<Key>) -> Set<Key> {
+    {keys[i] for i in 0..keys.len()}
+}
+
+fn without(keys: Seq<Key>, k: Key) -> Seq<Key> {
+    if keys.len() == 0 {
+        []
+    } else if keys.head() == k {
+        keys.tail()
+    } else {
+        [keys.head()] ++ without(keys.tail(), k)
+    }
+}
+
+// What a view says about the row.
+struct View {
+    attempt: Attempt,
+    hold: 0..=2,
+    online: Bool,
+    clearing: Bool,
+    failed: Bool,
+    count: Int,
+}
+
+impl View {
+    fn has_row(self) -> Bool {
+        self.attempt != NoAttempt || self.hold != 0
+    }
+
+    fn key(self) -> Key {
+        key_for(self.attempt, self.hold, KNOWS_STATES && self.online)
+    }
+
+    fn has_decision(self) -> Bool {
+        self.has_row() && !self.clearing
+    }
+
+    // Whether React keeps the Decision of `self` for `next`.
+    fn same_decision(self, next: View) -> Bool {
+        match KEY {
+            ClearOnly => self.key() == next.key(),
+            ClearAndFailed => self.key() == next.key() && self.failed == next.failed,
+            CountOnly => self.count == next.count,
+            ClearAndCount => self.key() == next.key() && self.count == next.count,
+        }
+    }
+}
+
+// ono-otp's state, as far as it is about clears.
+struct Worker {
+    attempt: Attempt,
+    hold: 0..=2,
+    online: Bool,
+    // In the order in which they were accepted.
+    pending: Seq<Key>,
+    failed: 0..=2,
+    count: Int,
+}
+
+impl Worker {
+    fn is_meant(self, k: Key) -> Bool {
+        let attempt = names_attempt(k, self.attempt);
+        let hold = names_hold(k, self.hold);
+        match CLEARING {
+            AnyOfTheSession => true,
+            AnyPart => attempt || hold,
+            SameKind => attempt || k.attempt == NoAttempt && hold,
+            ItsRow => if k.attempt != NoAttempt && self.attempt != NoAttempt {
+                attempt
+            } else {
+                hold
+            },
+        }
+    }
+
+    fn view(self) -> View {
+        let has_row = self.attempt != NoAttempt || self.hold != 0;
+        let clearing = has_row
+        && exists k in all_of(self.pending) {
+            self.is_meant(k)
+        };
+        View {
+            attempt: self.attempt,
+            hold: self.hold,
+            online: self.online,
+            clearing,
+            failed: !clearing && self.failed != 0 && self.attempt == Dirty(self.failed),
+            count: self.count,
+        }
+    }
+
+    // Only what is still there. NOTHING is a refusal.
+    fn meaning(self, asked: Key) -> Key {
+        key_for(
+            if names_attempt(asked, self.attempt) { self.attempt } else { NoAttempt },
+            if names_hold(asked, self.hold) { self.hold } else { 0 },
+            KNOWS_STATES && self.online,
+        )
+    }
+
+    fn accept(self, k: Key) -> Worker {
+        let is_own = k.attempt != NoAttempt && self.failed == id_of(k.attempt);
+        Worker {
+            ..self,
+            pending: if k in all_of(self.pending) { self.pending } else { self.pending.push(k) },
+            failed: if is_own || !WIPE_ONLY_ITS_OWN { 0 } else { self.failed },
+            count: if COUNT == WhenAnswered { self.count } else { self.count + 1 },
+        }
+    }
+
+    fn lift(self, k: Key) -> Worker {
+        Worker {
+            ..self,
+            attempt: if names_attempt(k, self.attempt) { NoAttempt } else { self.attempt },
+            hold: if names_hold(k, self.hold) { 0 } else { self.hold },
+            failed:
+                if k.attempt != NoAttempt && self.failed == id_of(k.attempt) {
+                    0
+                } else {
+                    self.failed
+                },
+        }
+    }
+
+    // It is answered. What that changes in the tab comes after this.
+    fn answered(self, k: Key) -> Worker {
+        let ends = COUNT == WhenAnswered && k in all_of(self.pending) && self.is_meant(k);
+        Worker {
+            ..self,
+            pending: without(self.pending, k),
+            count: if ends { self.count + 1 } else { self.count },
+        }
+    }
+
+    fn fail(self, k: Key) -> Worker {
+        let counts = k.attempt != NoAttempt
+        && (
+            match GUARD {
+                NoGuard => true,
+                IfNoneYet => self.failed == 0,
+                IfInTheTab => names_attempt(k, self.attempt)
+                && self.attempt == Dirty(id_of(self.attempt)),
+            }
+        );
+        Worker {
+            ..self.answered(k),
+            failed: if counts { id_of(k.attempt) } else { self.failed },
+        }
+    }
+
+    fn hear(self, r: Report) -> Worker {
+        match r {
+            Shows(a) => Worker {
+                ..self,
+                attempt: a,
+            },
+            Holds(h) => Worker {
+                ..self,
+                hold: h,
+            },
+            FreesAttempt(a) => self.lift(key_for(a, 0, KNOWS_STATES)),
+            FreesHold(h) => self.lift(key_for(NoAttempt, h, false)),
+            Cleared(k) => self.answered(k).lift(k),
+            Failed(k) => self.fail(k),
+            Snapshot(tab) => Worker {
+                ..self,
+                attempt: tab.attempt,
+                hold: tab.hold,
+            },
+        }
+    }
+}
+
+// onod and the connection that it says things on.
+struct Onod {
+    attempt: Attempt,
+    hold: 0..=2,
+    emptying: Option<Key>,
+    sees_tab: Bool,
+    online: Bool,
+    up: Seq<Report>,
+}
+
+impl Onod {
+    fn say(self, reports: Seq<Report>) -> Onod {
+        if self.online {
+            Onod {
+                ..self,
+                up: self.up ++ reports,
+            }
+        } else {
+            self
+        }
+    }
+
+    fn clear_fails(self) -> Onod {
+        match self.emptying {
+            None => self,
+            Some(k) => Onod {
+                ..self,
+                emptying: None,
+            }.say([Failed(k)]),
+        }
+    }
+
+    fn take_clear(self, k: Key) -> Onod {
+        if STUBBORN { self.say([Failed(k)]) } else { self.carry_out(k) }
+    }
+
+    // `Log::clear` in held.rs.
+    fn carry_out(self, k: Key) -> Onod {
+        let waits = names_attempt(k, self.attempt) && self.attempt == Dirty(id_of(self.attempt));
+        let frees = names_attempt(k, self.attempt) && !waits;
+        let lifts = names_hold(k, self.hold);
+        let freed = Onod {
+            ..self,
+            attempt: if frees { NoAttempt } else { self.attempt },
+            hold: if lifts { 0 } else { self.hold },
+        }.say(if frees { [FreesAttempt(self.attempt)] } else { [] }).say(
+            if lifts { [FreesHold(self.hold)] } else { [] }
+        );
+        if !waits {
+            freed.say([Cleared(k)])
+        } else if !self.sees_tab {
+            freed.say([Failed(k)])
+        } else if self.emptying == Some(k) {
+            freed
+        } else {
+            Onod {
+                ..freed.clear_fails(),
+                emptying: Some(k),
+            }
+        }
+    }
+
+    // The attempt is out of the tab, whoever did it.
+    fn free(self) -> Onod {
+        let told = Onod {
+            ..self,
+            attempt: NoAttempt,
+            emptying: None,
+        }.say([FreesAttempt(self.attempt)]);
+        match self.emptying {
+            None => told,
+            Some(k) => told.say([Cleared(k)]),
+        }
+    }
+
+    fn take_all(self, keys: Seq<Key>) -> Onod {
+        if keys.len() == 0 { self } else { self.take_clear(keys.head()).take_all(keys.tail()) }
+    }
+}
+
+type Answer =
+    | Travels
+    | Done
+    | Refused
+    // The page hears an error. The worker may have stored the clear.
+    | NoAnswer
+
+type Step =
+// No Decision: no row, or one that is being cleared.
+    | Gone
+    | Idle
+    | Asking(Bool)
+    | Sending
+    | Sent
+    // Shows why, with the button.
+    | NotDone
+
+struct Page {
+    live: Bool,
+    // The last view it was given.
+    shown: View,
+    step: Step,
+    // The request of the Decision that is on the page.
+    request: Option<(Key, Answer)>,
+}
+
+// Nothing above reads this.
+struct History {
+    // What the boxes were ticked for.
+    ticked_for: Key,
+    // `done` was heard since the last view.
+    heard_done: Bool,
+    // The row has been `clearing` since the last view that the page was given.
+    was_clearing: Bool,
+    page_saw_clearing: Bool,
+    // Attempts of which the last that the worker heard is that a clear failed.
+    failed: Set<Id>,
+    // How often the worker heard so of the attempt in the tab. It stops at 2.
+    failures: 0..=2,
+    // onod answered, and nobody heard it.
+    answer_lost: Bool,
+    // A connection sent at least one clear again.
+    replayed: Bool,
+    stored_without_answer: Bool,
+    done_came_late: Bool,
+    failure_came_late: Bool,
+    was_away: Bool,
+}
+
+struct State {
+    worker: Worker,
+    onod: Onod,
+    page: Page,
+    // Requests whose Decision has gone, and those of other pages.
+    others: Set<Key>,
+    // What onod was ever asked.
+    asked: Set<Key>,
+    asks: Int,
+    others_asks: Int,
+    drops: Int,
+    attempts: 0..=2,
+    holds: 0..=2,
+    history: History,
+}
+
+impl State {
+    action init() -> State {
+        let worker = Worker {
+            attempt: START.attempt,
+            hold: START.hold,
+            online: true,
+            pending: [],
+            failed: 0,
+            count: 0,
+        };
+        State {
+            worker,
+            onod:
+                Onod {
+                    attempt: START.attempt,
+                    hold: START.hold,
+                    emptying: None,
+                    sees_tab: true,
+                    online: true,
+                    up: [],
+                },
+            page: Page { live: true, shown: worker.view(), step: Idle, request: None },
+            others: {},
+            asked: {},
+            asks: 0,
+            others_asks: 0,
+            drops: 0,
+            attempts: id_of(START.attempt),
+            holds: START.hold,
+            history:
+                History {
+                    ticked_for: NOTHING,
+                    heard_done: false,
+                    was_clearing: false,
+                    page_saw_clearing: false,
+                    failed: {},
+                    failures: 0,
+                    answer_lost: false,
+                    replayed: false,
+                    stored_without_answer: false,
+                    done_came_late: false,
+                    failure_came_late: false,
+                    was_away: false,
+                },
+        }
+    }
+
+    // ─── The page ────────────────────────────────────────────────────────────
+
+    // What the page becomes with this view. The same view again is not sent, and would change nothing.
+    fn sees(self, v: View) -> State {
+        let old = self.page;
+        if v == old.shown {
+            self
+        } else {
+            let stays = v.has_decision() && old.step != Gone && old.shown.same_decision(v);
+            let resets = RESET_ON_FAILED && v.failed && !old.shown.failed;
+            let leaves_behind: Set<Key> = match old.request {
+                Some((k, Travels)) => if stays { ({}) } else { ({k}) },
+                _ => ({}),
+            };
+            let is_late = match old.request {
+                Some((_, Done)) => !stays,
+                _ => false,
+            };
+            State {
+                ..self,
+                page:
+                    Page {
+                        ..old,
+                        shown: v,
+                        step:
+                            if !v.has_decision() {
+                                Gone
+                            } else if stays && !resets {
+                                old.step
+                            } else {
+                                Idle
+                            },
+                        request: if stays { old.request } else { None },
+                    },
+                others: self.others | leaves_behind,
+                history:
+                    History {
+                        ..self.history,
+                        heard_done: false,
+                        was_clearing: v.clearing,
+                        page_saw_clearing: self.history.page_saw_clearing || v.clearing,
+                        done_came_late: self.history.done_came_late || is_late,
+                    },
+            }
+        }
+    }
+
+    action view_arrives(self) -> State {
+        require self.page.live && self.worker.view() != self.page.shown;
+        self.sees(self.worker.view())
+    }
+
+    action viewer_leaves(self) -> State {
+        require self.page.live && !self.history.was_away && DROPS > 0;
+        Self {
+            ..self,
+            page:
+                Page {
+                    ..self.page,
+                    live: false,
+                },
+            history:
+                History {
+                    ..self.history,
+                    was_away: true,
+                },
+        }
+    }
+
+    // A new stream starts with the whole view.
+    action viewer_returns(self) -> State {
+        require !self.page.live;
+        let s = self.sees(self.worker.view());
+        Self {
+            ..s,
+            page:
+                Page {
+                    ..s.page,
+                    live: true,
+                },
+        }
+    }
+
+    action asks_first(self) -> State {
+        require self.page.live && (self.page.step == Idle || self.page.step == NotDone);
+        Self {
+            ..self,
+            page:
+                Page {
+                    ..self.page,
+                    step: Asking(false),
+                },
+        }
+    }
+
+    action ticks(self) -> State {
+        require self.page.step == Asking(false);
+        Self {
+            ..self,
+            page:
+                Page {
+                    ..self.page,
+                    step: Asking(true),
+                },
+            history:
+                History {
+                    ..self.history,
+                    ticked_for: self.page.shown.key(),
+                },
+        }
+    }
+
+    action confirms(self) -> State {
+        require self.page.live && self.page.step == Asking(true) && self.asks < ASKS;
+        Self {
+            ..self,
+            page:
+                Page {
+                    ..self.page,
+                    step: Sending,
+                    request: Some((self.page.shown.key(), Travels)),
+                },
+            asks: self.asks + 1,
+        }
+    }
+
+    action answer_arrives(self) -> State {
+        require let Some((_, answer)) = self.page.request;
+        require answer != Travels;
+        let step = match answer {
+            Done => if SAYS_SENT { Sent } else { Idle },
+            _ => NotDone,
+        };
+        Self {
+            ..self,
+            page:
+                Page {
+                    ..self.page,
+                    step,
+                    request: None,
+                },
+            history:
+                History {
+                    ..self.history,
+                    heard_done: self.history.heard_done || answer == Done,
+                },
+        }
+    }
+
+    // Another page, which can show an older view. It names an attempt, a hold or both.
+    action another_page_asks(self, k: Key) -> State {
+        require self.others_asks < OTHERS && !(k in self.others);
+        Self {
+            ..self,
+            others: self.others | {k},
+            others_asks: self.others_asks + 1,
+        }
+    }
+
+    // ─── ono-worker ──────────────────────────────────────────────────────────
+
+    // Something has changed in the worker.
+    fn noted(self, worker: Worker) -> State {
+        State {
+            ..self,
+            worker,
+            history:
+                History {
+                    ..self.history,
+                    was_clearing: self.history.was_clearing || worker.view().clearing,
+                },
+        }
+    }
+
+    // Stores a clear and sends it, also if it is pending already. Does nothing if it is refused.
+    fn stores(self, asked: Key) -> State {
+        let k = self.worker.meaning(asked);
+        if k == NOTHING {
+            self
+        } else {
+            let s = self.noted(self.worker.accept(k));
+            State {
+                ..s,
+                onod: if self.onod.online { self.onod.take_clear(k) } else { self.onod },
+                asked: self.asked | {k},
+                history:
+                    History {
+                        ..s.history,
+                        failed: s.history.failed - {id_of(k.attempt)},
+                    },
+            }
+        }
+    }
+
+    action request_arrives(self, answer_is_lost: Bool) -> State {
+        require let Some((k, Travels)) = self.page.request;
+        let refused = self.worker.meaning(k) == NOTHING;
+        let s = self.stores(k);
+        let answer = if answer_is_lost { NoAnswer } else if refused { Refused } else { Done };
+        Self {
+            ..s,
+            page:
+                Page {
+                    ..s.page,
+                    request: Some((k, answer)),
+                },
+            history:
+                History {
+                    ..s.history,
+                    stored_without_answer:
+                        s.history.stored_without_answer || answer_is_lost && !refused,
+                },
+        }
+    }
+
+    action request_is_lost(self) -> State {
+        require let Some((k, Travels)) = self.page.request;
+        Self {
+            ..self,
+            page:
+                Page {
+                    ..self.page,
+                    request: Some((k, NoAnswer)),
+                },
+        }
+    }
+
+    action other_request_arrives(self, k: Key) -> State {
+        require k in self.others;
+        let s = self.stores(k);
+        Self {
+            ..s,
+            others: s.others - {k},
+        }
+    }
+
+    // A clear in another tab, which has a row of its own.
+    action another_tab_is_cleared(self) -> State {
+        require COUNT == ForEverybody && self.worker.count < ASKS;
+        self.noted(Worker {
+            ..self.worker,
+            count: self.worker.count + 1,
+        })
+    }
+
+    action worker_hears(self) -> State {
+        require self.onod.up.len() > 0;
+        let r = self.onod.up.head();
+        let worker = self.worker.hear(r);
+        let s = self.noted(worker);
+        let shown = id_of(worker.attempt);
+        let fails = match r {
+            Failed(k) => names_attempt(k, worker.attempt) && worker.attempt == Dirty(shown),
+            _ => false,
+        };
+        let failed = match r {
+            Failed(_) => if fails { s.history.failed | {shown} } else { s.history.failed },
+            FreesAttempt(a) => s.history.failed - {id_of(a)},
+            Cleared(k) => s.history.failed - {id_of(k.attempt)},
+            _ => s.history.failed,
+        };
+        let is_late = match r {
+            Failed(k) => k.attempt != NoAttempt
+            && shown in self.history.failed
+            && id_of(k.attempt) != shown,
+            _ => false,
+        };
+        Self {
+            ..s,
+            onod:
+                Onod {
+                    ..self.onod,
+                    up: self.onod.up.tail(),
+                },
+            history:
+                History {
+                    ..s.history,
+                    failed,
+                    failures:
+                        if fails && s.history.failures < 2 {
+                            s.history.failures + 1
+                        } else {
+                            s.history.failures
+                        },
+                    failure_came_late: s.history.failure_came_late || is_late,
+                },
+        }
+    }
+
+    // ─── onod and the tab ────────────────────────────────────────────────────
+
+    // onod does something, unless the worker is far behind.
+    fn onod_does(self, onod: Onod) -> State {
+        let answers = self.onod.emptying != None && onod.emptying == None;
+        State {
+            ..self,
+            onod,
+            history:
+                History {
+                    ..self.history,
+                    answer_lost: self.history.answer_lost || answers && !self.onod.online,
+                },
+        }
+    }
+
+    fn has_room(self) -> Bool {
+        self.onod.up.len() < 3
+    }
+
+    action composer_is_empty(self) -> State {
+        require self.has_room() && self.onod.emptying != None;
+        self.onod_does(self.onod.free())
+    }
+
+    action composer_stays_full(self) -> State {
+        require self.has_room() && self.onod.emptying != None;
+        self.onod_does(self.onod.clear_fails())
+    }
+
+    action onod_loses_sight(self) -> State {
+        require self.has_room() && self.onod.sees_tab && self.drops < DROPS;
+        let s = self.onod_does(Onod {
+            ..self.onod,
+            sees_tab: false,
+        }.clear_fails());
+        Self {
+            ..s,
+            drops: self.drops + 1,
+        }
+    }
+
+    action onod_sees_again(self) -> State {
+        require !self.onod.sees_tab;
+        Self {
+            ..self,
+            onod:
+                Onod {
+                    ..self.onod,
+                    sees_tab: true,
+                },
+        }
+    }
+
+    // Its turn ended, or its prompt was taken after all.
+    action attempt_frees_itself(self) -> State {
+        require self.has_room() && self.onod.attempt != NoAttempt && (ATTEMPTS > 1 || HOLDS > 0);
+        self.onod_does(self.onod.free())
+    }
+
+    action next_attempt(self) -> State {
+        require self.has_room() && self.onod.attempt == NoAttempt && self.attempts < ATTEMPTS;
+        let a = Dirty(self.attempts + 1);
+        Self {
+            ..self,
+            onod:
+                Onod {
+                    ..self.onod,
+                    attempt: a,
+                }.say([Shows(a)]),
+            attempts: self.attempts + 1,
+        }
+    }
+
+    // A person settled it, or it was given up on.
+    action submitted_turns_dirty(self) -> State {
+        require self.has_room();
+        require let Submitted(n) = self.onod.attempt;
+        Self {
+            ..self,
+            onod:
+                Onod {
+                    ..self.onod,
+                    attempt: Dirty(n),
+                }.say([FreesAttempt(Submitted(n)), Shows(Dirty(n))]),
+        }
+    }
+
+    action hold_is_set(self) -> State {
+        require self.has_room() && self.onod.hold == 0 && self.holds < HOLDS;
+        let h = self.holds + 1;
+        Self {
+            ..self,
+            onod:
+                Onod {
+                    ..self.onod,
+                    hold: h,
+                }.say([Holds(h)]),
+            holds: h,
+        }
+    }
+
+    action hold_is_lifted(self) -> State {
+        require self.has_room() && self.onod.hold != 0;
+        Self {
+            ..self,
+            onod:
+                Onod {
+                    ..self.onod,
+                    hold: 0,
+                }.say([FreesHold(self.onod.hold)]),
+        }
+    }
+
+    // ─── The connection ──────────────────────────────────────────────────────
+
+    // Only the host goes offline in the worker. What was on its way is lost.
+    action connection_drops(self, restarts: Bool) -> State {
+        require self.onod.online && self.drops < DROPS;
+        let onod = Onod {
+            ..self.onod,
+            online: false,
+            up: [],
+        };
+        let is_lost = exists i in 0..self.onod.up.len() {
+            match self.onod.up[i] {
+                Failed(_) => true,
+                Cleared(_) => true,
+                _ => false,
+            }
+        };
+        Self {
+            ..self,
+            worker:
+                Worker {
+                    ..self.worker,
+                    online: false,
+                },
+            onod:
+                if restarts {
+                    Onod {
+                        ..onod,
+                        emptying: None,
+                        sees_tab: false,
+                    }
+                } else {
+                    onod
+                },
+            drops: self.drops + 1,
+            history:
+                History {
+                    ..self.history,
+                    answer_lost: self.history.answer_lost || is_lost,
+                },
+        }
+    }
+
+    // onod says what the tab is like, and then hears again what has no answer.
+    action connection_returns(self) -> State {
+        require !self.onod.online;
+        let tab = Tab { attempt: self.onod.attempt, hold: self.onod.hold };
+        let onod = Onod {
+            ..self.onod,
+            online: true,
+            up: [Snapshot(tab)],
+        };
+        let again: Seq<Key> = if REPLAY { self.worker.pending } else { [] };
+        Self {
+            ..self,
+            worker:
+                Worker {
+                    ..self.worker,
+                    online: true,
+                },
+            onod: onod.take_all(again),
+            history:
+                History {
+                    ..self.history,
+                    replayed: self.history.replayed || again.len() > 0,
+                },
+        }
+    }
+
+    // ─── What only the protocol allows ───────────────────────────────────────
+
+    action failure_comes_again(self, k: Key) -> State {
+        require LOOSE && self.onod.online && self.onod.up.len() < 2 && k in self.asked;
+        Self {
+            ..self,
+            onod: self.onod.say([Failed(k)]),
+        }
+    }
+
+    // It said that it was cleared, and shows the same attempt again.
+    action cleared_attempt_returns(self) -> State {
+        require LOOSE && !KNOWS_STATES && self.has_room();
+        require self.onod.attempt == NoAttempt && self.attempts == 1;
+        Self {
+            ..self,
+            onod:
+                Onod {
+                    ..self.onod,
+                    attempt: Dirty(1),
+                }.say([Shows(Dirty(1))]),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.view_arrives(),
+            self.viewer_leaves(),
+            self.viewer_returns(),
+            self.asks_first(),
+            self.ticks(),
+            self.confirms(),
+            self.answer_arrives(),
+            any k in {
+                key_for(a, h, knows) for a in {NoAttempt, START.attempt, Dirty(1), Dirty(2)},
+                h in {0, 1},
+                knows in {KNOWS_STATES, false} if a != NoAttempt || h != 0
+            } {
+                self.another_page_asks(k)
+            },
+            any lost in {true, false} {
+                self.request_arrives(lost)
+            },
+            self.request_is_lost(),
+            any k in self.others {
+                self.other_request_arrives(k)
+            },
+            self.another_tab_is_cleared(),
+            self.worker_hears(),
+            self.composer_is_empty(),
+            self.composer_stays_full(),
+            self.onod_loses_sight(),
+            self.onod_sees_again(),
+            self.attempt_frees_itself(),
+            self.next_attempt(),
+            self.submitted_turns_dirty(),
+            self.hold_is_set(),
+            self.hold_is_lifted(),
+            any restarts in {true, false} {
+                self.connection_drops(restarts)
+            },
+            self.connection_returns(),
+            any k in self.asked {
+                self.failure_comes_again(k)
+            },
+            self.cleared_attempt_returns(),
+        }
+    }
+
+    // ─── What must hold ──────────────────────────────────────────────────────
+
+    // Whatever the page has missed, "Sent." is over with the next view. It does not wait for a certain one.
+    fn sent_ends_with_the_next_view(self) -> Bool {
+        self.page.step == Sent ==> self.sees(self.worker.view()).page.step != Sent
+    }
+
+    // The button does not come back between `done` and the view that has the clear.
+    fn an_accepted_clear_is_not_offered_again(self) -> Bool {
+        self.history.heard_done ==> self.page.step == Sent
+    }
+
+    fn ticks_are_for_what_is_shown(self) -> Bool {
+        self.page.step == Asking(true) ==> self.history.ticked_for == self.page.shown.key()
+    }
+
+    // A question stays open unless its row was being cleared, which closes it also if the page sees it.
+    fn ticks_are_not_lost_for_nothing(self) -> Bool {
+        let v = self.worker.view();
+        let same = v.has_decision()
+        && v.key() == self.page.shown.key()
+        && !self.history.was_clearing;
+        self.page.step == Asking(true) && same ==> self.sees(v).page.step == Asking(true)
+    }
+
+    fn a_failure_is_shown_while_it_is_true(self) -> Bool {
+        let v = self.worker.view();
+        let is_true = exists n in self.history.failed {
+            v.attempt == Dirty(n)
+        };
+        v.has_decision() ==> v.failed == is_true
+    }
+
+    // "Clearing…" is about this row: no clear of an older attempt hides the button of a newer one.
+    fn clearing_is_about_this_row(self) -> Bool {
+        let v = self.worker.view();
+        v.clearing
+        ==> exists k in all_of(self.worker.pending) {
+            if k.attempt != NoAttempt && v.attempt != NoAttempt {
+                names_attempt(k, v.attempt)
+            } else {
+                names_hold(k, v.hold)
+            }
+        }
+    }
+
+    // If all that the row shows has been asked for, it does not ask for it again.
+    fn what_was_asked_for_is_clearing(self) -> Bool {
+        let v = self.worker.view();
+        let covers = exists k in all_of(self.worker.pending) {
+            (v.attempt == NoAttempt || names_attempt(k, v.attempt))
+            && (v.hold == 0 || names_hold(k, v.hold))
+        };
+        v.has_row() && covers ==> v.clearing
+    }
+
+    // While there is a connection, every pending clear is being worked on or has its answer on the way.
+    fn a_pending_clear_gets_an_answer(self) -> Bool {
+        self.onod.online
+        ==> all k in all_of(self.worker.pending) {
+            self.onod.emptying == Some(k)
+            || exists i in 0..self.onod.up.len() {
+                self.onod.up[i] == Cleared(k) || self.onod.up[i] == Failed(k)
+            }
+        }
+    }
+
+    // A connection that goes takes nothing out of the worker.
+    fn a_drop_changes_only_the_connection(self, next: State) -> Bool {
+        self.onod.online
+        && !next.onod.online
+        ==> next.worker == Worker {
+            ..self.worker,
+            online: false,
+        }
+    }
+
+    // ─── What must happen in the end ─────────────────────────────────────────
+
+    // Neither "Sending…" nor "Sent." stays.
+    fn the_page_goes_on() -> Temporal {
+        leads_to(
+            fn(s: State) {
+                s.page.step == Sending || s.page.step == Sent
+            },
+            fn(s: State) {
+                s.page.step == Idle || s.page.step == NotDone || s.page.step == Gone
+            },
+        )
+    }
+
+    // Nor does "Clearing…".
+    fn every_clear_ends() -> Temporal {
+        leads_to(
+            fn(s: State) {
+                s.worker.pending.len() > 0
+            },
+            fn(s: State) {
+                s.worker.pending.len() == 0
+            },
+        )
+    }
+
+    // ─── Witnesses: each of these has to be reachable ────────────────────────
+
+    fn names_all_of_the_start(k: Key) -> Bool {
+        names_attempt(k, START.attempt) == (START.attempt != NoAttempt) && k.hold == START.hold
+    }
+
+    fn pends_all_of_the_start(self) -> Bool {
+        exists k in all_of(self.worker.pending) {
+            State::names_all_of_the_start(k)
+        }
+    }
+
+    fn can_ask_again(self) -> Bool {
+        self.page.live
+        && self.page.step == Idle
+        && self.page.shown == self.worker.view()
+        && self.worker.pending.len() == 0
+    }
+
+    fn no_second_failure_unseen(self) -> Bool {
+        !(
+            self.can_ask_again()
+            && self.worker.count == 2
+            && self.history.failures == 2
+            && self.page.shown.failed
+            && !self.history.page_saw_clearing
+        )
+    }
+
+    fn no_view_before_done(self) -> Bool {
+        !(self.history.done_came_late && self.can_ask_again() && self.page.shown.failed)
+    }
+
+    fn no_failure_of_both(self) -> Bool {
+        !(
+            self.can_ask_again()
+            && self.page.shown.failed
+            && self.page.shown.hold == 0
+            && START.hold != 0
+            && exists k in self.asked {
+                State::names_all_of_the_start(k)
+            }
+            && !self.history.page_saw_clearing
+        )
+    }
+
+    // The answer was lost with the connection, the clear was sent again, and that one worked.
+    fn no_replay_that_works(self) -> Bool {
+        !(
+            self.history.answer_lost
+            && self.history.replayed
+            && self.onod.online
+            && self.onod.up.len() == 0
+            && self.worker.pending.len() == 0
+            && !self.worker.view().has_row()
+            && self.attempts == 1
+            && self.page.step == Gone
+            && self.worker.count == 1
+        )
+    }
+
+    fn no_replay_that_fails(self) -> Bool {
+        !(
+            self.history.answer_lost
+            && self.history.replayed
+            && self.can_ask_again()
+            && self.page.shown.failed
+            && self.worker.count == 1
+        )
+    }
+
+    // onod has not heard of it, and the page waits for the machine.
+    fn no_clear_stored_while_offline(self) -> Bool {
+        !(
+            !self.onod.online
+            && self.page.shown.clearing
+            && self.onod.attempt == Dirty(1)
+            && self.onod.sees_tab
+            && self.onod.emptying == None
+            && !self.history.answer_lost
+        )
+    }
+
+    // The page was told of no answer, though the clear was stored, and it was asked for again.
+    fn no_retry_after_no_answer(self) -> Bool {
+        !(
+            self.history.stored_without_answer
+            && self.can_ask_again()
+            && self.worker.count == 2
+            && self.page.shown.failed
+            && !self.history.page_saw_clearing
+        )
+    }
+
+    fn no_return_after_a_missed_failure(self) -> Bool {
+        !(
+            self.history.was_away && self.can_ask_again() && self.page.shown.failed
+            && !self.history.page_saw_clearing
+        )
+    }
+
+    fn no_late_failure(self) -> Bool {
+        !(self.history.failure_came_late && self.worker.view().failed)
+    }
+
+    // Accepted while nobody was connected, so without the state. onod empties the composer for it all the same.
+    fn no_emptying_without_the_state(self) -> Bool {
+        match self.onod.emptying {
+            None => true,
+            Some(k) => !(
+                !k.says_state && self.onod.online && self.worker.count == 1
+                && self.page.step == Gone
+            ),
+        }
+    }
+
+    // The same tab is asked for twice, before and after the connection went. Both keys wait for an answer.
+    fn no_two_keys_for_one_attempt(self) -> Bool {
+        !(
+            self.worker.pending.len() == 2
+            && self.worker.pending[0].attempt == self.worker.pending[1].attempt
+            && self.worker.pending[0].hold == self.worker.pending[1].hold
+            && self.worker.view().clearing
+            && self.onod.online
+        )
+    }
+
+    // Both were asked for, and the attempt went by itself. The hold is still to be lifted.
+    fn no_hold_left_of_both(self) -> Bool {
+        let v = self.worker.view();
+        !(
+            v.clearing && v.attempt == NoAttempt && v.hold == START.hold
+            && self.pends_all_of_the_start()
+        )
+    }
+
+    // Both were asked for, and another attempt took the place. The hold is the same.
+    fn no_newer_attempt_beside_the_hold(self) -> Bool {
+        let v = self.worker.view();
+        !(
+            v.has_decision() && v.attempt == Dirty(2) && v.hold == START.hold
+            && self.pends_all_of_the_start()
+        )
+    }
+
+    // A clear with another key took the place of one that was under way.
+    fn no_displaced_clear(self) -> Bool {
+        !(
+            self.worker.view().clearing
+            && self.worker.failed != 0
+            && self.worker.attempt == Dirty(self.worker.failed)
+            && self.history.failures == 1
+            && self.onod.emptying != None
+        )
+    }
+
+    // Only a hold was cleared, beside an attempt that had failed.
+    fn no_failure_beside_a_hold(self) -> Bool {
+        !(self.worker.view().failed && key_for(NoAttempt, 1, false) in self.asked)
+    }
+
+    // What was asked for is not dirty. It fails unseen, and nothing says that a composer was not empty.
+    fn no_failure_of_another_kind(self) -> Bool {
+        let v = self.page.shown;
+        !(
+            self.can_ask_again()
+            && self.worker.count == 1
+            && !v.failed
+            && v.attempt == START.attempt
+            && v.hold == START.hold
+            && all k in self.asked {
+                State::names_all_of_the_start(k)
+            }
+            && !self.history.page_saw_clearing
+            && self.attempts == id_of(START.attempt)
+            && self.holds == START.hold
+        )
+    }
+
+    fn no_attempt_that_returns(self) -> Bool {
+        !(
+            self.can_ask_again()
+            && self.asked.len() == 1
+            && self.worker.count == 1
+            && self.worker.attempt == Dirty(1)
+            && self.page.shown.hold == 0
+            && !self.history.page_saw_clearing
+            && self.history.failed == {}
+            && !self.history.replayed
+        )
+    }
+}
+
+// ─── The design ──────────────────────────────────────────────────────────────
+
+// One dirty attempt that another can replace, with the shipped onod and connections that drop.
+model clear_retry {
+    const KEY = ClearAndCount;
+    const COUNT = WhenAccepted;
+    const CLEARING = ItsRow;
+    const GUARD = IfInTheTab;
+    const WIPE_ONLY_ITS_OWN = true;
+    const REPLAY = true;
+    const RESET_ON_FAILED = false;
+    const SAYS_SENT = true;
+    const START = Tab { attempt: Dirty(1), hold: 0 };
+    const ASKS = 2;
+    const OTHERS = 0;
+    const DROPS = 1;
+    const ATTEMPTS = 2;
+    const HOLDS = 0;
+    const KNOWS_STATES = true;
+    const LOOSE = false;
+    const STUBBORN = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::sent_ends_with_the_next_view,
+        State::an_accepted_clear_is_not_offered_again,
+        State::ticks_are_for_what_is_shown,
+        State::ticks_are_not_lost_for_nothing,
+        State::a_failure_is_shown_while_it_is_true,
+        State::clearing_is_about_this_row,
+        State::what_was_asked_for_is_clearing,
+        State::a_pending_clear_gets_an_answer,
+    ];
+    step_properties = [State::a_drop_changes_only_the_connection];
+    deadlock = false;
+}
+
+// An attempt beside a hold. Each can go without the other, also while nobody is connected.
+model clear_retry_both {
+    ..clear_retry;
+    const START = Tab { attempt: Dirty(1), hold: 1 };
+    const HOLDS = 1;
+}
+
+// A hold comes beside the attempt, and another page clears one of them or both.
+model clear_retry_two_pages {
+    ..clear_retry;
+    const ASKS = 1;
+    const OTHERS = 1;
+    const HOLDS = 1;
+    const ATTEMPTS = 1;
+}
+
+// Only a hold, which another can replace.
+model clear_retry_held {
+    ..clear_retry;
+    const START = Tab { attempt: NoAttempt, hold: 1 };
+    const ATTEMPTS = 0;
+    const HOLDS = 2;
+}
+
+// An attempt that shows no turn, and can turn dirty before or after the clear.
+model clear_retry_submitted {
+    ..clear_retry;
+    const START = Tab { attempt: Submitted(1), hold: 0 };
+}
+
+// Failures that come late, twice, or for what is not dirty. The shipped onod sends none of them in this order.
+model clear_retry_loose {
+    ..clear_retry;
+    const LOOSE = true;
+    const DROPS = 0;
+}
+
+model clear_retry_loose_both {
+    ..clear_retry_both;
+    const LOOSE = true;
+    const DROPS = 0;
+}
+
+model clear_retry_stubborn_submitted {
+    ..clear_retry_submitted;
+    const DROPS = 0;
+    const LOOSE = true;
+    const STUBBORN = true;
+}
+
+model clear_retry_stubborn_held {
+    ..clear_retry_held;
+    const DROPS = 0;
+    const LOOSE = true;
+    const STUBBORN = true;
+}
+
+// An onod without `recovery`. Its keys do not tell a submitted attempt from a dirty one.
+model clear_retry_old_onod {
+    ..clear_retry_submitted;
+    const KNOWS_STATES = false;
+    const LOOSE = true;
+    const ATTEMPTS = 1;
+}
+
+// Once whatever is on its way arrives, and whoever went away comes back.
+model clear_retry_ends {
+    ..clear_retry;
+    const ASKS = 1;
+    const ATTEMPTS = 1;
+    invariants = [];
+    step_properties = [];
+    properties = [
+        State::the_page_goes_on,
+        State::every_clear_ends,
+    ];
+    fairness = [
+        weakly_fair(fn(s: State) { s.view_arrives() }),
+        weakly_fair(fn(s: State) { s.viewer_returns() }),
+        weakly_fair(
+            fn(s: State) {
+                any lost in {true, false} {
+                    s.request_arrives(lost)
+                }
+            }
+        ),
+        weakly_fair(fn(s: State) { s.answer_arrives() }),
+        weakly_fair(
+            fn(s: State) {
+                any k in s.others {
+                    s.other_request_arrives(k)
+                }
+            }
+        ),
+        weakly_fair(fn(s: State) { s.worker_hears() }),
+        weakly_fair(fn(s: State) { any { s.composer_is_empty(), s.composer_stays_full() } }),
+        weakly_fair(fn(s: State) { s.connection_returns() }),
+    ];
+}
+
+// ─── One rule broken at a time ───────────────────────────────────────────────
+
+// Shipped.
+model key_of_the_clear_only {
+    ..clear_retry;
+    const KEY = ClearOnly;
+    invariants = [State::sent_ends_with_the_next_view];
+    step_properties = [];
+    expect = invariant(State::sent_ends_with_the_next_view);
+}
+
+// It fails twice, so `failed` is true before and after.
+model key_of_clear_and_failed {
+    ..clear_retry;
+    const KEY = ClearAndFailed;
+    invariants = [State::sent_ends_with_the_next_view];
+    step_properties = [];
+    expect = invariant(State::sent_ends_with_the_next_view);
+}
+
+model key_of_the_count_only {
+    ..clear_retry;
+    const KEY = CountOnly;
+    invariants = [State::ticks_are_for_what_is_shown];
+    step_properties = [];
+    expect = invariant(State::ticks_are_for_what_is_shown);
+}
+
+// The view comes first, and then `done` for the request before it.
+model reset_when_it_failed {
+    ..clear_retry;
+    const KEY = ClearOnly;
+    const RESET_ON_FAILED = true;
+    invariants = [State::sent_ends_with_the_next_view];
+    step_properties = [];
+    expect = invariant(State::sent_ends_with_the_next_view);
+}
+
+model sent_is_not_said {
+    ..clear_retry;
+    const SAYS_SENT = false;
+    invariants = [State::an_accepted_clear_is_not_offered_again];
+    step_properties = [];
+    expect = invariant(State::an_accepted_clear_is_not_offered_again);
+}
+
+// The rule that the review asked for. onod lifts the attempt before it says `cleared`, so no row is left to count for.
+model counted_when_answered {
+    ..clear_retry_old_onod;
+    const COUNT = WhenAnswered;
+    invariants = [State::sent_ends_with_the_next_view];
+    step_properties = [];
+    expect = invariant(State::sent_ends_with_the_next_view);
+}
+
+model one_count_for_everybody {
+    ..clear_retry;
+    const COUNT = ForEverybody;
+    invariants = [State::ticks_are_not_lost_for_nothing];
+    step_properties = [];
+    expect = invariant(State::ticks_are_not_lost_for_nothing);
+}
+
+// Shipped.
+model any_failure_counts {
+    ..clear_retry_loose;
+    const GUARD = NoGuard;
+    invariants = [State::a_failure_is_shown_while_it_is_true];
+    step_properties = [];
+    expect = invariant(State::a_failure_is_shown_while_it_is_true);
+}
+
+model nothing_is_sent_again_and_it_waits {
+    ..clear_retry_ends;
+    const REPLAY = false;
+    properties = [State::every_clear_ends];
+    expect = property(State::every_clear_ends);
+}
+
+model the_page_waits_for_good {
+    ..clear_retry_ends;
+    const KEY = ClearOnly;
+    properties = [State::the_page_goes_on];
+    expect = property(State::the_page_goes_on);
+}
+
+model the_first_failure_counts {
+    ..clear_retry;
+    const GUARD = IfNoneYet;
+    invariants = [State::a_failure_is_shown_while_it_is_true];
+    step_properties = [];
+    expect = invariant(State::a_failure_is_shown_while_it_is_true);
+}
+
+// Shipped.
+model any_clear_takes_back_the_failure {
+    ..clear_retry_two_pages;
+    const WIPE_ONLY_ITS_OWN = false;
+    invariants = [State::a_failure_is_shown_while_it_is_true];
+    step_properties = [];
+    expect = invariant(State::a_failure_is_shown_while_it_is_true);
+}
+
+// Shipped.
+model clearing_is_of_the_session {
+    ..clear_retry;
+    const CLEARING = AnyOfTheSession;
+    invariants = [State::clearing_is_about_this_row];
+    step_properties = [];
+    expect = invariant(State::clearing_is_about_this_row);
+}
+
+model clearing_is_of_any_part {
+    ..clear_retry_both;
+    const CLEARING = AnyPart;
+    invariants = [State::clearing_is_about_this_row];
+    step_properties = [];
+    expect = invariant(State::clearing_is_about_this_row);
+}
+
+// The first version of this design.
+model clearing_is_of_the_same_kind {
+    ..clear_retry_both;
+    const CLEARING = SameKind;
+    invariants = [State::what_was_asked_for_is_clearing];
+    step_properties = [];
+    expect = invariant(State::what_was_asked_for_is_clearing);
+}
+
+model nothing_is_sent_again {
+    ..clear_retry;
+    const REPLAY = false;
+    invariants = [State::a_pending_clear_gets_an_answer];
+    step_properties = [];
+    expect = invariant(State::a_pending_clear_gets_an_answer);
+}
+
+// ─── What the models above do reach ──────────────────────────────────────────
+
+model a_second_failure_unseen {
+    ..clear_retry;
+    invariants = [State::no_second_failure_unseen];
+    step_properties = [];
+    expect = invariant(State::no_second_failure_unseen);
+}
+
+model a_view_before_done {
+    ..clear_retry;
+    invariants = [State::no_view_before_done];
+    step_properties = [];
+    expect = invariant(State::no_view_before_done);
+}
+
+model a_failure_of_both {
+    ..clear_retry_both;
+    invariants = [State::no_failure_of_both];
+    step_properties = [];
+    expect = invariant(State::no_failure_of_both);
+}
+
+model a_replay_that_works {
+    ..clear_retry;
+    invariants = [State::no_replay_that_works];
+    step_properties = [];
+    expect = invariant(State::no_replay_that_works);
+}
+
+model a_replay_that_fails {
+    ..clear_retry;
+    invariants = [State::no_replay_that_fails];
+    step_properties = [];
+    expect = invariant(State::no_replay_that_fails);
+}
+
+model a_clear_stored_while_offline {
+    ..clear_retry;
+    invariants = [State::no_clear_stored_while_offline];
+    step_properties = [];
+    expect = invariant(State::no_clear_stored_while_offline);
+}
+
+model a_retry_after_no_answer {
+    ..clear_retry;
+    invariants = [State::no_retry_after_no_answer];
+    step_properties = [];
+    expect = invariant(State::no_retry_after_no_answer);
+}
+
+model a_return_after_a_missed_failure {
+    ..clear_retry;
+    invariants = [State::no_return_after_a_missed_failure];
+    step_properties = [];
+    expect = invariant(State::no_return_after_a_missed_failure);
+}
+
+model a_late_failure {
+    ..clear_retry_loose;
+    invariants = [State::no_late_failure];
+    step_properties = [];
+    expect = invariant(State::no_late_failure);
+}
+
+model the_hold_is_left_of_both {
+    ..clear_retry_both;
+    invariants = [State::no_hold_left_of_both];
+    step_properties = [];
+    expect = invariant(State::no_hold_left_of_both);
+}
+
+model a_newer_attempt_beside_the_hold {
+    ..clear_retry_both;
+    invariants = [State::no_newer_attempt_beside_the_hold];
+    step_properties = [];
+    expect = invariant(State::no_newer_attempt_beside_the_hold);
+}
+
+model a_failure_beside_a_hold {
+    ..clear_retry_two_pages;
+    invariants = [State::no_failure_beside_a_hold];
+    step_properties = [];
+    expect = invariant(State::no_failure_beside_a_hold);
+}
+
+model a_submitted_attempt_that_fails {
+    ..clear_retry_stubborn_submitted;
+    invariants = [State::no_failure_of_another_kind];
+    step_properties = [];
+    expect = invariant(State::no_failure_of_another_kind);
+}
+
+model a_hold_that_fails {
+    ..clear_retry_stubborn_held;
+    invariants = [State::no_failure_of_another_kind];
+    step_properties = [];
+    expect = invariant(State::no_failure_of_another_kind);
+}
+
+model an_attempt_that_returns {
+    ..clear_retry_old_onod;
+    invariants = [State::no_attempt_that_returns];
+    step_properties = [];
+    expect = invariant(State::no_attempt_that_returns);
+}
+
+model a_displaced_clear {
+    ..clear_retry_two_pages;
+    invariants = [State::no_displaced_clear];
+    step_properties = [];
+    expect = invariant(State::no_displaced_clear);
+}
+
+model an_emptying_without_the_state {
+    ..clear_retry;
+    invariants = [State::no_emptying_without_the_state];
+    step_properties = [];
+    expect = invariant(State::no_emptying_without_the_state);
+}
+
+model two_keys_for_one_attempt {
+    ..clear_retry;
+    invariants = [State::no_two_keys_for_one_attempt];
+    step_properties = [];
+    expect = invariant(State::no_two_keys_for_one_attempt);
+}

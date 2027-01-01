@@ -282,6 +282,8 @@ export type State = {
   readonly pendingClears: readonly Clear[];
   // The attempt in a session's tab whose composer onod could not empty.
   readonly failedClears: ReadonlyMap<string, string>;
+  // How many clears of a session's tab were accepted. A view can be missed, so it says that one was asked for since the last.
+  readonly clearSeqs: ReadonlyMap<string, number>;
   // Since when onod has found text or a menu in a session's composer and pastes nothing.
   readonly refusals: ReadonlyMap<string, number>;
   readonly pendingConfirmations: readonly Unresolved[];

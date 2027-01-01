@@ -13,6 +13,7 @@ const rustDrives = find("crates/*/drive/*.spock");
 const slowSpecDrives = [
   "specs/adoption-and-rename.spock",
   "specs/assignment-block.spock",
+  "specs/clear-retry-view.spock",
   "specs/handoff-adapter.spock",
   "specs/handoff-answers.spock",
   "specs/handoff-entries.spock",
@@ -46,6 +47,7 @@ const designOnly = new Set([
   "specs/assignment.spock",
   "specs/background.spock",
   "specs/cancel.spock",
+  "specs/clear-retry.spock",
   "specs/closing.spock",
   "specs/composer.spock",
   "specs/delivery.spock",

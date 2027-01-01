@@ -112,11 +112,19 @@ const clear: Parse<Clear> = (value, at) => {
   return { session, hold };
 };
 
+const count: Parse<number> = (value, at) => {
+  const n = number(value, at);
+  if (!Number.isSafeInteger(n) || n < 0) throw new Malformed(`${at} must be a non-negative integer`);
+  return n;
+};
+
 const uncleared: Parse<UnclearedView> = (value, at) => {
   const get = fields(value, at);
   return {
     session: get("session", text), agentId: get("agentId", text), states: get("states", list(keyOf(TAB))),
     clear: get("clear", clear), clearing: get("clearing", flag), failed: get("failed", flag),
+    // An older worker does not count.
+    clearSeq: get("clearSeq", (found, where) => found === undefined ? 0 : count(found, where)),
   };
 };
 

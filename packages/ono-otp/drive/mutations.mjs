@@ -41,7 +41,7 @@ export const mutations = {
   retry_is_a_new_attempt: ["mailbox", "let pending = draft.next.inFlight.find(", "let pending = [].find("],
   settling_frees_the_tab: ["host", "gate(draft, key.session, gateOpen);", "gate(draft, key.session, true);"],
   any_clear_is_sent: ["host", "if (!first) return { code: \"stale_clear\", key: asked };\n  const key: Clear = second ? { ...first, ...second } : first;", "const key = asked;"],
-  any_clear_frees_the_tab: ["host", ": clear.attempt === key.attempt && (clear.state === undefined || clear.state === state)", ": true"],
+  any_clear_frees_the_tab: ["holds", ": clear.attempt === key.attempt && (clear.state === undefined || clear.state === state)", ": true"],
   unconfirmed_is_sent_again: ["mailbox", "draft.next.unresolved = [...draft.next.unresolved, pending];", "place(draft, pending.mail); return;"],
   handover_leaves_unresolved_behind: ["roles", "releaseMisdirected(draft);\n  dropOwnMail(draft);", "dropOwnMail(draft);"],
   settle_is_not_repeated: ["host", "for (const settle of draft.next.pendingSettles)", "for (const settle of [])"],
@@ -71,7 +71,7 @@ export const mutations = {
   snapshot_claims_another_host: ["holds", "...report.holds.filter(belongsToHost)", "...report.holds"],
   setting_is_not_shown: ["host", "      } else {\n        show(draft,", "      } else {\n        if (input.state !== \"held\") show(draft,"],
   lifting_is_not_shown: ["host", 'if (input.state === "freed") {', 'if (input.state === "freed") {\n        return undefined;'],
-  any_clear_lifts_the_hold: ["host", '"hold" in key ? clear.hold === key.hold', '"hold" in key ? true'],
+  any_clear_lifts_the_hold: ["holds", '"hold" in key ? clear.hold === key.hold', '"hold" in key ? true'],
   hold_hides_the_attempt: ["host", '|| (other.state === "held") !== (hold.state === "held")', ""],
   ended_session_keeps_its_hold: ["roles", "draft.next.uncleared = draft.next.uncleared.filter(({ key }) => key.session !== id);", ""],
   // blocks.spock

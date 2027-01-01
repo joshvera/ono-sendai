@@ -22,21 +22,21 @@ const page = outdir => ({
   },
 });
 
-const options = (outdir, { isDev = false, isLocal = false } = {}) => ({
+const options = (outdir, { isDev = false, isLocal = false, plugins = [] } = {}) => ({
   absWorkingDir: here,
   entryPoints: { app: isLocal ? "src/ui/main-local.tsx" : "src/ui/main.tsx", style: "src/style.css" },
   outdir: join(outdir, "assets"), entryNames: isDev ? "[name]" : "[name]-[hash]",
   bundle: true, format: "esm", target: ["es2023", "safari17.4"], jsx: "automatic", metafile: true,
   minify: !isDev, sourcemap: isDev ? "inline" : false, legalComments: "none",
   define: { "process.env.NODE_ENV": isDev ? '"development"' : '"production"' },
-  plugins: [page(outdir)],
+  plugins: [page(outdir), ...plugins],
 });
 
 /** Replaces outdir. Returns the size of every file in bytes. `isLocal` is for ono-worker's build:local: people sign in with a passkey. */
-export async function build(outdir, { isLocal = false } = {}) {
+export async function build(outdir, { isLocal = false, plugins = [] } = {}) {
   await rm(outdir, { recursive: true, force: true });
   await mkdir(outdir, { recursive: true });
-  const { metafile } = await esbuild.build(options(outdir, { isLocal }));
+  const { metafile } = await esbuild.build(options(outdir, { isLocal, plugins }));
   await copyFile(join(here, "public/_headers"), join(outdir, "_headers"));
   return Object.entries(metafile.outputs).map(([path, { bytes }]) => ({ file: basename(path), bytes }));
 }

@@ -421,6 +421,7 @@ test("what belonged to a tab is gone with it, and what belongs to the worker sta
     a.must({ type: "composer_refusal", session: id, refused: true });
     a.must({ type: "tab_hold", state: "held", key: { session: id, hold: "x" } });
     a.must({ type: "clear", clear: { session: id, hold: "x" } });
+    a.must({ type: "tab_hold", state: "dirty", key: { session: id, attempt: "x" } });
     a.must({ type: "clear_failed", key: { session: id, attempt: "x" } });
     a.must({ type: "renamed", session: id, count: 3, label: "Bob" });
     const turn = a.tell(id, { type: "working" });
@@ -448,6 +449,7 @@ test("what belonged to a tab is gone with it, and what belongs to the worker sta
     unplaced: [...state.unplaced.values()].map(({ key }) => key), origins: [...state.origins.values()].map(({ key }) => key),
     seen: state.mailbox.flatMap(({ seen }) => seen ?? []),
     refusals: [...state.refusals.keys()].map(session => ({ session })), failedClears: [...state.failedClears.keys()].map(session => ({ session })),
+    clearSeqs: [...state.clearSeqs.keys()].map(session => ({ session })),
     endedTurns: [...state.endedTurns.keys()].map(session => ({ session })),
   });
   const holders = () => Object.fromEntries(Object.entries(sessionsIn(a.state)).map(([field, of]) => [field, [...new Set(of.map(({ session }) => session))].sort()]));

@@ -11,11 +11,19 @@ export const PRODUCTION = { web: "https://ono.joshvera.dev", endpoint: "https://
 /** What the dashboard leaves public there. */
 const isPublic = pathname => pathname === "/mcp" || pathname.startsWith("/api/hosts/");
 
-const outdir = await mkdtemp(join(tmpdir(), "ono-web-"));
-export const files = await build(outdir);
-export const html = await readFile(join(outdir, "index.html"), "utf8");
-export const script = await readFile(join(outdir, "assets", files.find(({ file }) => file.endsWith(".js")).file), "utf8");
-await rm(outdir, { recursive: true });
+/** plugins: esbuild's, for a drive that breaks a rule. */
+export async function built(plugins = []) {
+  const outdir = await mkdtemp(join(tmpdir(), "ono-web-"));
+  try {
+    const files = await build(outdir, { plugins });
+    const html = await readFile(join(outdir, "index.html"), "utf8");
+    const script = await readFile(join(outdir, "assets", files.find(({ file }) => file.endsWith(".js")).file), "utf8");
+    return { files, html, script };
+  } finally {
+    await rm(outdir, { recursive: true });
+  }
+}
+export const { files, html, script } = await built();
 
 export const ENDPOINT = "https://ono.test";
 export const VIEWER = tokenOf("vera", "viewer");
@@ -34,7 +42,7 @@ export class Page {
   logged = [];
   requests = [];
 
-  static async open(t, cloud, { path = "/projects", token = VIEWER, isStorageBlocked = false, web = WEB, jwt = null, hasWorkerCookie = true, ahead = 0 } = {}) {
+  static async open(t, cloud, { path = "/projects", token = VIEWER, isStorageBlocked = false, web = WEB, jwt = null, hasWorkerCookie = true, ahead = 0, script: shown = script } = {}) {
     const page = new Page();
     Object.assign(page, { jwt, hasWorkerCookie, ahead });
     const virtualConsole = new VirtualConsole();
@@ -52,7 +60,7 @@ export class Page {
     if (isStorageBlocked) {
       Object.defineProperty(window, "sessionStorage", { get() { throw new window.DOMException("blocked", "SecurityError"); } });
     } else if (token) window.sessionStorage.setItem("ono-web.credentials", JSON.stringify({ endpoint: ENDPOINT, token }));
-    window.eval(`(() => {${script}\n})()`);
+    window.eval(`(() => {${shown}\n})()`);
     t.after(() => window.close());
     return page;
   }

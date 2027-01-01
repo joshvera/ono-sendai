@@ -2,6 +2,7 @@
 // and composers that nothing is typed into.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { isAbout } from "../src/holds.ts";
 import { Account } from "./helpers.mjs";
 
 const RECOVERY = ["effort", "recovery"];
@@ -186,6 +187,43 @@ test("a clear that failed leaves the tab dirty, is not repeated, and can be give
   account.must({ type: "clear", clear: attempt });
   assert.equal(account.sent("clear").length, 1);
   assert.equal(account.state.failedClears.size, 0);
+  assert.equal(account.state.clearSeqs.get(worker), 2, "clearSeq increments on every accepted clear");
+});
+
+test("late clear_failed and hold-only clear do not wipe an active dirty attempt failure", () => {
+  const { account, worker, key } = lost();
+  const att1 = { session: worker, attempt: key.attempt };
+  const att2 = { session: worker, attempt: "att-2" };
+  account.must({ type: "tab_hold", state: "dirty", key: att1 });
+  account.must({ type: "tab_hold", state: "held", key: { session: worker, hold: "h1" } });
+  account.must({ type: "clear", clear: att1 });
+  account.must({ type: "clear_failed", key: { ...att1, state: "dirty" } });
+  assert.equal(account.state.failedClears.get(worker), att1.attempt);
+  // Hold-only clear must leave the active dirty attempt failure intact (M3).
+  account.must({ type: "clear", clear: { session: worker, hold: "h1" } });
+  assert.equal(account.state.failedClears.get(worker), att1.attempt);
+  assert.equal(account.state.clearSeqs.get(worker), 2);
+  // New dirty attempt replaces att1; a late clear_failed for att1 must not overwrite att2's failure.
+  account.must({ type: "tab_hold", state: "dirty", key: att2 });
+  account.must({ type: "clear", clear: att2 });
+  account.must({ type: "clear_failed", key: { ...att2, state: "dirty" } });
+  assert.equal(account.state.failedClears.get(worker), att2.attempt);
+  account.must({ type: "clear_failed", key: { ...att1, state: "dirty" } });
+  assert.equal(account.state.failedClears.get(worker), att2.attempt);
+  assert.equal(account.state.clearSeqs.get(worker), 3, "duplicate/late clear_failed does not bump clearSeq");
+});
+
+test("isAbout matches a clear to its row even across unfiltered session holds", () => {
+  const dirty = (session, attempt) => ({ state: "dirty", key: { session, attempt } });
+  const held = (session, hold) => ({ state: "held", key: { session, hold } });
+  const both = { session: "s", attempt: "a1", state: "dirty", hold: "h1" };
+  assert.equal(isAbout(both, [dirty("s", "a1"), held("s", "h1")]), true);
+  assert.equal(isAbout(both, [held("s", "h1")]), true);
+  assert.equal(isAbout(both, [dirty("s", "a2"), held("s", "h1")]), false);
+  // Another session's dirty attempt must not mask a matching hold in session "s".
+  assert.equal(isAbout(both, [dirty("other", "a9"), held("s", "h1")]), true);
+  assert.equal(isAbout({ session: "s", hold: "h1" }, [dirty("s", "a1"), held("s", "h1")]), true);
+  assert.equal(isAbout({ session: "s", attempt: "a1" }, [dirty("s", "a2"), held("s", "h1")]), false);
 });
 
 test("a refusal is kept with its start until it is over, and a list replaces those of its host only", () => {
