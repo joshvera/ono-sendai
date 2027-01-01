@@ -26,7 +26,7 @@ use std::{
     net::{Shutdown, TcpStream},
     os::unix::net::UnixStream,
     sync::mpsc,
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 use tungstenite::{Error, Message, WebSocket};
@@ -63,6 +63,33 @@ struct Rig {
     machine: Machine,
     clock: WorkerClock,
     _rex: RexServer,
+}
+
+struct CallGuard {
+    stream: Option<UnixStream>,
+    rx: mpsc::Receiver<Option<Response>>,
+}
+
+impl CallGuard {
+    fn cancel(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn recv(&self) -> Option<Response> {
+        self.rx.recv_timeout(LIMIT).expect("IPC response timed out")
+    }
+
+    fn try_recv(&self, wait: Duration) -> Result<Option<Response>, mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(wait)
+    }
+}
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 impl Rig {
@@ -120,9 +147,10 @@ impl Rig {
         }
     }
 
-    fn ask_role_change(&self) -> (UnixStream, JoinHandle<Option<Response>>) {
+    fn ask_role_change(&self) -> CallGuard {
         let stream = UnixStream::connect(ipc::socket(&self.machine.state())).unwrap();
         let reader = stream.try_clone().unwrap();
+        reader.set_read_timeout(Some(LIMIT)).unwrap();
         ipc::send(
             &stream,
             &Request::ChangeRole {
@@ -130,8 +158,14 @@ impl Rig {
             },
         )
         .unwrap();
-        let handle = thread::spawn(move || Receiver::new(&reader).receive().ok().flatten());
-        (stream, handle)
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(Receiver::new(&reader).receive().ok().flatten());
+        });
+        CallGuard {
+            stream: Some(stream),
+            rx,
+        }
     }
 
     fn next_role_change(&mut self, wait: Duration) -> Option<Value> {
@@ -157,21 +191,12 @@ impl Rig {
     }
 }
 
-fn receive(handle: JoinHandle<Option<Response>>) -> mpsc::Receiver<Option<Response>> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(handle.join().unwrap());
-    });
-    rx
-}
-
 #[test]
 fn by_hand_agent_waits_for_hello_before_reader_check() {
     let mut rig = Rig::start(true, None, None);
-    let (_stream, handle) = rig.ask_role_change();
-    let rx = receive(handle);
+    let call = rig.ask_role_change();
     // Must still be waiting for hello, not immediately refused as NotAdopted.
-    match rx.recv_timeout(Duration::from_millis(200)) {
+    match call.try_recv(Duration::from_millis(200)) {
         Err(mpsc::RecvTimeoutError::Timeout) => {}
         Ok(reply) => panic!("refused before hello arrived: {reply:?}"),
         Err(e) => panic!("{e}"),
@@ -182,7 +207,7 @@ fn by_hand_agent_waits_for_hello_before_reader_check() {
         "adopted": [{"session": "s", "pending": false}],
     });
     rig.socket.send(Message::text(hello.to_string())).unwrap();
-    let reply = rx.recv_timeout(LIMIT).unwrap().unwrap();
+    let reply = call.recv().unwrap();
     match reply {
         Response::Error { message } => {
             assert!(
@@ -226,7 +251,7 @@ fn by_hand_agent_waits_for_hello_before_reader_check() {
         thread::sleep(Duration::from_millis(5));
     }
 
-    let (_stream, handle) = rig.ask_role_change();
+    let call = rig.ask_role_change();
     let wire = rig
         .next_role_change(LIMIT)
         .expect("expected role_change after assign");
@@ -236,7 +261,7 @@ fn by_hand_agent_waits_for_hello_before_reader_check() {
         "error": null,
     });
     rig.socket.send(Message::text(reply.to_string())).unwrap();
-    assert!(matches!(handle.join().unwrap(), Some(Response::Done)));
+    assert!(matches!(call.recv(), Some(Response::Done)));
 }
 
 #[test]
@@ -251,15 +276,15 @@ fn cancelled_client_after_hello_is_never_posed_under_engine_lock() {
         thread::scope(|s| {
             let daemon = rig.machine.daemon.as_ref().unwrap();
             let holder = s.spawn(move || {
-                daemon
-                    .with(|_engine| {
-                        locked_tx.send(()).unwrap();
-                        release_rx.recv().unwrap();
-                        Ok(())
-                    })
-                    .unwrap();
+                let _ = daemon.with(|_engine| {
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.recv_timeout(LIMIT);
+                    Ok(())
+                });
             });
-            locked_rx.recv().unwrap();
+            locked_rx
+                .recv_timeout(LIMIT)
+                .expect("engine lock holder did not start");
 
             let stream = UnixStream::connect(ipc::socket(&state_dir)).unwrap();
             ipc::send(
@@ -276,7 +301,7 @@ fn cancelled_client_after_hello_is_never_posed_under_engine_lock() {
             // Give the kernel/socket close a moment to register before releasing the engine lock.
             thread::sleep(Duration::from_millis(15));
 
-            release_tx.send(()).unwrap();
+            let _ = release_tx.send(());
             holder.join().unwrap();
         });
         let answer = rig.next_role_change(Duration::from_millis(30));
@@ -291,8 +316,7 @@ fn cancelled_client_after_hello_is_never_posed_under_engine_lock() {
 fn shared_ten_second_budget_covers_hello_wait_and_worker_reply() {
     // Part A: 10s shared across hello wait (1.5s) and worker reply (8.5s remaining).
     let mut rig = Rig::start(false, Some(PROJECT), None);
-    let (_stream, handle) = rig.ask_role_change();
-    let rx = receive(handle);
+    let call = rig.ask_role_change();
     thread::sleep(Duration::from_millis(100));
     rig.clock.advance_ms(1_500);
     let hello = json!({
@@ -306,25 +330,24 @@ fn shared_ten_second_budget_covers_hello_wait_and_worker_reply() {
         .expect("expected role_change after hello");
     // 1.5s + 8.4s = 9.9s: still within the shared 10s budget.
     rig.clock.advance_ms(8_400);
-    match rx.recv_timeout(Duration::from_millis(250)) {
+    match call.try_recv(Duration::from_millis(250)) {
         Err(mpsc::RecvTimeoutError::Timeout) => {}
         Ok(reply) => panic!("timed out too early at 9.9s: {reply:?}"),
         Err(e) => panic!("{e}"),
     }
     // +0.1s = 10.0s: shared budget exhausted -> ROLE_UNCERTAIN.
     rig.clock.advance_ms(100);
-    match rx.recv_timeout(LIMIT).unwrap().unwrap() {
+    match call.recv().unwrap() {
         Response::Error { message } => assert_eq!(message, ipc::ROLE_UNCERTAIN),
         other => panic!("expected ROLE_UNCERTAIN at 10.0s, got: {other:?}"),
     }
 
     // Part B: 2s silent worker becomes Mute (by-hand stranger -> NotAdopted, not timeout).
     let rig = Rig::start(true, None, None);
-    let (_stream, handle) = rig.ask_role_change();
-    let rx = receive(handle);
+    let call = rig.ask_role_change();
     thread::sleep(Duration::from_millis(100));
     rig.clock.advance_ms(2_000);
-    match rx.recv_timeout(LIMIT).unwrap().unwrap() {
+    match call.recv().unwrap() {
         Response::Error { message } => {
             assert!(
                 message.contains("nobody has adopted"),
@@ -339,7 +362,7 @@ fn shared_ten_second_budget_covers_hello_wait_and_worker_reply() {
 fn role_change_requires_neither_inbox_nor_records_nor_handoff_store() {
     // Only role_changes in hello (no inbox, no records, no adopt) and no handoff store configured.
     let mut rig = Rig::start(false, Some(PROJECT), Some(&["role_changes"]));
-    let (_stream, handle) = rig.ask_role_change();
+    let call = rig.ask_role_change();
     let wire = rig
         .next_role_change(LIMIT)
         .expect("role_change should work without inbox/records/store");
@@ -349,12 +372,12 @@ fn role_change_requires_neither_inbox_nor_records_nor_handoff_store() {
         "error": null,
     });
     rig.socket.send(Message::text(reply.to_string())).unwrap();
-    assert!(matches!(handle.join().unwrap(), Some(Response::Done)));
+    assert!(matches!(call.recv(), Some(Response::Done)));
 
     // Converse: inbox + records without role_changes is refused as too old.
     let mut rig = Rig::start(false, Some(PROJECT), Some(&["adopt", "inbox", "records"]));
-    let (_stream, handle) = rig.ask_role_change();
-    match handle.join().unwrap().unwrap() {
+    let call = rig.ask_role_change();
+    match call.recv().unwrap() {
         Response::Error { message } => {
             assert!(
                 message.contains("too old for role changes"),
@@ -369,8 +392,7 @@ fn role_change_requires_neither_inbox_nor_records_nor_handoff_store() {
 #[test]
 fn missing_error_field_is_rejected_and_times_out_as_uncertain() {
     let mut rig = Rig::start(false, Some(PROJECT), Some(&["adopt", "role_changes"]));
-    let (_stream, handle) = rig.ask_role_change();
-    let rx = receive(handle);
+    let call = rig.ask_role_change();
     let wire = rig.next_role_change(LIMIT).expect("expected role_change");
     // Missing `error` field must not parse as success or refusal.
     let malformed = json!({
@@ -380,13 +402,13 @@ fn missing_error_field_is_rejected_and_times_out_as_uncertain() {
     rig.socket
         .send(Message::text(malformed.to_string()))
         .unwrap();
-    match rx.recv_timeout(Duration::from_millis(250)) {
+    match call.try_recv(Duration::from_millis(250)) {
         Err(mpsc::RecvTimeoutError::Timeout) => {}
         Ok(reply) => panic!("malformed reply without error field answered call: {reply:?}"),
         Err(e) => panic!("{e}"),
     }
     rig.clock.advance_ms(10_000);
-    match rx.recv_timeout(LIMIT).unwrap().unwrap() {
+    match call.recv().unwrap() {
         Response::Error { message } => assert_eq!(message, ipc::ROLE_UNCERTAIN),
         other => panic!("expected ROLE_UNCERTAIN, got: {other:?}"),
     }
@@ -458,29 +480,27 @@ fn pending_adoption_and_older_worker_and_cancel_during_hello_wait() {
         "adopted": [{"session": "s", "pending": true}],
     });
     rig.socket.send(Message::text(hello.to_string())).unwrap();
-    let (_stream, handle) = rig.ask_role_change();
-    match handle.join().unwrap().unwrap() {
+    let call = rig.ask_role_change();
+    match call.recv().unwrap() {
         Response::Error { message } => assert!(message.contains("nobody has adopted"), "{message}"),
         other => panic!("expected NotAdopted for pending adoption, got: {other:?}"),
     }
 
     // 2. A worker that speaks something other than hello counts as Older immediately (no 2s wait).
     let mut rig = Rig::start(true, None, None);
-    let (_stream, handle) = rig.ask_role_change();
-    let rx = receive(handle);
+    let call = rig.ask_role_change();
     thread::sleep(Duration::from_millis(50));
     rig.socket.send(Message::text("pong")).unwrap();
-    match rx.recv_timeout(LIMIT).unwrap().unwrap() {
+    match call.recv().unwrap() {
         Response::Error { message } => assert!(message.contains("nobody has adopted"), "{message}"),
         other => panic!("expected NotAdopted after non-hello message, got: {other:?}"),
     }
 
     // 3. A client that cancels during hello wait is never posed even when hello arrives later.
     let mut rig = Rig::start(false, Some(PROJECT), None);
-    let (stream, handle) = rig.ask_role_change();
+    let mut call = rig.ask_role_change();
     thread::sleep(Duration::from_millis(100));
-    stream.shutdown(Shutdown::Both).unwrap();
-    drop(stream);
+    call.cancel();
     thread::sleep(Duration::from_millis(150));
     let hello = json!({
         "type": "hello",
@@ -488,7 +508,7 @@ fn pending_adoption_and_older_worker_and_cancel_during_hello_wait() {
         "adopted": [],
     });
     rig.socket.send(Message::text(hello.to_string())).unwrap();
-    let _ = handle.join().unwrap();
+    let _ = call.recv();
     assert_eq!(
         rig.next_role_change(Duration::from_millis(200)),
         None,

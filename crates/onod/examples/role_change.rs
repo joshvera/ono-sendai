@@ -162,6 +162,7 @@ impl ActiveCall {
     fn start(socket_path: &std::path::Path) -> Done<Self> {
         let stream = UnixStream::connect(socket_path)?;
         let reader = stream.try_clone()?;
+        reader.set_read_timeout(Some(LIMIT))?;
         ipc::send(
             &stream,
             &Request::ChangeRole {
@@ -193,6 +194,12 @@ impl ActiveCall {
 
     fn recv(&self) -> Done<Option<Response>> {
         Ok(self.rx.recv_timeout(LIMIT)?)
+    }
+}
+
+impl Drop for ActiveCall {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -934,15 +941,15 @@ impl LockCancelDriver {
             thread::scope(|s| {
                 let daemon = self.machine.daemon.as_ref().unwrap();
                 let holder = s.spawn(move || {
-                    daemon
-                        .with(|_engine| {
-                            locked_tx.send(()).unwrap();
-                            release_rx.recv().unwrap();
-                            Ok(())
-                        })
-                        .unwrap();
+                    let _ = daemon.with(|_engine| {
+                        let _ = locked_tx.send(());
+                        let _ = release_rx.recv_timeout(LIMIT);
+                        Ok(())
+                    });
                 });
-                locked_rx.recv().unwrap();
+                locked_rx
+                    .recv_timeout(LIMIT)
+                    .expect("engine lock holder did not start");
 
                 let stream = UnixStream::connect(ipc::socket(&state_dir)).unwrap();
                 ipc::send(
@@ -957,7 +964,7 @@ impl LockCancelDriver {
                 drop(stream);
                 thread::sleep(Duration::from_millis(15));
 
-                release_tx.send(()).unwrap();
+                let _ = release_tx.send(());
                 holder.join().unwrap();
             });
             let leaked = fence_and_collect(&mut self.socket)?;
@@ -1043,8 +1050,16 @@ impl ForgetsDriver {
         // Keep `talk()` inside `socket.hear()` by writing raw pre-encoded unmasked WebSocket
         // "pong" text frames in bulk so `socket.hear()` never hits `WouldBlock` and cannot drain
         // `engine.questions.posed` until the call has already timed out and ended.
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         let mut socket = self.socket.take().ok_or("no socket")?;
+        socket.get_ref().set_write_timeout(Some(LIMIT))?;
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_guard = StopOnDrop(Arc::clone(&stop));
         let stop_bg = Arc::clone(&stop);
         let pumper = thread::spawn(move || -> WebSocket<TcpStream> {
             use std::io::Write;
@@ -1073,7 +1088,7 @@ impl ForgetsDriver {
         self.view.heard = classify_response(resp)?;
 
         // Call has ended. Now stop pumping so `talk()` exits `socket.hear()` and drains questions.
-        stop.store(true, Ordering::Relaxed);
+        drop(stop_guard);
         let mut socket = pumper.join().map_err(|_| "pumper")?;
         let leaked = fence_and_collect(&mut socket)?;
         self.view.sent_after_end = !leaked.is_empty();
