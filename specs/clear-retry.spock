@@ -1,0 +1,1412 @@
+// Clear retry "Sent." lockout and late stale `clear_failed` overwrite in `ono-otp`.
+//
+// Models commit 3a07f588 (DIAG-clear-retry.md):
+//   1. Primary lockout (`packages/ono-web/src/ui/tabs.tsx:62-76`, `decision.tsx:33-40`):
+//      `Uncleared` only unmounts `<Decision key={JSON.stringify(clear)}>` while `clearing === true`,
+//      or when `clear` changes. When `clearing: true` is skipped by `Connection.#read()` chunk
+//      coalescing (`connection.ts:154-158`), React batching, or `Account.#stream()` slow-reader
+//      skipping / `next === sent` suppression (`account.ts:132-160`), `<Decision>` stays mounted
+//      and renders `<p role="status">Sent.</p>` indefinitely across:
+//        - dirty failure, response before SSE (5A) and SSE before response (5B)
+//        - real chunk-coalesced `clearing: true` + `clear_failed` (5C)
+//        - repeated failure #2 with the exact same `clear` key (6)
+//        - submitted / held-only `clear_failed` (7, 8; if a host/stub emits them)
+//        - combined dirty + held `clear_failed` (9)
+//   2. Secondary `ono-otp` bug (`packages/ono-otp/src/host.ts:192-194`):
+//      `failedClears.set(key.session, key.attempt)` runs unconditionally whenever the session
+//      exists, so a late `clear_failed` for `att-1` silently wipes `att-2`'s `failed: true`
+//      banner back to `false` (probe 15).
+//
+// Proposed minimal correction (no `onod` wire change, no `decision.tsx` change):
+//   - `ono-otp`:
+//     - Add per-session `clearSeqs: ReadonlyMap<string, number>` (default empty; `Store.load()`
+//       initializes missing fields from `empty`; leaves existing `failedClears` rows untouched).
+//     - In `host.ts` `case "clear_failed"`:
+//         const wasPending = draft.next.pendingClears.some(other => sameClear(other, key));
+//         draft.next.pendingClears = draft.next.pendingClears.filter(other => !sameClear(other, key));
+//         const isActiveTarget = draft.next.uncleared.some(hold => matchesTarget(key, hold));
+//         const isActiveDirty = "attempt" in key
+//           && draft.next.uncleared.some(hold => hold.state === "dirty" && names(key, hold));
+//         if (isActiveDirty) {
+//           draft.next.failedClears = new Map(draft.next.failedClears).set(key.session, key.attempt);
+//         }
+//         if (wasPending && isActiveTarget) {
+//           draft.next.clearSeqs = new Map(draft.next.clearSeqs).set(
+//             key.session, (draft.next.clearSeqs.get(key.session) ?? 0) + 1);
+//         }
+//       where `matchesTarget(clear, hold)` is `("attempt" in clear) === (hold.state !== "held") && names(clear, hold)`.
+//   - `ono-worker` (`view.ts`):
+//     - Add `clearSeq: state.clearSeqs.get(id) ?? 0` to `UnclearedView`.
+//       `Account.#stream()` (`if (next === sent) continue`) therefore always emits on each
+//       accepted-clear failure, including repeated failures with the same `clear` key.
+//   - `ono-web` (`wire.ts`, `tabs.tsx`):
+//     - Parse `clearSeq` as optional number defaulting to `0` for older workers.
+//     - Change `Uncleared`'s key to `JSON.stringify([clear, clearSeq])`.
+//       Preserves `decision.tsx`, all unrelated callers, checkboxes, `isLive`, and `settlingMs`.
+//
+// Design-only spec (companion note: docs/research/2027-01-01-clear-retry.md).
+
+type AttemptState =
+    | NoAttempt
+    | Dirty
+    | Submitted
+
+type UiPhase =
+    | Unmounted
+    | Idle
+    | Asking
+    | Sending
+    | Sent
+    | HttpFailed
+
+type HttpOutcome =
+    | HNone
+    | HInFlight
+    | HReadyDone
+    | HReadyRefused
+    | HReadyUnknown
+
+type UiFixMode =
+    // Shipped 3a07f588: key={JSON.stringify(clear)}.
+    | OldKeyClearOnly
+    // Naive fix 1: key={JSON.stringify([clear, failed])}.
+    | NaiveKeyClearAndFailed
+    // Naive fix 2: useEffect resets state on `failed` change without cancelling in-flight done.
+    | NaiveEffectReset
+    // Naive fix 3: drop `Sent` state and return immediately to `Idle` on HTTP 200 OK.
+    | NaiveNoSentState
+    // Naive fix 4: omit `clear` from key (only `clearSeq`).
+    | NaiveNoClearInKey
+    // Proposed minimal fix: key={JSON.stringify([clear, clearSeq])}.
+    | KeyClearAndSeq
+
+type OtpFixMode =
+    // Shipped 3a07f588: failedClears.set(session, key.attempt) unconditionally.
+    | OtpUnconditional
+    // Naive OTP fix A: set failedClears only if key matched pendingClears.
+    | OtpIfWasPending
+    // Naive OTP fix B: set failedClears only if session has no failedClears entry.
+    | OtpIfEmpty
+    // Naive seq bump: increment clearSeq only for active dirty holds (misses submitted/held).
+    | OtpDirtyOnlySeqBump
+    // Naive target match: matches any hold via names(key, hold) even for Clear::Both.
+    | OtpAnyHoldMatchForBoth
+    // Proposed minimal OTP fix: active-dirty guard for failedClears + wasPending && matchesTarget for clearSeq.
+    | OtpActiveGuard
+
+type SeqScope =
+    | PerSession
+    | GlobalSeq
+
+const UI_FIX: UiFixMode;
+const OTP_FIX: OtpFixMode;
+const ALLOW_NON_DIRTY_CLEAR_FAILED: Bool;
+const ALLOW_DUPLICATE_CLEAR_FAILED: Bool;
+const ALLOW_REPLACE: Bool;
+const ALLOW_BOTH: Bool;
+const ALLOW_RECONNECT: Bool;
+const VIEW_SCOPED_CLEARING: Bool;
+const MAX_OPS: Int;
+const MAX_SEQ: Int;
+const START_DIRTY: Bool;
+const START_SUBMITTED: Bool;
+const START_HELD: Bool;
+const START_SETTLING: Bool;
+
+type AttId = Int;
+type HoldId = Int;
+type ClearSeq = Int;
+type OpCount = Int;
+
+// Wire key for `Clear` (session is implicit in Model 1).
+struct ClearKey {
+    att: AttId,
+    att_state: AttemptState,
+    hold: HoldId,
+}
+
+struct RenderedView {
+    has_row: Bool,
+    clear: ClearKey,
+    clearing: Bool,
+    failed: Bool,
+    clear_seq: ClearSeq,
+}
+
+struct MountedKey {
+    clear: ClearKey,
+    failed: Bool,
+    clear_seq: ClearSeq,
+}
+
+struct HttpReq {
+    outcome: HttpOutcome,
+    key: ClearKey,
+    mount_gen: OpCount,
+    // Set when `POST /api/clear` has been accepted by worker (`pendingClears`).
+    accepted: Bool,
+}
+
+// Host-side copy of an active clear (simplified `onod` `emptying` or immediate `submitted`/`held`).
+struct HostJob {
+    active: Bool,
+    key: ClearKey,
+    // `Clear::Both` clears `hold` immediately while waiting on `dirty`.
+    has_dirty: Bool,
+    has_submitted: Bool,
+    has_hold: Bool,
+}
+
+// A previously emitted `clear_failed` that may be duplicated late.
+struct EmittedFail {
+    present: Bool,
+    key: ClearKey,
+}
+
+const NO_KEY: ClearKey = ClearKey { att: 0, att_state: NoAttempt, hold: 0 };
+
+fn names_attempt(k: ClearKey, att: AttId, st: AttemptState) -> Bool {
+    k.att != 0 && k.att == att && (k.att_state == NoAttempt || k.att_state == st)
+}
+
+fn names_hold(k: ClearKey, hold: HoldId) -> Bool {
+    k.hold != 0 && k.hold == hold
+}
+
+fn matches_target(k: ClearKey, att: AttId, st: AttemptState, hold: HoldId) -> Bool {
+    if k.att != 0 {
+        st != NoAttempt && names_attempt(k, att, st)
+    } else {
+        hold != 0 && names_hold(k, hold)
+    }
+}
+
+fn matches_any_hold(k: ClearKey, att: AttId, st: AttemptState, hold: HoldId) -> Bool {
+    (st != NoAttempt && names_attempt(k, att, st)) || (hold != 0 && names_hold(k, hold))
+}
+
+fn is_active_dirty(k: ClearKey, att: AttId, st: AttemptState) -> Bool {
+    k.att != 0 && st == Dirty && names_attempt(k, att, st)
+}
+
+fn same_key(a: ClearKey, b: ClearKey) -> Bool {
+    a.att == b.att && a.att_state == b.att_state && a.hold == b.hold
+}
+
+fn derived_clear(att: AttId, st: AttemptState, hold: HoldId) -> ClearKey {
+    ClearKey { att, att_state: st, hold }
+}
+
+fn derived_has_row(att: AttId, st: AttemptState, hold: HoldId) -> Bool {
+    (att != 0 && st != NoAttempt) || hold != 0
+}
+
+fn derived_clearing(pending: Set<ClearKey>, att: AttId, st: AttemptState, hold: HoldId) -> Bool {
+    if VIEW_SCOPED_CLEARING {
+        pending.any(fn(k: ClearKey) { matches_target(k, att, st, hold) })
+    } else {
+        pending.len() > 0
+    }
+}
+
+fn derived_failed(att: AttId, st: AttemptState, failed_att: AttId, clearing: Bool) -> Bool {
+    !clearing && att != 0 && st == Dirty && att == failed_att
+}
+
+fn key_for_mount(mode: UiFixMode, v: RenderedView) -> MountedKey {
+    match mode {
+        OldKeyClearOnly => MountedKey { clear: v.clear, failed: false, clear_seq: 0 },
+        NaiveKeyClearAndFailed => MountedKey { clear: v.clear, failed: v.failed, clear_seq: 0 },
+        NaiveEffectReset => MountedKey { clear: v.clear, failed: false, clear_seq: 0 },
+        NaiveNoSentState => MountedKey { clear: v.clear, failed: false, clear_seq: 0 },
+        NaiveNoClearInKey => MountedKey { clear: NO_KEY, failed: false, clear_seq: v.clear_seq },
+        KeyClearAndSeq => MountedKey { clear: v.clear, failed: false, clear_seq: v.clear_seq },
+    }
+}
+
+fn same_mount_key(a: MountedKey, b: MountedKey) -> Bool {
+    same_key(a.clear, b.clear) && a.failed == b.failed && a.clear_seq == b.clear_seq
+}
+
+struct State {
+    // Authoritative `ono-otp` state for the session.
+    att: AttId,
+    att_state: AttemptState,
+    hold: HoldId,
+    pending: Set<ClearKey>,
+    failed_att: AttId,
+    clear_seq: ClearSeq,
+
+    // Ground truth for checking OTP late-failure & UI invariants.
+    // `gt_failed_att` is the current active dirty attempt whose clear failed and has not been
+    // retried, cleared, or replaced since.
+    gt_failed_att: AttId,
+    // True once a late `clear_failed` for a superseded attempt arrived while `gt_failed_att` was active.
+    stale_cf_arrived_while_active_failed: Bool,
+    // True once a late `clear_failed` for a superseded attempt arrived while `hold-1` remained active.
+    stale_both_cf_while_hold_active: Bool,
+    // Ground-truth counter of `clear_failed` processed for an active key.
+    active_cf_count: OpCount,
+    // True once HTTP done arrived after SSE already showed the failure for that attempt.
+    saw_sse_before_done: Bool,
+    // True once the same dirty key failed twice in a row with omitted `clearing: true`.
+    saw_repeat_fail_omitted_clearing: Bool,
+    // True once a `Clear::Both` failed on its dirty part after `hold` was freed.
+    saw_both_fail_omitted_clearing: Bool,
+    // True once a `submitted` or `held`-only `clear_failed` arrived with omitted `clearing: true`.
+    saw_nondirty_fail_omitted_clearing: Bool,
+    // True once viewer reconnected and recovered after missing `clearing: true` + `clear_failed`.
+    saw_viewer_reconnect_recovery: Bool,
+    // True once host disconnected/reconnected while a clear was pending.
+    saw_host_reconnect: Bool,
+    // True once a dirty clear succeeded with omitted `clearing: true`.
+    saw_success_omitted_clearing: Bool,
+    // True if a second `POST /api/clear` was sent while an accepted clear had not yet shown `clearing: true`.
+    double_sent_before_clearing: Bool,
+    // True if a `POST /api/clear` was ever sent without confirmation checkbox or while offline/settling.
+    sent_without_safeguard: Bool,
+    // True if a `POST /api/clear` was accepted for a stale key (not matching `ui_view.clear`).
+    sent_wrong_key: Bool,
+    // True if `ui_checked` remained true across a `clear` key change.
+    checkbox_carried_over: Bool,
+    // True if a late `Done` overwrote `Idle` (after SSE reset) to `Sent`.
+    late_done_overwrote_reset: Bool,
+    // True if a `Clear` failed with `submitted`/`held` and produced `view.failed == true`.
+    false_nondirty_failed_banner: Bool,
+    // True if a stale `clear_failed` wrote its inactive attempt into `failed_att`.
+    stale_attempt_wrote_failed: Bool,
+    // True if `clear_seq` ever decreased.
+    seq_decreased: Bool,
+    // True if a stale `Clear::Both` reset a live `att-2 + hold-1` Decision.
+    stale_both_bumped_seq: Bool,
+
+    // Host (`onod`) state & in-flight/previously emitted failures available for late arrival.
+    host_online: Bool,
+    host_job: HostJob,
+    // A displaced clear's `clear_failed` still in flight on the WebSocket (probe 15).
+    stale_in_flight: EmittedFail,
+    emitted_fail_1: EmittedFail,
+    emitted_fail_2: EmittedFail,
+    host_ever_disconnected: Bool,
+
+    // Viewer (`Connection` + `Uncleared` + `Decision`).
+    ui_is_live: Bool,
+    ui_settling: Bool,
+    ui_view: RenderedView,
+    ui_mount_key: MountedKey,
+    ui_mount_gen: OpCount,
+    ui_phase: UiPhase,
+    ui_checked: Bool,
+    ui_checked_for: ClearKey,
+    // Tracks whether the current mounted instance saw a `clearing: true` drop/miss since `Sending`.
+    ui_missed_clearing_on_current_try: Bool,
+    // Tracks `failed` seen by `NaiveEffectReset` in `useEffect`.
+    ui_effect_last_failed: Bool,
+    // True once the current attempt was seen as `clear_failed` by `ui_view` while HTTP was in flight.
+    ui_saw_fail_while_http_pending: Bool,
+    // In-flight HTTP `POST /api/clear` request.
+    http: HttpReq,
+    // Separate late HTTP response left over from a remounted Decision (e.g. SSE arrived before 200 OK).
+    late_http: HttpReq,
+    // Bounded operation budget for finite exhaustive checking.
+    ops: OpCount,
+    // Whether `att` has been replaced once (`1 -> 2`).
+    replaced_att: Bool,
+    // Whether `hold` has been replaced once (`1 -> 2`).
+    replaced_hold: Bool,
+    // Whether the viewer saw a disconnect while `ops` ran.
+    viewer_ever_disconnected: Bool,
+    // Tracks whether the UI ever observed `clearing: true` for the current clear attempt.
+    saw_clearing_frame_for_try: Bool,
+    // Number of failures observed on the current dirty key without seeing `clearing: true`.
+    omitted_fail_streak: OpCount,
+}
+
+impl State {
+    fn worker_view(self) -> RenderedView {
+        let has_row = derived_has_row(self.att, self.att_state, self.hold);
+        let clearing = derived_clearing(self.pending, self.att, self.att_state, self.hold);
+        RenderedView {
+            has_row,
+            clear: if has_row { derived_clear(self.att, self.att_state, self.hold) } else { NO_KEY },
+            clearing,
+            failed: has_row && derived_failed(self.att, self.att_state, self.failed_att, clearing),
+            clear_seq: self.clear_seq,
+        }
+    }
+
+    fn sync_ui_with_view(self, next_view: RenderedView) -> State {
+        let same_row = next_view.has_row && !next_view.clearing;
+        let next_key = key_for_mount(UI_FIX, next_view);
+        if !same_row {
+            let checked_carry = false;
+            State {
+                ..self,
+                ui_view: next_view,
+                ui_phase: Unmounted,
+                ui_checked: false,
+                ui_checked_for: NO_KEY,
+                checkbox_carried_over: self.checkbox_carried_over || checked_carry,
+                saw_clearing_frame_for_try: self.saw_clearing_frame_for_try || next_view.clearing,
+                ui_effect_last_failed: next_view.failed,
+                saw_success_omitted_clearing: self.saw_success_omitted_clearing
+                    || (!next_view.has_row && self.ui_view.has_row && !self.saw_clearing_frame_for_try
+                        && self.http.accepted && self.http.key.att != 0),
+            }
+        } else if self.ui_phase == Unmounted {
+            let next_gen = if self.ui_mount_gen < 6 { self.ui_mount_gen + 1 } else { self.ui_mount_gen };
+            State {
+                ..self,
+                ui_view: next_view,
+                ui_mount_key: next_key,
+                ui_mount_gen: next_gen,
+                ui_phase: Idle,
+                ui_checked: false,
+                ui_checked_for: NO_KEY,
+                ui_effect_last_failed: next_view.failed,
+                ui_saw_fail_while_http_pending: false,
+                saw_clearing_frame_for_try: false,
+            }
+        } else if !same_mount_key(self.ui_mount_key, next_key) {
+            // React unmounts the old `<Decision>` and mounts a fresh one in `Idle`.
+            let next_gen = if self.ui_mount_gen < 6 { self.ui_mount_gen + 1 } else { self.ui_mount_gen };
+            let moved_http_to_late = self.http.outcome != HNone && self.http.mount_gen == self.ui_mount_gen;
+            let missed = !self.saw_clearing_frame_for_try && next_view.clear_seq > self.ui_view.clear_seq;
+            let new_streak = if missed && self.ui_view.clear.att != 0 && same_key(next_view.clear, self.ui_view.clear) {
+                if self.omitted_fail_streak < 6 { self.omitted_fail_streak + 1 } else { self.omitted_fail_streak }
+            } else {
+                0
+            };
+            State {
+                ..self,
+                ui_view: next_view,
+                ui_mount_key: next_key,
+                ui_mount_gen: next_gen,
+                ui_phase: Idle,
+                ui_checked: false,
+                ui_checked_for: NO_KEY,
+                ui_effect_last_failed: next_view.failed,
+                ui_saw_fail_while_http_pending: self.ui_saw_fail_while_http_pending || moved_http_to_late,
+                late_http: if moved_http_to_late { self.http } else { self.late_http },
+                http: if moved_http_to_late { HttpReq { outcome: HNone, key: NO_KEY, mount_gen: 0, accepted: false } } else { self.http },
+                saw_clearing_frame_for_try: false,
+                omitted_fail_streak: new_streak,
+                saw_repeat_fail_omitted_clearing: self.saw_repeat_fail_omitted_clearing || (new_streak >= 2),
+                saw_viewer_reconnect_recovery: self.saw_viewer_reconnect_recovery
+                    || (self.viewer_ever_disconnected && next_view.clear_seq > self.ui_view.clear_seq),
+                saw_nondirty_fail_omitted_clearing: self.saw_nondirty_fail_omitted_clearing
+                    || (missed && next_view.clear.att_state != Dirty),
+            }
+        } else {
+            // Same mounted `<Decision>` instance stays mounted!
+            let key_changed = !same_key(self.ui_view.clear, next_view.clear);
+            let carry = self.ui_checked && key_changed;
+            let effect_reset = UI_FIX == NaiveEffectReset && next_view.failed && !self.ui_effect_last_failed;
+            let fail_during_http = self.http.outcome != HNone && !next_view.clearing
+                && (next_view.clear_seq > self.ui_view.clear_seq || (next_view.failed && !self.ui_view.failed));
+            let missed = !self.saw_clearing_frame_for_try && next_view.clear_seq > self.ui_view.clear_seq;
+            let new_streak = if missed && self.ui_view.clear.att != 0 && same_key(next_view.clear, self.ui_view.clear) {
+                if self.omitted_fail_streak < 6 { self.omitted_fail_streak + 1 } else { self.omitted_fail_streak }
+            } else {
+                self.omitted_fail_streak
+            };
+            State {
+                ..self,
+                ui_view: next_view,
+                ui_phase: if effect_reset { Idle } else { self.ui_phase },
+                ui_effect_last_failed: next_view.failed,
+                ui_saw_fail_while_http_pending: self.ui_saw_fail_while_http_pending || fail_during_http,
+                checkbox_carried_over: self.checkbox_carried_over || carry,
+                omitted_fail_streak: new_streak,
+                saw_repeat_fail_omitted_clearing: self.saw_repeat_fail_omitted_clearing || (new_streak >= 2),
+                saw_nondirty_fail_omitted_clearing: self.saw_nondirty_fail_omitted_clearing
+                    || (missed && next_view.clear.att_state != Dirty),
+            }
+        }
+    }
+
+    fn apply_clear_failed(self, k: ClearKey, is_duplicate: Bool) -> State {
+        let was_pending = k in self.pending;
+        let next_pending = self.pending - {k};
+        let active_dirty = is_active_dirty(k, self.att, self.att_state);
+        let active_target = if OTP_FIX == OtpAnyHoldMatchForBoth {
+            matches_any_hold(k, self.att, self.att_state, self.hold)
+        } else {
+            matches_target(k, self.att, self.att_state, self.hold)
+        };
+        let is_stale_attempt = k.att != 0 && !(self.att == k.att && self.att_state != NoAttempt);
+
+        let set_failed = match OTP_FIX {
+            OtpUnconditional => k.att != 0,
+            OtpIfWasPending => k.att != 0 && was_pending,
+            OtpIfEmpty => k.att != 0 && self.failed_att == 0,
+            OtpDirtyOnlySeqBump => active_dirty,
+            OtpAnyHoldMatchForBoth => active_dirty,
+            OtpActiveGuard => active_dirty,
+        };
+        let next_failed_att = if set_failed { k.att } else { self.failed_att };
+
+        let bump_seq = match OTP_FIX {
+            OtpDirtyOnlySeqBump => was_pending && active_dirty,
+            _ => was_pending && active_target,
+        };
+        let next_seq = if bump_seq && self.clear_seq < MAX_SEQ { self.clear_seq + 1 } else { self.clear_seq };
+        let next_gt_failed = if active_dirty && !is_duplicate {
+            k.att
+        } else if active_dirty && is_duplicate && self.gt_failed_att == 0 {
+            k.att
+        } else {
+            self.gt_failed_att
+        };
+        let stale_while_active = is_stale_attempt && self.gt_failed_att != 0 && self.gt_failed_att != k.att;
+        let stale_both_hold = is_stale_attempt && k.hold != 0 && k.hold == self.hold && self.att != 0 && self.att != k.att;
+        let stale_wrote = is_stale_attempt && set_failed;
+        let stale_both_bumped = stale_both_hold && bump_seq;
+        let false_nondirty = next_failed_att != 0 && self.att == next_failed_att && self.att_state == Submitted;
+        let next_host_job = if same_key(self.host_job.key, k) {
+            HostJob { active: false, key: NO_KEY, has_dirty: false, has_submitted: false, has_hold: false }
+        } else {
+            self.host_job
+        };
+        let next_stale = if same_key(self.stale_in_flight.key, k) {
+            EmittedFail { present: false, key: NO_KEY }
+        } else {
+            self.stale_in_flight
+        };
+        let next_emitted_1 = if !is_duplicate && !self.emitted_fail_1.present {
+            EmittedFail { present: true, key: k }
+        } else {
+            self.emitted_fail_1
+        };
+        let next_emitted_2 = if !is_duplicate && self.emitted_fail_1.present && !same_key(self.emitted_fail_1.key, k) && !self.emitted_fail_2.present {
+            EmittedFail { present: true, key: k }
+        } else {
+            self.emitted_fail_2
+        };
+
+        State {
+            ..self,
+            pending: next_pending,
+            failed_att: next_failed_att,
+            clear_seq: next_seq,
+            gt_failed_att: next_gt_failed,
+            active_cf_count: if bump_seq && self.active_cf_count < 6 { self.active_cf_count + 1 } else { self.active_cf_count },
+            stale_cf_arrived_while_active_failed: self.stale_cf_arrived_while_active_failed || stale_while_active,
+            stale_both_cf_while_hold_active: self.stale_both_cf_while_hold_active || stale_both_hold,
+            stale_attempt_wrote_failed: self.stale_attempt_wrote_failed || stale_wrote,
+            stale_both_bumped_seq: self.stale_both_bumped_seq || stale_both_bumped,
+            false_nondirty_failed_banner: self.false_nondirty_failed_banner || false_nondirty,
+            seq_decreased: self.seq_decreased || (next_seq < self.clear_seq),
+            host_job: next_host_job,
+            stale_in_flight: next_stale,
+            emitted_fail_1: next_emitted_1,
+            emitted_fail_2: next_emitted_2,
+            saw_both_fail_omitted_clearing: self.saw_both_fail_omitted_clearing
+                || (k.att != 0 && k.hold != 0 && !self.saw_clearing_frame_for_try),
+        }
+    }
+
+    action init() -> State {
+        let init_att: AttId = if START_DIRTY || START_SUBMITTED { 1 } else { 0 };
+        let init_state: AttemptState = if START_DIRTY { Dirty } else if START_SUBMITTED { Submitted } else { NoAttempt };
+        let init_hold: HoldId = if START_HELD { 1 } else { 0 };
+        let init_view = RenderedView {
+            has_row: derived_has_row(init_att, init_state, init_hold),
+            clear: derived_clear(init_att, init_state, init_hold),
+            clearing: false,
+            failed: false,
+            clear_seq: 0,
+        };
+        let empty_req = HttpReq { outcome: HNone, key: NO_KEY, mount_gen: 0, accepted: false };
+        State {
+            att: init_att,
+            att_state: init_state,
+            hold: init_hold,
+            pending: {},
+            failed_att: 0,
+            clear_seq: 0,
+            gt_failed_att: 0,
+            stale_cf_arrived_while_active_failed: false,
+            stale_both_cf_while_hold_active: false,
+            active_cf_count: 0,
+            saw_sse_before_done: false,
+            saw_repeat_fail_omitted_clearing: false,
+            saw_both_fail_omitted_clearing: false,
+            saw_nondirty_fail_omitted_clearing: false,
+            saw_viewer_reconnect_recovery: false,
+            saw_host_reconnect: false,
+            saw_success_omitted_clearing: false,
+            double_sent_before_clearing: false,
+            sent_without_safeguard: false,
+            sent_wrong_key: false,
+            checkbox_carried_over: false,
+            late_done_overwrote_reset: false,
+            false_nondirty_failed_banner: false,
+            stale_attempt_wrote_failed: false,
+            seq_decreased: false,
+            stale_both_bumped_seq: false,
+            host_online: true,
+            host_job: HostJob { active: false, key: NO_KEY, has_dirty: false, has_submitted: false, has_hold: false },
+            stale_in_flight: EmittedFail { present: false, key: NO_KEY },
+            emitted_fail_1: EmittedFail { present: false, key: NO_KEY },
+            emitted_fail_2: EmittedFail { present: false, key: NO_KEY },
+            host_ever_disconnected: false,
+            ui_is_live: true,
+            ui_settling: START_SETTLING,
+            ui_view: init_view,
+            ui_mount_key: key_for_mount(UI_FIX, init_view),
+            ui_mount_gen: 0,
+            ui_phase: if init_view.has_row { Idle } else { Unmounted },
+            ui_checked: false,
+            ui_checked_for: NO_KEY,
+            ui_missed_clearing_on_current_try: false,
+            ui_effect_last_failed: false,
+            ui_saw_fail_while_http_pending: false,
+            http: empty_req,
+            late_http: empty_req,
+            ops: 0,
+            replaced_att: false,
+            replaced_hold: false,
+            viewer_ever_disconnected: false,
+            saw_clearing_frame_for_try: false,
+            omitted_fail_streak: 0,
+        }
+    }
+
+    // ─── Viewer UI actions ────────────────────────────────────────────────────
+
+    action settling_over(self) -> State {
+        require self.ui_settling;
+        State { ..self, ui_settling: false }
+    }
+
+    action open_asking(self) -> State {
+        require self.ui_phase == Idle || self.ui_phase == HttpFailed;
+        require self.ui_view.has_row && !self.ui_view.clearing;
+        require self.ui_is_live && !self.ui_settling;
+        State {
+            ..self,
+            ui_phase: Asking,
+            ui_checked: false,
+            ui_checked_for: self.ui_view.clear,
+        }
+    }
+
+    action check_boxes(self) -> State {
+        require self.ui_phase == Asking && !self.ui_checked;
+        require self.ui_is_live && !self.ui_settling;
+        State { ..self, ui_checked: true }
+    }
+
+    action confirm_clear(self) -> State {
+        require self.ops < MAX_OPS;
+        require self.ui_phase == Asking && self.ui_checked;
+        require self.ui_is_live && !self.ui_settling;
+        require self.http.outcome == HNone;
+        let k = self.ui_view.clear;
+        let dbl = k in self.pending && !self.ui_view.clearing;
+        let bad_guard = !self.ui_checked || !self.ui_is_live || self.ui_settling;
+        State {
+            ..self,
+            ops: self.ops + 1,
+            ui_phase: Sending,
+            ui_missed_clearing_on_current_try: false,
+            saw_clearing_frame_for_try: false,
+            double_sent_before_clearing: self.double_sent_before_clearing || dbl,
+            sent_without_safeguard: self.sent_without_safeguard || bad_guard,
+            http: HttpReq { outcome: HInFlight, key: k, mount_gen: self.ui_mount_gen, accepted: false },
+        }
+    }
+
+    // Worker processes `POST /api/clear`. Does NOT yet deliver the HTTP response or SSE frame.
+    action worker_accept_clear(self) -> State {
+        require self.http.outcome == HInFlight;
+        let k = self.http.key;
+        let matches_att = k.att == 0 || (self.att == k.att && self.att_state != NoAttempt && (k.att_state == NoAttempt || k.att_state == self.att_state));
+        let matches_hold = k.hold == 0 || self.hold == k.hold;
+        let valid = (k.att != 0 && matches_att) || (k.hold != 0 && matches_hold);
+        if !valid {
+            State {
+                ..self,
+                http: HttpReq { ..self.http, outcome: HReadyRefused, accepted: false },
+            }
+        } else {
+            // Worker computes the exact active parts matching `k` (host.ts:96-98).
+            let send_att: AttId = if k.att != 0 && matches_att { self.att } else { 0 };
+            let send_st: AttemptState = if send_att != 0 { self.att_state } else { NoAttempt };
+            let send_hold: HoldId = if k.hold != 0 && matches_hold { self.hold } else { 0 };
+            let wire_key = ClearKey { att: send_att, att_state: send_st, hold: send_hold };
+            // `host.ts:96-98` matches attempt and hold independently: a part freed in the meantime is dropped,
+            // never replaced with a different attempt or hold.
+            let wrong_key = (send_att != 0 && (send_att != k.att || send_att != self.att))
+                || (send_hold != 0 && (send_hold != k.hold || send_hold != self.hold));
+            // `host.ts:100`: `failedClears = without(failedClears, session)`.
+            let next_gt_failed = if self.gt_failed_att == send_att { 0 } else { self.gt_failed_att };
+            let displaced = self.host_online && self.host_job.active && self.host_job.has_dirty && !same_key(self.host_job.key, wire_key);
+            let next_stale = if displaced && !self.stale_in_flight.present {
+                EmittedFail { present: true, key: self.host_job.key }
+            } else {
+                self.stale_in_flight
+            };
+            let next_host_job = if !self.host_job.active || !same_key(self.host_job.key, wire_key) {
+                HostJob {
+                    active: true,
+                    key: wire_key,
+                    has_dirty: send_att != 0 && send_st == Dirty,
+                    has_submitted: send_att != 0 && send_st == Submitted,
+                    has_hold: send_hold != 0,
+                }
+            } else {
+                self.host_job
+            };
+            State {
+                ..self,
+                pending: self.pending | {wire_key},
+                failed_att: 0,
+                gt_failed_att: next_gt_failed,
+                sent_wrong_key: self.sent_wrong_key || wrong_key,
+                http: HttpReq { ..self.http, key: wire_key, outcome: HReadyDone, accepted: true },
+                host_job: if self.host_online { next_host_job } else { self.host_job },
+                stale_in_flight: next_stale,
+            }
+        }
+    }
+
+    action worker_unknown_http(self) -> State {
+        require self.http.outcome == HInFlight;
+        State {
+            ..self,
+            http: HttpReq { ..self.http, outcome: HReadyUnknown },
+        }
+    }
+
+    // Delivers the HTTP response for the current mounted Decision.
+    action http_deliver(self) -> State {
+        require self.http.outcome == HReadyDone
+             || self.http.outcome == HReadyRefused
+             || self.http.outcome == HReadyUnknown;
+        let out = self.http.outcome;
+        let is_same_mount = self.http.mount_gen == self.ui_mount_gen;
+        let empty_req = HttpReq { outcome: HNone, key: NO_KEY, mount_gen: 0, accepted: false };
+        if !is_same_mount {
+            State {
+                ..self,
+                http: empty_req,
+                saw_sse_before_done: self.saw_sse_before_done || (out == HReadyDone),
+            }
+        } else if out == HReadyDone {
+            let next_phase = match UI_FIX {
+                NaiveNoSentState => Idle,
+                _ => Sent,
+            };
+            let overwrote_reset = UI_FIX == NaiveEffectReset && self.ui_phase == Idle && self.ui_saw_fail_while_http_pending;
+            State {
+                ..self,
+                http: empty_req,
+                ui_phase: if self.ui_phase == Unmounted { Unmounted } else { next_phase },
+                late_done_overwrote_reset: self.late_done_overwrote_reset || overwrote_reset,
+                saw_sse_before_done: self.saw_sse_before_done || self.ui_saw_fail_while_http_pending,
+            }
+        } else {
+            State {
+                ..self,
+                http: empty_req,
+                ui_phase: if self.ui_phase == Unmounted { Unmounted } else { HttpFailed },
+            }
+        }
+    }
+
+    // Delivers a late HTTP response left over from a Decision that already remounted (5B / 5C / 6).
+    action late_http_deliver(self) -> State {
+        require self.late_http.outcome == HReadyDone
+             || self.late_http.outcome == HReadyRefused
+             || self.late_http.outcome == HReadyUnknown;
+        let empty_req = HttpReq { outcome: HNone, key: NO_KEY, mount_gen: 0, accepted: false };
+        State {
+            ..self,
+            late_http: empty_req,
+            saw_sse_before_done: self.saw_sse_before_done || (self.late_http.outcome == HReadyDone),
+        }
+    }
+
+    // ─── SSE delivery (coalesced / latest view, matching `Account.#stream()` + `Connection.#read()`) ───
+
+    action sse_deliver(self) -> State {
+        require self.ui_is_live;
+        let next_view = self.worker_view();
+        // Matches `account.ts:157`: `if (next === sent) continue`.
+        require next_view != self.ui_view;
+        self.sync_ui_with_view(next_view)
+    }
+
+    action viewer_disconnect(self) -> State {
+        require ALLOW_RECONNECT && self.ui_is_live;
+        State { ..self, ui_is_live: false, viewer_ever_disconnected: true }
+    }
+
+    action viewer_reconnect(self) -> State {
+        require ALLOW_RECONNECT && !self.ui_is_live;
+        let next_view = self.worker_view();
+        let synced = self.sync_ui_with_view(next_view);
+        State { ..synced, ui_is_live: true }
+    }
+
+    // ─── Host (`onod`) actions ───────────────────────────────────────────────
+
+    // `onod` clears `hold` immediately when receiving `Clear::Both` while waiting on `dirty` (`held.rs:190-192`).
+    action host_free_hold_of_both(self) -> State {
+        require self.host_online && self.host_job.active;
+        require self.host_job.has_dirty && self.host_job.has_hold;
+        let h = self.host_job.key.hold;
+        State {
+            ..self,
+            hold: if self.hold == h { 0 } else { self.hold },
+            host_job: HostJob { ..self.host_job, has_hold: false },
+        }
+    }
+
+    // `onod` completes a clear successfully (`cleared`).
+    action host_clear_succeeds(self) -> State {
+        require self.host_online && self.host_job.active;
+        let k = self.host_job.key;
+        let next_att: AttId = if k.att != 0 && self.att == k.att && (k.att_state == NoAttempt || k.att_state == self.att_state) { 0 } else { self.att };
+        let next_st: AttemptState = if next_att == 0 { NoAttempt } else { self.att_state };
+        let next_hold: HoldId = if k.hold != 0 && self.hold == k.hold { 0 } else { self.hold };
+        State {
+            ..self,
+            att: next_att,
+            att_state: next_st,
+            hold: next_hold,
+            pending: self.pending - {k},
+            failed_att: if k.att != 0 && self.failed_att == k.att { 0 } else { self.failed_att },
+            gt_failed_att: if k.att != 0 && self.gt_failed_att == k.att { 0 } else { self.gt_failed_att },
+            host_job: HostJob { active: false, key: NO_KEY, has_dirty: false, has_submitted: false, has_hold: false },
+        }
+    }
+
+    // `onod` reports `clear_failed`.
+    action host_clear_fails(self) -> State {
+        require self.host_online && self.host_job.active;
+        let k = self.host_job.key;
+        let is_dirty = self.host_job.has_dirty;
+        require is_dirty || ALLOW_NON_DIRTY_CLEAR_FAILED;
+        // For `Clear::Both`, `hold` is freed before `clear_failed` arrives (`held.rs:190-192`).
+        let next_self = if self.host_job.has_dirty && self.host_job.has_hold && self.hold == k.hold {
+            State { ..self, hold: 0 }
+        } else {
+            self
+        };
+        next_self.apply_clear_failed(k, false)
+    }
+
+    // A displaced clear's `clear_failed` arrives late from the WebSocket (probe 15).
+    action deliver_stale_in_flight(self) -> State {
+        require self.stale_in_flight.present;
+        self.apply_clear_failed(self.stale_in_flight.key, false)
+    }
+
+    // Duplicate late `clear_failed` replay (either `emitted_fail_1` or `emitted_fail_2`).
+    action duplicate_clear_failed_1(self) -> State {
+        require ALLOW_DUPLICATE_CLEAR_FAILED && self.emitted_fail_1.present;
+        self.apply_clear_failed(self.emitted_fail_1.key, true)
+    }
+
+    action duplicate_clear_failed_2(self) -> State {
+        require ALLOW_DUPLICATE_CLEAR_FAILED && self.emitted_fail_2.present;
+        self.apply_clear_failed(self.emitted_fail_2.key, true)
+    }
+
+    // Host disconnects (`hide()` -> `lose_sight()` emits `ClearFailed` for active dirty emptying).
+    action host_disconnect(self) -> State {
+        require ALLOW_RECONNECT && self.host_online;
+        let base = State { ..self, host_online: false, host_ever_disconnected: true };
+        if self.host_job.active && self.host_job.has_dirty {
+            base.apply_clear_failed(self.host_job.key, false)
+        } else {
+            State {
+                ..base,
+                host_job: HostJob { active: false, key: NO_KEY, has_dirty: false, has_submitted: false, has_hold: false },
+            }
+        }
+    }
+
+    // Host reconnects (`host.ts:476` replays `pendingClears`).
+    action host_reconnect(self) -> State {
+        require ALLOW_RECONNECT && !self.host_online;
+        let has_pend = self.pending.len() > 0;
+        if has_pend {
+            let k = derived_clear(self.att, self.att_state, self.hold);
+            let matching = k in self.pending;
+            State {
+                ..self,
+                host_online: true,
+                saw_host_reconnect: true,
+                host_job: if matching {
+                    HostJob {
+                        active: true,
+                        key: k,
+                        has_dirty: k.att != 0 && k.att_state == Dirty,
+                        has_submitted: k.att != 0 && k.att_state == Submitted,
+                        has_hold: k.hold != 0,
+                    }
+                } else {
+                    self.host_job
+                },
+            }
+        } else {
+            State { ..self, host_online: true, saw_host_reconnect: true }
+        }
+    }
+
+    // ─── Hold replacements (probes 11, 12, 15, 16) ───────────────────────────
+
+    action replace_attempt_with_2(self) -> State {
+        require ALLOW_REPLACE && !self.replaced_att && self.att == 1;
+        State {
+            ..self,
+            att: 2,
+            att_state: Dirty,
+            replaced_att: true,
+            // Ground truth: `att-1`'s failure no longer applies to `att-2`.
+            gt_failed_att: 0,
+        }
+    }
+
+    action replace_hold_with_2(self) -> State {
+        require ALLOW_REPLACE && !self.replaced_hold && self.hold == 1;
+        State {
+            ..self,
+            hold: 2,
+            replaced_hold: true,
+        }
+    }
+
+    action free_hold_separately(self) -> State {
+        require ALLOW_BOTH && self.att != 0 && self.hold != 0;
+        State { ..self, hold: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            self.settling_over(),
+            self.open_asking(),
+            self.check_boxes(),
+            self.confirm_clear(),
+            self.worker_accept_clear(),
+            self.worker_unknown_http(),
+            self.http_deliver(),
+            self.late_http_deliver(),
+            self.sse_deliver(),
+            self.viewer_disconnect(),
+            self.viewer_reconnect(),
+            self.host_free_hold_of_both(),
+            self.host_clear_succeeds(),
+            self.host_clear_fails(),
+            self.deliver_stale_in_flight(),
+            self.duplicate_clear_failed_1(),
+            self.duplicate_clear_failed_2(),
+            self.host_disconnect(),
+            self.host_reconnect(),
+            self.replace_attempt_with_2(),
+            self.replace_hold_with_2(),
+            self.free_hold_separately(),
+        }
+    }
+
+    // ─── Invariants ──────────────────────────────────────────────────────────
+
+    fn quiescent(self) -> Bool {
+        self.ui_is_live
+            && self.host_online
+            && self.http.outcome == HNone
+            && self.late_http.outcome == HNone
+            && !self.host_job.active
+            && !self.stale_in_flight.present
+            && self.pending.len() == 0
+            && self.ui_view == self.worker_view()
+    }
+
+    // 1. Primary lockout invariant: once settled and synced on an uncleared row, UI must not stay stuck at `Sent.`.
+    fn no_permanent_sent_lockout(self) -> Bool {
+        self.quiescent() && self.ui_view.has_row && !self.ui_view.clearing ==> self.ui_phase != Sent
+    }
+
+    // 2. No double send while an accepted clear has not yet surfaced `clearing: true`.
+    fn no_double_send_while_clearing_pending(self) -> Bool {
+        !self.double_sent_before_clearing
+    }
+
+    // 3. Safeguards (checkboxes, online, not settling) always hold at confirm.
+    fn safeguards_preserved(self) -> Bool {
+        !self.sent_without_safeguard
+    }
+
+    // 4. Worker never accepts a stale clear key.
+    fn no_stale_clear_accepted(self) -> Bool {
+        !self.sent_wrong_key
+    }
+
+    // 5. Secondary OTP invariant (probe 15): active dirty failure is never clobbered by a late stale `clear_failed`.
+    fn no_stale_clear_failed_clobber(self) -> Bool {
+        self.gt_failed_att != 0 ==> self.failed_att == self.gt_failed_att
+    }
+
+    // 6. Inactive/superseded attempt never writes into `failedClears`.
+    fn no_failed_on_superseded_attempt(self) -> Bool {
+        !self.stale_attempt_wrote_failed
+    }
+
+    // 7. `submitted` attempt never shows the dirty composer-empty failure banner.
+    fn no_false_nondirty_failed_banner(self) -> Bool {
+        !self.false_nondirty_failed_banner
+    }
+
+    // 8. Late HTTP `Done` never overwrites an SSE-driven reset back to `Sent.`.
+    fn no_late_done_overwrite(self) -> Bool {
+        !self.late_done_overwrote_reset
+    }
+
+    // 9. Success unmounts `<Decision>` cleanly with no lingering `Sent.`.
+    fn success_unmounts_cleanly(self) -> Bool {
+        !self.worker_view().has_row && self.ui_view == self.worker_view() ==> self.ui_phase == Unmounted
+    }
+
+    // 10. `clear_seq` never decreases.
+    fn clear_seq_monotonic(self) -> Bool {
+        !self.seq_decreased
+    }
+
+    // 11. Checkboxes reset whenever `clear` key changes.
+    fn no_checkbox_carryover(self) -> Bool {
+        !self.checkbox_carried_over
+    }
+
+    // 12. Stale `Clear::Both` does not bump `clear_seq` for an active replacement attempt sharing `hold`.
+    fn no_stale_both_seq_bump(self) -> Bool {
+        !self.stale_both_bumped_seq
+    }
+
+    // 13. A stale `pendingClears` entry for `att-1` does not mark replacement `att-2` as `clearing: true`.
+    fn no_stale_pending_blocks_replacement(self) -> Bool {
+        self.att == 2 && self.att_state == Dirty && self.worker_view().clearing
+            ==> self.pending.any(fn(k: ClearKey) { matches_target(k, self.att, self.att_state, self.hold) })
+    }
+
+    // ─── Witnesses (expected counterexamples) ────────────────────────────────
+
+    fn w_no_repeat_fail_omitted_clearing(self) -> Bool {
+        !(self.saw_repeat_fail_omitted_clearing && self.quiescent() && self.ui_phase == Idle)
+    }
+
+    fn w_no_sse_before_done(self) -> Bool {
+        !self.saw_sse_before_done
+    }
+
+    fn w_no_both_fail_omitted_clearing(self) -> Bool {
+        !(self.saw_both_fail_omitted_clearing && self.quiescent() && self.ui_phase == Idle)
+    }
+
+    fn w_no_nondirty_fail_omitted_clearing(self) -> Bool {
+        !(self.saw_nondirty_fail_omitted_clearing && self.quiescent() && self.ui_phase == Idle && !self.ui_view.failed)
+    }
+
+    fn w_no_stale_cf_while_active_failed(self) -> Bool {
+        !(self.stale_cf_arrived_while_active_failed && self.gt_failed_att == 2 && self.failed_att == 2)
+    }
+
+    fn w_no_viewer_reconnect_recovery(self) -> Bool {
+        !(self.saw_viewer_reconnect_recovery && self.quiescent() && self.ui_phase == Idle)
+    }
+
+    fn w_no_host_reconnect(self) -> Bool {
+        !(self.saw_host_reconnect && self.quiescent())
+    }
+
+    fn w_no_success_omitted_clearing(self) -> Bool {
+        !(self.saw_success_omitted_clearing && self.ui_phase == Unmounted)
+    }
+
+    fn w_no_stale_both_while_hold_active(self) -> Bool {
+        !self.stale_both_cf_while_hold_active
+    }
+}
+
+// ─── Model 2: Cross-session isolation (`PerSession` vs `GlobalSeq`) ──────────
+
+struct TwoSessions {
+    seq_a: ClearSeq,
+    seq_b: ClearSeq,
+    global_seq: ClearSeq,
+    b_asking: Bool,
+    b_checked: Bool,
+    b_reset_by_a: Bool,
+}
+
+const SEQ_SCOPE: SeqScope;
+
+impl TwoSessions {
+    action init() -> TwoSessions {
+        TwoSessions {
+            seq_a: 0,
+            seq_b: 0,
+            global_seq: 0,
+            b_asking: true,
+            b_checked: true,
+            b_reset_by_a: false,
+        }
+    }
+
+    action a_clear_fails(self) -> TwoSessions {
+        require self.global_seq < 2;
+        let next_global = self.global_seq + 1;
+        let next_a = if self.seq_a < 2 { self.seq_a + 1 } else { self.seq_a };
+        let b_key_changed = match SEQ_SCOPE {
+            PerSession => false,
+            GlobalSeq => true,
+        };
+        TwoSessions {
+            ..self,
+            seq_a: next_a,
+            global_seq: next_global,
+            b_asking: if b_key_changed { false } else { self.b_asking },
+            b_checked: if b_key_changed { false } else { self.b_checked },
+            b_reset_by_a: self.b_reset_by_a || b_key_changed,
+        }
+    }
+
+    action next(self) -> TwoSessions {
+        self.a_clear_fails()
+    }
+
+    fn no_cross_session_reset(self) -> Bool {
+        !self.b_reset_by_a
+    }
+}
+
+// ─── Safe Models (exhaustive) ────────────────────────────────────────────────
+
+// Core dirty retry + repeated failure + replacement + duplicate late reply + reconnect.
+model clear_retry_dirty {
+    const UI_FIX = KeyClearAndSeq;
+    const OTP_FIX = OtpActiveGuard;
+    const SEQ_SCOPE = PerSession;
+    const ALLOW_NON_DIRTY_CLEAR_FAILED = false;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = true;
+    const ALLOW_REPLACE = true;
+    const ALLOW_BOTH = false;
+    const ALLOW_RECONNECT = true;
+    const VIEW_SCOPED_CLEARING = true;
+    const MAX_OPS = 2;
+    const MAX_SEQ = 3;
+    const START_DIRTY = true;
+    const START_SUBMITTED = false;
+    const START_HELD = false;
+    const START_SETTLING = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_permanent_sent_lockout,
+        State::no_double_send_while_clearing_pending,
+        State::safeguards_preserved,
+        State::no_stale_clear_accepted,
+        State::no_stale_clear_failed_clobber,
+        State::no_failed_on_superseded_attempt,
+        State::no_false_nondirty_failed_banner,
+        State::no_late_done_overwrite,
+        State::success_unmounts_cleanly,
+        State::clear_seq_monotonic,
+        State::no_checkbox_carryover,
+        State::no_stale_both_seq_bump,
+        State::no_stale_pending_blocks_replacement,
+    ];
+    deadlock = false;
+}
+
+// Combined dirty + held (`Clear::Both`), including separate hold release (probe 16) and replacement.
+model clear_retry_both {
+    ..clear_retry_dirty;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_BOTH = true;
+    const ALLOW_RECONNECT = false;
+    const START_HELD = true;
+    const MAX_OPS = 2;
+    const MAX_SEQ = 2;
+}
+
+// Permissive `clear_failed` for `submitted` (covers probe 7 and settling guard).
+model clear_retry_submitted {
+    ..clear_retry_dirty;
+    const ALLOW_NON_DIRTY_CLEAR_FAILED = true;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_REPLACE = true;
+    const ALLOW_RECONNECT = false;
+    const START_DIRTY = false;
+    const START_SUBMITTED = true;
+    const START_SETTLING = true;
+    const MAX_OPS = 1;
+    const MAX_SEQ = 2;
+}
+
+// Permissive `clear_failed` for `held`-only (covers probe 8 and hold replacement probe 12).
+model clear_retry_held {
+    ..clear_retry_dirty;
+    const ALLOW_NON_DIRTY_CLEAR_FAILED = true;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_REPLACE = true;
+    const ALLOW_RECONNECT = false;
+    const START_DIRTY = false;
+    const START_HELD = true;
+    const MAX_OPS = 1;
+    const MAX_SEQ = 2;
+}
+
+// Cross-session isolation: session A failing never resets session B's asking checkboxes.
+model clear_retry_isolation {
+    const UI_FIX = KeyClearAndSeq;
+    const OTP_FIX = OtpActiveGuard;
+    const SEQ_SCOPE = PerSession;
+    const ALLOW_NON_DIRTY_CLEAR_FAILED = false;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_REPLACE = false;
+    const ALLOW_BOTH = false;
+    const ALLOW_RECONNECT = false;
+    const VIEW_SCOPED_CLEARING = true;
+    const MAX_OPS = 0;
+    const MAX_SEQ = 2;
+    const START_DIRTY = false;
+    const START_SUBMITTED = false;
+    const START_HELD = false;
+    const START_SETTLING = false;
+    init = TwoSessions::init;
+    next = TwoSessions::next;
+    invariants = [TwoSessions::no_cross_session_reset];
+    deadlock = false;
+}
+
+// ─── Mutants: Old behavior & naive repairs (expected counterexamples) ────────
+
+// Shipped 3a07f588 primary bug (probes 5A/5B/5C/6/9).
+model m_old_key_clear_only {
+    ..clear_retry_dirty;
+    const UI_FIX = OldKeyClearOnly;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_REPLACE = false;
+    const ALLOW_RECONNECT = false;
+    const MAX_OPS = 1;
+    invariants = [State::no_permanent_sent_lockout];
+    expect = invariant(State::no_permanent_sent_lockout);
+}
+
+// Naive repair 1: key includes `failed` only -> breaks on repeated failure #2 (probe 6).
+model m_naive_key_clear_and_failed_repeat {
+    ..clear_retry_dirty;
+    const UI_FIX = NaiveKeyClearAndFailed;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_REPLACE = false;
+    const ALLOW_RECONNECT = false;
+    const MAX_OPS = 2;
+    invariants = [State::no_permanent_sent_lockout];
+    expect = invariant(State::no_permanent_sent_lockout);
+}
+
+// Naive repair 1 on `submitted` -> breaks on failure #1 (probe 7).
+model m_naive_key_clear_and_failed_submitted {
+    ..clear_retry_submitted;
+    const UI_FIX = NaiveKeyClearAndFailed;
+    const ALLOW_REPLACE = false;
+    const START_SETTLING = false;
+    invariants = [State::no_permanent_sent_lockout];
+    expect = invariant(State::no_permanent_sent_lockout);
+}
+
+// Naive repair 2: `useEffect` reset without cancelling in-flight `Done` -> breaks on SSE before resp (5B/5C/6).
+model m_naive_effect_reset {
+    ..clear_retry_dirty;
+    const UI_FIX = NaiveEffectReset;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_REPLACE = false;
+    const ALLOW_RECONNECT = false;
+    const MAX_OPS = 1;
+    invariants = [State::no_late_done_overwrite];
+    expect = invariant(State::no_late_done_overwrite);
+}
+
+// Naive repair 3: drop `Sent` state -> allows immediate double send before SSE `clearing: true`.
+model m_naive_no_sent_state {
+    ..clear_retry_dirty;
+    const UI_FIX = NaiveNoSentState;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_REPLACE = false;
+    const ALLOW_RECONNECT = false;
+    const MAX_OPS = 2;
+    invariants = [State::no_double_send_while_clearing_pending];
+    expect = invariant(State::no_double_send_while_clearing_pending);
+}
+
+// Naive repair 4: omit `clear` from key -> checkboxes carry over across replacement (probe 12).
+model m_naive_no_clear_in_key {
+    ..clear_retry_held;
+    const UI_FIX = NaiveNoClearInKey;
+    const ALLOW_NON_DIRTY_CLEAR_FAILED = false;
+    invariants = [State::no_checkbox_carryover];
+    expect = invariant(State::no_checkbox_carryover);
+}
+
+// Shipped 3a07f588 secondary OTP bug (`host.ts:193`, probe 15).
+model m_old_otp_unconditional {
+    ..clear_retry_dirty;
+    const OTP_FIX = OtpUnconditional;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_RECONNECT = false;
+    const MAX_OPS = 2;
+    invariants = [State::no_stale_clear_failed_clobber];
+    expect = invariant(State::no_stale_clear_failed_clobber);
+}
+
+// Naive OTP repair A: guard on `wasPending` only -> still clobbers when stale `att-1` stays in `pendingClears`.
+model m_naive_otp_if_was_pending {
+    ..clear_retry_dirty;
+    const OTP_FIX = OtpIfWasPending;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_RECONNECT = false;
+    const MAX_OPS = 2;
+    invariants = [State::no_stale_clear_failed_clobber];
+    expect = invariant(State::no_stale_clear_failed_clobber);
+}
+
+// Naive OTP repair B: guard on `!failedClears.has(session)` -> drops `att-2` failure after `att-1` failed.
+model m_naive_otp_if_empty {
+    ..clear_retry_dirty;
+    const OTP_FIX = OtpIfEmpty;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_RECONNECT = false;
+    const MAX_OPS = 2;
+    invariants = [State::no_stale_clear_failed_clobber];
+    expect = invariant(State::no_stale_clear_failed_clobber);
+}
+
+// Naive seq bump: only increments `clearSeq` for `dirty` -> leaves `submitted`/`held` stranded at `Sent.`.
+model m_naive_dirty_only_seq_bump {
+    ..clear_retry_submitted;
+    const OTP_FIX = OtpDirtyOnlySeqBump;
+    const ALLOW_REPLACE = false;
+    const START_SETTLING = false;
+    invariants = [State::no_permanent_sent_lockout];
+    expect = invariant(State::no_permanent_sent_lockout);
+}
+
+// Naive target match: `Clear::Both(att-1, hold-1)` matches `hold-1` after `att-1` was replaced by `att-2`.
+model m_naive_any_hold_match_for_both {
+    ..clear_retry_both;
+    const OTP_FIX = OtpAnyHoldMatchForBoth;
+    const ALLOW_RECONNECT = false;
+    invariants = [State::no_stale_both_seq_bump];
+    expect = invariant(State::no_stale_both_seq_bump);
+}
+
+// Shipped 3a07f588 `view.ts:234`: `pendingClears.some(other => other.session === id)` marks `att-2` as `clearing: true`.
+model m_old_view_unscoped_clearing {
+    ..clear_retry_dirty;
+    const VIEW_SCOPED_CLEARING = false;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_RECONNECT = false;
+    const MAX_OPS = 1;
+    invariants = [State::no_stale_pending_blocks_replacement];
+    expect = invariant(State::no_stale_pending_blocks_replacement);
+}
+
+// Naive global seq counter: session A failing resets session B's asking checkboxes.
+model m_naive_global_clear_seq {
+    ..clear_retry_isolation;
+    const SEQ_SCOPE = GlobalSeq;
+    expect = invariant(TwoSessions::no_cross_session_reset);
+}
+
+// ─── Reachability Witnesses (expected counterexamples) ───────────────────────
+
+model w_repeat_fail_omitted_clearing {
+    ..clear_retry_dirty;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_REPLACE = false;
+    const ALLOW_RECONNECT = false;
+    invariants = [State::w_no_repeat_fail_omitted_clearing];
+    expect = invariant(State::w_no_repeat_fail_omitted_clearing);
+}
+
+model w_sse_before_done {
+    ..clear_retry_dirty;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_REPLACE = false;
+    const ALLOW_RECONNECT = false;
+    const MAX_OPS = 1;
+    invariants = [State::w_no_sse_before_done];
+    expect = invariant(State::w_no_sse_before_done);
+}
+
+model w_both_fail_omitted_clearing {
+    ..clear_retry_both;
+    const ALLOW_REPLACE = false;
+    const ALLOW_RECONNECT = false;
+    const MAX_OPS = 1;
+    invariants = [State::w_no_both_fail_omitted_clearing];
+    expect = invariant(State::w_no_both_fail_omitted_clearing);
+}
+
+model w_submitted_fail_omitted_clearing {
+    ..clear_retry_submitted;
+    const ALLOW_REPLACE = false;
+    const START_SETTLING = false;
+    invariants = [State::w_no_nondirty_fail_omitted_clearing];
+    expect = invariant(State::w_no_nondirty_fail_omitted_clearing);
+}
+
+model w_held_fail_omitted_clearing {
+    ..clear_retry_held;
+    const ALLOW_REPLACE = false;
+    invariants = [State::w_no_nondirty_fail_omitted_clearing];
+    expect = invariant(State::w_no_nondirty_fail_omitted_clearing);
+}
+
+model w_stale_cf_while_active_failed {
+    ..clear_retry_dirty;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_RECONNECT = false;
+    const MAX_OPS = 2;
+    invariants = [State::w_no_stale_cf_while_active_failed];
+    expect = invariant(State::w_no_stale_cf_while_active_failed);
+}
+
+model w_viewer_reconnect_recovery {
+    ..clear_retry_dirty;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_REPLACE = false;
+    const MAX_OPS = 1;
+    invariants = [State::w_no_viewer_reconnect_recovery];
+    expect = invariant(State::w_no_viewer_reconnect_recovery);
+}
+
+model w_host_reconnect {
+    ..clear_retry_dirty;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_REPLACE = false;
+    const MAX_OPS = 1;
+    invariants = [State::w_no_host_reconnect];
+    expect = invariant(State::w_no_host_reconnect);
+}
+
+model w_success_omitted_clearing {
+    ..clear_retry_dirty;
+    const ALLOW_DUPLICATE_CLEAR_FAILED = false;
+    const ALLOW_REPLACE = false;
+    const ALLOW_RECONNECT = false;
+    const MAX_OPS = 1;
+    invariants = [State::w_no_success_omitted_clearing];
+    expect = invariant(State::w_no_success_omitted_clearing);
+}
+
+model w_stale_both_while_hold_active {
+    ..clear_retry_both;
+    const ALLOW_RECONNECT = false;
+    invariants = [State::w_no_stale_both_while_hold_active];
+    expect = invariant(State::w_no_stale_both_while_hold_active);
+}
