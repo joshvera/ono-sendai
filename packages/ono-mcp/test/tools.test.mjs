@@ -325,7 +325,7 @@ test("agents_cancel reports stopped only for removed mail or a confirmed stop", 
 test("agents_history names what is proven, and each problem has its code", async () => {
   const otp = account();
   const known = { turnId: null, submissionId: null };
-  otp.history = { cursor: "older", partial: true, items: [
+  otp.history = { cursor: "older", partial: true, rewound: false, items: [
     { id: "1", turnId: "t", submissionId: "m", kind: "user", text: "hi", truncated: false },
     { id: "2", ...known, kind: "assistant", text: "yo", truncated: true }, { id: "3", ...known, kind: "tool", name: "Bash", status: "ok" },
   ] };
@@ -339,7 +339,9 @@ test("agents_history names what is proven, and each problem has its code", async
   // As a supervision message has it.
   await ok(otp, "agents_history", { agentId: "mac:w1", turnId: "21" });
   assert.equal(last(otp, "agents_history").turnId, "w1:21");
-  otp.history = { cursor: null, partial: false, items: [] };
+  otp.history = { cursor: null, partial: false, rewound: true, items: [] };
+  assert.deepEqual(await ok(otp, "agents_history", { agentId: "mac:w1" }), { items: [], rewound: true });
+  otp.history.rewound = false;
   assert.deepEqual(await ok(otp, "agents_history", { agentId: "mac:w1" }), { items: [] });
   const codes = {
     offline: ["agentUnavailable", "safe"], unconnected: ["agentUnavailable", "safe"], timeout: ["agentUnavailable", "safe"], busy: ["busy", "afterBackoff"],
