@@ -274,6 +274,21 @@ export async function team(t, workers = 1, options = {}) {
   return { worker, onod, project, boss, crew, open, works, promote, vacancy, prompt, submission };
 }
 
+/** A prompt that onod typed and gave up on. */
+export async function lose({ worker: cloud, onod, prompt }, tab, text) {
+  tab.takes = false;
+  const sent = await prompt(tab, text);
+  await eventually(() => tab.texts.at(-1) === text);
+  onod.crash();
+  await cloud.connect(onod);
+  tab.takes = true;
+  const [open] = await eventually(async () => {
+    const { unresolved } = await cloud.view();
+    return unresolved.length === 1 && unresolved;
+  }, "the unresolved delivery");
+  return { sent, open };
+}
+
 const heads = tab => tab.texts.map(text => text.split("\n")[0]);
 export const signals = tab => heads(tab).map(text => /^\[Supervision: ([^\]]+)\]/.exec(text)?.[1] ?? text);
 export const got = (tab, ...expected) => eventually(

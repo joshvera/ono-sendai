@@ -1,0 +1,162 @@
+// An idle Claude Code tab after an earlier delivery lost its prompt hook.
+// delivery.spock and the freeing drive cover when onod may release the tab.
+// Here the tab can become free between calls. There is one requestId for
+// delivery=turn. Its first call is refused, the second asks about that same
+// request. A fresh delivery into a free tab is outside this model.
+const ASK_ONCE: Bool;
+const MARK_REPEATS: Bool;
+const EXPLAIN_HOLD: Bool;
+
+type Reason =
+    | Unasked
+    | Dirty
+    | Composer
+
+struct State {
+    held: Bool,
+    draft: Bool,
+    idle: Bool,
+    calls: Int,
+    sent: Int,
+    first: Reason,
+    said: Reason,
+    duplicate: Bool,
+    explains_hold: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            held: true, draft: false, idle: true,
+            calls: 0, sent: 0, first: Unasked, said: Unasked,
+            duplicate: false, explains_hold: false,
+        }
+    }
+
+    action edit(self) -> State {
+        require self.calls < 2;
+        Self { ..self, draft: !self.draft }
+    }
+
+    // The previous turn ended with done and onod got both good looks.
+    action free(self) -> State {
+        require self.calls < 2 && self.held && !self.draft;
+        Self { ..self, held: false }
+    }
+
+    action ask(self) -> State {
+        require self.calls < 2;
+        let again = self.first != Unasked;
+        require again || self.held || self.draft;
+        let ask_host = !again || !ASK_ONCE;
+        let answer = if ask_host {
+            if self.held { Dirty } else { if self.draft { Composer } else { Unasked } }
+        } else { self.first };
+        Self {
+            ..self,
+            calls: self.calls + 1,
+            sent: if ask_host { self.sent + 1 } else { self.sent },
+            first: if again { self.first } else { answer },
+            said: answer,
+            duplicate: MARK_REPEATS && again,
+            explains_hold: EXPLAIN_HOLD && answer == Dirty,
+        }
+    }
+
+    action next(self) -> State {
+        any { self.edit(), self.free(), self.ask() }
+    }
+
+    fn only_the_first_call_asks_the_host(self) -> Bool {
+        self.sent == (if self.calls == 0 { 0 } else { 1 }) && self.said == self.first
+    }
+
+    fn the_agent_rests_even_when_the_tab_is_held(self) -> Bool {
+        self.idle
+    }
+
+    fn a_repeat_says_so(self) -> Bool {
+        self.duplicate == (self.calls == 2)
+    }
+
+    fn only_dirty_names_the_earlier_delivery(self) -> Bool {
+        self.explains_hold == (self.said == Dirty)
+    }
+
+    // A witness. The tab has already opened when the repeat gets dirty.
+    fn no_dirty_when_open(self) -> Bool {
+        !(self.duplicate && !self.held && !self.draft && self.said == Dirty)
+    }
+}
+
+model turn_refusal {
+    const ASK_ONCE = true;
+    const MARK_REPEATS = true;
+    const EXPLAIN_HOLD = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::only_the_first_call_asks_the_host,
+        State::the_agent_rests_even_when_the_tab_is_held,
+        State::a_repeat_says_so,
+        State::only_dirty_names_the_earlier_delivery,
+    ];
+    deadlock = false;
+}
+
+model a_repeat_goes_back_to_the_tab {
+    ..turn_refusal;
+    const ASK_ONCE = false;
+    invariants = [State::only_the_first_call_asks_the_host];
+    expect = invariant(State::only_the_first_call_asks_the_host);
+}
+
+model a_stored_refusal_looks_current {
+    ..turn_refusal;
+    const MARK_REPEATS = false;
+    invariants = [State::a_repeat_says_so];
+    expect = invariant(State::a_repeat_says_so);
+}
+
+model dirty_does_not_explain_the_hold {
+    ..turn_refusal;
+    const EXPLAIN_HOLD = false;
+    invariants = [State::only_dirty_names_the_earlier_delivery];
+    expect = invariant(State::only_dirty_names_the_earlier_delivery);
+}
+
+model an_open_tab_still_answers_dirty {
+    ..turn_refusal;
+    invariants = [State::no_dirty_when_open];
+    expect = invariant(State::no_dirty_when_open);
+}
+
+test turn_refusal_drive {
+    model = turn_refusal;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-worker/drive/turn-refusal.mjs";
+    seeds = 24;
+    steps = 8;
+    coverage = strict;
+    disabled_every = 3;
+    expect = ok;
+}
+
+test a_repeat_goes_back_to_the_tab {
+    ..turn_refusal_drive;
+    args = ["a_repeat_goes_back_to_the_tab"];
+    expect = diverges;
+}
+
+test a_stored_refusal_looks_current {
+    ..turn_refusal_drive;
+    args = ["a_stored_refusal_looks_current"];
+    expect = diverges;
+}
+
+test dirty_does_not_explain_the_hold {
+    ..turn_refusal_drive;
+    args = ["dirty_does_not_explain_the_hold"];
+    expect = diverges;
+}

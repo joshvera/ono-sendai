@@ -2,24 +2,44 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseHostMessage, sessionsOf } from "../src/protocol.ts";
-import { acknowledged, eventually, got, quiet, team } from "./support/worker.mjs";
+import { acknowledged, eventually, got, lose, quiet, team } from "./support/worker.mjs";
 
-/** A prompt that onod typed and gave up on. */
-async function lose({ worker: cloud, onod, prompt }, tab, text) {
-  tab.takes = false;
-  const sent = await prompt(tab, text);
-  await eventually(() => tab.texts.at(-1) === text);
-  onod.crash();
-  await cloud.connect(onod);
-  tab.takes = true;
-  const [open] = await eventually(async () => {
-    const { unresolved } = await cloud.view();
-    return unresolved.length === 1 && unresolved;
-  }, "the unresolved delivery");
-  return { sent, open };
-}
 const settle = async (cloud, { key, seen }, action) =>
   assert.deepEqual(await cloud.post("/api/settle", { ...key, action, seen }), [200]);
+
+test("an idle tab can refuse a turn for an earlier delivery, and the refusal survives the hold", async t => {
+  const run = await team(t);
+  const { worker: cloud, onod, crew: [tab], submission } = run;
+  const { sent } = await lose(run, tab, "first");
+  tab.work();
+  tab.finish();
+  await acknowledged(onod);
+  const { agentId } = tab;
+  assert.equal((await cloud.tool("agents_get", { agentId })).agent.status, "idle");
+  assert.equal((await submission(tab, sent)).error.code, "unconfirmed");
+  const args = { agentId, requestId: "immediate", text: "second", delivery: "turn" };
+  const refusal = async () => {
+    const { result } = await cloud.rpc("tools/call", { name: "agents_prompt", arguments: args });
+    assert.equal(result.isError, true);
+    const { error } = result.structuredContent;
+    assert.equal(error.code, "busy");
+    assert.equal(error.retry, "safe");
+    return error;
+  };
+  const first = await refusal();
+  assert.deepEqual(first.data, { state: "dirty" });
+  tab.freeItself();
+  await acknowledged(onod);
+  const replay = await refusal();
+  assert.deepEqual(replay.data, { state: "dirty", duplicate: true });
+  assert.match(replay.message, /requestId/);
+  assert.doesNotMatch(replay.message, /\bnow\b/);
+  assert.match(first.message, /earlier delivery/);
+  assert.match(first.message, /composer may be empty/);
+  assert.equal((await submission(tab, args)).error.message, first.message);
+  await run.prompt(tab, "third", "turn");
+  await got(tab, "first", "third");
+});
 
 test("a prompt that is taken late delivers its message without a person", async t => {
   const run = await team(t);
