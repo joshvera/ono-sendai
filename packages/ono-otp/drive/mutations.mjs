@@ -10,6 +10,7 @@ export const mutations = {
   viewer_cannot_assign: ["role-changes", 'if (caller === "viewer") return undefined;', ""],
   orchestrator_cannot_assign: ["role-changes", "if (holderOf(before, project, ORCHESTRATOR) === actor.id)", "if (false)"],
   holder_cannot_resign: ["role-changes", "to === null && holderOf", "false && holderOf"],
+  holder_can_transfer: ["role-changes", "to === null && holderOf", "holderOf"],
   suspended_has_a_vote: ["role-changes", "holderOf(before, project, role)", "storedIn(before.projects.get(project)).held.get(role)"],
   suspended_is_unprotected: ["role-changes", "if (session !== undefined && session !== id)", "if ((held.has(role) && holderOf(draft.before, project.id, role) !== id) || (session !== undefined && session !== id))"],
   last_is_unprotected: ["role-changes", "[...held, ...last]", "[...held]"],
@@ -19,6 +20,7 @@ export const mutations = {
   first_failure_restores_roles: ["host", 'if (other.command.name === "agents_delete" && workerOfCommand(other) === worker) {\n            settleDeletes(draft, worker);\n            return undefined;\n          }', ""],
   anybody_can_delete: ["agents", "checkRemoval(draft, project, agentId)", "undefined"],
   anybody_can_archive: ["projects", "checkRemoval(draft, old)", "undefined"],
+  anybody_can_drop_a_role: ["projects", "checkChange(draft, old.id, role, null)", "undefined"],
   // mailbox.spock
   settled_when_busy: ["host", 'const pending = busy(draft, key, state === "typing");', "taken(draft, key, null); const pending = undefined;"],
   old_orchestrator_settles: ["wakes", "recipient(draft.next, unit.mail.target) === session && unit.events.every", "unit.events.every"],
@@ -471,6 +473,51 @@ Object.assign(mutations, {
     "host",
     "    if (pending.confirmed) draft.next.pendingHostCommands = without(draft.next.pendingHostCommands, pending.request);",
     "    void pending;",
+  ],
+  // specs/role-change-otp.spock (part 2: account)
+  account_holder_can_transfer: ["role-changes", "to === null && holderOf", "holderOf"],
+  suspended_has_say: [
+    "role-changes",
+    "holderOf(before, project, ORCHESTRATOR)",
+    "(project !== null && before.projects.has(project) ? storedIn(before.projects.get(project)!).held.get(ORCHESTRATOR) : null)",
+  ],
+  restoring_has_say: [
+    "projects",
+    "const denied = checkChange(draft, old.id, role, null);",
+    "const denied = checkChange({ ...draft, before: { ...draft.before, projects: new Map(draft.before.projects).set(old.id, patched) } }, old.id, role, null);",
+  ],
+  account_anybody_can_drop_a_role: ["projects", "checkChange(draft, old.id, role, null)", "undefined"],
+  anybody_can_adopt_an_orchestrator: ["adoption", "if (orchestrator) {", "if (orchestrator && known) {"],
+  anybody_can_retry_an_adoption: ["adoption", "if (orchestrator) {", "if (orchestrator && !known) {"],
+  anybody_can_create_with_a_holder: [
+    "projects",
+    "const denied = checkRemoval(draft, source, id);",
+    "const denied = projectId !== null && !draft.before.projects.has(projectId) ? undefined : checkRemoval(draft, source, id);",
+  ],
+  anybody_can_erase_a_last_holder: ["agents", 'if (project && (!session.ended || mode === "erase")) {', "if (project && !session.ended) {"],
+  account_last_is_unprotected: ["role-changes", "[...held, ...last]", "[...held]"],
+  old_tab_speaks: [
+    "role-changes",
+    "workerOf(before, caller.tab)",
+    "(before.sessions.get(caller.tab) ?? [...before.sessions.values()].find(({ tabs }) => tabs?.includes(caller.tab)))",
+  ],
+  other_host_speaks: ["role-changes", "actor && actor.host === caller.host && !actor.ended", "actor && !actor.ended"],
+  holder_cannot_leave: ["role-changes", "to === null && holderOf", "false && holderOf"],
+  ended_archive_needs_say: ["agents", 'if (project && (!session.ended || mode === "erase")) {', "if (project) {"],
+  partial_batch: [
+    "projects",
+    "const denied = checkRemoval(draft, source, id);\n      if (denied) return denied;",
+    "const denied = checkRemoval(draft, source, id);\n      if (denied && sessions.length === 1) return denied;\n      if (denied) continue;",
+  ],
+  any_target: [
+    "projects",
+    'if (session.assignment.projectId !== projectId) return { code: "not_a_member" };',
+    'if (false && session.assignment.projectId !== projectId) return { code: "not_a_member" };',
+  ],
+  deletes_the_lead: [
+    "agents",
+    "if (project && storedFor(project, ORCHESTRATOR) === agentId) {",
+    "if (false && project && storedFor(project, ORCHESTRATOR) === agentId) {",
   ],
 });
 

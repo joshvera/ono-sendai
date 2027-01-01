@@ -8,7 +8,7 @@
 // what the host has answered. Account compares the states before and after a command, for the real speaker.
 //
 // Real code: packages/ono-otp/src/{host,agents,events,adoption,projects,role-changes}.ts.
-// Drives are planned in docs/research/2026-12-31-role-change-models.md. None exists yet.
+// Drives: packages/ono-otp/drive/role-deletes.mjs (part 1) and packages/ono-otp/drive/role-account.mjs (part 2).
 
 type Fault =
     | Sound
@@ -682,6 +682,21 @@ impl Account {
         }
     }
 
+    // Only for the drive: random walks over all 33 commands seldom archive while a last holder waits and then restore+drop in one patch.
+    action next_restore(self) -> Account {
+        any {
+            any from in CALLERS {
+                any command in {
+                    Shelve,
+                    Patch { restores: true, drops: false },
+                    Patch { restores: false, drops: true },
+                    Patch { restores: true, drops: true },
+                } { self.command(from, command) }
+            },
+            any a: Agent { self.end(a) },
+        }
+    }
+
     fn nobody_is_wronged(self) -> Bool { self.verdict != Wronged }
     fn nobody_is_overruled(self) -> Bool { self.verdict != Overruled }
     fn refused_changes_nothing(self) -> Bool { self.verdict != Torn }
@@ -882,5 +897,174 @@ test archive_strips_last {
 test certain_lingers {
     ..role_deletes_drive;
     args = ["role_deletes", "certain_lingers"];
+    expect = diverges;
+}
+
+// ─── The shipped code: part 2 (account) ──────────────────────────────────────
+
+// Partition `CALLERS` across four `KEEPS_ANSWERS = true` models so every caller and all 33
+// commands stay well under Spock v0.18.0's 128-transition per-state drive enumeration cap,
+// letting `end` and `closed` execute under `coverage = strict` while keeping model checks fast.
+model driven_holders {
+    ..account;
+    const CALLERS = {Speaks(Mac, BossTab), Speaks(Mac, MemberTab)};
+    const KEEPS_ANSWERS = true;
+}
+
+model driven_viewer {
+    ..account;
+    const CALLERS = {Viewer};
+    const KEEPS_ANSWERS = true;
+}
+
+model driven_strangers {
+    ..account;
+    const CALLERS = {Token, Speaks(Mac, ByTab), Speaks(Linux, FarTab)};
+    const KEEPS_ANSWERS = true;
+}
+
+model driven_forged {
+    ..account;
+    const CALLERS = {Speaks(Mac, OldTab), Speaks(Linux, BossTab)};
+    const KEEPS_ANSWERS = true;
+}
+
+model driven_restore {
+    ..account;
+    const CALLERS = {Speaks(Mac, BossTab)};
+    const KEEPS_ANSWERS = true;
+    next = Account::next_restore;
+}
+
+// packages/ono-otp/drive/role-account.mjs drives `Account` with `KEEPS_ANSWERS = true` against
+// real `transition` with a real `caller`, two hosts, and a resumed tab.
+test role_account_holders_drive {
+    model = driven_holders;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["role_account"];
+    seeds = 512;
+    steps = 25;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test role_account_viewer_drive {
+    ..role_account_holders_drive;
+    model = driven_viewer;
+}
+
+test role_account_strangers_drive {
+    ..role_account_holders_drive;
+    model = driven_strangers;
+}
+
+test role_account_forged_drive {
+    ..role_account_holders_drive;
+    model = driven_forged;
+}
+
+test role_account_restore_drive {
+    ..role_account_holders_drive;
+    model = driven_restore;
+    seeds = 128;
+    steps = 15;
+}
+
+test account_holder_can_transfer {
+    ..role_account_holders_drive;
+    args = ["role_account", "account_holder_can_transfer"];
+    expect = diverges;
+}
+
+test suspended_has_say {
+    ..role_account_holders_drive;
+    args = ["role_account", "suspended_has_say"];
+    expect = diverges;
+}
+
+test restoring_has_say {
+    ..role_account_restore_drive;
+    args = ["role_account", "restoring_has_say"];
+    expect = diverges;
+}
+
+test account_anybody_can_drop_a_role {
+    ..role_account_strangers_drive;
+    args = ["role_account", "account_anybody_can_drop_a_role"];
+    expect = diverges;
+}
+
+test anybody_can_adopt_an_orchestrator {
+    ..role_account_strangers_drive;
+    args = ["role_account", "anybody_can_adopt_an_orchestrator"];
+    expect = diverges;
+}
+
+test anybody_can_retry_an_adoption {
+    ..role_account_strangers_drive;
+    args = ["role_account", "anybody_can_retry_an_adoption"];
+    expect = diverges;
+}
+
+test anybody_can_create_with_a_holder {
+    ..role_account_strangers_drive;
+    args = ["role_account", "anybody_can_create_with_a_holder"];
+    expect = diverges;
+}
+
+test anybody_can_erase_a_last_holder {
+    ..role_account_strangers_drive;
+    args = ["role_account", "anybody_can_erase_a_last_holder"];
+    expect = diverges;
+}
+
+test account_last_is_unprotected {
+    ..role_account_strangers_drive;
+    args = ["role_account", "account_last_is_unprotected"];
+    expect = diverges;
+}
+
+test old_tab_speaks {
+    ..role_account_forged_drive;
+    args = ["role_account", "old_tab_speaks"];
+    expect = diverges;
+}
+
+test other_host_speaks {
+    ..role_account_forged_drive;
+    args = ["role_account", "other_host_speaks"];
+    expect = diverges;
+}
+
+test holder_cannot_leave {
+    ..role_account_holders_drive;
+    args = ["role_account", "holder_cannot_leave"];
+    expect = diverges;
+}
+
+test ended_archive_needs_say {
+    ..role_account_strangers_drive;
+    args = ["role_account", "ended_archive_needs_say"];
+    expect = diverges;
+}
+
+test partial_batch {
+    ..role_account_holders_drive;
+    args = ["role_account", "partial_batch"];
+    expect = diverges;
+}
+
+test any_target {
+    ..role_account_holders_drive;
+    args = ["role_account", "any_target"];
+    expect = diverges;
+}
+
+test deletes_the_lead {
+    ..role_account_holders_drive;
+    args = ["role_account", "deletes_the_lead"];
     expect = diverges;
 }
