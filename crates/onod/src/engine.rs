@@ -1702,7 +1702,11 @@ impl Engine {
             conversation_id: chosen.as_deref(),
             config_dir: &open.config_dir,
             autocompact_tokens,
-            reporter: reporter.as_ref().ok().copied(),
+            reporter: if open.harness == Harness::Codex {
+                self.settings.reporter.as_deref().and_then(Path::to_str)
+            } else {
+                reporter.as_ref().ok().copied()
+            },
         };
         let adapter = self.adapters.get(open.harness);
         let mut launch = match adapter.start(request, resumed.as_ref()) {
@@ -2245,6 +2249,7 @@ impl Engine {
     pub fn status(&self) -> DaemonStatus {
         DaemonStatus {
             inbox: true,
+            records: true,
             version: env!("CARGO_PKG_VERSION").into(),
             pid: std::process::id(),
             rex: self.settings.rex.clone(),

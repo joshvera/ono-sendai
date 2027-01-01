@@ -39,10 +39,10 @@ const rules = {
   allows_mixed_answer: ["inbox", "#[serde(untagged, deny_unknown_fields)]\npub enum Answer", "#[serde(untagged)]\npub enum Answer"],
   leaves_a_bad_object: ["git/inbox", "            copy,\n", "            copy: 0,\n"],
   leaves_a_bad_ref: ["git/inbox", "replace_broken_ref(&path, &id).map_err(unavailable)?;", "return Err(Trouble::Unavailable(reason));"],
-  forgets_a_lost_entry: [["git/inbox", "            copy,\n", "            copy: 0,\n"], ["git/inbox", "let id = self.write(\"blob\", &bytes)", "let existing = self.git.run(&[\"hash-object\", \"--stdin\"], &bytes).and_then(|r| r.text()).map_err(unavailable)?; if self.git.run(&[\"cat-file\", \"-e\", existing.trim()], b\"\").is_ok_and(|e| e.code == 0) { return Ok(digest); } let id = self.write(\"blob\", &bytes)"]],
+  forgets_a_lost_entry: [["git/inbox", "            copy,\n", "            copy: 0,\n"], ["git/inbox", "self.put_blob(&name, &bytes)?;\n        if &self.entry", "let existing = self.git.run(&[\"hash-object\", \"--stdin\"], &bytes).and_then(|r| r.text()).map_err(unavailable)?; if self.git.run(&[\"cat-file\", \"-e\", existing.trim()], b\"\").is_ok_and(|e| e.code == 0) { return Ok(digest); } self.put_blob(&name, &bytes)?;\n        if &self.entry"]],
   reads_another_entry: ["git/inbox", "if &actual != digest || &entry.request().project != project {", "if &entry.request().project != project {"],
   writes_the_same_again: ["git/inbox", "Ok(found) if &found == entry => return Ok(digest),", "Ok(found) if &found == entry => {}"],
-  reports_a_failed_store: ["git/inbox", "if let Err(reason) = updated {", "if updated.is_err() { return Ok(digest); } if let Err(reason) = updated {"],
+  reports_a_failed_store: ["git/inbox", "self.put_blob(&name, &bytes)?;\n        if &self.entry", "if self.put_blob(&name, &bytes).is_err() { return Ok(digest); }\n        if &self.entry"],
   lists_another_project: [["git/inbox", "self.names(&prefix)", "self.names(NAMESPACE)"], ["git/inbox", "name.strip_prefix(&prefix)", "name.rsplit('/').next()"]],
   reads_another_project: ["git/inbox", "if &actual != digest || &entry.request().project != project {", "if &actual != digest {"],
   // What ono's answer says of a prompt.

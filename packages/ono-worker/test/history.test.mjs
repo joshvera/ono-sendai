@@ -21,6 +21,16 @@ const read = async (...args) => {
 };
 const isOnline = async cloud => (await cloud.view()).hosts[0].online;
 
+test("agents_history distinguishes a rewind from an uncertain page", async t => {
+  const { worker: cloud, crew: [worker] } = await team(t, 1);
+  const host = await Transcripts.open(cloud, worker.agentId);
+  for (const [count, flags] of [{ rewound: true }, { partial: true }, { partial: true, rewound: true }].entries()) {
+    const answer = read(cloud, { agentId: worker.agentId });
+    host.page(await host.request(count), [said("a", "assistant", "latest")], flags);
+    assert.deepEqual(await answer, { items: [{ id: "a", kind: "assistant", text: "latest" }], ...flags });
+  }
+});
+
 test("a page goes from the host to whoever asked, and is kept nowhere", async t => {
   const { worker: cloud, onod, crew: [worker, other], prompt } = await team(t, 2);
   const { requestId } = await prompt(worker, "Look");

@@ -58,6 +58,7 @@ pub fn revision(number: u32) -> Revision {
 /// A prompt, made against that revision.
 pub fn start(id: &str, against: u32) -> Start {
     Start {
+        late: None,
         id: id.try_into().unwrap(),
         against: revision(against),
         how: How::Prompt {

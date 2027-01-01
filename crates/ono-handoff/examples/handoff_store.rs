@@ -260,6 +260,7 @@ fn made(body: &Body) -> Result<Contents> {
     for start in &body.starts {
         let request = format!("request-{}-{:?}", start.id, start.how);
         starts.push(record::Start {
+            late: None,
             id: format!("{}", start.id).as_str().try_into()?,
             against: Revision::new(start.against).ok_or("no revision")?,
             how: Made::Prompt {

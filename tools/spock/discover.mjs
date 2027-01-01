@@ -20,6 +20,7 @@ const slowSpecDrives = [
   "specs/handoff-line.spock",
   "specs/handoff-lookups.spock",
   "specs/handoff-reads.spock",
+  "specs/handoff-record-link.spock",
   "specs/handoff-recovery.spock",
   "specs/handoff-store.spock",
   "specs/handoff-unconfirmed-start.spock",
@@ -49,8 +50,6 @@ const designOnly = new Set([
   "specs/composer.spock",
   "specs/delivery.spock",
   "specs/handoff-inbox.spock",
-  "specs/handoff-late-start.spock",
-  "specs/handoff-record-commit.spock",
   "specs/history.spock",
   "specs/holds.spock",
   "specs/idle-parking-clock.spock",
@@ -122,6 +121,9 @@ const aloneDrives = [
   "crates/onod/drive/park.spock",
   "crates/onod/drive/report-status.spock",
   "specs/handoff-callers.spock",
+  "specs/handoff-late-start.spock",
+  "specs/handoff-record-commit.spock",
+  "specs/handoff-record-calls.spock",
 ];
 
 const RUST_DRIVE_SHARDS = 3;

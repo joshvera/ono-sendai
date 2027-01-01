@@ -1091,11 +1091,8 @@ fn an_agent_reads_the_record_of_its_projects_task_and_a_script_of_it_does_not() 
     let worker = team.open("builder");
     let project = ProjectId::try_from(&*team.project).unwrap();
     let repository = Repository::new(&team.rig.file("records.git"));
-    let named = text(&format!("ono-offer:{}", offer(1)), offer(1));
-    let first = repository
-        .publish(&project, 1, vec![named], Some(&worker))
-        .unwrap();
-    repository.publish(&project, 2, vec![], None).unwrap();
+    use ono_handoff::{names::Role, record::Contents, store::Receipt};
+    use onod::handoff::records::Proposal;
 
     let answers = || -> Vec<Value> {
         let said = fs::read_to_string(team.rig.file("reads.jsonl")).unwrap_or_default();
@@ -1103,7 +1100,8 @@ fn an_agent_reads_the_record_of_its_projects_task_and_a_script_of_it_does_not() 
     };
     let read = |request: &str, tool: &str, args: Value, command: &str| {
         let before = answers().len();
-        team.prompt(&boss, request, &format!("READ {tool} {args} {command}"));
+        let action = if tool == "record" { "WRITE" } else { "READ" };
+        team.prompt(&boss, request, &format!("{action} {tool} {args} {command}"));
         let answer = until("the answer to a call", PATIENCE, || {
             answers().into_iter().nth(before)
         });
@@ -1126,17 +1124,53 @@ fn an_agent_reads_the_record_of_its_projects_task_and_a_script_of_it_does_not() 
     let state = team.rig.settings().state;
     let (mut config, revision) = Config::edit(&state).unwrap();
     let path = repository.path().to_owned();
-    config.handoffs.insert(project, path);
+    config.handoffs.insert(project.clone(), path);
     revision.save(&config).unwrap();
 
+    let publish = |id: &str, proposal: &Proposal| -> Receipt {
+        let (error, said) = read(
+            id,
+            "record",
+            serde_json::to_value(proposal).unwrap(),
+            &server,
+        );
+        assert!(!error, "{said}");
+        let value: Value = serde_json::from_str(&said).unwrap();
+        serde_json::from_value(value["receipt"].clone()).unwrap()
+    };
+    let proposal = Proposal {
+        task: records::SCOPE.try_into().unwrap(),
+        operation: "operation-1".try_into().unwrap(),
+        expected: None,
+        next: Contents {
+            owner: Role::Orchestrator,
+            decision: text("notes/decision.md", offer(7)),
+            acceptance: text("notes/acceptance.md", offer(8)),
+            evidence: vec![],
+            starts: vec![records::prompt(1, 1, &worker)],
+        },
+    };
+    let first = publish("record-first", &proposal);
     team.prompt(&worker, "1", "build it");
     team.until_state(&worker, "1", "completed");
+    let second = publish(
+        "record-again",
+        &Proposal {
+            expected: Some(first.tip.clone()),
+            operation: "operation-2".try_into().unwrap(),
+            ..proposal.clone()
+        },
+    );
+    assert_eq!(publish("record-retry", &proposal), first);
+    // Lose one published tip. The connected read must finish that exact
+    // revision from its staged request, before asking about the prompt.
+    repository.set(&project, &first.tip.position).unwrap();
     let (is_error, said) = read("status", "status", task.clone(), &server);
     assert!(!is_error, "{said}");
     let status: Value = serde_json::from_str(&said).unwrap();
     assert_eq!(
         (&status["state"], &status["verified"]),
-        (&json!("held"), &json!(false))
+        (&json!("held"), &json!(true))
     );
     let record = &status["record"];
     assert_eq!(
@@ -1152,8 +1186,8 @@ fn an_agent_reads_the_record_of_its_projects_task_and_a_script_of_it_does_not() 
     let held = json!({"on": "start", "id": start["id"]});
     let holds = record["holds"].as_array().unwrap();
     assert!(holds.contains(&held), "{record}");
-    let offered = json!({"state": "named", "digest": offer(1), "entry": "unknown"});
-    assert_eq!(start["offer"], offered, "{start}");
+    assert_eq!(start["offer"]["state"], "unknown");
+    assert_eq!(record["tip"], serde_json::to_value(&second.tip).unwrap());
 
     // A wake for a revision that there is changes nothing, and one for a lost one holds the task.
     let wake = |revision: u32| {

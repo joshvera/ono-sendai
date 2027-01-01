@@ -27,26 +27,26 @@ use onod::{
         TextState, Unanswered, Untold, Wanted, WorkState, adapter::Limits,
     },
     ipc::{self, Receiver, Request, Response},
-    log::Log,
     names::Names,
     process::ProcessIdentity,
-    worker::{WorkerStatus, read_message},
+    worker::read_message,
 };
 use records::{OTHER, PROJECT, Repository, SCOPE, offer, prompt, text};
-use rex_server::RexServer;
+#[path = "common/served.rs"]
+mod served;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use served::Served;
 use std::{
     collections::VecDeque,
     fs,
     io::ErrorKind,
-    net::TcpStream,
     os::unix::net::UnixStream,
     path::PathBuf,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use tungstenite::{Message, WebSocket};
+use tungstenite::Message;
 
 fn id(project: &str) -> ProjectId {
     ProjectId::try_from(project).unwrap()
@@ -687,80 +687,7 @@ struct LookUp {
     wanted: Value,
 }
 
-/// Its worker, and a tab whose agent is whoever has started this test.
-struct Served {
-    socket: WebSocket<TcpStream>,
-    machine: Machine,
-    _rex: RexServer,
-    _repository: Repository,
-}
 impl Served {
-    fn new(features: &[&str]) -> Self {
-        Self::with(features, Limits::USUAL)
-    }
-    fn with(features: &[&str], limits: Limits) -> Self {
-        Self::timed(features, limits, WorkerClock::default())
-    }
-    fn timed(features: &[&str], limits: Limits, clock: WorkerClock) -> Self {
-        let mut machine = Machine::new(None);
-        machine.worker_clock = clock;
-        machine.limits = limits;
-        let mut log = Log::open(machine.state().join("sessions")).unwrap();
-        let place = rex_server::place(&machine.dir.0);
-        log.place("s", Harness::Claude, "boot", place, Names::default(), None)
-            .unwrap();
-        log.assign("s", assigned(Some(PROJECT))).unwrap();
-        drop(log);
-        let repository = Repository::new(&machine.dir.0.join("records.git"));
-        let named = text(&format!("ono-offer:{}", offer(1)), offer(1));
-        repository
-            .publish(&id(PROJECT), 1, vec![named], Some("mac:s"))
-            .unwrap();
-        let rex = RexServer::start(short(), parent().pid);
-        machine.rex = rex.socket.clone();
-        let link = machine.link(TOKEN);
-        machine.approve(&link);
-        link.save(&machine.state()).unwrap();
-        machine.start();
-        let mut socket = tungstenite::accept(machine.knock()).unwrap();
-        // Only now: with a config onod also connects for transcripts, and could do so first.
-        let (mut config, revision) = Config::edit(&machine.state()).unwrap();
-        config
-            .handoffs
-            .insert(id(PROJECT), repository.path().to_owned());
-        revision.save(&config).unwrap();
-        let hello = json!({"type": "hello", "features": features, "adopted": []});
-        socket.send(Message::text(hello.to_string())).unwrap();
-        let deadline = Instant::now() + LIMIT;
-        let is_there = |machine: &Machine| {
-            let daemon = machine.daemon.as_ref().unwrap();
-            daemon
-                .with(|e| Ok(!e.log().session("s")?.closing()))
-                .unwrap()
-        };
-        while !is_there(&machine) {
-            assert!(Instant::now() < deadline, "{}", machine.journal());
-            thread::sleep(Duration::from_millis(5));
-        }
-        // Before that it says that there is no connection.
-        machine.until("connection", |s| {
-            matches!(s, WorkerStatus::Connected { .. })
-        });
-        Self {
-            socket,
-            machine,
-            _rex: rex,
-            _repository: repository,
-        }
-    }
-
-    fn ask(&self, request: Request) -> JoinHandle<Response> {
-        let onod = UnixStream::connect(ipc::socket(&self.machine.state())).unwrap();
-        thread::spawn(move || {
-            ipc::send(&onod, &request).unwrap();
-            Receiver::new(&onod).receive().unwrap().unwrap()
-        })
-    }
     fn status(&self) -> JoinHandle<Response> {
         self.ask(Request::HandoffStatus {
             task: scope(),
@@ -896,6 +823,42 @@ fn a_worker_that_does_not_answer_keeps_a_call_no_longer_than_its_limit() {
     let prompt = status.record.unwrap().starts[0].prompt.clone().unwrap();
     assert_eq!((prompt.state, prompt.seen), (PromptState::Unknown, None));
     assert_eq!(status.state, Standing::Held);
+}
+
+#[test]
+fn an_inbox_call_gets_its_budget_even_after_the_worker_clock_advances() {
+    let clock = WorkerClock::paused();
+    // Advance before connecting so the worker still has its full greeting window.
+    clock.advance_ms(120_000);
+    let limits = Limits {
+        with_ono: Duration::from_millis(1_500),
+        ..Limits::USUAL
+    };
+    let mut served = Served::timed(&["inbox"], limits, clock.clone());
+    let asked = served.ask(Request::Inbox {
+        read: handoff::inbox::Read::Task { task: scope() },
+    });
+    // A deadline taken from the system clock would already be in the past.
+    let deadline = Instant::now() + LIMIT;
+    while !asked.is_finished() && Instant::now() < deadline {
+        let message = match read_message(|| served.socket.read()) {
+            Ok(message) => message,
+            Err(_) if asked.is_finished() => break,
+            Err(error) => panic!("{error}"),
+        };
+        let wire: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        if wire["type"] == "inbox" {
+            clock.advance_ms(1_500);
+            break;
+        }
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    thread::spawn(move || send.send(asked.join().unwrap()).unwrap());
+    let result = receive.recv_timeout(LIMIT).unwrap();
+    assert!(
+        matches!(&result, Response::Error { message } if message.contains("did not answer in time")),
+        "{result:?}"
+    );
 }
 
 /// The project has less time if the call began long before it is asked.
@@ -1045,5 +1008,279 @@ fn hooks_and_others_are_answered_while_an_adapter_hangs() {
     {
         Response::HandoffPending { pending } => assert_eq!(pending.tasks, []),
         other => panic!("{other:?}"),
+    }
+}
+
+mod record_checks {
+    use super::*;
+    use ono_harnesses::{
+        handoff::{Sign, Tool, Write},
+        inbox::{InboxAnswer, InboxQuery, RecordHead},
+    };
+    use onod::handoff::records::{Proposal, pending, status};
+
+    struct Replies<'a> {
+        answers: VecDeque<InboxAnswer>,
+        setup: &'a Setup,
+        other_turn: bool,
+    }
+
+    impl Ono for Replies<'_> {
+        fn now(&mut self) -> Timestamp {
+            Timestamp(2)
+        }
+        fn look_up(&mut self, _: Vec<Wanted>) -> Result<Vec<Value>, Unanswered> {
+            Err(Unanswered::Because("offline".into()))
+        }
+        fn records(&mut self, query: InboxQuery) -> Result<InboxAnswer, String> {
+            if let InboxQuery::Task { .. } = query {
+                let project = id(PROJECT);
+                let mut other = self
+                    .setup
+                    .asking(&project)
+                    .within(Instant::now() + Duration::from_secs(1));
+                self.other_turn = other
+                    .ask(&ono_handoff::adapter::OfContent {
+                        task: &records::task(&project),
+                        content: &text("check", offer(2)),
+                    })
+                    .is_ok();
+            }
+            Ok(self.answers.pop_front().unwrap())
+        }
+    }
+
+    fn heads(session: &str, heads: Vec<RecordHead>) -> InboxAnswer {
+        InboxAnswer::Heads {
+            session: session.into(),
+            heads,
+        }
+    }
+
+    #[test]
+    fn losing_membership_or_changing_sessions_on_a_second_look_aborts_the_whole_read() {
+        let (dir, repo) = stored();
+        let setup = Setup::new(&dir.0);
+        let project = id(PROJECT);
+        let store = repo.store();
+        let moved = Untold::Refused(Refused::Moved);
+        for second in [
+            InboxAnswer::Refused {
+                reason: "moved".into(),
+            },
+            heads("other", vec![]),
+        ] {
+            let replies = || Replies {
+                answers: [heads("blue", vec![]), second.clone()].into(),
+                setup: &setup,
+                other_turn: false,
+            };
+            let mut asking = setup.asking(&project);
+            assert_eq!(
+                pending(&store, &project, vec![], &mut replies(), &mut asking),
+                Err(Untold::Refused(Refused::Moved))
+            );
+            assert_eq!(
+                status(
+                    &store,
+                    &project,
+                    &scope(),
+                    vec![],
+                    &mut replies(),
+                    &mut asking
+                )
+                .unwrap_err(),
+                moved
+            );
+        }
+    }
+
+    #[test]
+    fn another_call_can_use_the_adapter_while_status_checks_the_offer() {
+        let (dir, repo) = stored();
+        let setup = Setup::new(&dir.0);
+        let project = id(PROJECT);
+        setup.set(&project, &saying(r#""matches""#, "[]", r#""open""#));
+        let store = repo.store();
+        let history = store.history(&records::task(&project)).unwrap();
+        let (tip, op) = history.tip().unwrap();
+        let head = RecordHead {
+            task: SCOPE.into(),
+            owner: "orchestrator".into(),
+            revision: 1,
+            operation: op.to_string(),
+            request: offer(9).to_string(),
+            record: tip.record.to_string(),
+        };
+        let mut replies = Replies {
+            answers: [
+                heads("blue", vec![head]),
+                InboxAnswer::Snapshot { tasks: vec![] },
+            ]
+            .into(),
+            setup: &setup,
+            other_turn: false,
+        };
+        let found = status(
+            &store,
+            &project,
+            &scope(),
+            vec![],
+            &mut replies,
+            &mut setup.asking(&project),
+        )
+        .unwrap();
+        assert!(found.adapter.is_some());
+        assert!(replies.other_turn, "offer lookup held the project turn");
+    }
+
+    fn record_sign() -> Write {
+        Write {
+            tool: Tool::Record,
+            sign: Sign::Claude {
+                tool_use_id: "hand-off".into(),
+            },
+        }
+    }
+
+    fn vouched(served: &Served) -> Request {
+        let hook = served
+            .ask(Request::Hook {
+                harness: Harness::Claude,
+                event: "PreToolUse".into(),
+                payload:
+                    json!({"hook_event_name":"PreToolUse", "tool_name":"mcp__ono_handoff__record",
+                "tool_use_id":"hand-off", "session_id":"blue"})
+                    .to_string(),
+            })
+            .join()
+            .unwrap();
+        assert!(matches!(hook, Response::Hook { .. }), "{hook:?}");
+        let next = served
+            ._repository
+            .store()
+            .read(&records::task(&id(PROJECT)), &[], Timestamp(1))
+            .unwrap();
+        Request::Record {
+            sign: record_sign(),
+            proposal: Box::new(Proposal {
+                task: scope(),
+                operation: "record-rain".try_into().unwrap(),
+                next: next.record.contents().clone(),
+                expected: Some(next.tip),
+            }),
+        }
+    }
+
+    #[test]
+    fn unsupported_worker_does_not_spend_the_claude_word() {
+        let served = Served::new(&["adopt", "inbox"]);
+        let result = served.ask(vouched(&served)).join().unwrap();
+        assert!(
+            matches!(&result, Response::Error { message } if message.contains("record support")),
+            "{result:?}"
+        );
+        let writer = served
+            .machine
+            .daemon
+            .as_ref()
+            .unwrap()
+            .with(|e| e.writer(&me(), record_sign()))
+            .unwrap();
+        assert!(
+            writer.is_ok(),
+            "unsupported worker consumed the word: {writer:?}"
+        );
+    }
+
+    #[test]
+    fn both_writes_wait_for_hello_only_until_the_call_deadline_and_keep_the_sign() {
+        use ono_handoff::inbox::{Entry, Request as EntryRequest, Write as Action};
+        let served = Served::connect(
+            None,
+            Limits {
+                with_ono: Duration::ZERO,
+                ..Limits::USUAL
+            },
+        );
+        let record = vouched(&served);
+        let entry = Entry::try_from(EntryRequest {
+            project: id(PROJECT),
+            task: scope(),
+            operation: "deliver-rain".try_into().unwrap(),
+            text: "done".into(),
+            write: Action::Decline {
+                head: offer(1),
+                challenges: vec![],
+            },
+        })
+        .unwrap();
+        let decline = Write {
+            tool: Tool::Decline,
+            sign: Sign::Claude {
+                tool_use_id: "decline".into(),
+            },
+        };
+        let hook = served
+            .ask(Request::Hook {
+                harness: Harness::Claude,
+                event: "PreToolUse".into(),
+                payload:
+                    json!({"hook_event_name":"PreToolUse", "tool_name":"mcp__ono_handoff__decline",
+                "tool_use_id":"decline", "session_id":"blue"})
+                    .to_string(),
+            })
+            .join()
+            .unwrap();
+        assert!(matches!(hook, Response::Hook { .. }));
+        let write = Request::InboxWrite {
+            sign: decline.clone(),
+            entry: Box::new(entry),
+        };
+        for (request, sign) in [(record, record_sign()), (write, decline)] {
+            let result = served.ask(request).join().unwrap();
+            assert!(
+                matches!(&result, Response::Error { message } if message.contains("finished connecting")),
+                "{result:?}"
+            );
+            assert!(
+                served
+                    .machine
+                    .daemon
+                    .as_ref()
+                    .unwrap()
+                    .with(|e| e.writer(&me(), sign))
+                    .unwrap()
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn no_project_does_not_spend_the_claude_word() {
+        let served = Served::new(&["adopt", "inbox", "records"]);
+        let daemon = served.machine.daemon.as_ref().unwrap();
+        let request = vouched(&served);
+        daemon
+            .with(|e| {
+                e.assign(
+                    "s",
+                    Assignment {
+                        revision: 2,
+                        ..assigned(None)
+                    },
+                )
+            })
+            .unwrap();
+        let result = served.ask(request).join().unwrap();
+        assert!(
+            matches!(&result, Response::Error { message } if message.contains("no project")),
+            "{result:?}"
+        );
+        let writer = daemon.with(|e| e.writer(&me(), record_sign())).unwrap();
+        assert!(
+            writer.is_ok(),
+            "reader refusal consumed the word: {writer:?}"
+        );
     }
 }

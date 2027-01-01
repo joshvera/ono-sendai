@@ -136,7 +136,7 @@ fn result(is_error: bool) -> ToolStatus {
     }
 }
 
-fn claude(line: &Value) -> Record {
+pub(super) fn claude(line: &Value) -> Record {
     if ["isSidechain", "isMeta", "isCompactSummary"]
         .iter()
         .any(|name| is(line, name))

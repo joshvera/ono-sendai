@@ -1,4 +1,5 @@
 // Account-local domain interface. MCP owns external schemas and result formatting.
+import type { RecordCommit, SavedHead } from "./records";
 import type { Commit, Entry, Hint, Receipt } from "./inbox";
 import type {
   ActiveHold, Assignment, AttemptKey, BusyState, Clear, Delivery, DeliveryResult, Effort, EndReason, Event, FailureCause,
@@ -16,7 +17,7 @@ export type Placement =
 // adopt: it tells which agents a person has started, and can hand one over.
 // recovery: `seen` in a delivery and `state` in a clear, which one from before that refuses.
 // park: it can close the tab of a finished worker (`agents_park`). An older one would never answer.
-export type HostFeature = "effort" | "names" | "recovery" | "adopt" | "park" | "inbox";
+export type HostFeature = "effort" | "names" | "recovery" | "adopt" | "park" | "inbox" | "records";
 // What ono-otp says that it knows. onod keeps the rest back, or an older ono-worker would close the connection.
 // causes: `failure_explained`.
 // settle: a person's decisions about unresolved prompts, which it takes from onod too.
@@ -235,6 +236,7 @@ export type CancelResult =
   | { status: "stop"; stop: Stop; result: StopResult };
 
 export type State = {
+  readonly recordHeads: ReadonlyMap<string, SavedHead>;
   readonly inbox: ReadonlyMap<string, Entry>;
   readonly inboxHints: ReadonlyMap<string, Hint>;
   readonly revision: number;
@@ -342,8 +344,8 @@ type Page = { cursor?: string; limit?: number };
 type List<T> = { items: readonly T[]; cursor: string | null };
 /** turnId and submissionId only where it is proven. */
 export type HistoryEntry = { id: string; turnId: string | null; submissionId: string | null } & HistoryContent;
-/** partial: something is missing that no other page brings. */
-export type HistoryPage = List<HistoryEntry> & { partial: boolean };
+/** A partial page lacks content or proof of the active branch. A rewind omits abandoned entries. */
+export type HistoryPage = List<HistoryEntry> & { partial: boolean; rewound: boolean };
 type MonitorFilter = { supervisor?: string; worker?: string };
 type Revision = { revision?: number };
 type ProjectFields = Partial<Pick<
@@ -482,6 +484,7 @@ export type RestartedRole = { role: string; holder: "new" | "other" | "vacant"; 
 // A failed open completes the matching request with an error. Never wait for ready.
 export type Input =
   | HostReport
+  | { type: "record"; call: RecordCommit }
   | { type: "inbox"; call: Commit }
   | { type: "command"; command: Command }
   | { type: "connection"; host: Host }
@@ -516,7 +519,7 @@ export type Effect =
   | { type: "alarm"; at: number };
 
 // Time in Unix milliseconds. Allocate IDs deterministically from the supplied input ID.
-export type CommandResponse = { receipt: Receipt } | Commands["projects_timer_set" | "projects_timer_cancel" | "agents_create" | "agents_adopt" | "agents_prompt" | "agents_supervise" | "agents_unsupervise"]["value"];
+export type CommandResponse = { recordAnswer: import("./generated/event").InboxAnswer } | { receipt: Receipt } | Commands["projects_timer_set" | "projects_timer_cancel" | "agents_create" | "agents_adopt" | "agents_prompt" | "agents_supervise" | "agents_unsupervise"]["value"];
 export type Transition = (
   state: State, input: Input, context: { now: number; inputId: string; mailboxLimit: number },
 ) => Result<{ state: State; effects: readonly Effect[]; response?: CommandResponse }>;

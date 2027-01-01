@@ -2,10 +2,8 @@
 // `Store::publish` answers was probed again: docs/research/2026-12-30-record-commit-model.md, which also has every counterexample and
 // says which text of the section this follows.
 //
-// **Nothing here is held to any code, since there is none.** `tools/spock/check.mjs` finds each file in specs/ and checks its models.
-// It runs a drive only for the files that `tools/spock/discover.mjs` names under `drives`, does not miss one for this file, and says
-// nothing of that. So a green run says that the design holds within these bounds, and no more. It needs its drive before it lands with
-// code.
+// The Relay drives below stop a real onod call at the worker boundary. They project the design onto two first writers,
+// one later revision and the cuts between staging, account commit and Git publication. World explores finer interleavings.
 //
 // ono-otp has the head of each task, who holds each role, and which sessions have ended. The machine has the store and the stored
 // requests. A history is the whole chain up to a revision, with the operations, as in specs/handoff-store.spock. So a head is a history
@@ -1814,6 +1812,11 @@ impl World {
 
 // Two sessions, two callers, two revisions, and all that a healthy day has but late commits.
 model records {
+    const SCHEDULE = Explore;
+    const REUSES_INTACT = true;
+    const REPORTS_UNCERTAINTY = true;
+    const REPLAYS_COMMITTED = true;
+    const REPAIRS_DAMAGE = true;
     type Session = {a, b};
     type Id = {x, y};
     type Caller = {c1, c2};
@@ -2563,4 +2566,448 @@ model a_head_does_not_fit_twice {
     invariants = [];
     step_properties = [World::no_head_fails_to_fit_twice];
     expect = step_property(World::no_head_fails_to_fit_twice);
+}
+
+// Executable projection of steps 4, 5 and 6. One real publish is suspended
+// on its Record RPC. Other calls and inbox transitions run while it waits.
+// Head and tip identify a history, not just its length. Wet and Dry are
+// competing first revisions. Later extends Wet. The in-flight call and completed retry are observed as well.
+type Line = | EmptyLine | Wet | Dry | Later
+// Explore keeps all enabled orders. The other schedules also force rare
+// interleavings so that each control sees the event it needs in one run.
+type Schedule = | Explore | Transfer | ReplaceOffer | CloseTask | SecondWriter | SlowFinish | Restage | CutBefore | CutAfter | SuccessorFinishes
+const SCHEDULE: Schedule;
+const REUSES_INTACT: Bool;
+const REPORTS_UNCERTAINTY: Bool;
+const REPLAYS_COMMITTED: Bool;
+const REPAIRS_DAMAGE: Bool;
+type Delivery = | IdleCall | Sent | Answered | EndedCall
+type Outcome = | NoReply | Saved | Outdated | Rejected | Uncertain | FirstReceipt | OtherReceipt | NextReceipt | FoundFirst | FoundNext | HeldBack | NoAccess | Intact | Restored
+type Book = | Original | Replaced | Withdrawn
+struct Relay {
+    head: Line, tip: Line, stored: Bool, owns: Bool, book: Book,
+    result: Outcome, call: Delivery, checked: Bool, #moved: Bool,
+}
+impl Relay {
+    action init() -> Relay {
+        Self { head: EmptyLine, tip: EmptyLine, stored: false, owns: true, book: Original,
+            result: NoReply, call: IdleCall, checked: false, #moved: false }
+    }
+    action stage_first(self) -> Relay {
+        require self.call == IdleCall;
+        Self { ..self, stored: STORES_THE_REQUEST_FIRST, call: Sent }
+    }
+    action pass_role(self) -> Relay {
+        require SCHEDULE == Explore || SCHEDULE == Transfer;
+        require self.call == Sent && self.owns;
+        Self { ..self, owns: false, result: NoReply }
+    }
+    action amend(self) -> Relay {
+        require SCHEDULE == Explore || SCHEDULE == ReplaceOffer;
+        require self.call == Sent && self.book == Original;
+        Self { ..self, book: Replaced, result: NoReply }
+    }
+    action close_book(self) -> Relay {
+        require SCHEDULE == Explore || SCHEDULE == CloseTask;
+        require self.call == Sent && self.book != Withdrawn;
+        Self { ..self, book: Withdrawn, result: NoReply }
+    }
+    action compete(self) -> Relay {
+        require SCHEDULE == Explore || SCHEDULE == SecondWriter;
+        require self.call == Sent && self.head == EmptyLine;
+        Self { ..self, head: Dry, tip: Dry, result: OtherReceipt }
+    }
+    action deliver_first(self) -> Relay {
+        require self.call == Sent;
+        require SCHEDULE == Explore || SCHEDULE == SlowFinish || SCHEDULE == CutAfter || SCHEDULE == SuccessorFinishes
+            || !self.owns || self.book != Original || self.head == Dry;
+        let changed = self.head != EmptyLine && COMMITS_ONLY_ON_THE_HEAD;
+        let refuses = (!self.owns && CHECKS_THE_ROLE_IN_THE_COMMIT)
+            || (self.book != Original && LOOKS_AT_THE_INBOX_IN_THE_COMMIT);
+        let answer = if changed { Outdated } else if refuses { Rejected } else { Saved };
+        Self { ..self, head: if answer == Saved { Wet } else { self.head },
+            result: answer, call: Answered }
+    }
+    action cut(self) -> Relay {
+        require self.call == Sent || self.call == Answered;
+        require SCHEDULE != CutAfter || self.call == Answered;
+        Self { ..self, call: EndedCall, result: if REPORTS_UNCERTAINTY { Uncertain } else { Rejected } }
+    }
+    action acknowledge(self) -> Relay {
+        require self.call == Answered;
+        require SCHEDULE != SlowFinish || self.tip == Later;
+        let won = self.head == Wet || self.head == Later;
+        let local = if won && (self.tip != Later || !NEVER_MOVES_A_REF_BACK) { Wet } else { self.tip };
+        Self { ..self, tip: local, call: EndedCall,
+            result: if won { FirstReceipt } else if self.head == Dry { Outdated } else { Rejected } }
+    }
+    action recover_first(self) -> Relay {
+        require self.head == Wet && self.tip == EmptyLine;
+        require SCHEDULE != CutAfter || self.call == EndedCall;
+        require SCHEDULE != SuccessorFinishes || !self.owns;
+        Self { ..self, tip: if READS_WITH_THE_HEAD { Wet } else { EmptyLine }, result: FoundFirst }
+    }
+    action repeat_first(self) -> Relay {
+        require self.call == EndedCall && self.owns && self.book == Original && self.head != Dry;
+        require !self.checked && self.head != Later;
+        require SCHEDULE != CutAfter || self.tip == Wet;
+        let replayed = self.head == EmptyLine || REPLAYS_COMMITTED;
+        if self.tip == Later {
+            // The account lost its head. A receipt in Git alone is no longer enough.
+            Self { ..self, result: if TAKES_THE_HEAD_EXACTLY { HeldBack } else { FirstReceipt }, #moved: false }
+        } else {
+            Self { ..self, tip: Wet, head: Wet, checked: replayed,
+                result: if replayed { FirstReceipt } else { Outdated } }
+        }
+    }
+    action continue_task(self) -> Relay {
+        require self.head == Wet && self.tip == Wet;
+        require self.owns || (SCHEDULE == SuccessorFinishes && self.result == Outdated);
+        require (SCHEDULE == CutBefore || SCHEDULE == CutAfter) ==> self.checked;
+        Self { ..self, head: Later, tip: Later, result: NextReceipt }
+    }
+    action lose_tip(self) -> Relay {
+        require self.call == EndedCall && self.tip == Later && self.head == Later;
+        Self { ..self, tip: Wet, result: NoReply }
+    }
+    action rebuild(self) -> Relay {
+        require self.tip == Wet && self.head == Later;
+        Self { ..self, tip: if READS_WITH_THE_HEAD { Later } else { Wet }, result: FoundNext }
+    }
+    action forget_head(self) -> Relay {
+        require self.call == EndedCall && self.tip == Later && self.head == Later;
+        Self { ..self, head: EmptyLine, result: NoReply }
+    }
+    action read_after_loss(self, moved: Bool, list: Bool) -> Relay {
+        require self.tip == Later && self.head == EmptyLine;
+        require SCHEDULE != SlowFinish || (if self.result == NoReply { !moved }
+            else if self.result == HeldBack { moved && list } else { moved && !list });
+        let result = if moved && ASKS_FOR_THE_HEAD_AGAIN { NoAccess }
+            else if TAKES_THE_HEAD_EXACTLY { HeldBack } else { FoundNext };
+        Self { ..self, result, #moved: moved }
+    }
+    fn access(self) -> Bool { self.#moved ==> self.result == NoAccess }
+    action race(self) -> Relay {
+        any { self.stage_first(), self.pass_role(), self.amend(), self.close_book(),
+            self.compete(), self.deliver_first(), self.acknowledge() }
+    }
+    action interruption(self) -> Relay {
+        any { self.stage_first(), self.deliver_first(), self.cut(), self.recover_first(),
+            self.repeat_first(), self.continue_task(), self.acknowledge(), self.lose_tip(),
+            self.rebuild(), self.forget_head(),
+            any moved: Bool { any list: Bool { self.read_after_loss(moved, list) } } }
+    }
+    // Drop the call before delivery or after the durable commit. Recover
+    // with status, retry, write again and recover a rolled-back ref with pending.
+    action crash(self) -> Relay {
+        any { self.stage_first(), self.deliver_first(), self.cut(), self.recover_first(),
+            self.repeat_first(), self.continue_task(), self.lose_tip(), self.rebuild() }
+    }
+    fn cut_is_uncertain(self, next: Relay) -> Bool {
+        self.call != EndedCall && next.call == EndedCall ==> next.result == Uncertain
+    }
+    fn retry_gets_receipt(self) -> Bool { self.result != Outdated }
+    action delayed(self) -> Relay {
+        any { self.stage_first(), self.deliver_first(), self.recover_first(), self.continue_task(),
+            self.acknowledge(), self.forget_head(), self.read_after_loss(false, false),
+            self.read_after_loss(true, true), self.read_after_loss(true, false) }
+    }
+    // Transfer after the atomic commit. The successor can finish the write
+    // and advance the task, but the receipt still belongs to the first tab.
+    action hand_over(self) -> Relay {
+        require self.call == Answered && self.owns;
+        Self { ..self, owns: false, result: NoReply }
+    }
+    action same_operation(self) -> Relay {
+        require !self.owns && self.result == FoundFirst;
+        Self { ..self, result: if OPERATIONS_ARE_OF_A_SESSION { Outdated } else { FirstReceipt } }
+    }
+    action lose_receipt(self) -> Relay {
+        require self.call == Answered && self.tip == Later;
+        Self { ..self, call: EndedCall, result: NoReply }
+    }
+    action retrieve_receipt(self) -> Relay {
+        require self.call == EndedCall && !self.checked;
+        Self { ..self, result: if REPLAYS_COMMITTED { FirstReceipt } else { Outdated },
+            checked: REPLAYS_COMMITTED }
+    }
+    action succession(self) -> Relay {
+        any { self.stage_first(), self.deliver_first(), self.hand_over(), self.recover_first(),
+            self.same_operation(), self.continue_task(), self.lose_receipt(), self.retrieve_receipt() }
+    }
+    fn receipt_of_the_caller(self) -> Bool {
+        (self.result == FirstReceipt ==> self.checked)
+        && (self.call == EndedCall && self.result != NoReply ==> self.result == FirstReceipt)
+    }
+    action retry_locked(self) -> Relay {
+        require self.call == Sent && self.result == NoReply;
+        Self { ..self, result: if REUSES_INTACT { Intact } else { Rejected } }
+    }
+    action retry_damaged(self) -> Relay {
+        require self.call == Sent && self.result == Intact;
+        Self { ..self, stored: REPAIRS_DAMAGE, result: if REPAIRS_DAMAGE { Restored } else { Rejected } }
+    }
+    action retry(self) -> Relay {
+        any { self.stage_first(), self.retry_locked(), self.retry_damaged() }
+    }
+    fn retryable(self) -> Bool { self.result != Rejected }
+    fn durable(self) -> Bool { self.call != IdleCall ==> self.stored }
+    fn appropriate(self) -> Bool { self.result == Saved ==> self.owns && self.book == Original }
+    fn single_winner(self) -> Bool { self.tip == Dry ==> self.head == Dry }
+    fn verified(self) -> Bool {
+        (self.result == FoundNext ==> self.tip == Later && self.head == Later)
+        && (self.result == FoundFirst ==> self.tip == Wet && self.head == Wet)
+        && (self.result == FirstReceipt ==> self.head != EmptyLine)
+    }
+    fn never_rewinds(self) -> Bool { self.result == FirstReceipt && self.head == Later ==> self.tip == Later }
+}
+
+model record_race {
+    ..records;
+    init = Relay::init;
+    next = Relay::race;
+    symmetry = [];
+    invariants = [Relay::durable, Relay::appropriate, Relay::single_winner];
+    step_properties = [];
+}
+model interrupted {
+    ..record_race;
+    next = Relay::interruption;
+    invariants = [Relay::durable, Relay::verified, Relay::never_rewinds, Relay::access];
+}
+test competing_records {
+    model = record_race;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "record_protocol"];
+    coverage = partial;
+    steps = 7;
+    seeds = 8;
+    shrink = false;
+    expect = ok;
+}
+test interrupted_records {
+    ..competing_records;
+    model = interrupted;
+    // The fixed schedules below also exercise every cut, repair and recheck.
+    coverage = partial;
+    steps = 12;
+    seeds = 6;
+}
+
+model transfer_race { ..record_race; const SCHEDULE = Transfer; }
+model amend_race { ..record_race; const SCHEDULE = ReplaceOffer; }
+model close_race { ..record_race; const SCHEDULE = CloseTask; }
+model writer_race { ..record_race; const SCHEDULE = SecondWriter; }
+model late_finish {
+    ..interrupted;
+    const SCHEDULE = SlowFinish;
+    next = Relay::delayed;
+}
+model cut_before_commit {
+    ..interrupted;
+    const SCHEDULE = CutBefore;
+    next = Relay::crash;
+    invariants = [Relay::durable, Relay::verified, Relay::retry_gets_receipt];
+    step_properties = [Relay::cut_is_uncertain];
+}
+model cut_after_commit { ..cut_before_commit; const SCHEDULE = CutAfter; }
+model succession {
+    ..interrupted;
+    const SCHEDULE = SuccessorFinishes;
+    next = Relay::succession;
+    invariants = [Relay::durable, Relay::verified, Relay::never_rewinds, Relay::receipt_of_the_caller];
+}
+model shared_receipt {
+    ..succession;
+    const OPERATIONS_ARE_OF_A_SESSION = false;
+    expect = invariant(Relay::receipt_of_the_caller);
+}
+model no_receipt_after_progress {
+    ..succession;
+    const REPLAYS_COMMITTED = false;
+    expect = invariant(Relay::receipt_of_the_caller);
+}
+model stage_retry {
+    ..record_race;
+    const SCHEDULE = Restage;
+    next = Relay::retry;
+    invariants = [Relay::retryable, Relay::durable];
+}
+test transfer_race {
+    ..competing_records;
+    model = transfer_race;
+    coverage = partial;
+    steps = 4;
+    seeds = 1;
+}
+test amend_race { ..transfer_race; model = amend_race; }
+test close_race { ..transfer_race; model = close_race; }
+test writer_race { ..transfer_race; model = writer_race; }
+test late_finish { ..transfer_race; model = late_finish; steps = 9; }
+test cut_before_commit { ..transfer_race; model = cut_before_commit; steps = 6; }
+test cut_after_commit { ..transfer_race; model = cut_after_commit; steps = 8; coverage = strict; }
+model calls_loss_a_refusal {
+    ..cut_after_commit;
+    const REPORTS_UNCERTAINTY = false;
+    expect = step_property(Relay::cut_is_uncertain);
+}
+test calls_loss_a_refusal {
+    ..cut_after_commit;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_protocol", "calls_loss_a_refusal"];
+    expect = diverges;
+}
+model retry_loses_receipt {
+    ..cut_after_commit;
+    const REPLAYS_COMMITTED = false;
+    expect = invariant(Relay::retry_gets_receipt);
+}
+test retry_loses_receipt {
+    ..calls_loss_a_refusal;
+    args = ["record_protocol", "replays_as_new_record"];
+}
+test succession { ..transfer_race; model = succession; steps = 8; coverage = strict; }
+test shared_receipt {
+    ..succession;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_protocol", "shares_record_receipt"];
+    expect = diverges;
+}
+test no_receipt_after_progress {
+    ..shared_receipt;
+    args = ["record_protocol", "replays_as_new_record"];
+}
+test stage_retry { ..transfer_race; model = stage_retry; steps = 3; coverage = strict; }
+model restages_intact {
+    ..stage_retry;
+    const REUSES_INTACT = false;
+    expect = invariant(Relay::retryable);
+}
+test restages_intact {
+    ..stage_retry;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_protocol", "restages_intact"];
+    expect = diverges;
+}
+model reuses_damage {
+    ..stage_retry;
+    const REPAIRS_DAMAGE = false;
+    expect = invariant(Relay::retryable);
+}
+test reuses_damage {
+    ..restages_intact;
+    args = ["record_protocol", "reuses_damage"];
+}
+model relay_ignores_close {
+    ..close_race;
+    const LOOKS_AT_THE_INBOX_IN_THE_COMMIT = false;
+    expect = invariant(Relay::appropriate);
+}
+test relay_ignores_close {
+    ..close_race;
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "record_protocol", "--", "ignores_close"];
+    expect = diverges;
+}
+model relay_commit_before_stage {
+    ..record_race;
+    const STORES_THE_REQUEST_FIRST = false;
+    expect = invariant(Relay::durable);
+}
+test relay_commit_before_stage {
+    ..competing_records;
+    seeds = 1;
+    steps = 1;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_protocol", "commit_before_stage"];
+    expect = diverges;
+}
+model relay_record_after_transfer {
+    ..record_race;
+    const CHECKS_THE_ROLE_IN_THE_COMMIT = false;
+    expect = invariant(Relay::appropriate);
+}
+test relay_record_after_transfer {
+    ..transfer_race;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "record_protocol", "--", "record_after_transfer"];
+    expect = diverges;
+}
+model relay_record_for_old_offer {
+    ..record_race;
+    const LOOKS_AT_THE_INBOX_IN_THE_COMMIT = false;
+    expect = invariant(Relay::appropriate);
+}
+test relay_record_for_old_offer {
+    ..amend_race;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "record_protocol", "--", "record_for_old_offer"];
+    expect = diverges;
+}
+model relay_competing_head_ignored {
+    ..record_race;
+    const COMMITS_ONLY_ON_THE_HEAD = false;
+    expect = invariant(Relay::single_winner);
+}
+test relay_competing_head_ignored {
+    ..writer_race;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "record_protocol", "--", "competing_head_ignored"];
+    expect = diverges;
+}
+model relay_ignores_unpublished_head {
+    ..interrupted;
+    const READS_WITH_THE_HEAD = false;
+    expect = invariant(Relay::verified);
+}
+test relay_ignores_unpublished_head {
+    ..late_finish;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_protocol", "ignores_unpublished_head"];
+    expect = diverges;
+}
+model relay_loses_second_refusal {
+    ..interrupted;
+    const ASKS_FOR_THE_HEAD_AGAIN = false;
+    expect = invariant(Relay::access);
+}
+test relay_loses_second_refusal {
+    ..late_finish;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_protocol", "loses_second_refusal"];
+    expect = diverges;
+}
+model relay_trusts_store_ahead {
+    ..interrupted;
+    const TAKES_THE_HEAD_EXACTLY = false;
+    expect = invariant(Relay::verified);
+}
+test relay_trusts_store_ahead {
+    ..late_finish;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_protocol", "trusts_store_ahead"];
+    expect = diverges;
+}
+model relay_rewinds_on_late_finish {
+    ..interrupted;
+    const NEVER_MOVES_A_REF_BACK = false;
+    expect = invariant(Relay::never_rewinds);
+}
+test relay_rewinds_on_late_finish {
+    ..late_finish;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["record_protocol", "rewinds_on_late_finish"];
+    expect = diverges;
 }

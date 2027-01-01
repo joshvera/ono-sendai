@@ -434,6 +434,7 @@ export class Account extends DurableObject {
     let place = cursor === null ? { tab: beginning(reading), cursor: null } : placeIn(cursor, reading);
     if (!place) return no("stale_cursor");
     let isMissing = false;
+    let rewound = false;
     // A page is of one tab. One with nothing in it is no page, as long as there is another tab to read.
     while (true) {
       const tab = tabs[place.tab];
@@ -452,12 +453,13 @@ export class Account extends DurableObject {
       if (!isAllowed()) return no("denied");
       const { items, cursor: own, partial } = answered.type === "page" ? answered.page : { items: [], cursor: null, partial: true };
       isMissing ||= partial;
+      if (answered.type === "page") rewound ||= answered.page.rewound;
       if (items.length === 0 && own === null && next !== null) {
         place = next;
         continue;
       }
       return { ok: true, value: {
-        cursor: nextCursor(own, place.tab, reading), partial: isMissing, items: items.map(({ turn, message, ...item }) => {
+        cursor: nextCursor(own, place.tab, reading), partial: isMissing, rewound, items: items.map(({ turn, message, ...item }) => {
           const submission = message === null ? undefined : submissions.get(message);
           // One that was sent to another agent, such as the one that this one resumes, is not found under this one.
           return { ...item, turnId: turn, submissionId: submission?.agentId === agentId ? submission.id : null };

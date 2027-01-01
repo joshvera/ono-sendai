@@ -5,7 +5,8 @@ use ono_harnesses::handoff::Call;
 use onod::{handoff::inbox::Read, ipc::Request};
 use serde_json::{Value, json};
 
-pub const WRITES: [&str; 8] = [
+pub const WRITES: [&str; 9] = [
+    "record",
     "offer",
     "accept",
     "decline",
@@ -27,6 +28,10 @@ pub fn request(call: Call) -> Result<Request, String> {
     let sign = call
         .write()
         .ok_or("Only a vouched call by the main agent may write")?;
+    if call.name == "record" {
+        let proposal = serde_json::from_value(call.arguments).map_err(|e| e.to_string())?;
+        return Ok(Request::Record { sign, proposal });
+    }
     let mut args = call.arguments;
     let fields = args.as_object_mut().ok_or("Expected an object")?;
     let mut entry = json!({});
@@ -63,6 +68,51 @@ fn schema(
     })
 }
 
+fn record_tool() -> Value {
+    let text = json!({"type": "string", "minLength": 1});
+    let digest = json!({"type": "string", "pattern": "^[a-f0-9]{64}$"});
+    let revision = json!({"type": "integer", "minimum": 1});
+    let object = |properties: Value, required: &[&str]| {
+        json!({
+            "type":"object", "properties":properties, "required":required, "additionalProperties":false
+        })
+    };
+    let tip = object(
+        json!({"revision":revision,"record":digest,"position":text}),
+        &["revision", "record", "position"],
+    );
+    let reference = object(
+        json!({"locator":text,"sha256":digest}),
+        &["locator", "sha256"],
+    );
+    let how = json!({"oneOf":[
+        object(json!({"prompt":object(json!({"session":text,"request":text}), &["session","request"])}), &["prompt"]),
+        object(json!({"create":object(json!({"key":text}), &["key"])}), &["create"]),
+        object(json!({"product":object(json!({"kind":text,"receipt":text}), &["kind","receipt"])}), &["product"]),
+    ]});
+    let start = object(
+        json!({
+            "id":text, "against":revision, "how":how,
+            "late":object(json!({"claimed":{"oneOf":[revision,{"type":"null"}]}}), &[]),
+        }),
+        &["id", "against", "how"],
+    );
+    let next = object(
+        json!({
+            "owner":text, "decision":reference, "acceptance":reference,
+            "evidence":{"type":"array","items":reference}, "starts":{"type":"array","items":start},
+        }),
+        &["owner", "decision", "acceptance", "evidence", "starts"],
+    );
+    schema(
+        "record",
+        "Publish a revision in your project. Use the exact status record.tip or null for the first revision. Keep earlier starts unchanged. New starts use this revision as against. For ordinary starts on an inbox task include one evidence locator ono-offer:<accepted digest> with the same sha256. Mark forgotten starts late with an optional earlier claimed revision. Retry unchanged with the same operation ID. A refusal may be temporary. A receipt permits no attempt.",
+        json!({"task":text, "operation":{"type":"string","minLength":8}, "expected":{"oneOf":[tip,{"type":"null"}]}, "next":next}),
+        &["task", "operation", "expected", "next"],
+        false,
+    )
+}
+
 pub fn tools() -> Vec<Value> {
     let string = json!({"type": "string"});
     let digest = json!({"type": "string", "pattern": "^[a-f0-9]{64}$"});
@@ -84,6 +134,10 @@ pub fn tools() -> Vec<Value> {
         ),
     ];
     for name in WRITES {
+        if name == "record" {
+            tools.push(record_tool());
+            continue;
+        }
         let mut properties = json!({
             "project": string, "task": string, "operation": {"type": "string", "minLength": 8, "maxLength": 128},
             "text": string,

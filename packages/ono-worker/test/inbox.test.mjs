@@ -46,4 +46,27 @@ test("a host opts into the inbox on each connection and a retry gets one receipt
   assert.ok(!(await reconnect(legacy)).features.includes("inbox"));
   assert.ok((await reconnect(legacy + ",inbox")).features.includes("inbox"));
   assert.deepEqual(await ask(eng, { kind: "entry", digest: offer.digest }), view);
+
+  // A daemon with only the earlier inbox protocol never gets head data.
+  const heads = { kind: "heads", task: offer.task };
+  assert.equal((await ask(eng, heads)).kind, "refused");
+  const modern = legacy + ",inbox,records";
+  assert.ok((await reconnect(modern)).features.includes("records"));
+  const initial = await ask(eng, heads);
+  assert.deepEqual(initial, { kind: "heads", session: eng.session, heads: [] });
+  const head = { task: offer.task, owner: "eng", record: "d".repeat(64), revision: 1,
+    request: "e".repeat(64), operation: "f".repeat(64) };
+  const commit = { kind: "record", session: initial.session, head, previous: null, ordinary: true, offer: offer.digest };
+  assert.equal((await ask(eng, commit)).kind, "refused");
+  assert.deepEqual(await ask(eng, heads), initial);
+  const accept = { ...offer, first: eng.session, operation: "take-rain", digest: "b".repeat(64),
+    conversation: "work", write: { kind: "accept", head: offer.digest, challenges: [] } };
+  assert.equal((await ask(eng, accept)).kind, "written");
+  const recorded = await ask(eng, commit);
+  assert.deepEqual(recorded, { kind: "recorded", request: head.request });
+  assert.ok(!(await reconnect(legacy + ",inbox")).features.includes("records"));
+  assert.equal((await ask(eng, commit)).kind, "refused");
+  assert.ok((await reconnect(modern)).features.includes("records"));
+  assert.deepEqual(await ask(eng, commit), recorded);
+  assert.deepEqual(await ask(eng, heads), { ...initial, heads: [head] });
 });

@@ -48,15 +48,24 @@ pub struct Contents {
 /// Publish it before you make the attempt. If the process dies in between, the next holder at least knows that there may have
 /// been one. It is held then, and for good if it was a prompt that was never sent: ono cannot say that it never will be.
 ///
-/// If one was forgotten, do not add it with an `against` that is not true. Put what is known of it into the evidence, and tell the
-/// owner. Nothing here holds the task because of it then.
+/// A forgotten start is marked late. It is held on the same terms as an ordinary start.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Start {
     pub id: StartId,
-    /// The revision that it was made against, which is the first one that has it. A later revision does not change that.
+    /// The first revision to include the start. For an ordinary start it is also the revision it was made against.
     pub against: Revision,
     pub how: How,
+    /// Present only for an attempt learned of later. Its origin is a
+    /// claim, never evidence that it was made for a particular offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late: Option<Late>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Late {
+    pub claimed: Option<Revision>,
 }
 
 /// How it was made, with what it takes to ask about this very attempt.
@@ -104,6 +113,11 @@ impl Record {
             if start.against > revision {
                 return Err(Invalid::StartFromLater(start.id.clone()));
             }
+            if let Some(claimed) = start.late.as_ref().and_then(|late| late.claimed)
+                && claimed >= start.against
+            {
+                return Err(Invalid::ClaimNotEarlier(start.id.clone()));
+            }
             // Under two IDs, one attempt would look like two.
             if contents.starts[..n]
                 .iter()
@@ -121,7 +135,7 @@ impl Record {
     }
 
     /// The very bytes that are stored, and that every digest of a record is of.
-    pub(crate) fn to_stored(&self) -> Result<Vec<u8>, String> {
+    pub fn to_stored(&self) -> Result<Vec<u8>, String> {
         stored(self)
     }
 
@@ -179,6 +193,8 @@ pub enum Invalid {
     Previous(Revision),
     /// It says that it was made against a revision that does not exist yet.
     StartFromLater(StartId),
+    /// A late start can claim only an earlier revision.
+    ClaimNotEarlier(StartId),
     /// Another start has the same ID, or is the same attempt.
     StartTwice(StartId),
 }
@@ -194,6 +210,9 @@ impl fmt::Display for Invalid {
                 )
             }
             Self::StartFromLater(id) => write!(f, "start {id} was made against a later revision"),
+            Self::ClaimNotEarlier(id) => {
+                write!(f, "late start {id} must claim an earlier revision")
+            }
             Self::StartTwice(id) => write!(f, "start {id} is there twice"),
         }
     }

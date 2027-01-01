@@ -1,0 +1,211 @@
+// One part, as in history.spock. Each node stands for a prompt and
+// answer. Node 0 is the part boundary (root or the first external
+// parent on adoption). No subsequent unknown parent counts as 0.
+// Pi includes non-message parents. Claude links only human prompts,
+// keeping sibling tool results and compaction records within a turn.
+// In agy the step depth determines which prefix survives. Codex switches
+// files. The host tests cover that, partial lines, tool lookahead,
+// over-budget parts, malformed IDs and splits within one JSON line.
+const FOLLOW: Bool;
+const PIN: Bool;
+const WARN: Bool;
+const PRESERVE: Bool;
+const MARK: Bool;
+const BY_RECORD: Bool;
+
+type Place = 1..=4;
+type Link = 0..=4;
+
+struct Reading {
+    size: Place,
+    // 1 and 2 are written first, in order. Store the other two edges.
+    third: Link,
+    fourth: Link,
+    broken: Link,
+    // Independent oracle, updated in write order by suffix replacement.
+    active: Set<Place>,
+    // One pair per page. Cursor names the original end and last pair.
+    direction: 0..=2,
+    saved: Link,
+    at: Link,
+    left: Set<Place>,
+    shown: Link,
+    partial: Bool,
+    rewound: Bool,
+    wrong: Bool,
+    lost_warning: Bool,
+    lost_marker: Bool,
+}
+
+impl Reading {
+    action init() -> Reading {
+        Reading {
+            size: 2, third: 0, fourth: 0, broken: 0, active: {1, 2},
+            direction: 0, saved: 0, at: 0, left: {},
+            shown: 0, partial: false, rewound: false,
+            wrong: false, lost_warning: false, lost_marker: false,
+        }
+    }
+
+    fn write(self, parent: Link, damaged: Bool) -> Reading {
+        let n = self.size + 1;
+        Self {
+            ..self, size: n,
+            third: if n == 3 { parent } else { self.third },
+            fourth: if n == 4 { parent } else { self.fourth },
+            broken: if damaged { n } else { self.broken },
+            active: {i for i in self.active if i <= parent} | {n},
+        }
+    }
+    action append(self) -> Reading {
+        require self.size < 4;
+        self.write(self.size, false)
+    }
+    action replace(self) -> Reading {
+        require self.size < 4 && 1 in self.active;
+        self.write(1, false)
+    }
+    action root(self) -> Reading {
+        require self.size < 4;
+        self.write(0, false)
+    }
+    action damage(self) -> Reading {
+        require self.size < 4 && self.broken == 0;
+        self.write(self.size, true)
+    }
+
+    fn parent(self, p: Link) -> Link {
+        if p == 4 { self.fourth }
+        else if p == 3 { self.third }
+        else if p == 2 { 1 }
+        else { 0 }
+    }
+
+    // Walk from the snapshot leaf, even when paging from the start.
+    // Strictly earlier parents, so three hops suffice for four nodes.
+    fn chain(self, leaf: Link) -> Set<Place> {
+        let a = self.parent(leaf);
+        let b = self.parent(a);
+        let c = self.parent(b);
+        {i for i: Place if i == leaf || i == a || i == b || i == c}
+    }
+
+    fn read(self, back: Bool, more: Bool) -> Reading {
+        let snap = if more { self.saved } else { self.size };
+        let leaf = if PIN { snap } else { self.size };
+        let lost = self.broken > 0 && self.broken <= leaf;
+        let unknown = self.broken > 0 && self.broken <= snap;
+        let raw = {i for i: Place if i <= leaf};
+        let selected = if !FOLLOW || (lost && PRESERVE) { raw } else { self.chain(leaf) };
+        let rest = {i for i in selected if !more || (if back { i < self.at } else { i > self.at })};
+        let next = if rest == {} { 0 } else if back { rest.max() } else { rest.min() };
+        let partial = lost && WARN;
+        let rewound = MARK && selected != raw;
+
+        // Compare to the writer's active set frozen on the first page.
+        // Missing branch evidence makes the entire snapshot uncertain.
+        let owed = if more { self.left } else if unknown { raw } else { self.active };
+        let wanted = if owed == {} { 0 } else if back { owed.max() } else { owed.min() };
+        let after = owed - {wanted};
+        let has_more = rest.len() > 1;
+        Self {
+            ..self,
+            saved: snap, at: next, left: after,
+            direction: if !has_more { 0 } else if back { 2 } else { 1 },
+            shown: next, partial: partial, rewound: rewound,
+            wrong: next != wanted || has_more != (after != {}),
+            lost_warning: partial != unknown,
+            lost_marker: rewound != (!unknown && self.chain(snap).len() < snap),
+        }
+    }
+
+    action start(self) -> Reading { self.read(false, false) }
+    action end(self) -> Reading { self.read(true, false) }
+    action more(self) -> Reading {
+        require self.direction != 0;
+        self.read(self.direction == 2, true)
+    }
+    // Turn 2's hook still identifies its original position. A separate
+    // turn read leaves any open whole-session cursor undisturbed.
+    action turn(self) -> Reading {
+        let found = BY_RECORD || 2 in self.active;
+        Self {
+            ..self, shown: if found { 2 } else { 0 },
+            partial: false, rewound: false, wrong: !found,
+        }
+    }
+    action next(self) -> Reading {
+        any { self.append(), self.replace(), self.root(), self.damage(),
+              self.start(), self.end(), self.more(), self.turn() }
+    }
+    fn right_page(self) -> Bool { !self.wrong }
+    fn tells_of_gaps(self) -> Bool { !self.lost_warning }
+    fn tells_of_branches(self) -> Bool { !self.lost_marker }
+}
+
+model history_branch {
+    const FOLLOW = true;
+    const PIN = true;
+    const WARN = true;
+    const PRESERVE = true;
+    const MARK = true;
+    const BY_RECORD = true;
+    init = Reading::init;
+    next = Reading::next;
+    invariants = [Reading::right_page, Reading::tells_of_gaps, Reading::tells_of_branches];
+}
+
+model reads_in_file_order {
+    ..history_branch;
+    const FOLLOW = false;
+    invariants = [Reading::right_page];
+    expect = invariant(Reading::right_page);
+}
+model follows_a_later_rewind {
+    ..history_branch;
+    const PIN = false;
+    invariants = [Reading::right_page];
+    expect = invariant(Reading::right_page);
+}
+model assumes_a_missing_parent_is_a_root {
+    ..history_branch;
+    const PRESERVE = false;
+    invariants = [Reading::right_page];
+    expect = invariant(Reading::right_page);
+}
+model claims_a_broken_chain_is_complete {
+    ..history_branch;
+    const WARN = false;
+    expect = invariant(Reading::tells_of_gaps);
+}
+model silently_hides_an_old_tool_call {
+    ..history_branch;
+    const MARK = false;
+    expect = invariant(Reading::tells_of_branches);
+}
+model hides_the_original_turn {
+    ..history_branch;
+    const BY_RECORD = false;
+    expect = invariant(Reading::right_page);
+}
+
+test pi_history {
+    model = history_branch;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "ono-harnesses", "--example", "history_branch", "--", "pi"];
+    seeds = 32;
+    steps = 24;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+test claude_history {
+    ..pi_history;
+    args = ["run", "-q", "--locked", "-p", "ono-harnesses", "--example", "history_branch", "--", "claude"];
+}
+test agy_history {
+    ..pi_history;
+    args = ["run", "-q", "--locked", "-p", "ono-harnesses", "--example", "history_branch", "--", "agy"];
+}

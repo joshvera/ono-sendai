@@ -2,10 +2,11 @@
 //! the caller is told. The rules are `specs/handoff-reads.spock`. What a history and an answer are worth decides `ono-handoff`.
 //!
 //! What only a project knows says its [`adapter`] (section 10). Without one that is unknown. Every task is held then, and none leaves
-//! the list. There are no heads to compare with (section 9), so no answer is called verified.
+//! the list. With record support, records compares heads before assessment.
 pub mod adapter;
 pub mod inbox;
 pub mod project;
+pub mod records;
 mod view;
 pub mod writer;
 
@@ -79,6 +80,7 @@ impl From<Refused> for Untold {
         Self::Refused(refused)
     }
 }
+impl std::error::Error for Untold {}
 impl fmt::Display for Untold {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -188,6 +190,12 @@ const MOST_LOOK_UPS: usize = 100;
 /// The way to ono, for one call.
 pub trait Ono {
     fn now(&mut self) -> Timestamp;
+    fn records(
+        &mut self,
+        _: ono_harnesses::inbox::InboxQuery,
+    ) -> Result<ono_harnesses::inbox::InboxAnswer, String> {
+        Err("The worker does not verify record heads".into())
+    }
     /// One answer for each, in their order. No more than [`MOST_LOOK_UPS`] of them.
     fn look_up(&mut self, wanted: Vec<Wanted>) -> Result<Vec<Value>, Unanswered>;
 }
@@ -200,6 +208,18 @@ pub fn status(
     known: Vec<Known>,
     ono: &mut impl Ono,
     adapter: &mut Asking,
+) -> Result<Status, Untold> {
+    status_with_entries(store, project, scope, known, ono, adapter, None)
+}
+
+fn status_with_entries(
+    store: &impl Store,
+    project: &ProjectId,
+    scope: &Scope,
+    known: Vec<Known>,
+    ono: &mut impl Ono,
+    adapter: &mut Asking,
+    entries: Option<&GitStore>,
 ) -> Result<Status, Untold> {
     let task = Task {
         project: project.clone(),
@@ -220,8 +240,11 @@ pub fn status(
     };
     // Only now: what was asked for before the record was read proves nothing. The project comes first, so that a slow worker takes
     // nothing of its time. And ono is asked for the end of a session only if the project has proof of the start.
-    let said = AboutTask::ask(&whole.latest, adapter, ono);
+    let mut said = AboutTask::ask(&whole.latest, adapter, ono);
     adapter.end();
+    if let Some(git) = entries {
+        said.offers(&whole, git, ono)?;
+    }
     let (facts, unanswered) = ask(&whole.latest, &said, ono)?;
     let found = assess(&whole.latest, &facts, &said);
     Ok(Status::of(&whole, &found, unanswered, &said, adapter.by()))

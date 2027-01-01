@@ -1,12 +1,16 @@
 // Only on the authenticated host connection, never on a public MCP route.
 import type { CommandResponse, InboxAnswer, InboxQuery, InboxWrite, Input, Result, State } from "ono-otp/contract";
+import { heads } from "ono-otp/records";
 import { read } from "ono-otp/inbox";
-import { list, Malformed, object, oneOf, record, text, type Parse } from "#worker/parse";
+import { count, flag, nullable, list, Malformed, object, oneOf, record, text, type Parse } from "#worker/parse";
 
 export type InboxMessage = {
   type: "inbox"; request: string; session: string; project: string; query: InboxQuery | null;
 };
 
+// The same task key as ono_handoff::names::Scope. A bad head must
+// never make the project's full list unreadable.
+const scope = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const digest: Parse<string> = (value, at) => {
   const s = text(value, at);
   if (!/^[a-f0-9]{64}$/.test(s)) throw new Malformed(at);
@@ -47,6 +51,15 @@ export const query: Parse<InboxQuery | null> = (value, at) => {
     const from = record(value, at);
     const kind = from.kind;
     switch (kind) {
+      case "heads": return { kind, task: nullable(text)(from.task, at) };
+      case "record": {
+        const parsed = object({
+          session: text, previous: nullable(digest), ordinary: flag, offer: nullable(digest),
+          head: object({ task: text, revision: count, owner: text, operation: digest, request: digest, record: digest }),
+        })(from, at);
+        if (!scope.test(parsed.head.task) || !parsed.head.revision || parsed.head.revision > 0xffffffff) throw new Malformed(at);
+        return { kind, ...parsed };
+      }
       case "commit": return { kind, ...object({
         task: text, operation: text, digest, first: text, conversation: text, write,
       })(from, at) };
@@ -61,11 +74,21 @@ export const query: Parse<InboxQuery | null> = (value, at) => {
   }
 };
 
-type Apply = (input: Extract<Input, { type: "inbox" }>) => Result<{ response?: CommandResponse }>;
+type Apply = (input: Extract<Input, { type: "inbox" | "record" }>) => Result<{ response?: CommandResponse }>;
 
 export function answerInbox(state: State, host: string, { session, project, query }: InboxMessage, apply: Apply): InboxAnswer {
   if (!state.hosts.get(host)?.features?.includes("inbox") || !query)
     return { kind: "refused", reason: "Bad or unsupported inbox request." };
+  if (query.kind === "heads" || query.kind === "record") {
+    if (!state.hosts.get(host)?.features?.includes("records"))
+      return { kind: "refused", reason: "Record heads were not negotiated." };
+    const address = { host, tab: session, project };
+    if (query.kind === "heads") return heads(state, address, query.task);
+    const result = apply({ type: "record", call: { ...address, ...query } });
+    const response = result.ok && result.value.response;
+    if (!response || !("recordAnswer" in response)) throw new Error("missing record answer");
+    return response.recordAnswer;
+  }
   if (query.kind !== "commit") return read(state, host, session, project, query);
   const { first, conversation, task, operation, digest, write } = query;
   const result = apply({ type: "inbox", call: { host, tab: session, project, first, conversation, task, operation, digest, write } });

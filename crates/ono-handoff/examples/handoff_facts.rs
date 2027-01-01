@@ -134,6 +134,7 @@ fn latest(project: &str, role: &str, starts: Vec<Start>, read_at: Time) -> Resul
 
 fn start(how: How) -> Result<Start> {
     Ok(Start {
+        late: None,
         id: "s".try_into()?,
         against: Revision::FIRST,
         how,

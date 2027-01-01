@@ -12,11 +12,16 @@ use ono_harnesses::{
     inbox::{InboxAnswer, InboxQuery},
 };
 use serde_json::Value;
-use std::{
-    io,
-    os::unix::net::UnixStream,
-    time::{Duration, Instant},
-};
+use std::{io, os::unix::net::UnixStream, time::Instant};
+
+// Include discovering the tab and negotiating the worker's features in the
+// same budget as every subsequent RPC. Check even if hello already arrived.
+fn ready(shared: &Shared, stream: &UnixStream, caller: &Caller) -> io::Result<Option<Instant>> {
+    let until = shared.worker_clock.now() + shared.engine()?.adapter_limits().with_ono;
+    wait_for_tab(shared, caller)?;
+    let waiting = || shared.worker_clock.now() < until && !gone(stream);
+    Ok((wait_for_hello(shared, waiting)? && waiting()).then_some(until))
+}
 
 fn ask(
     shared: &Shared,
@@ -24,6 +29,7 @@ fn ask(
     session: String,
     project: ProjectId,
     query: InboxQuery,
+    until: Instant,
 ) -> Result<InboxAnswer, String> {
     if gone(stream) {
         return Err("Nobody waits for the answer".into());
@@ -33,7 +39,6 @@ fn ask(
         project,
         query: Box::new(query),
     };
-    let until = Instant::now() + Duration::from_secs(10);
     match ask_worker(shared, stream, question, Some(until), None).map_err(|e| e.to_string())?? {
         Told::Inbox(answer) => Ok(answer),
         _ => Err("The worker answered another question".into()),
@@ -54,11 +59,9 @@ pub(crate) fn read(
     caller: &Caller,
     read: inbox::Read,
 ) -> io::Result<()> {
-    wait_for_tab(shared, caller)?;
-    let until = Instant::now() + Duration::from_secs(10);
-    if !wait_for_hello(shared, || !gone(stream) && Instant::now() < until)? {
+    let Some(until) = ready(shared, stream, caller)? else {
         return reply(stream, Err("The worker has not finished connecting".into()));
-    }
+    };
     let (reader, online) = {
         let mut engine = shared.engine()?;
         (engine.reader(caller), engine.inbox_available())
@@ -73,6 +76,7 @@ pub(crate) fn read(
                     reader.session,
                     project.clone(),
                     read.query(),
+                    until,
                 )
             })
             .transpose()?;
@@ -90,6 +94,54 @@ pub(crate) fn read(
     reply(stream, result)
 }
 
+pub(crate) fn record(
+    shared: &Shared,
+    stream: &UnixStream,
+    caller: &Caller,
+    sign: Write,
+    proposal: handoff::records::Proposal,
+) -> io::Result<()> {
+    let Some(until) = ready(shared, stream, caller)? else {
+        return reply(stream, Err("The worker has not finished connecting".into()));
+    };
+    // writer takes a one-shot grant. Check everything we can without it
+    // first, under the same lock. Release the lock before replying.
+    let authorized = {
+        let mut engine = shared.engine()?;
+        match engine.reader(caller) {
+            Err(why) => Err(why.to_string()),
+            Ok(_) if !engine.records_available() => {
+                Err("Writing requires a connection to a worker with record support".into())
+            }
+            Ok(_) if sign.tool != ono_harnesses::handoff::Tool::Record => {
+                Err("The caller's sign does not match the record call".into())
+            }
+            Ok(reader) => match engine.writer(caller, sign)? {
+                Err(_) => Err("The harness did not vouch for a main-agent record call".into()),
+                Ok(writer) if writer.session != reader.session => {
+                    Err("The caller's sign does not match the record call".into())
+                }
+                Ok(_) => Ok(reader),
+            },
+        }
+    };
+    let result = authorized.and_then(|reader| {
+        let store = handoff::open(&reader.state, &reader.project).map_err(|e| e.to_string())?;
+        let done = handoff::records::publish(&store, &reader.project, proposal, |query| {
+            ask(
+                shared,
+                stream,
+                reader.session.clone(),
+                reader.project.clone(),
+                query,
+                until,
+            )
+        })?;
+        serde_json::to_value(done).map_err(|why| why.to_string())
+    });
+    reply(stream, result)
+}
+
 pub(crate) fn write(
     shared: &Shared,
     stream: &UnixStream,
@@ -97,14 +149,22 @@ pub(crate) fn write(
     sign: Write,
     entry: Entry,
 ) -> io::Result<()> {
-    wait_for_tab(shared, caller)?;
-    let (writer, state, online) = {
+    let Some(until) = ready(shared, stream, caller)? else {
+        return reply(stream, Err("The worker has not finished connecting".into()));
+    };
+    let ready_writer = {
         let mut engine = shared.engine()?;
-        (
-            engine.writer(caller, sign)?,
-            engine.inbox_state(),
-            engine.inbox_available(),
-        )
+        if engine.inbox_available() {
+            Some((engine.writer(caller, sign)?, engine.inbox_state()))
+        } else {
+            None
+        }
+    };
+    let Some((writer, state)) = ready_writer else {
+        return reply(
+            stream,
+            Err("Writing requires a connection to a worker with inbox support".into()),
+        );
     };
     let writer = match writer {
         Ok(writer) => writer,
@@ -122,12 +182,6 @@ pub(crate) fn write(
             );
         }
     };
-    if !online {
-        return reply(
-            stream,
-            Err("Writing requires a connection to a worker with inbox support".into()),
-        );
-    }
     // A moved session can still recover its first receipt. The worker
     // checks the operation before it checks present membership.
     let project = entry.request().project.clone();
@@ -136,7 +190,7 @@ pub(crate) fn write(
         .map_err(|e| e.to_string())
         .and_then(|store| {
             inbox::submit(&store, writer, &entry, |query| {
-                ask(shared, stream, session, project, query)
+                ask(shared, stream, session, project, query, until)
             })
         });
     reply(stream, result)

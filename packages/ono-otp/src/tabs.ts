@@ -3,6 +3,8 @@
 //
 // The worker's ID is also the name of its first tab. So a name does not say which of the two it is: that depends on who says it.
 import type { ContractError, Effect, HostCommand, Input, Placement, Session, State } from "./contract";
+import { fitsShared } from "#otp/assignment";
+import { preview } from "#otp/records";
 import { without, type Draft } from "#otp/draft";
 
 type Sessions = Pick<State, "sessions">;
@@ -40,7 +42,7 @@ export const workerOfCommand = ({ worker, session }: Pick<HostCommand, "session"
 // ─── What a host says ────────────────────────────────────────────────────────
 
 // The inbox transition resolves its current tab together with the host.
-type Ordinary = Exclude<Input, { type: "inbox" }>;
+type Ordinary = Exclude<Input, { type: "inbox" | "record" }>;
 
 /**
  * The input about the worker, or null if it is about an older tab. Only what nobody but a host says is translated. Commands
@@ -127,7 +129,16 @@ export function toHost({ before, next }: Pick<Draft, "before" | "next">, effect:
     // It got its names when it was first sent.
     case "host_command": return effect;
     case "hello": return { ...effect, adopted: effect.adopted.map(named) };
-    case "assign":
+    case "assign": {
+      const summary = preview(next, effect.session);
+      const { assignment } = effect;
+      // Only decorate the outbound copy. Keep all project instructions intact.
+      if (!summary) return named(effect);
+      const name = assignment.projectName ?? "";
+      const instructions = summary + assignment.instructions;
+      if (!fitsShared({ name, instructions })) return named(effect);
+      return named({ ...effect, assignment: { ...assignment, instructions } });
+    }
     case "name": return named(effect);
     case "stop": return { ...effect, stop: named(effect.stop) };
     case "deliver": return { ...effect, delivery: named(effect.delivery) };
