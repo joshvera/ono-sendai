@@ -910,7 +910,7 @@ test clearing_is_of_any_part {
 }
 
 test clearing_is_of_the_same_kind {
-    ..clear_retry_view_parts_drive;
+    ..clear_retry_view_beside_drive;
     args = ["4", "1", "clearing_is_of_the_same_kind"];
     seeds = 64;
     expect = diverges;

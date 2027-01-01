@@ -525,12 +525,26 @@ for (const order of ["resp-first", "sse-first"]) {
 
 test("changing the clear key while asking resets checkboxes even when clearSeq stays zero", async t => {
   const { worker: cloud, onod, crew: [worker] } = await team(t);
-  const page = await Page.open(t, cloud, { path: "/tabs" });
-  onod.say({ type: "tab_hold", state: "dirty", key: { session: worker.session, attempt: "att-1" } });
+  const between = holdBetween(cloud);
+  const page = await Page.open(t, { fetch: between.fetch }, { path: "/tabs" });
+  const deliver = async () => {
+    await between.isSent();
+    await between.give();
+  };
+  await deliver();
+  const dirty = attempt => {
+    worker.gate = { state: "dirty", key: { message: "m", session: worker.session, attempt } };
+    onod.say({ type: "tab_hold", state: "dirty", key: { session: worker.session, attempt } });
+  };
+  dirty("att-1");
+  await eventually(async () => (await cloud.view()).uncleared[0]?.clear.state === "dirty", "initial dirty clear key");
+  await deliver();
   await page.shows("att-1");
   const tickFirst = async () => {
     await page.press("Clear");
     const box = await eventually(() => page.document.querySelector("input[type=checkbox]"), "checkbox");
+    assert.equal(page.document.querySelectorAll("input[type=checkbox]").length, 1);
+    assert.match(page.text, /Deletes everything in the composer/);
     box.click();
     await renderTurn();
     assert.equal(page.document.querySelector("input[type=checkbox]").checked, true);
@@ -539,22 +553,31 @@ test("changing the clear key while asking resets checkboxes even when clearSeq s
   await tickFirst();
   await cloud.disconnect(onod);
   await eventually(async () => (await cloud.view()).uncleared[0]?.clear.state === undefined, "offline clear key");
+  await deliver();
   await page.hides("Cancel");
   assert.equal(page.document.querySelectorAll("input[type=checkbox]").length, 0);
   await cloud.connect(onod);
-  onod.say({ type: "tab_hold", state: "dirty", key: { session: worker.session, attempt: "att-1" } });
-  await eventually(async () => (await cloud.view()).uncleared[0]?.clear.state === "dirty", "online clear key");
+  await eventually(async () => {
+    const view = await cloud.view();
+    return view.hosts.find(({ id }) => id === onod.host)?.online && view.uncleared[0]?.clear.state === "dirty";
+  }, "online clear key");
+  await deliver();
   await page.shows("att-1");
   // 2) Hold added beside the dirty attempt changes clear key without bumping clearSeq.
   await tickFirst();
   hold(onod, worker, "hold-2");
+  await eventually(async () => (await cloud.view()).uncleared[0]?.clear.hold === "hold-2", "hold-2 clear key");
+  await deliver();
   await page.shows("hold-2");
   assert.equal(page.document.querySelectorAll("input[type=checkbox]").length, 0);
   // 3) Attempt replaced changes clear key without bumping clearSeq.
   await tickFirst();
-  onod.say({ type: "tab_hold", state: "dirty", key: { session: worker.session, attempt: "att-2" } });
+  dirty("att-2");
+  await eventually(async () => (await cloud.view()).uncleared[0]?.clear.attempt === "att-2", "att-2 clear key");
+  await deliver();
   await page.shows("att-2");
   assert.equal(page.document.querySelectorAll("input[type=checkbox]").length, 0);
+  assert.equal((await cloud.view()).uncleared[0]?.clearSeq, 0);
 });
 
 test("a promotion being confirmed does not follow its session into another project", async t => {
