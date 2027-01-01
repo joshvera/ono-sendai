@@ -129,7 +129,7 @@ It names the first of these that holds:
 
 ## 5. What the orchestrator is told to do
 
-> "silent": long job, loop or hang. Look once. To look again later, use projects_timer_set. […] "waiting": prompts wait on a long turn; agents_cancel stops the turn if urgent.
+> "silent": long job, loop or hang. Look once. If you leave a silent job running, use projects_timer_set. […] "waiting": prompts wait on a long turn; agents_cancel stops the turn if urgent.
 
 Claude Code's limit of 10,000 characters left almost no room, so other sentences of the contract are shorter now. None of its instructions is gone.
 

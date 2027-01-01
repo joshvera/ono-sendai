@@ -10,6 +10,7 @@ use crate::{
 use ono_harnesses::event::Harness;
 use onod::{
     config::Config,
+    daemon::WorkerClock,
     handoff::adapter::Limits,
     ipc::{self, Receiver, Request, Response},
     log::Log,
@@ -40,7 +41,14 @@ impl Served {
         Self::connect(Some(features), limits)
     }
     pub fn connect(features: Option<&[&str]>, limits: Limits) -> Self {
+        Self::clocked(features, limits, WorkerClock::default())
+    }
+    pub fn timed(features: &[&str], limits: Limits, clock: WorkerClock) -> Self {
+        Self::clocked(Some(features), limits, clock)
+    }
+    fn clocked(features: Option<&[&str]>, limits: Limits, clock: WorkerClock) -> Self {
         let mut machine = Machine::new(None);
+        machine.worker_clock = clock;
         machine.limits = limits;
         let mut log = Log::open(machine.state().join("sessions")).unwrap();
         let place = rex_server::place(&machine.dir.0);
@@ -61,11 +69,11 @@ impl Served {
         machine.start_with_reporter(Some(machine.dir.0.join("ono")));
         let mut socket = tungstenite::accept(machine.knock()).unwrap();
         // Only now: with a config onod also connects for transcripts, and could do so first.
-        let config = Config {
-            handoffs: [(id(PROJECT), repository.path().to_owned())].into(),
-            ..Config::default()
-        };
-        config.save(&machine.state()).unwrap();
+        let (mut config, revision) = Config::edit(&machine.state()).unwrap();
+        config
+            .handoffs
+            .insert(id(PROJECT), repository.path().to_owned());
+        revision.save(&config).unwrap();
         if let Some(features) = features {
             let hello = json!({"type": "hello", "features": features, "adopted": []});
             socket.send(Message::text(hello.to_string())).unwrap();

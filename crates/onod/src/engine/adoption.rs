@@ -223,7 +223,7 @@ impl Engine {
 
     /// Whether the worker may still say what it knows.
     pub(crate) fn awaits_hello(&self) -> bool {
-        let now = self.clock.awake_ms();
+        let now = self.worker_clock.awake_ms();
         matches!(self.asks.worker, Reach::Silent { since } if now < since + HELLO_MS)
     }
 
@@ -312,7 +312,7 @@ impl Engine {
 
     /// A connection to the worker begins, which has not said what it knows.
     pub(crate) fn worker_begins(&mut self) {
-        let since = self.clock.awake_ms();
+        let since = self.worker_clock.awake_ms();
         self.asks.worker = Reach::Silent { since };
         self.end_questions();
     }

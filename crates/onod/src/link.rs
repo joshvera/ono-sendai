@@ -38,6 +38,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Queue {
     events: Mutex<VecDeque<io::Result<MuxEvent>>>,
     arrived: Condvar,
+    #[cfg(test)]
+    through: Mutex<Option<u64>>,
 }
 impl Queue {
     fn push(&self, event: io::Result<MuxEvent>) {
@@ -50,30 +52,40 @@ impl Queue {
             .arrived
             .wait_timeout_while(events, wait, |events| events.is_empty())
             .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        if let Some(seq) = *lock(&self.through)
+            && let Some(Ok(next)) = events.front()
+            && next.seq > seq
+        {
+            return None;
+        }
         events.pop_front()
     }
-    /// As if the events after `last` were still on their way. Waits until those up
-    /// to `seq` are here, and they do not come by themselves any more.
     #[cfg(test)]
-    pub fn stall(&self, seq: u64, last: impl Fn(&(TabId, Change)) -> bool) -> Stalled {
+    pub fn wait_through(&self, seq: u64) {
         let lacks = |events: &mut VecDeque<io::Result<MuxEvent>>| {
             let newest = events.back().map(|e| e.as_ref().unwrap().seq);
             newest.is_none_or(|newest| newest < seq)
         };
-        let (mut events, waited) = self
+        let (_events, waited) = self
             .arrived
             .wait_timeout_while(lock(&self.events), Duration::from_secs(10), lacks)
             .unwrap();
         assert!(!waited.timed_out(), "the events never arrived");
+    }
+    /// Deliver through `last`, keeping the rest in order until `go_on`.
+    #[cfg(test)]
+    pub fn stall(&self, seq: u64, last: impl Fn(&(TabId, Change)) -> bool) {
+        self.wait_through(seq);
+        let events = lock(&self.events);
         let is_last = |e: &io::Result<MuxEvent>| e.as_ref().unwrap().changes.iter().any(&last);
-        let at = events.iter().position(is_last).unwrap();
-        Stalled(events.split_off(at + 1))
+        let last = events.iter().find(|e| is_last(e)).unwrap();
+        *lock(&self.through) = Some(last.as_ref().unwrap().seq);
     }
     #[cfg(test)]
-    pub fn go_on(&self, stalled: Stalled) {
-        for event in stalled.0 {
-            self.push(event);
-        }
+    pub fn go_on(&self) {
+        *lock(&self.through) = None;
+        self.arrived.notify_all();
     }
     /// Returns once there is something to pop, or after `wait`.
     pub fn wait(&self, wait: Duration) {
@@ -83,9 +95,6 @@ impl Queue {
             .wait_timeout_while(events, wait, |events| events.is_empty());
     }
 }
-
-#[cfg(test)]
-pub struct Stalled(VecDeque<io::Result<MuxEvent>>);
 
 /// Calls Rex. What it returns hands over the answer.
 type Job = Box<dyn FnOnce(&RexDriver) -> Box<dyn FnOnce()> + Send>;
@@ -876,6 +885,30 @@ mod tests {
     use super::*;
     use std::io::{Read, Write as _};
     use std::os::unix::net::{UnixListener, UnixStream};
+
+    #[test]
+    fn a_stall_also_holds_events_that_arrive_later() {
+        let queue = Queue::default();
+        let event = |seq, changes| {
+            Ok(MuxEvent {
+                seq,
+                changes,
+                windows: vec![],
+            })
+        };
+        queue.push(event(
+            1,
+            vec![(TabId("session:a/block:b".into()), Change::BlockClosed)],
+        ));
+        queue.push(event(2, vec![]));
+        queue.stall(2, |(_, change)| matches!(change, Change::BlockClosed));
+        queue.push(event(3, vec![]));
+        let next = || queue.pop(Duration::ZERO).map(|e| e.unwrap().seq);
+        assert_eq!(next(), Some(1));
+        assert_eq!(next(), None, "a later event overtook the stalled ones");
+        queue.go_on();
+        assert_eq!([next(), next()], [Some(2), Some(3)]);
+    }
 
     /// Passes on what comes, and says when there is nothing more.
     fn pass(mut from: UnixStream, mut to: UnixStream) -> mpsc::Receiver<()> {

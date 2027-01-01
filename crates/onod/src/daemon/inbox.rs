@@ -17,9 +17,9 @@ use std::{io, os::unix::net::UnixStream, time::Instant};
 // Include discovering the tab and negotiating the worker's features in the
 // same budget as every subsequent RPC. Check even if hello already arrived.
 fn ready(shared: &Shared, stream: &UnixStream, caller: &Caller) -> io::Result<Option<Instant>> {
-    let until = Instant::now() + shared.engine()?.adapter_limits().with_ono;
+    let until = shared.worker_clock.now() + shared.engine()?.adapter_limits().with_ono;
     wait_for_tab(shared, caller)?;
-    let waiting = || Instant::now() < until && !gone(stream);
+    let waiting = || shared.worker_clock.now() < until && !gone(stream);
     Ok((wait_for_hello(shared, waiting)? && waiting()).then_some(until))
 }
 

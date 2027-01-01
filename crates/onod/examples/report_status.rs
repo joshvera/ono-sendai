@@ -29,6 +29,7 @@ use onod::{
     names::Names,
     process::ProcessIdentity,
     report::{self, Mark, Refused, Summary},
+    worker::read_message,
 };
 use rex_server::RexServer;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -973,7 +974,8 @@ impl Served {
         let confirm = json!({"type": "confirm", "key": key});
         socket.send(Message::text(confirm.to_string()))?;
         loop {
-            let said: serde_json::Value = serde_json::from_str(socket.read()?.to_text()?)?;
+            let message = read_message(|| socket.read())?;
+            let said: serde_json::Value = serde_json::from_str(message.to_text()?)?;
             if said["type"] == "event" {
                 let event: Event = serde_json::from_value(said["event"].clone())?;
                 match event.event {

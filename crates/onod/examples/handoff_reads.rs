@@ -465,11 +465,9 @@ impl Driver {
         let store = |project: Project| (project.id(), self.repository.path().to_owned());
         let both = [store(Project::Mine), store(Project::Other)];
         let handoffs = both.into_iter().filter(|_| is_named).collect();
-        let config = Config {
-            handoffs,
-            ..Config::default()
-        };
-        Ok(config.save(&self.dir.0)?)
+        let (mut config, revision) = Config::edit(&self.dir.0)?;
+        config.handoffs = handoffs;
+        Ok(revision.save(&config)?)
     }
 
     fn publishes(&mut self, names: Names, brings: bool) -> Done<()> {

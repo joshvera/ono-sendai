@@ -432,14 +432,33 @@ fn a_message_that_is_too_long_is_refused_before_its_end() {
 
 #[test]
 fn it_ends_with_its_input_and_takes_back_the_calls_that_wait() {
-    let mut mcp = Mcp::start();
-    mcp.call(1, "blocked");
+    // Keep the output occupied, just as in the cancellation test. Even if onod's
+    // timeout expires while this test is descheduled, call 2 still waits to answer.
+    let (mut mcp, mut output) = Mcp::unheard();
+    mcp.call(1, "done");
+    let long = Response::Error {
+        message: "x".repeat(1 << 20),
+    };
+    ipc::send(&mcp.accept_done(), &long).unwrap();
+    assert!(!output.fill_buf().unwrap().is_empty());
+
+    mcp.call(2, "blocked");
     let onod = mcp.accept();
-    asked(&onod).unwrap();
+    assert_eq!(asked(&onod).unwrap().0, ReportState::Blocked);
     drop(mcp.input.take());
     assert!(is_closed(&onod));
     assert!(mcp.child.wait().unwrap().success());
-    assert!(mcp.said.recv_timeout(LIMIT).is_err(), "nobody listens");
+    // At most the unfinished first answer. No response to the waiting call.
+    let mut said = String::new();
+    output.read_to_string(&mut said).unwrap();
+    assert!(
+        !said.contains('\n'),
+        "no complete answer should have been sent"
+    );
+    assert!(
+        said.contains(&"x".repeat(128)),
+        "only call 1 had begun to answer"
+    );
 }
 
 /// Nor is anything sent a second time, which could be another turn by then.

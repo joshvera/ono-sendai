@@ -12,6 +12,7 @@ use onod::{
     delivery::{Conversation, Part, Sighting, Source},
     names::Names,
     process::ProcessIdentity,
+    worker::read_message,
 };
 use serde_json::{Value, json};
 use std::{
@@ -268,6 +269,45 @@ fn a_turn_may_miss_its_end_for_five_seconds_unless_somebody_stopped_it() {
     assert_eq!(ending(&agent, &turn, 0), Ending::Interrupted);
 }
 
+/// As in codex-rewound-{0,1}.jsonl, the next file goes on from an earlier ordinal
+/// with the same session ID. Only the abandoned branch has the role.
+#[test]
+fn a_rewind_past_the_assignment_needs_it_again_at_the_same_revision() {
+    let mut agent = Agent::new(Harness::Codex);
+    let assignment = Assignment {
+        role: Role::Worker,
+        project_id: None,
+        project_name: None,
+        instructions: "Run the checks".into(),
+        revision: 1,
+    };
+    agent.host.log.assign("s", assignment.clone()).unwrap();
+    agent.host.report(Status::Idle);
+    let meta = |ordinal| json!({"type":"session_meta","ordinal":ordinal,"payload":{"id":"c1"}});
+    agent.write(&meta(0));
+    assert_eq!(agent.host.send("a"), busy(BusyState::Typing));
+    let text = agent.host.tab.pastes.last().unwrap().clone();
+    assert!(text.contains(&assignment.instructions));
+    assert!(agent.hook(Moment::Prompt, Some(("a", &text))));
+    agent.write(
+        &json!({"type":"response_item","ordinal":2,"payload":{"type":"message",
+        "role":"user","content":[{"type":"input_text","text":text}]}}),
+    );
+    agent.host.report(Status::Working);
+    agent.host.report(Status::Done);
+    assert_eq!(agent.host.s().context(&Moment::Prompt, false), None);
+
+    agent.conversation.transcript = Some(agent.path().with_file_name("branch.jsonl"));
+    agent.write(&meta(1));
+    let typed = agent.hook(Moment::Prompt, Some(("b", "try again")));
+    let session = agent.host.s();
+    assert_eq!(session.context(&Moment::Prompt, typed), Some(&assignment));
+    let answer = session.injection(&assignment);
+    agent.host.log.injected(&answer).unwrap();
+    let typed = agent.hook(Moment::Prompt, Some(("c", "continue")));
+    assert_eq!(agent.host.s().context(&Moment::Prompt, typed), None);
+}
+
 #[test]
 fn a_hook_that_names_another_file_begins_another_part() {
     let mut agent = Agent::new(Harness::Claude);
@@ -397,7 +437,7 @@ struct Reader(WebSocket<TcpStream>);
 impl Reader {
     fn hear(&mut self) -> HistoryReply {
         loop {
-            match self.0.read().unwrap() {
+            match read_message(|| self.0.read()).unwrap() {
                 Message::Text(text) if text.as_str() == "ping" => {
                     self.0.send(Message::text("pong")).unwrap();
                 }
@@ -771,7 +811,10 @@ fn only_those_may_read_whom_the_person_lets() {
         assert_eq!(reader.hear(), swapped);
         // A file that cannot be read allows nothing.
         fs::write(machine.state().join("config.json"), "{").unwrap();
-        assert!(matches!(reader.0.read(), Ok(Message::Close(_))));
+        assert!(matches!(
+            read_message(|| reader.0.read()),
+            Ok(Message::Close(_))
+        ));
     }
 }
 
@@ -803,7 +846,10 @@ fn a_config_that_says_nothing_of_transcripts_lets_both_read() {
     }
     // Without the file nobody knows whether the person had said no.
     fs::remove_file(config).unwrap();
-    assert!(matches!(reader.0.read(), Ok(Message::Close(_))));
+    assert!(matches!(
+        read_message(|| reader.0.read()),
+        Ok(Message::Close(_))
+    ));
 }
 
 /// So the worker can tell that from a machine that is away.
@@ -921,7 +967,7 @@ fn the_first_connection_goes_on_whatever_happens_to_the_second() {
         };
         let answer = serde_json::to_value(answer).unwrap();
         loop {
-            let text = control.read().unwrap();
+            let text = read_message(|| control.read()).unwrap();
             let heard: Value = serde_json::from_str(text.to_text().unwrap()).unwrap();
             if heard == answer {
                 return;

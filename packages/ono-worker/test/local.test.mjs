@@ -14,15 +14,29 @@ after(() => Local.clean());
 
 /** A worker that lets this passkey in. The port is part of what is listed, so it has to be known first. */
 async function withPasskey(t, options) {
-  const local = await Local.start(t);
-  const passkey = new Authenticator(local.origin, options);
-  local.passkeys = JSON.stringify([passkey.entry]);
-  await local.stop("SIGKILL");
-  await local.boot();
+  let passkey;
+  const local = await Local.start(t, candidate => {
+    passkey = new Authenticator(candidate.origin, options);
+    candidate.passkeys = JSON.stringify([passkey.entry]);
+  });
   return { local, passkey };
 }
 
 const bearer = token => ({ authorization: `Bearer ${token}` });
+
+test("if another listener takes the port, the passkey follows the new origin", async t => {
+  const other = createServer().listen(0, "127.0.0.1");
+  await once(other, "listening");
+  t.after(() => new Promise(resolve => other.close(resolve)));
+  let passkey;
+  const local = await Local.start(t, candidate => {
+    if (!passkey) candidate.port = other.address().port;
+    passkey = new Authenticator(candidate.origin);
+    candidate.passkeys = JSON.stringify([passkey.entry]);
+  });
+  assert.notEqual(local.port, other.address().port);
+  assert.equal((await local.signIn(passkey)).status, 200);
+});
 
 for (const alg of ["ES256", "RS256"]) {
   test(`a person signs in with an ${alg} passkey and sees what agents and hosts did`, async t => {

@@ -139,6 +139,8 @@ export class Worker {
 
   /** What the runtime does once it has given up on an alarm: nothing more. Only with a speed. */
   loseAlarm() { return this.fetch("/test/loseAlarm/0"); }
+  /** At speed zero, deliver a due alarm at the new time. */
+  advance(ms) { return this.fetch(`/test/advance/${ms}`); }
   /** The next so many alarms fail. Only with a speed. */
   failAlarms(count) { return this.fetch(`/test/failAlarms/${count}`); }
 

@@ -1,0 +1,1042 @@
+// RFD 0020, step 1: a prompt to a lead. Design: docs/rfds/RFD0020-leads-and-spawned-roles.md, sections 3, 4 ("Prompts and timers"), 7 and 8.
+//
+// One prompt, or the message of one timer. It waits in the mailbox for a session or for a role, one or more tabs have an attempt at it, a person
+// has to decide about it, or it is over. Beside that, who hears that it is stuck. Who hears of an agent's turns is in `leads.spock`, how a
+// prompt is typed in `delivery.spock`, and the clock of a stuck prompt in `stuck-prompt.spock`.
+//
+// As in the code of today, mail stays in the mailbox while an attempt at it is out, and a handover decides about an attempt just as a person
+// does: the next holder gets the prompt, whatever became of it in the former one's tab.
+//
+// A model whose name says what goes wrong leaves one rule out, or reads the RFD's text in another way, and has to fail.
+//
+// How far it goes: one prompt after the other, two leads and three sessions. What moves, what is archived, and one lead that is removed or added alone
+// are each in a model of their own. Alerts about attempts in an archived project have three sessions with a team that stays, or two sessions. Two
+// prompts at once are left to drives: that a person's answer about one frees the tab for the other, that a removal takes each to its own session, and
+// that it is refused for those alone that wait for a vacant lead.
+//
+// Not modeled: `delivery: "turn"` and `interrupt`, prompts that wait behind a long turn (they have the same readers, and `toldWaits` needs the
+// same rule as `told` here), the limit of 20 timers, and what an answer to `agents_prompt` says.
+
+type Session;
+type Lead;
+
+const PROMPTS_TO_A_LEAD_ARE_THE_ROLES: Bool;
+// Also those to the orchestrator: they are for its lead, and not for whoever is the orchestrator next.
+const THE_ORCHESTRATORS_ARE_ITS_LEADS: Bool;
+const AN_ATTEMPT_STAYS_WITH_A_SUSPENDED_LEAD: Bool;
+const A_ROLES_PROMPT_IS_WATCHED: Bool;
+// Not of each project, as today.
+const TOLD_IS_KEPT_FOR_EACH_READER: Bool;
+const TOLD_FOLLOWS_THE_HOLDER: Bool;
+// Section 3: for what was told, the orchestrator and the lead that the project names are one role.
+const THE_ORCHESTRATOR_AND_ITS_LEAD_ARE_ONE: Bool;
+// If another lead is named: an alert that waits for the orchestrator was read by nobody, so it counts for the new one and not for the former. And
+// it goes if the new one knows of that already.
+const A_WAITING_ALERT_COUNTS_FOR_WHO_GETS_IT: Bool;
+const ANOTHER_ORCHESTRATOR_GETS_NO_KNOWN_ALERT: Bool;
+const AN_UNREAD_ALERT_IS_UNTOLD: Bool;
+const AN_ALERT_THAT_IS_OVER_IS_WITHDRAWN: Bool;
+// The removal of the team (section 8).
+const REMOVAL_LEAVES_AN_ATTEMPT_WHERE_IT_IS: Bool;
+const REMOVAL_LEAVES_A_TIMERS_ATTEMPT_TOO: Bool;
+const REMOVAL_TAKES_THE_LATEST_ATTEMPT: Bool;
+const REMOVAL_WAITS_FOR_VACANT_LEADS: Bool;
+const REMOVAL_CHANGES_THE_TARGET: Bool;
+// "Waiting signals of leads become the orchestrator's", but not one of a stuck prompt that it was told of already.
+const REMOVAL_BRINGS_NO_KNOWN_ALERT: Bool;
+// Section 7, for a lead less.
+const A_LEAD_WITH_PROMPTS_IS_NOT_REMOVED: Bool;
+// Bounds: whether anything is typed, whether tabs shut and alarms come, whether timers do, whether the project is archived, whether sessions leave
+// it and come back, whether one lead is removed or added alone, and whether the team is set and removed.
+const HAS_ATTEMPTS: Bool;
+const HAS_ALERTS: Bool;
+const HAS_TIMERS: Bool;
+const CAN_ARCHIVE: Bool;
+const CAN_MOVE: Bool;
+const CAN_CHANGE_ONE_LEAD: Bool;
+const CAN_SET_OR_REMOVE: Bool;
+
+type Target =
+    | Orchestrator
+    | LeadOf(Lead)
+    | Only(Session)
+
+type Step =
+    | Unsent
+    // In the mailbox. An attempt can be out.
+    | Waits
+    // A person has to say whether this session got it.
+    | Undecided(Session)
+    // Delivered, cancelled, or on the shelf for 7 days. Whoever sent it can see which.
+    | Over
+
+struct Prompts {
+    has_team: Bool,
+    archived: Bool,
+    // Of the team. Without one, `orchestrator` counts.
+    leads: Set<Lead>,
+    orchestrators_lead: Lead,
+    orchestrator: Option<Session>,
+    // Of leads and of plain custom roles.
+    holder: Map<Lead, Option<Session>>,
+    runs: Set<Session>,
+    // Those that run and are in the project.
+    here: Set<Session>,
+    // `Session.belongs`
+    lead: Map<Session, Option<Lead>>,
+    // The prompt.
+    step: Step,
+    target: Target,
+    is_a_timers: Bool,
+    // `inFlight`: the tabs with an attempt, the latest at the end.
+    out: Seq<Session>,
+    // Tabs that take no prompt just now.
+    shut: Set<Session>,
+    // `stuck.told`: which roles were told that it is stuck in which tab, for each such pair, with the orchestrator under its lead's name while there
+    // is a team. And the alerts that wait.
+    told: Set<(Session, Target)>,
+    alerts: Set<(Session, Target)>,
+    // Only to judge by: the lead that it was sent to, the tabs in which it may stand, whether a person or a handover has decided since the last
+    // attempt, and which roles have read of which tab. Also which sessions have, as long as they have the same role as then.
+    sent_to: Option<Lead>,
+    typed: Set<Session>,
+    decided: Bool,
+    reads: Set<(Session, Target)>,
+    knows: Set<(Session, Session)>,
+    typed_without_a_decision: Bool,
+    a_role_was_alerted_twice: Bool,
+    a_session_was_alerted_twice: Bool,
+}
+
+impl Prompts {
+    action init() -> Prompts {
+        any orchestrators_lead: Lead, has_team: Bool {
+            Prompts {
+                has_team,
+                archived: false,
+                leads: if has_team { {l for l: Lead} } else { {} },
+                orchestrators_lead,
+                orchestrator: None,
+                holder: {l -> None for l: Lead},
+                runs: {},
+                here: {},
+                lead: {s -> None for s: Session},
+                step: Unsent,
+                target: Orchestrator,
+                is_a_timers: false,
+                out: [],
+                shut: {},
+                told: {},
+                alerts: {},
+                sent_to: None,
+                typed: {},
+                decided: false,
+                reads: {},
+                knows: {},
+                typed_without_a_decision: false,
+                a_role_was_alerted_twice: false,
+                a_session_was_alerted_twice: false,
+            }
+        }
+    }
+
+    fn orchestrator_now(self) -> Option<Session> {
+        if self.has_team { self.holder[self.orchestrators_lead] } else { self.orchestrator }
+    }
+
+    // `addressee` in `draft.ts`: also of a role that is suspended.
+    fn stored(self, t: Target) -> Option<Session> {
+        match t {
+            Orchestrator => self.orchestrator_now(),
+            LeadOf(l) => if l in self.leads { self.holder[l] } else { None },
+            Only(s) => if s in self.runs { Some(s) } else { None },
+        }
+    }
+
+    // `recipient`
+    fn reader(self, t: Target) -> Option<Session> {
+        match t {
+            Orchestrator => if self.archived { None } else { self.stored(t) },
+            LeadOf(_) => if self.archived { None } else { self.stored(t) },
+            Only(_) => self.stored(t),
+        }
+    }
+
+    fn leads_of(self, s: Session) -> Set<Lead> {
+        {l for l in self.leads if self.holder[l] == Some(s)}
+    }
+
+    fn is_out(self, s: Session) -> Bool {
+        is_among(self.out, s)
+    }
+
+    // ─── Who hears that it is stuck ──────────────────────────────────────────
+
+    // Whose tab it waits for. A suspended role has none, and an archived project is quiet.
+    fn tab(self) -> Option<Session> {
+        if self.archived {
+            None
+        } else {
+            match self.step {
+                Unsent => None,
+                Over => None,
+                Waits => self.reader(self.target),
+                Undecided(s) => Some(s),
+            }
+        }
+    }
+
+    fn is_stuck_in(self, s: Session) -> Bool {
+        self.tab() == Some(s) && (s in self.shut || self.step == Undecided(s))
+    }
+
+    // Sections 3 and 4: the lead of the one whose tab it is, or the orchestrator. Nobody hears of itself.
+    fn responsible(self, s: Session) -> Option<Target> {
+        if self.target != Only(s) && !A_ROLES_PROMPT_IS_WATCHED { None } else { self.right_reader(s) }
+    }
+
+    // Sections 3 and 4, for a tab that is stuck.
+    fn right_reader(self, s: Session) -> Option<Target> {
+        if !(s in self.here) || self.orchestrator_now() == Some(s) {
+            None
+        } else {
+            match self.lead[s] {
+                Some(l) => if l in self.leads { Some(LeadOf(l)) } else { Some(Orchestrator) },
+                None => Some(Orchestrator),
+            }
+        }
+    }
+
+    // One name for one role.
+    fn role(self, r: Target) -> Target {
+        if r == Orchestrator && self.has_team { LeadOf(self.orchestrators_lead) } else { r }
+    }
+
+    // Under which name it is stored what that role was told.
+    fn mark(self, r: Target) -> Target {
+        if THE_ORCHESTRATOR_AND_ITS_LEAD_ARE_ONE { self.role(r) } else { r }
+    }
+
+    fn is_told(self, s: Session, r: Target) -> Bool {
+        if TOLD_IS_KEPT_FOR_EACH_READER { (s, self.mark(r)) in self.told } else { exists (o, t) in self.told { o == s } }
+    }
+
+    action the_alarm_comes(self, s: Session) -> Prompts {
+        require HAS_ALERTS && self.is_stuck_in(s);
+        require let Some(r) = self.responsible(s);
+        require !self.is_told(s, r) && (TOLD_FOLLOWS_THE_HOLDER || !(exists (_, t) in self.told { t == self.mark(r) }));
+        Prompts { ..self, told: self.told | {(s, self.mark(r))}, alerts: self.alerts | {(s, r)} }
+    }
+
+    action an_alert_is_read(self, s: Session, r: Target) -> Prompts {
+        require (s, r) in self.alerts;
+        require let Some(by) = self.reader(r);
+        Prompts {
+            ..self,
+            alerts: self.alerts - {(s, r)},
+            reads: self.reads | {(s, self.role(r))},
+            knows: self.knows | {(s, by)},
+            a_role_was_alerted_twice: self.a_role_was_alerted_twice || (s, self.role(r)) in self.reads,
+            a_session_was_alerted_twice: self.a_session_was_alerted_twice || (s, by) in self.knows,
+        }
+    }
+
+    // At the end of every step. An alert that nobody has read, and that is over or for somebody else, is taken back.
+    fn done(self) -> Prompts {
+        let is_over = self.step == Over;
+        let holds = {(s, r) for (s, r) in self.alerts if self.is_stuck_in(s) && self.responsible(s) == Some(r)};
+        let gone = if AN_ALERT_THAT_IS_OVER_IS_WITHDRAWN { self.alerts - holds } else { {} };
+        let settled = Prompts {
+            ..self,
+            alerts: self.alerts - gone,
+            told: if AN_UNREAD_ALERT_IS_UNTOLD { self.told - {(s, self.mark(r)) for (s, r) in gone} } else { self.told },
+        };
+        if is_over {
+            // One prompt after the other.
+            Prompts {
+                ..settled,
+                step: Unsent,
+                target: Orchestrator,
+                is_a_timers: false,
+                out: [],
+                told: {},
+                alerts: {},
+                sent_to: None,
+                typed: {},
+                decided: false,
+                reads: {},
+                knows: {},
+            }
+        } else {
+            settled
+        }
+    }
+
+    // ─── The prompt ──────────────────────────────────────────────────────────
+
+    // `prompt` in `agents.ts`.
+    action is_sent_to(self, s: Session) -> Prompts {
+        require self.step == Unsent && s in self.runs;
+        let leads = {l for l in self.leads_of(s) if !self.archived && PROMPTS_TO_A_LEAD_ARE_THE_ROLES};
+        let is_orchestrator = !self.archived && self.orchestrator_now() == Some(s);
+        let target = one_of(if leads == {} || is_orchestrator && !THE_ORCHESTRATORS_ARE_ITS_LEADS {
+            {if is_orchestrator { Orchestrator } else { Only(s) }}
+        } else {
+            {LeadOf(l) for l in leads}
+        });
+        let sent_to = one_of(if self.archived || self.leads_of(s) == {} { {None} } else { {Some(l) for l in self.leads_of(s)} });
+        Prompts { ..self, step: Waits, target, sent_to }.done()
+    }
+
+    // It comes due, also while the role is vacant.
+    action a_timer_comes_due(self, l: Lead) -> Prompts {
+        require HAS_TIMERS && self.step == Unsent && !self.archived && l in self.leads;
+        Prompts { ..self, step: Waits, target: LeadOf(l), is_a_timers: true, sent_to: Some(l) }.done()
+    }
+
+    // Once more to the same session is the same attempt, which `onod` types once.
+    action is_typed(self, s: Session) -> Prompts {
+        require HAS_ATTEMPTS && self.step == Waits && self.reader(self.target) == Some(s) && !self.is_out(s) && !(s in self.shut);
+        Prompts {
+            ..self,
+            out: self.out.push(s),
+            typed: self.typed | {s},
+            decided: false,
+            typed_without_a_decision: self.typed_without_a_decision || self.typed != {} && !self.decided,
+        }.done()
+    }
+
+    fn is_current(self, s: Session) -> Bool {
+        (if AN_ATTEMPT_STAYS_WITH_A_SUSPENDED_LEAD { self.stored(self.target) } else { self.reader(self.target) }) == Some(s)
+    }
+
+    // `taken` in `mailbox.ts`. After a handover the next holder has not seen it, and the attempt stays.
+    action is_taken(self, s: Session) -> Prompts {
+        require self.step == Waits && self.is_out(s) && self.is_current(s);
+        Prompts { ..self, step: Over }.done()
+    }
+
+    // `abandoned`
+    action is_given_up(self, s: Session) -> Prompts {
+        require self.step == Waits && self.is_out(s);
+        let given_up = Prompts { ..self, out: without(self.out, s) };
+        (if self.is_current(s) { Prompts { ..given_up, step: Undecided(s) } } else { given_up }).done()
+    }
+
+    // `onod` still takes a late answer.
+    action a_person_decides(self, was_read: Bool) -> Prompts {
+        require let Undecided(_) = self.step;
+        (if was_read { Prompts { ..self, step: Over } } else { Prompts { ..self, step: Waits, decided: true } }).done()
+    }
+
+    // `releaseMisdirected`: a decision about a session that is not the reader any more is not needed.
+    fn released(self) -> Prompts {
+        match self.step {
+            Unsent => self,
+            Waits => self,
+            Over => self,
+            Undecided(s) => if self.is_current(s) { self } else { Prompts { ..self, step: Waits } },
+        }
+    }
+
+    // After somebody else got the role that it is for. A handover decides about what was typed before.
+    fn moved(self, before: Prompts) -> Prompts {
+        let has_changed = self.step != Unsent && self.stored(self.target) != before.stored(self.target);
+        Prompts { ..self, decided: self.decided || has_changed && self.target == before.target }.with_who_knows(before).released()
+    }
+
+    fn with_who_knows(self, before: Prompts) -> Prompts {
+        Prompts { ..self, knows: {(s, by) for (s, by) in self.knows if before.has_the_same_role(by, self)} }
+    }
+
+    // The role that a session has. Without a team only the orchestrator hears of anything for a role.
+    fn role_of(self, s: Session) -> Option<Target> {
+        if self.orchestrator_now() == Some(s) {
+            Some(self.role(Orchestrator))
+        } else if self.leads_of(s) == {} {
+            None
+        } else {
+            Some(LeadOf(choose l in self.leads_of(s) { true }))
+        }
+    }
+
+    // The orchestrator has the same role before and after a team is set or removed.
+    fn has_the_same_role(self, s: Session, next: Prompts) -> Bool {
+        if self.has_team == next.has_team {
+            self.role_of(s) == next.role_of(s)
+        } else {
+            self.orchestrator_now() == Some(s) && next.orchestrator_now() == Some(s)
+        }
+    }
+
+    action a_tab_shuts_or_opens(self, s: Session) -> Prompts {
+        require HAS_ALERTS && s in self.runs && self.step != Unsent;
+        Prompts { ..self, shut: if s in self.shut { self.shut - {s} } else { self.shut | {s} } }.done()
+    }
+
+    // ─── Sessions and roles ──────────────────────────────────────────────────
+
+    action is_created(self, s: Session, lead: Option<Lead>) -> Prompts {
+        require !(s in self.runs) && !self.archived;
+        require match lead {
+            Some(l) => l in self.leads,
+            None => true,
+        };
+        Prompts { ..self, runs: self.runs | {s}, here: self.here | {s}, lead: self.lead.update(s, lead) }.done()
+    }
+
+    // Prompts for this session alone go to the shelf, and whoever sent them is told. Those for a role wait.
+    action ends(self, s: Session) -> Prompts {
+        require s in self.runs;
+        Prompts {
+            ..self,
+            runs: self.runs - {s},
+            here: self.here - {s},
+            lead: self.lead.update(s, None),
+            holder: {l -> if self.holder[l] == Some(s) { None } else { self.holder[l] } for l: Lead},
+            orchestrator: if self.orchestrator == Some(s) { None } else { self.orchestrator },
+            step: if self.step != Unsent && self.target == Only(s) { Over } else { self.step },
+            out: without(self.out, s),
+            shut: self.shut - {s},
+            typed: self.typed - {s},
+        }.without_what_was_said_of(s).moved(self).done()
+    }
+
+    fn without_what_was_said_of(self, s: Session) -> Prompts {
+        Prompts {
+            ..self,
+            told: {(o, r) for (o, r) in self.told if o != s},
+            alerts: {(o, r) for (o, r) in self.alerts if o != s},
+            reads: {(o, r) for (o, r) in self.reads if o != s},
+            knows: {(o, by) for (o, by) in self.knows if o != s && by != s},
+        }
+    }
+
+    // `refile` in `projects.ts`. Prompts for this session alone stay with it. Another project's orchestrator has heard nothing, and neither has this
+    // one if it comes back.
+    action moves_out(self, s: Session) -> Prompts {
+        require CAN_MOVE && s in self.here;
+        Prompts {
+            ..self,
+            here: self.here - {s},
+            lead: self.lead.update(s, None),
+            holder: {l -> if self.holder[l] == Some(s) { None } else { self.holder[l] } for l: Lead},
+            orchestrator: if self.orchestrator == Some(s) { None } else { self.orchestrator },
+        }.without_what_was_said_of(s).moved(self).done()
+    }
+
+    action moves_in(self, s: Session) -> Prompts {
+        require CAN_MOVE && !self.archived && s in self.runs && !(s in self.here);
+        Prompts { ..self, here: self.here | {s} }.done()
+    }
+
+    action is_given(self, l: Lead, s: Session) -> Prompts {
+        require !self.archived && s in self.here && self.holder[l] != Some(s) && (l in self.leads ==> self.leads_of(s) == {});
+        Prompts {
+            ..self,
+            holder: self.holder.update(l, Some(s)),
+            lead: if l in self.leads { self.lead.update(s, None) } else { self.lead },
+        }.moved(self).done()
+    }
+
+    // `projects_role` with `session: null`. What it was for waits for the next holder.
+    action is_taken_away(self, l: Lead) -> Prompts {
+        require !self.archived && self.holder[l] != None && !(self.has_team && l == self.orchestrators_lead);
+        Prompts { ..self, holder: self.holder.update(l, None) }.moved(self).done()
+    }
+
+    action is_promoted(self, s: Session) -> Prompts {
+        require !self.archived && !self.has_team && s in self.here && self.orchestrator != Some(s);
+        Prompts { ..self, orchestrator: Some(s) }.moved(self).done()
+    }
+
+    // `agents_update` with `lead`.
+    action belongs_to(self, s: Session, l: Lead) -> Prompts {
+        require l in self.leads && s in self.here && self.leads_of(s) == {} && self.lead[s] != Some(l);
+        Prompts { ..self, lead: self.lead.update(s, Some(l)) }.done()
+    }
+
+    action another_is_named(self, l: Lead) -> Prompts {
+        require l in self.leads && !self.archived && l != self.orchestrators_lead;
+        require self.holder[l] != None || self.holder[self.orchestrators_lead] == None;
+        let named = Prompts { ..self, orchestrators_lead: l };
+        let waits = {s for (s, r) in self.alerts if r == Orchestrator && THE_ORCHESTRATOR_AND_ITS_LEAD_ARE_ONE};
+        let without = self.told - (if A_WAITING_ALERT_COUNTS_FOR_WHO_GETS_IT { {(s, self.mark(Orchestrator)) for s in waits} } else { {} });
+        let known = {s for s in waits if ANOTHER_ORCHESTRATOR_GETS_NO_KNOWN_ALERT && (s, named.mark(Orchestrator)) in without};
+        Prompts {
+            ..named,
+            alerts: self.alerts - {(s, Orchestrator) for s in known},
+            told: if A_WAITING_ALERT_COUNTS_FOR_WHO_GETS_IT { without | {(s, named.mark(Orchestrator)) for s in waits} } else { self.told },
+        }.moved(self).done()
+    }
+
+    action is_archived_or_back(self) -> Prompts {
+        require CAN_ARCHIVE;
+        Prompts { ..self, archived: !self.archived }.released().done()
+    }
+
+    // ─── The team comes and goes ─────────────────────────────────────────────
+
+    // Both roles become leads, and `l` the orchestrator's. Prompts that wait for a session stay with it (section 7, point 5).
+    action the_team_is_set(self, l: Lead) -> Prompts {
+        require CAN_SET_OR_REMOVE && !self.has_team && !self.archived;
+        let holder = if self.orchestrator == None { self.holder } else { self.holder.update(l, self.orchestrator) };
+        require self.orchestrator == None || self.holder[l] == None || self.holder[l] == self.orchestrator;
+        require all a: Lead, b: Lead { a != b && holder[a] != None ==> holder[a] != holder[b] };
+        let set = Prompts { ..self, has_team: true, leads: {a for a: Lead}, orchestrators_lead: l, orchestrator: None, holder };
+        // What the orchestrator was told is its lead's now.
+        Prompts {
+            ..set,
+            told: {(s, set.mark(r)) for (s, r) in self.told},
+            reads: {(s, set.role(r)) for (s, r) in self.reads},
+        }.moved(self).done()
+    }
+
+    // `projects_team_set` with a lead less, which is a plain custom role then. What is on its way for it waits for it too.
+    action a_lead_is_removed(self, l: Lead) -> Prompts {
+        require CAN_CHANGE_ONE_LEAD && !self.archived && l in self.leads && l != self.orchestrators_lead;
+        require self.holder[l] == None && all s: Session { self.lead[s] != Some(l) };
+        require !A_LEAD_WITH_PROMPTS_IS_NOT_REMOVED || self.step == Unsent || self.target != LeadOf(l);
+        Prompts { ..self, leads: self.leads - {l} }.moved(self).done()
+    }
+
+    // And with one more, which keeps its holder. That one belongs to no lead then.
+    action a_lead_is_added(self, l: Lead) -> Prompts {
+        require CAN_CHANGE_ONE_LEAD && !self.archived && self.has_team && !(l in self.leads);
+        require match self.holder[l] {
+            Some(s) => self.leads_of(s) == {},
+            None => true,
+        };
+        Prompts {
+            ..self,
+            leads: self.leads | {l},
+            lead: {s -> if self.holder[l] == Some(s) { None } else { self.lead[s] } for s: Session},
+        }.moved(self).done()
+    }
+
+    // Whose it is after the removal, if it was for a lead.
+    fn target_without_a_team(self) -> Target {
+        let is_on_its_way = match self.step {
+            Undecided(s) => Some(s),
+            Waits => self.latest_out(),
+            Unsent => None,
+            Over => None,
+        };
+        let stays = REMOVAL_LEAVES_AN_ATTEMPT_WHERE_IT_IS && (REMOVAL_LEAVES_A_TIMERS_ATTEMPT_TOO || !self.is_a_timers);
+        match self.target {
+            Orchestrator => Orchestrator,
+            Only(s) => Only(s),
+            LeadOf(l) => if l == self.orchestrators_lead {
+                Orchestrator
+            } else {
+                match is_on_its_way {
+                    Some(s) => if stays { Only(s) } else { Orchestrator },
+                    None => match self.holder[l] {
+                        Some(s) => if self.is_a_timers { Orchestrator } else { Only(s) },
+                        None => Orchestrator,
+                    },
+                }
+            },
+        }
+    }
+
+    // "With several attempts that of the latest."
+    fn latest_out(self) -> Option<Session> {
+        if self.out == [] {
+            None
+        } else {
+            Some(if REMOVAL_TAKES_THE_LATEST_ATTEMPT { self.out[self.out.len() - 1] } else { self.out.head() })
+        }
+    }
+
+    // An attempt that is out counts as on its way, also if the lead is vacant by now.
+    fn waits_for_a_vacant_lead(self) -> Bool {
+        self.step == Waits && self.out == [] && !self.is_a_timers && match self.target {
+            Orchestrator => false,
+            Only(_) => false,
+            LeadOf(l) => l != self.orchestrators_lead && self.holder[l] == None,
+        }
+    }
+
+    action the_team_is_removed(self) -> Prompts {
+        require CAN_SET_OR_REMOVE && self.has_team;
+        require !REMOVAL_WAITS_FOR_VACANT_LEADS || !self.waits_for_a_vacant_lead();
+        let orchestrators = self.mark(Orchestrator);
+        let to_the_orchestrator = {(s, Orchestrator) for (s, r) in self.alerts
+            if self.mark(r) == orchestrators || !REMOVAL_BRINGS_NO_KNOWN_ALERT || !((s, orchestrators) in self.told)};
+        Prompts {
+            ..self,
+            has_team: false,
+            leads: {},
+            orchestrator: self.holder[self.orchestrators_lead],
+            lead: {s -> None for s: Session},
+            target: if REMOVAL_CHANGES_THE_TARGET { self.target_without_a_team() } else { self.target },
+            sent_to: None,
+            reads: {(s, Orchestrator) for (s, r) in self.reads if r == self.role(Orchestrator)},
+            alerts: to_the_orchestrator,
+            told: {(s, Orchestrator) for (s, r) in self.told if r == orchestrators} | to_the_orchestrator,
+        }.with_who_knows(self).done()
+    }
+
+    action next(self) -> Prompts {
+        any {
+            self.is_archived_or_back(),
+            self.the_team_is_removed(),
+            any was_read: Bool {
+                self.a_person_decides(was_read)
+            },
+            any l: Lead {
+                self.a_timer_comes_due(l),
+                self.another_is_named(l),
+                self.the_team_is_set(l),
+                self.is_taken_away(l),
+                self.a_lead_is_removed(l),
+                self.a_lead_is_added(l),
+            },
+            any s: Session {
+                self.is_sent_to(s),
+                self.is_typed(s),
+                self.is_taken(s),
+                self.is_given_up(s),
+                self.a_tab_shuts_or_opens(s),
+                self.the_alarm_comes(s),
+                self.is_created(s, None),
+                self.ends(s),
+                self.moves_out(s),
+                self.moves_in(s),
+                self.is_promoted(s),
+                self.an_alert_is_read(s, Orchestrator),
+                any l: Lead {
+                    self.is_created(s, Some(l)),
+                    self.is_given(l, s),
+                    self.belongs_to(s, l),
+                    self.an_alert_is_read(s, LeadOf(l)),
+                },
+            },
+        }
+    }
+
+    // ─── What has to hold ────────────────────────────────────────────────────
+
+    // Only a person or a handover decides that it is typed once more. A removal does not.
+    fn it_is_typed_again_only_after_a_decision(self) -> Bool {
+        !self.typed_without_a_decision
+    }
+
+    // Whoever it is for can get it, at some time.
+    fn it_is_never_gone_without_a_trace(self) -> Bool {
+        self.step != Unsent ==>
+            match self.target {
+                Orchestrator => true,
+                LeadOf(l) => l in self.leads,
+                Only(s) => s in self.runs,
+            }
+    }
+
+    // Section 3: "what waits for a lead stays with that lead".
+    fn it_stays_with_the_lead_it_was_sent_to(self) -> Bool {
+        match self.sent_to {
+            None => true,
+            Some(l) => self.has_team ==> self.stored(self.target) == self.holder[l],
+        }
+    }
+
+    // Section 8: it stays where it is on its way to, or goes to whoever holds the lead. The orchestrator gets no prompt that was for another.
+    fn a_removal_gives_it_to_nobody_else(self, next: Prompts) -> Bool {
+        match self.sent_to {
+            None => true,
+            Some(l) => self.has_team && !next.has_team && !self.is_a_timers ==>
+                next.target != Orchestrator || l == self.orchestrators_lead,
+        }
+    }
+
+    // (k). Of several attempts the latest is the one that `onod` may still have.
+    fn a_removal_leaves_it_at_the_latest_attempt(self, next: Prompts) -> Bool {
+        self.has_team && !next.has_team && self.step == Waits && self.out != [] ==>
+            match self.target {
+                Orchestrator => true,
+                Only(_) => true,
+                LeadOf(l) => l == self.orchestrators_lead || next.target == Only(self.out[self.out.len() - 1]),
+            }
+    }
+
+    // (f). A vacant role hears of it later.
+    fn somebody_else_hears_that_it_is_stuck(self) -> Bool {
+        all s in self.here {
+            self.is_stuck_in(s) && self.orchestrator_now() != Some(s) ==>
+                match self.right_reader(s) {
+                    None => false,
+                    Some(r) => self.stored(r) != Some(s) && (self.is_told(s, r) ==> (s, r) in self.alerts || (s, self.role(r)) in self.reads),
+                }
+        }
+    }
+
+    // Or nobody would hear of it in the tab of the next holder.
+    fn the_alarm_can_come(self) -> Bool {
+        all s: Session {
+            self.is_stuck_in(s) ==>
+                match self.right_reader(s) {
+                    None => true,
+                    Some(r) => (s, r) in self.alerts || (s, self.role(r)) in self.reads || enabled(self.the_alarm_comes(s)),
+                }
+        }
+    }
+
+    fn an_alert_says_what_is_so(self) -> Bool {
+        all (s, r) in self.alerts { self.is_stuck_in(s) && self.right_reader(s) == Some(r) }
+    }
+
+    // Section 3: whoever has the role.
+    fn no_role_is_alerted_twice(self) -> Bool {
+        !self.a_role_was_alerted_twice
+    }
+
+    // As long as it has one role, and by whichever target.
+    fn no_session_is_alerted_twice(self) -> Bool {
+        !self.a_session_was_alerted_twice
+    }
+
+    // ─── Reachable ───────────────────────────────────────────────────────────
+
+    fn no_two_tabs_have_an_attempt(self) -> Bool {
+        self.out.len() < 2
+    }
+
+    fn no_attempt_is_out_when_the_team_is_removed(self, next: Prompts) -> Bool {
+        !(self.has_team && !next.has_team && self.out != [] && self.target != next.target && next.target != Orchestrator)
+    }
+
+    fn no_attempt_is_left_of_a_vacant_lead(self, next: Prompts) -> Bool {
+        !(self.has_team && !next.has_team && self.step == Waits && self.out != [] && self.stored(self.target) == None && next.target != Orchestrator)
+    }
+
+    fn no_two_attempts_are_out_when_the_team_is_removed(self, next: Prompts) -> Bool {
+        !(self.has_team && !next.has_team && self.out.len() > 1 && next.target != Orchestrator)
+    }
+
+    fn no_orchestrator_hears_of_a_leads_prompt(self) -> Bool {
+        !exists (s, r) in self.reads { r == self.role(Orchestrator) && self.leads_of(s) != {} }
+    }
+
+    fn no_lead_hears_of_its_agents_prompt(self) -> Bool {
+        all (s, r) in self.reads { r == self.role(Orchestrator) }
+    }
+
+    fn no_two_roles_hear_of_one_tab(self) -> Bool {
+        !exists s: Session { all l: Lead { (s, LeadOf(l)) in self.reads } }
+    }
+}
+
+fn is_among(q: Seq<Session>, s: Session) -> Bool {
+    q.len() > 0 && (q.head() == s || is_among(q.tail(), s))
+}
+
+fn without(q: Seq<Session>, s: Session) -> Seq<Session> {
+    if q.len() == 0 { q } else if q.head() == s { without(q.tail(), s) } else { [q.head()] ++ without(q.tail(), s) }
+}
+
+model prompts {
+    type Session = {s1, s2, s3};
+    type Lead = {eng, research};
+    const PROMPTS_TO_A_LEAD_ARE_THE_ROLES = true;
+    const THE_ORCHESTRATORS_ARE_ITS_LEADS = true;
+    const AN_ATTEMPT_STAYS_WITH_A_SUSPENDED_LEAD = true;
+    const A_ROLES_PROMPT_IS_WATCHED = true;
+    const TOLD_IS_KEPT_FOR_EACH_READER = true;
+    const TOLD_FOLLOWS_THE_HOLDER = true;
+    const THE_ORCHESTRATOR_AND_ITS_LEAD_ARE_ONE = true;
+    const A_WAITING_ALERT_COUNTS_FOR_WHO_GETS_IT = true;
+    const ANOTHER_ORCHESTRATOR_GETS_NO_KNOWN_ALERT = true;
+    const AN_UNREAD_ALERT_IS_UNTOLD = true;
+    const AN_ALERT_THAT_IS_OVER_IS_WITHDRAWN = true;
+    const REMOVAL_LEAVES_AN_ATTEMPT_WHERE_IT_IS = true;
+    const REMOVAL_LEAVES_A_TIMERS_ATTEMPT_TOO = true;
+    const REMOVAL_TAKES_THE_LATEST_ATTEMPT = true;
+    const REMOVAL_WAITS_FOR_VACANT_LEADS = true;
+    const REMOVAL_CHANGES_THE_TARGET = true;
+    const REMOVAL_BRINGS_NO_KNOWN_ALERT = true;
+    const A_LEAD_WITH_PROMPTS_IS_NOT_REMOVED = true;
+    const HAS_ATTEMPTS = true;
+    const HAS_ALERTS = false;
+    const HAS_TIMERS = true;
+    const CAN_ARCHIVE = true;
+    const CAN_MOVE = false;
+    const CAN_CHANGE_ONE_LEAD = false;
+    const CAN_SET_OR_REMOVE = true;
+    init = Prompts::init;
+    next = Prompts::next;
+    symmetry = [Session, Lead];
+    invariants = [
+        Prompts::it_is_typed_again_only_after_a_decision,
+        Prompts::it_is_never_gone_without_a_trace,
+        Prompts::it_stays_with_the_lead_it_was_sent_to,
+    ];
+    step_properties = [Prompts::a_removal_gives_it_to_nobody_else, Prompts::a_removal_leaves_it_at_the_latest_attempt];
+    deadlock = false;
+}
+
+model prompts_when_sessions_move {
+    ..prompts;
+    const CAN_ARCHIVE = false;
+    const CAN_MOVE = true;
+}
+
+model prompts_when_one_lead_goes_or_comes {
+    ..prompts;
+    const CAN_ARCHIVE = false;
+    const CAN_CHANGE_ONE_LEAD = true;
+}
+
+model alerts {
+    ..prompts;
+    const HAS_ATTEMPTS = false;
+    const HAS_ALERTS = true;
+    const HAS_TIMERS = false;
+    invariants = [
+        Prompts::somebody_else_hears_that_it_is_stuck,
+        Prompts::the_alarm_can_come,
+        Prompts::an_alert_says_what_is_so,
+        Prompts::no_role_is_alerted_twice,
+        Prompts::no_session_is_alerted_twice,
+    ];
+    step_properties = [];
+}
+
+model alerts_when_sessions_move {
+    ..alerts;
+    const CAN_ARCHIVE = false;
+    const CAN_MOVE = true;
+}
+
+model alerts_when_one_lead_goes_or_comes {
+    ..alerts;
+    const CAN_ARCHIVE = false;
+    const CAN_CHANGE_ONE_LEAD = true;
+}
+
+// Also that nobody knows whether an agent got it.
+model alerts_about_attempts {
+    ..alerts;
+    const HAS_ATTEMPTS = true;
+    const CAN_ARCHIVE = false;
+}
+
+// Three sessions, and a team that is neither set nor removed, or it takes too much memory. `alerts` does that in an archived project too, without
+// attempts, and the model after this one with two sessions.
+model alerts_about_attempts_in_an_archived_project {
+    ..alerts;
+    const HAS_ATTEMPTS = true;
+    const CAN_SET_OR_REMOVE = false;
+}
+
+model alerts_about_timers_in_an_archived_project {
+    ..alerts;
+    type Session = {s1, s2};
+    const HAS_ATTEMPTS = true;
+    const HAS_TIMERS = true;
+}
+
+// Rules left out.
+
+model a_prompt_to_a_lead_is_for_its_session {
+    ..prompts;
+    const PROMPTS_TO_A_LEAD_ARE_THE_ROLES = false;
+    invariants = [Prompts::it_stays_with_the_lead_it_was_sent_to];
+    step_properties = [];
+    expect = invariant(Prompts::it_stays_with_the_lead_it_was_sent_to);
+}
+
+// Section 3: a prompt to the orchestrator is stored as one for its lead.
+model a_prompt_to_the_orchestrator_goes_to_the_next_one {
+    ..prompts;
+    const THE_ORCHESTRATORS_ARE_ITS_LEADS = false;
+    invariants = [Prompts::it_stays_with_the_lead_it_was_sent_to];
+    step_properties = [];
+    expect = invariant(Prompts::it_stays_with_the_lead_it_was_sent_to);
+}
+
+model an_attempt_leaves_a_suspended_lead {
+    ..prompts;
+    const AN_ATTEMPT_STAYS_WITH_A_SUSPENDED_LEAD = false;
+    invariants = [Prompts::it_is_typed_again_only_after_a_decision];
+    step_properties = [];
+    expect = invariant(Prompts::it_is_typed_again_only_after_a_decision);
+}
+
+model a_removal_gives_an_attempt_to_somebody_else {
+    ..prompts;
+    const REMOVAL_LEAVES_AN_ATTEMPT_WHERE_IT_IS = false;
+    const HAS_TIMERS = false;
+    invariants = [Prompts::it_is_typed_again_only_after_a_decision];
+    step_properties = [];
+    expect = invariant(Prompts::it_is_typed_again_only_after_a_decision);
+}
+
+// Section 8, "timers of leads become the orchestrator's", also of one whose message is on its way.
+model a_removal_gives_a_timers_attempt_to_the_orchestrator {
+    ..prompts;
+    const REMOVAL_LEAVES_A_TIMERS_ATTEMPT_TOO = false;
+    invariants = [Prompts::it_is_typed_again_only_after_a_decision];
+    step_properties = [];
+    expect = invariant(Prompts::it_is_typed_again_only_after_a_decision);
+}
+
+model a_removal_gives_a_vacant_leads_prompt_to_the_orchestrator {
+    ..prompts;
+    const REMOVAL_WAITS_FOR_VACANT_LEADS = false;
+    invariants = [];
+    step_properties = [Prompts::a_removal_gives_it_to_nobody_else];
+    expect = step_property(Prompts::a_removal_gives_it_to_nobody_else);
+}
+
+model a_removal_leaves_a_leads_prompt {
+    ..prompts;
+    const REMOVAL_CHANGES_THE_TARGET = false;
+    invariants = [Prompts::it_is_never_gone_without_a_trace];
+    step_properties = [];
+    expect = invariant(Prompts::it_is_never_gone_without_a_trace);
+}
+
+model a_prompt_for_a_role_is_never_reported {
+    ..alerts;
+    const A_ROLES_PROMPT_IS_WATCHED = false;
+    invariants = [Prompts::the_alarm_can_come];
+    step_properties = [];
+    expect = invariant(Prompts::the_alarm_can_come);
+}
+
+model what_one_reader_was_told_counts_for_the_next {
+    ..alerts;
+    const TOLD_IS_KEPT_FOR_EACH_READER = false;
+    invariants = [Prompts::somebody_else_hears_that_it_is_stuck];
+    step_properties = [];
+    expect = invariant(Prompts::somebody_else_hears_that_it_is_stuck);
+}
+
+model what_was_told_stays_with_the_former_holder {
+    ..alerts;
+    const TOLD_FOLLOWS_THE_HOLDER = false;
+    invariants = [Prompts::the_alarm_can_come];
+    step_properties = [];
+    expect = invariant(Prompts::the_alarm_can_come);
+}
+
+model an_unread_alert_counts_as_told {
+    ..alerts;
+    const AN_UNREAD_ALERT_IS_UNTOLD = false;
+    invariants = [Prompts::somebody_else_hears_that_it_is_stuck];
+    step_properties = [];
+    expect = invariant(Prompts::somebody_else_hears_that_it_is_stuck);
+}
+
+model an_alert_outlasts_its_cause {
+    ..alerts;
+    const AN_ALERT_THAT_IS_OVER_IS_WITHDRAWN = false;
+    invariants = [Prompts::an_alert_says_what_is_so];
+    step_properties = [];
+    expect = invariant(Prompts::an_alert_says_what_is_so);
+}
+
+// Section 8, "waiting signals of leads become the orchestrator's", also of an alert.
+model a_removal_moves_an_alert_that_the_orchestrator_knows {
+    ..alerts;
+    const REMOVAL_BRINGS_NO_KNOWN_ALERT = false;
+    invariants = [Prompts::no_session_is_alerted_twice];
+    step_properties = [];
+    expect = invariant(Prompts::no_session_is_alerted_twice);
+}
+
+// An agent without a lead is given to the orchestrator's own.
+model the_orchestrator_is_alerted_again_as_a_lead {
+    ..alerts;
+    const THE_ORCHESTRATOR_AND_ITS_LEAD_ARE_ONE = false;
+    invariants = [Prompts::no_session_is_alerted_twice];
+    step_properties = [];
+    expect = invariant(Prompts::no_session_is_alerted_twice);
+}
+
+// The alert waits while another lead is named.
+model a_former_orchestrator_counts_as_told_of_what_it_never_read {
+    ..alerts;
+    const A_WAITING_ALERT_COUNTS_FOR_WHO_GETS_IT = false;
+    invariants = [Prompts::somebody_else_hears_that_it_is_stuck];
+    step_properties = [];
+    expect = invariant(Prompts::somebody_else_hears_that_it_is_stuck);
+}
+
+model another_orchestrator_gets_an_alert_that_it_knows {
+    ..alerts;
+    const ANOTHER_ORCHESTRATOR_GETS_NO_KNOWN_ALERT = false;
+    invariants = [Prompts::no_session_is_alerted_twice];
+    step_properties = [];
+    expect = invariant(Prompts::no_session_is_alerted_twice);
+}
+
+model a_removal_takes_an_earlier_attempt {
+    ..prompts;
+    const REMOVAL_TAKES_THE_LATEST_ATTEMPT = false;
+    invariants = [];
+    step_properties = [Prompts::a_removal_leaves_it_at_the_latest_attempt];
+    expect = step_property(Prompts::a_removal_leaves_it_at_the_latest_attempt);
+}
+
+model a_lead_is_removed_with_its_prompt {
+    ..prompts_when_one_lead_goes_or_comes;
+    const A_LEAD_WITH_PROMPTS_IS_NOT_REMOVED = false;
+    invariants = [Prompts::it_is_never_gone_without_a_trace];
+    step_properties = [];
+    expect = invariant(Prompts::it_is_never_gone_without_a_trace);
+}
+
+// Reachable.
+
+model two_tabs_have_an_attempt {
+    ..prompts;
+    invariants = [Prompts::no_two_tabs_have_an_attempt];
+    step_properties = [];
+    expect = invariant(Prompts::no_two_tabs_have_an_attempt);
+}
+
+model an_attempt_is_out_when_the_team_is_removed {
+    ..prompts;
+    invariants = [];
+    step_properties = [Prompts::no_attempt_is_out_when_the_team_is_removed];
+    expect = step_property(Prompts::no_attempt_is_out_when_the_team_is_removed);
+}
+
+model two_attempts_are_out_when_the_team_is_removed {
+    ..prompts;
+    invariants = [];
+    step_properties = [Prompts::no_two_attempts_are_out_when_the_team_is_removed];
+    expect = step_property(Prompts::no_two_attempts_are_out_when_the_team_is_removed);
+}
+
+// Section 8 lets the removal go on: only prompts without an attempt hold it up.
+model a_former_lead_has_an_attempt_and_the_lead_is_vacant {
+    ..prompts;
+    invariants = [];
+    step_properties = [Prompts::no_attempt_is_left_of_a_vacant_lead];
+    expect = step_property(Prompts::no_attempt_is_left_of_a_vacant_lead);
+}
+
+model the_orchestrator_hears_of_a_leads_prompt {
+    ..alerts;
+    invariants = [Prompts::no_orchestrator_hears_of_a_leads_prompt];
+    step_properties = [];
+    expect = invariant(Prompts::no_orchestrator_hears_of_a_leads_prompt);
+}
+
+model a_lead_hears_of_its_agents_prompt {
+    ..alerts;
+    invariants = [Prompts::no_lead_hears_of_its_agents_prompt];
+    step_properties = [];
+    expect = invariant(Prompts::no_lead_hears_of_its_agents_prompt);
+}
+
+// As if the other lead had not been told: the project's duty is its now.
+model two_roles_hear_of_one_tab {
+    ..alerts;
+    invariants = [Prompts::no_two_roles_hear_of_one_tab];
+    step_properties = [];
+    expect = invariant(Prompts::no_two_roles_hear_of_one_tab);
+}

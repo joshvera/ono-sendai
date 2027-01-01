@@ -14,6 +14,7 @@ use crate::{
         drain,
         link::{Approvals, Link},
         outgoing::Outgoing,
+        read_message,
         wire::{HostMessage, Own, Refusal, WorkerMessage},
     },
 };
@@ -102,7 +103,7 @@ impl Socket {
     ) -> Result<bool, End> {
         let mut heard = false;
         loop {
-            let message = match self.web.read() {
+            let message = match read_message(|| self.web.read()) {
                 Ok(message) => message,
                 Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => return Ok(heard),
                 Err(error) => return Err(End::Lost(error.to_string())),

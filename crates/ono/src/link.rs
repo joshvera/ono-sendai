@@ -54,7 +54,28 @@ pub fn run(mut args: Args) -> Outcome {
         host: HostName::try_from(host)?,
         token: token()?,
     };
-    let approvals = Approvals::of_this_machine();
+    let message = store(
+        &state,
+        link,
+        no_sudo,
+        &Approvals::of_this_machine(),
+        admin::sudo_asks()?,
+    )?;
+    println!("{message}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn store(
+    state: &State,
+    link: Link,
+    no_sudo: bool,
+    approvals: &Approvals,
+    sudo_asks: bool,
+) -> Result<String, String> {
+    // An agent could have written an earlier approval too.
+    if !sudo_asks {
+        return Err("sudo asks for no password here, so any agent could link this machine. Nothing was changed".into());
+    }
     let approve = approval(&link, approvals.file())?;
     if !no_sudo && !approvals.allow(&link) {
         println!("Linking this machine to {} as {}.", link.worker, link.host);
@@ -63,19 +84,20 @@ pub fn run(mut args: Args) -> Outcome {
             return Err("the approval cannot be used, so nothing was changed".into());
         }
     }
-    let mut config = state.load()?;
+    let (mut config, revision) = state.edit()?;
     config.path = std::env::var("PATH").ok();
     link.save(&state.0)
         .map_err(|e| format!("{}: {e}", state.0.display()))?;
-    state.save(&config)?;
-    println!("{}", state.transcripts());
-    if no_sudo && !approvals.allow(&link) {
-        println!("Stored. onod uses the link once an administrator has run this:\n");
-        println!("sudo -k {}", admin::quoted(&approve));
+    revision.save(&config)?;
+    let result = if no_sudo && !approvals.allow(&link) {
+        format!(
+            "Stored. onod uses the link once an administrator has run this:\n\nsudo -k {}",
+            admin::quoted(&approve)
+        )
     } else {
-        println!("Linked. `ono daemon status` says whether onod is connected.");
-    }
-    Ok(ExitCode::SUCCESS)
+        "Linked. `ono daemon status` says whether onod is connected.".into()
+    };
+    Ok(format!("{}\n{result}", state.transcripts()))
 }
 
 /// Not an argument or a variable, which other programs of this user could see.
@@ -106,6 +128,92 @@ mod tests {
         process::Command,
     };
 
+    fn example() -> Link {
+        Link {
+            worker: WorkerUrl::try_from("https://ono.test".to_owned()).unwrap(),
+            host: HostName::try_from("mac".to_owned()).unwrap(),
+            token: Token::try_from("t".repeat(43)).unwrap(),
+        }
+    }
+
+    #[test]
+    fn passwordless_sudo_refuses_even_an_earlier_approval_or_printed_command() {
+        let _turn = crate::alone();
+        let root = std::env::temp_dir().join(format!("ono-password-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let state = State(root.join("state"));
+        let file = root.join("approval.json");
+        let approvals = Approvals::at(file.clone(), fs::metadata(&root).unwrap().uid());
+        let printed = store(&state, example(), true, &approvals, false);
+        let words = approval(&example(), &file).unwrap();
+        assert!(
+            Command::new(&words[0])
+                .args(&words[1..])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(approvals.allow(&example()));
+        let earlier = store(&state, example(), false, &approvals, false);
+        let changed = state.0.exists();
+        fs::remove_dir_all(root).unwrap();
+        for outcome in [printed, earlier] {
+            assert!(outcome.is_err_and(|e| e.contains("asks for no password")));
+        }
+        assert!(!changed);
+    }
+
+    #[test]
+    fn link_preserves_and_reports_who_can_read_transcripts() {
+        use onod::config::HistoryExport;
+        fn line(said: &str, start: &str) -> String {
+            let found = said.lines().find(|line| line.trim().starts_with(start));
+            found
+                .unwrap_or_else(|| panic!("{start}: {said}"))
+                .to_owned()
+        }
+
+        let _turn = crate::alone();
+        let root = std::env::temp_dir().join(format!("ono-readers-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let state = State(root.join("state"));
+        let approvals = Approvals::at(
+            root.join("approval.json"),
+            fs::metadata(&root).unwrap().uid(),
+        );
+        let config = onod::config::file(&state.0);
+        let link = || store(&state, example(), true, &approvals, true).unwrap();
+        let said = link();
+        assert!(line(&said, "viewer:").contains(" on "), "{said}");
+        let mcp = line(&said, "mcp:");
+        assert!(
+            mcp.contains(" on ") && mcp.contains("every agent"),
+            "{said}"
+        );
+        assert!(said.contains(config.to_str().unwrap()), "{said}");
+        let key = line(&said, "\"history\"");
+        fs::write(&config, format!("{{{key}}}")).unwrap();
+        assert_eq!(
+            HistoryExport::load(&state.0),
+            HistoryExport {
+                viewer: false,
+                mcp: false
+            }
+        );
+        for (viewer, mcp) in [(false, false), (true, false), (false, true)] {
+            let (mut before, revision) = state.edit().unwrap();
+            before.history = Some(HistoryExport { viewer, mcp });
+            revision.save(&before).unwrap();
+            let said = link();
+            assert_eq!(state.load().unwrap().history, before.history);
+            for (reader, is_on) in [("viewer:", viewer), ("mcp:", mcp)] {
+                let word = if is_on { " on " } else { " off " };
+                assert!(line(&said, reader).contains(word), "{said}");
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn the_command_for_an_administrator_writes_an_approval_that_onod_accepts() {
         let _turn = crate::alone();
@@ -115,9 +223,8 @@ mod tests {
         // Run as this user, who then has to be the owner.
         let approvals = Approvals::at(file.clone(), fs::metadata(&root).unwrap().uid());
         let link = |host: &str| Link {
-            worker: WorkerUrl::try_from("https://ono.test".to_owned()).unwrap(),
             host: HostName::try_from(host.to_owned()).unwrap(),
-            token: Token::try_from("t".repeat(43)).unwrap(),
+            ..example()
         };
         for host in ["mac", "linux"] {
             let link = link(host);

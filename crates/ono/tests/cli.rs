@@ -1,5 +1,13 @@
 //! What `ono` does without a daemon.
-use onod::{config::HistoryExport, ipc::Request};
+#[allow(dead_code)]
+#[path = "../src/admin.rs"]
+mod admin;
+
+use onod::{
+    config::HistoryExport,
+    ipc::Request,
+    worker::link::{HostName, Link, Token, WorkerUrl},
+};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -52,8 +60,8 @@ impl TempEnv {
             .unwrap()
     }
 
-    /// Without an administrator, so the link is stored and not used.
-    fn link(&self) -> String {
+    /// Ask for the approval command without running it.
+    fn link(&self) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ono"))
             .args(["link", "--worker", "https://ono.test", "--host", "mac"])
             .arg("--no-sudo")
@@ -61,15 +69,14 @@ impl TempEnv {
             .env("ONO_STATE", &self.state)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let token = "t".repeat(43);
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(token.as_bytes()).unwrap();
         drop(stdin);
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success());
-        String::from_utf8(output.stdout).unwrap()
+        child.wait_with_output().unwrap()
     }
 
     fn config(&self) -> PathBuf {
@@ -282,6 +289,30 @@ fn rejected_daemon_command_leaves_config_unchanged() {
 }
 
 #[test]
+fn hooks_say_how_to_recover_when_saving_the_config_fails() {
+    let env = TempEnv::new();
+    let lock = fs::File::create(env.state.join("config.json.lock")).unwrap();
+    for args in [
+        &["hooks", "install", "--harness", "claude", "--default"][..],
+        &["hooks", "remove", "--harness", "claude"],
+    ] {
+        lock.lock().unwrap();
+        let failed = env.run(args);
+        lock.unlock().unwrap();
+        assert!(!failed.status.success());
+        let error = String::from_utf8(failed.stderr).unwrap();
+        assert!(error.contains("run the same command again"), "{error}");
+        let recovered = env.run(args);
+        assert!(recovered.status.success(), "{recovered:?}");
+        let config = onod::config::Config::load(&env.state).unwrap();
+        assert_eq!(
+            config.harnesses.contains_key("claude"),
+            args[1] == "install"
+        );
+    }
+}
+
+#[test]
 fn hooks_install_default_and_remove_round_trip() {
     let env = TempEnv::new();
 
@@ -360,13 +391,6 @@ fn hooks_status_says_whether_agy_can_report() {
     assert_eq!(allowed(), json!(["command(ls)"]));
 }
 
-fn line(said: &str, start: &str) -> String {
-    let found = said.lines().find(|line| line.trim().starts_with(start));
-    found
-        .unwrap_or_else(|| panic!("{start}: {said}"))
-        .to_owned()
-}
-
 #[test]
 fn a_no_to_a_reader_of_transcripts_outlives_each_command_that_writes_the_config() {
     for (said, viewer, mcp) in [
@@ -395,37 +419,27 @@ fn a_no_to_a_reader_of_transcripts_outlives_each_command_that_writes_the_config(
             assert!(output.status.success(), "{command:?}: {output:?}");
             check(&command.join(" "));
         }
-        let said = env.link();
-        check("link");
-        for (reader, is_on) in [("viewer:", viewer), ("mcp:", mcp)] {
-            let word = if is_on { " on " } else { " off " };
-            assert!(line(&said, reader).contains(word), "{said}");
-        }
     }
 }
 
+// CI may grant passwordless sudo. Exercise both policies deterministically in link.rs.
 #[test]
-fn link_says_who_can_read_transcripts_and_how_to_turn_each_reader_off() {
+fn link_only_prints_the_approval_where_sudo_asks_for_a_password() {
     let env = TempEnv::new();
-    let said = env.link();
-    assert!(line(&said, "viewer:").contains(" on "), "{said}");
-    let mcp = line(&said, "mcp:");
-    assert!(
-        mcp.contains(" on ") && mcp.contains("every agent"),
-        "{said}"
-    );
-    assert!(said.contains(env.config().to_str().unwrap()), "{said}");
-    // What it says to write does what it says.
-    let key = line(&said, "\"history\"");
-    fs::write(env.config(), format!("{{{key}}}")).unwrap();
-    let off = HistoryExport {
-        viewer: false,
-        mcp: false,
-    };
-    assert_eq!(HistoryExport::load(&env.state), off);
-    let said = env.link();
-    for reader in ["viewer:", "mcp:"] {
-        assert!(line(&said, reader).contains(" off "), "{said}");
+    let output = env.link();
+    let asks = admin::sudo_asks().unwrap();
+    assert_eq!(output.status.success(), asks, "{output:?}");
+    if asks {
+        let said = String::from_utf8(output.stdout).unwrap();
+        assert!(said.contains("sudo -k /bin/sh"), "{said}");
+        assert!(!said.contains(&"t".repeat(43)));
+        assert!(Link::load(&env.state).unwrap().is_some());
+    } else {
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("asks for no password"), "{error}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(Link::load(&env.state).unwrap(), None);
+        assert!(!env.config().exists());
     }
 }
 
@@ -464,7 +478,13 @@ fn doctor_flags_a_harness_with_hooks_and_no_ono_mcp_server() {
     let output = doctor(&env);
     assert!(!output.contains("MCP"), "{output}");
 
-    env.link();
+    Link {
+        worker: WorkerUrl::try_from("https://ono.test".to_owned()).unwrap(),
+        host: HostName::try_from("mac".to_owned()).unwrap(),
+        token: Token::try_from("t".repeat(43)).unwrap(),
+    }
+    .save(&env.state)
+    .unwrap();
     configure();
     let output = doctor(&env);
     for (name, _) in &config_dirs {
@@ -496,6 +516,23 @@ fn doctor_flags_a_harness_with_hooks_and_no_ono_mcp_server() {
     for (file, text) in &files {
         assert_eq!(&fs::read_to_string(env.home.join(file)).unwrap(), text);
     }
+
+    let codex = env.home.join(".codex/config.toml");
+    let elsewhere = r#"mcp_servers.ono = { url = "https://old.test/mcp", env = { EXAMPLE = "https://ono.test/mcp" } }"#;
+    fs::write(&codex, elsewhere).unwrap();
+    let output = doctor(&env);
+    assert!(
+        output.contains("FAIL codex: the MCP server `ono` in"),
+        "{output}"
+    );
+    let here = r#"mcp_servers = { ono = { args = ["a\"b", "https://ono.test/mcp"] } }"#;
+    fs::write(&codex, here).unwrap();
+    let output = doctor(&env);
+    assert!(
+        output.contains("ok   codex: has ono's MCP server"),
+        "{output}"
+    );
+    assert_eq!(fs::read_to_string(codex).unwrap(), here);
 }
 
 #[test]

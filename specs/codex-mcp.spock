@@ -1,0 +1,78 @@
+// Codex can spell the same server several ways. An environment value that
+// contains the endpoint or the text "enabled = false" changes neither answer.
+const READS_FIELDS: Bool;
+type Form =
+    | Header
+    | Inline
+    | Nested
+    | Multiline
+type Result =
+    | Absent
+    | Elsewhere
+    | Disabled
+    | Present
+
+struct Doctor {
+    form: Form,
+    points_here: Bool,
+    enabled: Bool,
+    found: Result,
+}
+
+impl Doctor {
+    action init() -> Doctor {
+        Doctor { form: Header, points_here: false, enabled: true, found: Elsewhere, }
+    }
+
+    action inspect(self, form: Form, here: Bool, enabled: Bool) -> Doctor {
+        let matched = here || (!READS_FIELDS && form == Inline);
+        let answer = if matched { if enabled { Present } else { Disabled } } else { Elsewhere };
+        Doctor { form: form, points_here: here, enabled: enabled, found: answer, }
+    }
+
+    action next(self) -> Doctor {
+        any form: Form {
+            any here: Bool {
+                any enabled: Bool { self.inspect(form, here, enabled) }
+            }
+        }
+    }
+
+    fn only_the_servers_address_counts(self) -> Bool {
+        self.found != Absent && (self.found == Elsewhere) == !self.points_here &&
+        (self.found == Present) == (self.points_here && self.enabled)
+    }
+}
+
+model doctor {
+    const READS_FIELDS = true;
+    init = Doctor::init;
+    next = Doctor::next;
+    invariants = [Doctor::only_the_servers_address_counts];
+}
+
+model an_address_in_the_environment_counts {
+    ..doctor;
+    const READS_FIELDS = false;
+    expect = invariant(Doctor::only_the_servers_address_counts);
+}
+
+test codex_mcp {
+    model = doctor;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "ono-harnesses", "--example", "codex_mcp", "--"];
+    seeds = 8;
+    steps = 16;
+    coverage = strict;
+    expect = ok;
+}
+
+test counts_the_environment_as_an_address {
+    ..codex_mcp;
+    runtime = node;
+    entry = "crates/ono-harnesses/drive/mutant.mjs";
+    args = ["mcp_environment"];
+    expect = diverges;
+}

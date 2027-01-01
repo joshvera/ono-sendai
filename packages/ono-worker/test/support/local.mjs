@@ -53,22 +53,32 @@ export class Local {
   port = 0;
   #process = null;
 
-  static async start(t) {
+  static async start(t, configure) {
     const local = new Local();
     const directory = await mkdtemp(join(tmpdir(), "ono-local-state-"));
     local.state = join(directory, "data");
     await mkdir(local.state);
     t.after(async () => {
-      await local.stop("SIGKILL");
+      if (local.#process) await local.stop("SIGKILL");
       await rm(directory, { recursive: true, force: true });
     });
-    await local.boot();
-    return local;
+    // Both sockets need the same port, and the passkeys name it before workerd starts.
+    // Another listener can take it between freePort closing and workerd binding.
+    for (let attempt = 1; ; attempt++) {
+      local.port = await freePort();
+      await configure?.(local);
+      try {
+        await local.boot();
+        return local;
+      } catch (error) {
+        if (attempt >= 3 || !error.message.includes("bind(): Address already in use")) throw error;
+      }
+    }
   }
 
-  /** On a free port at first, and on the same one after that. Throws if it does not get both of its addresses. */
+  /** Restarts must keep their origin. Throws if either address is taken. */
   async boot() {
-    this.port ||= await freePort();
+    const start = this.log.length;
     const child = spawn(join(Local.directory, "workerd"), [
       "serve", join(Local.directory, "config.capnp"), "-d", `state=${this.state}`, "-s", `ipv4=127.0.0.1:${this.port}`, "-s", `ipv6=[::1]:${this.port}`,
       "--control-fd=3",
@@ -79,7 +89,8 @@ export class Local {
     child.stdio[3].setEncoding("utf8");
     await new Promise((resolve, reject) => {
       child.once("error", reject);
-      child.once("exit", code => reject(new Error(`workerd ended with ${code}: ${this.log}`)));
+      // Wait for stderr, and only attribute this start's diagnostics to it.
+      child.once("close", code => reject(new Error(`workerd ended with ${code}: ${this.log.slice(start)}`)));
       child.stdio[3].on("data", text => {
         events += text;
         const listening = events.split("\n").slice(0, -1).map(line => JSON.parse(line)).filter(({ event }) => event === "listen");

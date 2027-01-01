@@ -21,6 +21,7 @@ use ono_harnesses::event::{Assignment, Harness, Role};
 use onod::{
     caller::{Caller, Refusal, Roots},
     config::{self, Config},
+    daemon::WorkerClock,
     handoff::{
         self, HeldBy, ListedState, Offer, Ono, Pending, PromptState, Refused, Standing, Status,
         TextState, Unanswered, Untold, Wanted, WorkState, adapter::Limits,
@@ -28,6 +29,7 @@ use onod::{
     ipc::{self, Receiver, Request, Response},
     names::Names,
     process::ProcessIdentity,
+    worker::read_message,
 };
 use records::{OTHER, PROJECT, Repository, SCOPE, offer, prompt, text};
 #[path = "common/served.rs"]
@@ -38,6 +40,7 @@ use served::Served;
 use std::{
     collections::VecDeque,
     fs,
+    io::ErrorKind,
     os::unix::net::UnixStream,
     path::PathBuf,
     thread::{self, JoinHandle},
@@ -117,11 +120,12 @@ fn an_agent_that_nobody_adopted_is_in_no_project() {
 fn a_project_without_a_store_of_its_own_gets_no_other_and_none_is_made() {
     let dir = Directory::create();
     let repository = Repository::new(&dir.0.join("records.git"));
-    let named = |path: &std::path::Path| Config {
-        handoffs: [(id(PROJECT), path.to_owned())].into(),
-        ..Config::default()
+    let name_store = |path: &std::path::Path| {
+        let (mut config, revision) = Config::edit(&dir.0).unwrap();
+        config.handoffs.insert(id(PROJECT), path.to_owned());
+        revision.save(&config).unwrap();
     };
-    named(repository.path()).save(&dir.0).unwrap();
+    name_store(repository.path());
     assert!(handoff::open(&dir.0, &id(PROJECT)).is_ok());
     let without = handoff::open(&dir.0, &id(OTHER)).unwrap_err();
     assert_eq!(without, Untold::NoStore(id(OTHER)));
@@ -135,7 +139,7 @@ fn a_project_without_a_store_of_its_own_gets_no_other_and_none_is_made() {
     let relative = up.join(whole.strip_prefix("/").unwrap());
     assert!(relative.is_dir());
     for path in [&missing, &relative] {
-        named(path).save(&dir.0).unwrap();
+        name_store(path);
         let refused = handoff::open(&dir.0, &id(PROJECT)).unwrap_err();
         assert!(matches!(refused, Untold::Store(_)), "{refused:?}");
     }
@@ -691,9 +695,12 @@ impl Served {
         })
     }
     fn hears(&mut self) -> LookUp {
+        Self::next_lookup(|| self.socket.read())
+    }
+    fn next_lookup(mut read: impl FnMut() -> tungstenite::Result<Message>) -> LookUp {
         loop {
-            let said: Value =
-                serde_json::from_str(self.socket.read().unwrap().to_text().unwrap()).unwrap();
+            let message = read_message(&mut read).unwrap();
+            let said: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
             if said["type"] == "look_up" {
                 return serde_json::from_value(said).unwrap();
             }
@@ -715,7 +722,14 @@ fn found(asked: JoinHandle<Response>) -> Status {
 fn onod_asks_the_worker_for_the_agent_that_asks_and_for_no_more_than_the_record_names() {
     let mut served = Served::new(&["lookups"]);
     let asked = served.status();
-    let first = served.hears();
+    // Interrupt the worker's first read while the real lookup is on its way.
+    let mut interrupt = true;
+    let first = Served::next_lookup(|| {
+        if std::mem::take(&mut interrupt) {
+            return Err(tungstenite::Error::Io(ErrorKind::Interrupted.into()));
+        }
+        served.socket.read()
+    });
     assert_eq!((&*first.session, &*first.project), ("s", PROJECT));
     assert_eq!(first.wanted, json!([{"tool": "projects_get"}]));
     // An answer to somebody else is not taken for this one.
@@ -787,23 +801,62 @@ fn a_worker_that_does_not_answer_keeps_a_call_no_longer_than_its_limit() {
         with_ono: Duration::from_millis(1_500),
         ..Limits::USUAL
     };
-    let mut served = Served::with(&["lookups"], limits);
-    let began = Instant::now();
+    let clock = WorkerClock::paused();
+    let mut served = Served::timed(&["lookups"], limits, clock.clone());
     let asked = served.status();
     let first = served.hears();
-    // The first answer takes most of the time, and what is left is not enough for the second.
-    thread::sleep(Duration::from_secs(1));
+    clock.advance_ms(1_499);
     served.answers(&first.request, &json!([project()]));
-    let status = found(asked);
-    let took = began.elapsed();
-    assert!(took >= Duration::from_millis(1_400), "{took:?}");
-    // For one question alone the worker has ten.
-    assert!(took < Duration::from_secs(8), "{took:?}");
+    let second = served.hears();
+    assert_ne!(first.request, second.request);
+    // The second question gets only the remainder, not another 1.5 or 10 seconds.
+    assert!(!asked.is_finished());
+    clock.advance_ms(1);
+    let (send, receive) = std::sync::mpsc::channel();
+    thread::spawn(move || send.send(found(asked)).unwrap());
+    let status = receive
+        .recv_timeout(LIMIT)
+        .expect("still waiting after the call deadline");
     let notes = status.notes.join(" ");
     assert!(notes.contains("in time"), "{notes}");
     let prompt = status.record.unwrap().starts[0].prompt.clone().unwrap();
     assert_eq!((prompt.state, prompt.seen), (PromptState::Unknown, None));
     assert_eq!(status.state, Standing::Held);
+}
+
+#[test]
+fn an_inbox_call_gets_its_budget_even_after_the_worker_clock_advances() {
+    let clock = WorkerClock::paused();
+    let limits = Limits {
+        with_ono: Duration::from_millis(1_500),
+        ..Limits::USUAL
+    };
+    let mut served = Served::timed(&["inbox"], limits, clock.clone());
+    clock.advance_ms(120_000);
+    let asked = served.ask(Request::Inbox {
+        read: handoff::inbox::Read::Task { task: scope() },
+    });
+    // A deadline taken from the system clock would already be in the past.
+    let deadline = Instant::now() + LIMIT;
+    while !asked.is_finished() && Instant::now() < deadline {
+        let message = match read_message(|| served.socket.read()) {
+            Ok(message) => message,
+            Err(_) if asked.is_finished() => break,
+            Err(error) => panic!("{error}"),
+        };
+        let wire: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        if wire["type"] == "inbox" {
+            clock.advance_ms(1_500);
+            break;
+        }
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    thread::spawn(move || send.send(asked.join().unwrap()).unwrap());
+    let result = receive.recv_timeout(LIMIT).unwrap();
+    assert!(
+        matches!(&result, Response::Error { message } if message.contains("did not answer in time")),
+        "{result:?}"
+    );
 }
 
 /// The project has less time if the call began long before it is asked.

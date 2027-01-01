@@ -219,6 +219,15 @@ fn a_record_that_contradicts_itself_is_refused() {
 }
 
 #[test]
+fn parsing_a_scope_preserves_the_name_or_reports_the_malformed_input() {
+    let scope = "task-2".parse::<Scope>().unwrap();
+    assert_eq!(scope.as_str(), "task-2");
+    let malformed = "../task".parse::<Scope>().unwrap_err();
+    assert_eq!(malformed.what, "a scope");
+    assert_eq!(malformed.text, "../task");
+}
+
+#[test]
 fn a_name_that_leads_elsewhere_is_refused() {
     for text in ["", "../x", "a/b", "a b", "a\0"] {
         assert!(ProjectId::try_from(text).is_err(), "{text:?}");

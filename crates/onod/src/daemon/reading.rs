@@ -76,11 +76,13 @@ pub(super) fn read<T>(
     caller: &Caller,
     read: impl FnOnce(&GitStore, &ProjectId, &mut Worker, &mut Asking) -> Result<T, Untold>,
 ) -> io::Result<Result<T, Untold>> {
-    let began = Instant::now();
+    let began = shared.worker_clock.now();
     wait_for_tab(shared, caller)?;
     let limits = shared.engine()?.adapter_limits();
     let until = began + limits.with_ono;
-    if !wait_for_hello(shared, || Instant::now() < until && !gone(stream))? {
+    if !wait_for_hello(shared, || {
+        shared.worker_clock.now() < until && !gone(stream)
+    })? {
         return Ok(Err(Refused::TooEarly.into()));
     }
     let (reader, verifies) = {

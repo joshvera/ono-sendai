@@ -396,11 +396,11 @@ fn init(place: &Place, machine: &impl Machine, options: Init) -> Result<(), Stri
         show(machine, &grants, token);
     }
     let state = State(place.state.clone());
-    let mut config = state.load()?;
+    let (mut config, revision) = state.edit()?;
     config.path = std::env::var("PATH").ok();
     link.save(&place.state)
         .map_err(|e| format!("{}: {e}", place.state.display()))?;
-    state.save(&config)?;
+    revision.save(&config)?;
     machine.say(&state.transcripts());
 
     if was_running {

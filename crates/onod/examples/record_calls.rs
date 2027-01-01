@@ -141,7 +141,7 @@ impl Connection {
             if Instant::now() >= deadline {
                 return Err("daemon did not answer".into());
             }
-            let message = match self.served.socket.read() {
+            let message = match onod::worker::read_message(|| self.served.socket.read()) {
                 Ok(Message::Text(value)) => value,
                 Ok(_) => continue,
                 Err(Error::Io(e))
