@@ -164,7 +164,7 @@ const FAULTS = {
     [ACCOUNT, "default: return false;", "default: return true;"],
   ],
   unlisted_parses: [[PROTOCOL, '"projects_update", "agents_delete"),', '"projects_update", "agents_delete", "agents_prompt"),']],
-  delete_answers_early: [[OTP, 'return await this.#hostAnswer(args.agentId, "agents_delete") ?? ok(undefined);', "return ok(undefined);"]],
+  delete_answers_early: [[OTP, 'return await this.#hostAnswer(this.#emittedHostCommand(applied.value, "agents_delete")) ?? ok(undefined);', "return ok(undefined);"]],
   failure_is_success: [[OTP, 'return result?.type === "failed" ? no({ code: "unavailable", reason: result.reason }) : null;', "return null;"]],
   any_target: [
     [PROJECTS, 'if (member !== projectId && member !== null) return { code: "session_in_other_project" };', 'if (false) return { code: "session_in_other_project" };'],
