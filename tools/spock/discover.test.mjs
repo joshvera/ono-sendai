@@ -4,6 +4,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { drives, specs } from "./discover.mjs";
 
 function discover(t, file, source) {
   const root = mkdtempSync(join(tmpdir(), "discover-"));
@@ -26,4 +27,15 @@ test("a new inline test goes into a drive shard", t => {
   const result = discover(t, "specs/example.spock", "  test example\n{\n}\n");
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^drives=.*specs\/example\.spock/);
+});
+
+test("CI runs each drive and each spec once, and settle has a drive job of its own", () => {
+  const { status, stdout, stderr } = spawnSync(process.execPath, [new URL("./discover.mjs", import.meta.url).pathname], { encoding: "utf8" });
+  assert.equal(status, 0, stderr);
+  const shards = Object.fromEntries(stdout.trim().split("\n").map(line => [line.slice(0, line.indexOf("=")), JSON.parse(line.slice(line.indexOf("=") + 1))]));
+  const filesIn = name => shards[name].flatMap(({ files }) => files.split(" ")).sort();
+  assert.deepEqual(filesIn("drives"), [...drives].sort());
+  assert.deepEqual(filesIn("specs"), [...specs].sort());
+  for (const name of ["drives", "specs"]) assert.equal(new Set(shards[name].map(shard => shard.name)).size, shards[name].length);
+  assert.deepEqual(shards.drives.filter(({ files }) => files.includes("specs/settle.spock")), [{ name: "settle", files: "specs/settle.spock" }]);
 });
