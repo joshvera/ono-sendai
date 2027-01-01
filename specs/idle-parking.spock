@@ -1973,10 +1973,20 @@ model one_of_two_readers_is_enough {
     expect = invariant(World::nothing_is_lost);
 }
 
+// Spock stops at the first temporal property that fails and leaves the others unchecked. So where a rule is broken and the prompt gets
+// no outcome, the model asks for that alone, and the one after it has the same fault and asks for the answer to a delete.
 model a_prompt_in_flight_is_forgotten {
     ..whatever_waits_is_settled;
     const NOT_WHILE_A_PROMPT_WAITS = false;
+    properties = [World::every_mail_has_an_outcome];
     expect = property(World::every_mail_has_an_outcome);
+}
+
+// Each park gets its answer, and the delete is carried out after one.
+model a_forgotten_prompt_holds_up_no_delete {
+    ..a_prompt_in_flight_is_forgotten;
+    properties = [World::every_delete_is_answered];
+    expect = ok;
 }
 
 model a_lead_is_parked {
@@ -2000,7 +2010,15 @@ model a_worker_without_a_project_is_parked {
 model an_older_onod_is_asked {
     ..whatever_waits_is_settled;
     const ONLY_WITH_THE_FEATURE = false;
+    properties = [World::every_mail_has_an_outcome];
     expect = property(World::every_mail_has_an_outcome);
+}
+
+// It never answers the park, and the delete waits for that answer.
+model an_older_onod_holds_up_a_delete {
+    ..an_older_onod_is_asked;
+    properties = [World::every_delete_is_answered];
+    expect = property(World::every_delete_is_answered);
 }
 
 // ─── Negative controls: onod closes too much, or refuses too soon ────────────
@@ -2139,7 +2157,15 @@ model a_downgrade_undoes_a_park {
 model nothing_ends_a_park_after_a_downgrade {
     ..whatever_waits_is_settled;
     const A_SIGN_OF_LIFE_ENDS_A_PARK = false;
+    properties = [World::every_mail_has_an_outcome];
     expect = property(World::every_mail_has_an_outcome);
+}
+
+// Only the prompt waits for a park that nothing ends.
+model a_park_after_a_downgrade_holds_up_no_delete {
+    ..nothing_ends_a_park_after_a_downgrade;
+    properties = [World::every_delete_is_answered];
+    expect = ok;
 }
 
 model a_deleted_worker_is_parked {
@@ -2223,7 +2249,15 @@ model a_tab_that_a_person_closes_parks_the_worker {
 model a_failed_resume_is_tried_for_ever {
     ..whatever_waits_is_settled;
     const FAILS_WHAT_WAITS = false;
+    properties = [World::every_mail_has_an_outcome];
     expect = property(World::every_mail_has_an_outcome);
+}
+
+// Each try ends, and the delete is carried out after one.
+model a_resume_without_end_holds_up_no_delete {
+    ..a_failed_resume_is_tried_for_ever;
+    properties = [World::every_delete_is_answered];
+    expect = ok;
 }
 
 // It asks about the folder, and the person says no.
@@ -2251,7 +2285,15 @@ model a_failed_resume_ends_the_worker {
 model the_answer_about_a_later_tab_is_dropped {
     ..whatever_waits_is_settled;
     const FINDS_A_COMMAND = ByItsSession;
+    properties = [World::every_mail_has_an_outcome];
     expect = property(World::every_mail_has_an_outcome);
+}
+
+// The open stays without its answer, and the delete waits for that.
+model a_dropped_answer_holds_up_a_delete {
+    ..the_answer_about_a_later_tab_is_dropped;
+    properties = [World::every_delete_is_answered];
+    expect = property(World::every_delete_is_answered);
 }
 
 // A delete waits behind an open that fails. Its answer names a tab that is off the list by then.
