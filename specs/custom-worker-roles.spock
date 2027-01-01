@@ -3380,6 +3380,12 @@ test holder_cannot_resign {
     expect = refused_enabled;
 }
 
+test holder_can_transfer {
+    ..from_above_drive;
+    args = ["from_above", "holder_can_transfer"];
+    expect = diverges;
+}
+
 test suspended_has_a_vote {
     ..from_above_drive;
     args = ["from_above", "suspended_has_a_vote"];
@@ -3425,6 +3431,13 @@ test anybody_can_delete {
 test anybody_can_archive {
     ..from_above_drive;
     args = ["from_above", "anybody_can_archive"];
+    expect = diverges;
+}
+
+test anybody_can_drop_a_role {
+    ..from_above_drive;
+    seeds = 512;
+    args = ["from_above", "anybody_can_drop_a_role"];
     expect = diverges;
 }
 

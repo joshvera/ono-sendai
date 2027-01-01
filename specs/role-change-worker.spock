@@ -9,8 +9,14 @@
 // `worker` is that. The models under `yields` are a worker with a wait added before the transition, which the code
 // guards against (`current()` and `here()` run again) but never does itself. Their drives need that wait as well.
 //
-// The design differs from the code at 1a55ec90 in one place: archiving a session that has ended is answered at
-// once, also while an earlier delete of it has no answer. Model `archive_waits_for_another` is that code, and fails.
+// The design differs from the code at 84920591 in two places:
+// 1. Archiving (or erasing) a session that has ended is answered at once, also while an earlier delete of it
+//    has no answer. Model `archive_waits_for_another` is that code, and fails.
+// 2. `projects_move` from a tab may only target `null` (unfile) or the tab's own project, never another
+//    existing project. Model `skips_here_destination` is the code at 84920591, and fails.
+//
+// On arrival, `!current()` returns a plain-text refusal (`NotCurrent`). After a yield inside `run()`, both
+// `!current()` and `!here()` return the same bare `forbidden` refusal (`NotHere`).
 //
 // Real code: packages/ono-worker/src/{account,protocol,otp}.ts.
 // Drives are planned in docs/research/2026-12-31-role-change-models.md. None exists yet.
@@ -26,6 +32,8 @@ type Fault =
     | AnyProject
     | SkipsHereProject
     | SkipsHereBatch
+    | SkipsHereDestination
+    | OnlyNullMove
     | SkipsHereDelete
     | UnlistedTool
     | UnlistedParses
@@ -62,7 +70,7 @@ type Command =
     | Give(Role, Option<Agent>)
     // projects_role with expectedSession, which names a session and proves nothing.
     | GiveExpecting(Agent, Agent)
-    | Move(Set<Agent>)
+    | Move(Option<Project>, Set<Agent>)
     | Create(Set<Agent>)
     | Archive(Agent)
     | Rename(Project)
@@ -80,7 +88,7 @@ type Principal = | Anyone | Nobody_ | Agent_(Agent)
 type Answer =
     | Quiet
     | Accepted
-    // `current()` said no, `here()` said no, or the rule did.
+    // Arrival-time `current()` said no (`NotCurrent`); `here()` or post-yield `current()` said no (`NotHere`); or the rule did (`Forbidden`).
     | NotCurrent | NotHere | Forbidden
     | Refused
     // The host has not closed the tab yet, or could not.
@@ -143,7 +151,7 @@ const ALL_COMMANDS: Set<Command> = {
     Give(Orch, Some(Member)), Give(Orch, Some(Boss)), Give(Orch, Some(Far)),
     Give(Build, None), Give(Build, Some(By)), Give(Build, Some(Boss)), Give(Build, Some(Far)),
     GiveExpecting(By, Boss),
-    Move({Member}), Move({Boss}), Move({By}), Move({By, Member}), Move({Member, Boss}), Move({By, Far}),
+    Move(None, {Member}), Move(None, {Boss}), Move(None, {By}), Move(None, {By, Member}), Move(None, {Member, Boss}), Move(None, {By, Far}),
     Create({By, Member}), Create({Member, Boss}), Create({By, Far}),
     Archive(Member), Archive(Boss), Archive(By), Archive(Far),
     Rename(Other), Shelve, Prompt,
@@ -246,9 +254,12 @@ impl World {
                 let (next, answer) = self.give(who, Build, Some(to));
                 if answer != Forbidden && !self.holds(Build, expected) { (self, Refused) } else { (next, answer) }
             },
-            Move(batch) => {
-                let moving = { a for a in batch if self.place[a] != Nowhere };
-                if self.may_remove(who, moving) { (self.refile(moving, Nowhere), Accepted) } else { (self, Forbidden) }
+            Move(dest, batch) => if dest == Some(Mine) && self.archived {
+                (self, Refused)
+            } else {
+                let to = match dest { None => Nowhere, Some(p) => In(p) };
+                let moving = { a for a in batch if self.place[a] != to };
+                if self.may_remove(who, moving) { (self.refile(moving, to), Accepted) } else { (self, Forbidden) }
             },
             Create(batch) => if self.may_remove(who, batch) {
                 (Self { ..self.refile(batch, New), created: true }, Accepted)
@@ -306,7 +317,9 @@ impl World {
     fn is_here(self, project: Project, command: Command) -> Bool {
         match command {
             Archive(a) => self.place[a] == In(project) || FAULT == SkipsHereDelete,
-            Move(batch) => FAULT == SkipsHereBatch || all a in batch { self.place[a] == In(project) },
+            Move(dest, batch) => (dest == None || dest == Some(project) || FAULT == SkipsHereDestination)
+                && (dest == None || FAULT != OnlyNullMove)
+                && (FAULT == SkipsHereBatch || all a in batch { self.place[a] == In(project) }),
             Create(batch) => FAULT == SkipsHereBatch || all a in batch { self.place[a] == In(project) },
             Rename(p) => p == project || FAULT == SkipsHereProject,
             Give(_, _) => project == Mine || FAULT == SkipsHereProject,
@@ -383,12 +396,31 @@ impl World {
         }
     }
 
-    // A tab only reaches the project that it is in. An agent in no project may be taken in, as the viewer may do.
+    // Whether a command reaches outside `project`, apart from what `is_here` believes.
+    fn reaches_elsewhere(self, project: Project, command: Command) -> Bool {
+        match command {
+            Archive(a) => self.place[a] != In(project),
+            Move(dest, batch) => (dest != None && dest != Some(project)) || exists a in batch { self.place[a] != In(project) },
+            Create(batch) => exists a in batch { self.place[a] != In(project) },
+            Rename(p) => p != project,
+            Give(_, _) => project != Mine,
+            GiveExpecting(_, _) => project != Mine,
+            Shelve => project != Mine,
+            Prompt => true,
+        }
+    }
+
+    // A tab only reaches the project that it is in. An agent in no project may be taken in, as the viewer may do,
+    // and a tab may unfile a member to Nowhere or create a new project, never file into another existing project.
     fn strays(self, next: World, from: From) -> Bool {
         match from {
             Viewer => false,
             Token { .. } => false,
-            Speaks { project, .. } => (exists a: Agent { self.place[a] != In(project) && self.place[a] != Nowhere && (self.place[a] != next.place[a] || self.life[a] != next.life[a]) })
+            Speaks { project, .. } =>
+                (exists a: Agent {
+                    (self.place[a] != In(project) && self.place[a] != Nowhere && (self.place[a] != next.place[a] || self.life[a] != next.life[a]))
+                    || (exists p: Project { p != project && self.place[a] != In(p) && next.place[a] == In(p) })
+                })
                 || (exists p: Project { p != project && self.renamed[p] != next.renamed[p] })
                 || (project != Mine && (self.held != next.held || self.archived != next.archived)),
         }
@@ -404,6 +436,10 @@ impl Worker {
         let before = self.world;
         let lacks = before.lacks_say(who, command);
         let over_socket = match from { Speaks { .. } => true, _ => false };
+        let elsewhere = match from {
+            Speaks { project, .. } => before.reaches_elsewhere(project, command),
+            _ => false,
+        };
         let takes = answer == Accepted || answer == Waiting;
         // A message that the parser does not know ends the connection, and its host is offline.
         let same = next == before || (answer == Closed && next == World { ..before, mac_online: next.mac_online });
@@ -419,7 +455,9 @@ impl Worker {
             Strayed
         } else if before.touches_without_say(next, who) || (takes && lacks) {
             Wronged
-        } else if (answer == Forbidden && !lacks) || (answer == NotCurrent && who != Nobody_) {
+        } else if (answer == Forbidden && !lacks)
+            || (answer == NotCurrent && who != Nobody_)
+            || (answer == NotHere && over_socket && who != Nobody_ && !elsewhere) {
             Overruled
         } else if misled {
             Misled
@@ -487,6 +525,8 @@ impl Worker {
     // ─── `role_change` from an onod ──────────────────────────────────────────
 
     // What runs right before the transition, with nothing in between.
+    // On arrival, !current() returns the plain-text NotCurrent refusal. Inside run() after a yield,
+    // both !current() and !here() return the same bare `forbidden` refusal (NotHere).
     fn lands(self, f: Flight, waited: Bool) -> Worker {
         let from = Speaks { host: f.host, tab: f.tab, project: f.project };
         // Whoever speaks on a connection that was replaced is nobody.
@@ -494,7 +534,7 @@ impl Worker {
         let is_current = self.world.is_current(f.host, f.tab, f.project) && (!f.replaced || FAULT == ReplacedSocketWrites);
         let landed = Self { ..self, flight: None };
         let done = if !is_current && !(waited && FAULT == NoSecondLook) {
-            landed.refuses(who, from, f.command, NotCurrent)
+            landed.refuses(who, from, f.command, if waited { NotHere } else { NotCurrent })
         } else if !self.world.is_here(f.project, f.command) && !f.was_here {
             landed.refuses(who, from, f.command, NotHere)
         } else {
@@ -615,6 +655,16 @@ impl Worker {
     fn a_tab_stays_in_its_project(self) -> Bool { self.verdict != Strayed }
     fn answers_are_true(self) -> Bool { self.verdict != Misled }
 
+    // Deduplicate explicit-state search without answer/rename history, while keeping both observable for drives.
+    fn without_answers(self) -> Worker {
+        Self {
+            ..self,
+            world: World { ..self.world, renamed: { p -> false for p: Project } },
+            answer: Quiet,
+        }
+    }
+    fn full_state(self) -> Worker { self }
+
     // Whoever holds a role is in the project and has not ended. The orchestrator is not being deleted either.
     fn holders_are_members(self) -> Bool {
         all r: Role {
@@ -629,11 +679,19 @@ impl Worker {
 
     fn never_resigns(self) -> Bool { !(self.world.place[Member] == In(Mine) && self.world.held[Build] == None) }
     fn never_moves_itself(self) -> Bool { self.world.place[Member] != Nowhere }
+    fn never_moves_member_to_other(self) -> Bool { self.world.place[Member] != In(Other) }
+    fn never_moves_by_to_other(self) -> Bool { self.world.place[By] != In(Other) }
     fn never_creates_with_itself(self) -> Bool { !(self.world.place[Member] == New && self.world.place[By] == New) }
     fn never_hears_of_its_delete(self) -> Bool { !(self.world.life[Member] == Ended && self.answer == Accepted) }
     fn never_fails_to_delete(self) -> Bool { self.answer != HostFailed }
     fn never_loses_an_answer(self) -> Bool { !(self.asked != None && self.asker == NoneWaits) }
     fn never_hands_over(self) -> Bool { self.world.held[Orch] != Some(Member) }
+    fn never_accepts(self) -> Bool { self.answer != Accepted }
+    fn never_answers_not_here(self) -> Bool { self.answer != NotHere }
+    fn never_post_yield_not_here_for_live_boss(self) -> Bool {
+        !(self.world.life[Boss] == Live && self.world.place[Boss] == In(Mine) && self.world.place[Member] == Nowhere && self.answer == NotHere)
+    }
+    fn never_answers_closed(self) -> Bool { self.answer != Closed }
     fn never_changes_hands_in_flight(self) -> Bool {
         match self.flight { None => true, Some(f) => !(f.tab == BossTab && self.world.held[Orch] == Some(Member)) }
     }
@@ -643,11 +701,12 @@ impl Worker {
 model worker {
     const FAULT = Sound;
     const YIELDS = false;
-    const KEEPS_ANSWERS = false;
+    const KEEPS_ANSWERS = true;
     const COMMANDS = ALL_COMMANDS;
     const SPEAKERS = ALL_SPEAKERS;
     init = Worker::init;
     next = Worker::next;
+    view = Worker::without_answers;
     invariants = [
         Worker::nobody_is_wronged,
         Worker::nobody_is_overruled,
@@ -660,7 +719,7 @@ model worker {
 }
 
 // Only Member speaks.
-model alone { ..worker; const KEEPS_ANSWERS = true; const SPEAKERS = {Speaks { host: Mac, tab: MemberTab, project: Mine }}; }
+model alone { ..worker; const KEEPS_ANSWERS = true; view = Worker::full_state; const SPEAKERS = {Speaks { host: Mac, tab: MemberTab, project: Mine }}; }
 model holder_can_resign { ..alone; invariants = [Worker::never_resigns]; expect = invariant(Worker::never_resigns); }
 model holder_can_move_itself { ..alone; invariants = [Worker::never_moves_itself]; expect = invariant(Worker::never_moves_itself); }
 model holder_can_create_with_itself { ..alone; invariants = [Worker::never_creates_with_itself]; expect = invariant(Worker::never_creates_with_itself); }
@@ -674,6 +733,61 @@ model boss_can_hand_over {
     invariants = [Worker::never_hands_over];
     expect = invariant(Worker::never_hands_over);
 }
+model viewer_can_move_to_other {
+    ..move_destinations;
+    const SPEAKERS = {Viewer};
+    invariants = [Worker::never_moves_member_to_other];
+    expect = invariant(Worker::never_moves_member_to_other);
+}
+model token_can_move_roleless_to_other {
+    ..move_destinations;
+    const SPEAKERS = {Token { claims: false }};
+    const COMMANDS = {Move(Some(Other), {By})};
+    invariants = [Worker::never_moves_by_to_other];
+    expect = invariant(Worker::never_moves_by_to_other);
+}
+model tab_can_move_same_project {
+    ..move_destinations;
+    const KEEPS_ANSWERS = true;
+    view = Worker::full_state;
+    const SPEAKERS = {Speaks { host: Mac, tab: BossTab, project: Mine }};
+    const COMMANDS = {Move(Some(Mine), {Member})};
+    invariants = [Worker::never_accepts];
+    expect = invariant(Worker::never_accepts);
+}
+model mine_tabs_cannot_move_to_other {
+    ..move_destinations;
+    const SPEAKERS = {
+        Speaks { host: Mac, tab: BossTab, project: Mine },
+        Speaks { host: Mac, tab: MemberTab, project: Mine },
+        Speaks { host: Mac, tab: NextTab, project: Mine },
+        Speaks { host: Mac, tab: ByTab, project: Mine },
+    };
+    invariants = [Worker::never_moves_member_to_other, Worker::never_moves_by_to_other];
+}
+// Full destination matrix across Mine, Other, Nowhere and archived Mine, including Far -> Mine,
+// same-project Other, orchestrator single moves, and mixed/orchestrator batches with non-null destinations.
+model move_destinations {
+    ..worker;
+    const COMMANDS = {
+        Give(Orch, Some(Member)), Give(Build, None), Give(Build, Some(By)),
+        Move(None, {Member}), Move(None, {Member, Boss}), Move(None, {By, Far}),
+        Move(Some(Mine), {Member}), Move(Some(Mine), {Boss}),
+        Move(Some(Other), {Member}), Move(Some(Other), {Boss}), Move(Some(Other), {Far}),
+        Move(Some(Other), {Member, Boss}), Move(Some(Other), {By, Far}),
+        Move(Some(Other), {By}), Move(Some(Mine), {Far}),
+        Create({By, Member}), Archive(Member), Archive(Boss), Shelve,
+    };
+}
+model move_from_other {
+    ..move_destinations;
+    const SPEAKERS = {Speaks { host: Linux, tab: FarTab, project: Other }};
+}
+model skips_here_destination_from_other {
+    ..move_from_other;
+    const FAULT = SkipsHereDestination;
+    expect = invariant(Worker::a_tab_stays_in_its_project);
+}
 
 model token_is_viewer { ..worker; const FAULT = TokenIsViewer; expect = invariant(Worker::nobody_is_wronged); }
 model believes_header { ..worker; const FAULT = BelievesHeader; expect = invariant(Worker::nobody_is_wronged); }
@@ -686,13 +800,16 @@ model ended_tab_speaks { ..worker; const FAULT = EndedTabSpeaks; expect = invari
 model any_project { ..worker; const FAULT = AnyProject; expect = invariant(Worker::a_tab_stays_in_its_project); }
 model skips_here_project { ..worker; const FAULT = SkipsHereProject; expect = invariant(Worker::a_tab_stays_in_its_project); }
 model skips_here_batch { ..worker; const FAULT = SkipsHereBatch; expect = invariant(Worker::a_tab_stays_in_its_project); }
+// The code at 84920591.
+model skips_here_destination { ..move_destinations; const FAULT = SkipsHereDestination; expect = invariant(Worker::a_tab_stays_in_its_project); }
+model only_null_move { ..move_destinations; const FAULT = OnlyNullMove; expect = invariant(Worker::nobody_is_overruled); }
 model skips_here_delete { ..worker; const FAULT = SkipsHereDelete; expect = invariant(Worker::a_tab_stays_in_its_project); }
 model unlisted_tool { ..worker; const FAULT = UnlistedTool; expect = invariant(Worker::a_tab_stays_in_its_project); }
 model unlisted_parses { ..worker; const FAULT = UnlistedParses; expect = invariant(Worker::answers_are_true); }
 model delete_answers_early { ..worker; const FAULT = DeleteAnswersEarly; expect = invariant(Worker::answers_are_true); }
 model failure_is_success { ..worker; const FAULT = FailureIsSuccess; expect = invariant(Worker::answers_are_true); }
 model any_target { ..worker; const FAULT = AnyTarget; expect = invariant(Worker::holders_are_members); }
-// The code at 1a55ec90.
+// The code at 84920591.
 model archive_waits_for_another { ..worker; const FAULT = ArchiveWaitsForAnother; expect = invariant(Worker::answers_are_true); }
 
 // A worker with a wait added before the transition.
@@ -707,7 +824,8 @@ model yields {
     };
     const COMMANDS = {
         Give(Orch, Some(Member)), Give(Build, None), Give(Build, Some(By)),
-        Move({Member}), Create({By, Member}), Archive(By), Shelve,
+        Move(None, {Member}), Move(Some(Mine), {Member}), Move(Some(Other), {Member}),
+        Create({By, Member}), Archive(By), Shelve,
     };
 }
 model can_change_hands_in_flight {
@@ -715,7 +833,247 @@ model can_change_hands_in_flight {
     invariants = [Worker::never_changes_hands_in_flight];
     expect = invariant(Worker::never_changes_hands_in_flight);
 }
+model post_yield_not_current_is_not_here {
+    ..yields;
+    const KEEPS_ANSWERS = true;
+    view = Worker::full_state;
+    const SPEAKERS = {Speaks { host: Mac, tab: MemberTab, project: Mine }};
+    const COMMANDS = {Give(Build, None)};
+    invariants = [Worker::never_answers_not_here];
+    expect = invariant(Worker::never_answers_not_here);
+}
+model post_yield_not_here_when_target_moves {
+    ..yields;
+    const KEEPS_ANSWERS = true;
+    view = Worker::full_state;
+    const SPEAKERS = {Viewer, Speaks { host: Mac, tab: BossTab, project: Mine }};
+    const COMMANDS = {Move(None, {Member})};
+    invariants = [Worker::never_post_yield_not_here_for_live_boss];
+    expect = invariant(Worker::never_post_yield_not_here_for_live_boss);
+}
+model post_yield_replaced_is_closed {
+    ..yields;
+    const KEEPS_ANSWERS = true;
+    view = Worker::full_state;
+    const SPEAKERS = {Speaks { host: Mac, tab: BossTab, project: Mine }};
+    const COMMANDS = {Shelve};
+    invariants = [Worker::never_answers_closed];
+    expect = invariant(Worker::never_answers_closed);
+}
+// Focused post-yield race slices so `here_on_arrival` and `authority_on_arrival` stay repeatable across seeds.
+model yields_here_race {
+    ..yields;
+    const SPEAKERS = {Viewer, Speaks { host: Mac, tab: BossTab, project: Mine }};
+    const COMMANDS = {Move(None, {Member}), Move(Some(Mine), {Member}), Move(Some(Other), {Member})};
+}
+model yields_authority_race {
+    ..yields;
+    const SPEAKERS = {Viewer, Speaks { host: Mac, tab: BossTab, project: Mine }};
+    const COMMANDS = {Give(Orch, Some(Member)), Give(Orch, Some(Boss)), Shelve};
+}
 model no_second_look { ..yields; const FAULT = NoSecondLook; expect = invariant(Worker::a_tab_stays_in_its_project); }
 model replaced_socket_writes { ..yields; const FAULT = ReplacedSocketWrites; expect = invariant(Worker::a_tab_stays_in_its_project); }
 model here_on_arrival { ..yields; const FAULT = HereOnArrival; expect = invariant(Worker::a_tab_stays_in_its_project); }
+model skips_here_destination_in_yields { ..yields; const FAULT = SkipsHereDestination; expect = invariant(Worker::a_tab_stays_in_its_project); }
 model authority_on_arrival { ..yields; const FAULT = AuthorityOnArrival; expect = invariant(Worker::nobody_is_wronged); }
+
+// ─── Real Miniflare drives (packages/ono-worker/drive/role-changes.mjs) ──────
+//
+// `worker_drive` and `move_destinations_drive` drive the real shipped worker in Miniflare.
+// Note: `goes_on` is never enabled when `YIELDS = false`, so those two use `coverage = partial`,
+// while `yields_drive` uses `coverage = strict` across all 7 actions including deterministic pause/release.
+// `archive_waits_for_another` (M2 in packages/ono-worker/src/otp.ts) is owned by `role-host-wait`;
+// its paired mutant is deferred until M2 lands.
+
+test worker_drive {
+    model = worker;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-worker/drive/role-changes.mjs";
+    args = ["worker"];
+    seeds = 48;
+    steps = 20;
+    coverage = partial;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test move_destinations_drive {
+    ..worker_drive;
+    model = move_destinations;
+    args = ["move_destinations"];
+}
+
+test yields_drive {
+    ..worker_drive;
+    model = yields;
+    args = ["yields"];
+    coverage = strict;
+}
+
+// Paired single-occurrence source mutants against `worker`.
+
+test token_is_viewer_drive {
+    ..worker_drive;
+    args = ["worker", "token_is_viewer"];
+    expect = diverges;
+}
+
+test believes_header_drive {
+    ..worker_drive;
+    args = ["worker", "believes_header"];
+    expect = diverges;
+}
+
+test believes_argument_drive {
+    ..worker_drive;
+    args = ["worker", "believes_argument"];
+    expect = diverges;
+}
+
+test passes_no_caller_drive {
+    ..worker_drive;
+    args = ["worker", "passes_no_caller"];
+    expect = diverges;
+}
+
+test other_host_speaks_drive {
+    ..worker_drive;
+    args = ["worker", "other_host_speaks"];
+    expect = diverges;
+}
+
+test old_tab_speaks_drive {
+    ..worker_drive;
+    model = alone;
+    args = ["alone", "old_tab_speaks"];
+    expect = diverges;
+}
+
+test ended_tab_speaks_drive {
+    ..worker_drive;
+    model = alone;
+    args = ["alone", "ended_tab_speaks"];
+    expect = diverges;
+}
+
+test any_project_drive {
+    ..worker_drive;
+    args = ["worker", "any_project"];
+    expect = diverges;
+}
+
+test skips_here_project_drive {
+    ..worker_drive;
+    args = ["worker", "skips_here_project"];
+    expect = diverges;
+}
+
+test skips_here_batch_drive {
+    ..worker_drive;
+    args = ["worker", "skips_here_batch"];
+    expect = diverges;
+}
+
+test skips_here_delete_drive {
+    ..worker_drive;
+    args = ["worker", "skips_here_delete"];
+    expect = diverges;
+}
+
+test unlisted_tool_drive {
+    ..worker_drive;
+    model = alone;
+    args = ["alone", "unlisted_tool"];
+    expect = diverges;
+}
+
+test unlisted_parses_drive {
+    ..worker_drive;
+    model = alone;
+    args = ["alone", "unlisted_parses"];
+    expect = diverges;
+}
+
+test delete_answers_early_drive {
+    ..worker_drive;
+    model = alone;
+    args = ["alone", "delete_answers_early"];
+    expect = diverges;
+}
+
+test failure_is_success_drive {
+    ..worker_drive;
+    model = alone;
+    args = ["alone", "failure_is_success"];
+    expect = diverges;
+}
+
+test any_target_drive {
+    ..worker_drive;
+    args = ["worker", "any_target"];
+    expect = diverges;
+}
+
+// Paired single-occurrence source mutants against `move_destinations`.
+
+test skips_here_destination_drive {
+    ..move_destinations_drive;
+    args = ["move_destinations", "skips_here_destination"];
+    expect = diverges;
+}
+
+test skips_here_destination_from_other_drive {
+    ..move_destinations_drive;
+    model = move_from_other;
+    args = ["move_from_other", "skips_here_destination"];
+    expect = diverges;
+}
+
+test only_null_move_drive {
+    ..move_destinations_drive;
+    args = ["move_destinations", "only_null_move"];
+    expect = diverges;
+}
+
+// Paired single-occurrence source mutants against `yields` (composed with deterministic pause gate).
+
+test no_second_look_drive {
+    ..yields_drive;
+    args = ["yields", "no_second_look"];
+    expect = diverges;
+}
+
+test replaced_socket_writes_drive {
+    ..yields_drive;
+    args = ["yields", "replaced_socket_writes"];
+    expect = diverges;
+}
+
+test here_on_arrival_drive {
+    ..yields_drive;
+    model = yields_here_race;
+    args = ["yields_here_race", "here_on_arrival"];
+    strategy = random;
+    disabled_every = 0;
+    seeds = 96;
+    coverage = partial;
+    expect = diverges;
+}
+
+test skips_here_destination_in_yields_drive {
+    ..yields_drive;
+    args = ["yields", "skips_here_destination"];
+    expect = diverges;
+}
+
+test authority_on_arrival_drive {
+    ..yields_drive;
+    model = yields_authority_race;
+    args = ["yields_authority_race", "authority_on_arrival"];
+    strategy = random;
+    disabled_every = 0;
+    seeds = 96;
+    coverage = partial;
+    expect = diverges;
+}

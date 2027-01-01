@@ -97,9 +97,22 @@ test("a host cannot answer another host's command, even one whose session is era
   const linux = await cloud.host("linux");
   linux.say({ type: "host_result", request: commands[1].request, session: worker.session, result: { type: "ok" } });
   await eventually(() => linux.closes.includes(4403), "the answer to be refused");
-  assert.equal((await cloud.stored("pendingHostCommands")).length, 1);
+  // settleDeletes retains the confirmed erase until no unanswered delete remains (role-change-otp.spock).
+  const byRequest = (a, b) => (a.request < b.request ? -1 : a.request > b.request ? 1 : Number(a.confirmed) - Number(b.confirmed));
+  assert.deepEqual(
+    (await cloud.stored("pendingHostCommands"))
+      .map(({ request, host, session, command, confirmed }) => ({
+        request, host, session, name: command?.name, mode: command?.args?.mode, confirmed,
+      }))
+      .sort(byRequest),
+    [
+      { request: commands[0].request, host: "mac", session: worker.session, name: "agents_delete", mode: "erase", confirmed: true },
+      { request: commands[1].request, host: "mac", session: worker.session, name: "agents_delete", mode: "erase", confirmed: false },
+    ].sort(byRequest),
+  );
   onod.say({ type: "host_result", request: commands[1].request, session: worker.session, result: { type: "ok" } });
-  await Promise.all(both);
+  assert.deepEqual(await Promise.all(both), [{}, {}]);
+  assert.deepEqual(await cloud.stored("pendingHostCommands"), []);
 });
 
 test("a host that closes and connects again at once stays online", async t => {

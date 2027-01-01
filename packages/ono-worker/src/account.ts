@@ -307,11 +307,13 @@ export class Account extends DurableObject {
     if (!current()) return "This is not a current tab of this project on this host.";
     const denied = { ok: false, error: { code: "forbidden" } } satisfies Result<never>;
     const member = (id: string) => this.#machine.state.sessions.get(id)?.assignment.projectId === project;
+    const allHere = (sessions: readonly string[] | undefined) => sessions?.every(member) === true;
     const here = (command: Command) => {
       switch (command.name) {
         case "agents_delete": return member(command.args.agentId);
-        case "projects_create":
-        case "projects_move": return command.args.sessions?.every(member) === true;
+        case "projects_create": return allHere(command.args.sessions);
+        case "projects_move":
+          return (command.args.projectId === null || command.args.projectId === project) && allHere(command.args.sessions);
         case "projects_update":
         case "projects_role":
         case "projects_orchestrate": return command.args.projectId === project;
