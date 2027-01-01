@@ -1,616 +1,721 @@
-// RFD 0018 §4. Portable ono-worker transport and enforcement boundary for `role_change`
-// and HTTP `/mcp` role-changing tools.
+// RFD 0018 §4 in ono-worker: who speaks over `/mcp` and over an onod's connection, what reaches the rule, and the answer.
 //
-// Code under model:
-// - packages/ono-worker/src/account.ts (#route, #mcp, #hear, #changeRole, #workerOn)
-// - packages/ono-worker/src/protocol.ts (change schema, parseHostMessage, sessionsOf)
-// - packages/ono-otp/src/role-changes.ts, projects.ts, agents.ts
+// The rule itself is in role-change-otp.spock. Here it is as short as it can be, because the worker has to
+// pass it the right caller and nothing else. Every verdict compares the states before and after a request, for
+// the real speaker. No broken branch sets a flag about itself.
 //
-// Planned real drive: packages/ono-worker/drive/role-changes.mjs against Miniflare/workerd.
-
-type Host = | Mac | Linux
-type Project = | Mine | Other
-type Agent = | Boss | Member | Far
-type Life = | Live | Ended
-type TabId = | BossTab | MemberTab1 | MemberTab2 | FarTab
-type RoleTool =
-    | ProjectsOrchestrate
-    | ProjectsRole
-    | ProjectsMove
-    | ProjectsCreate
-    | ProjectsUpdate
-    | AgentsDelete
-    | AgentsPrompt
+// The worker handles a role change in one step: between the check of the caller and the transition nothing
+// else gets in (0 of 150 tries). Only a delete waits, for its host, and then the change is made already.
+// `worker` is that. The models under `yields` are a worker with a wait added before the transition, which the code
+// guards against (`current()` and `here()` run again) but never does itself. Their drives need that wait as well.
+//
+// The design differs from the code at 1a55ec90 in one place: archiving a session that has ended is answered at
+// once, also while an earlier delete of it has no answer. Model `archive_waits_for_another` is that code, and fails.
+//
+// Real code: packages/ono-worker/src/{account,protocol,otp}.ts.
+// Drives are planned in docs/research/2026-12-31-role-change-models.md. None exists yet.
 
 type Fault =
     | Sound
-    | TokenAsViewer
-    | TrustSpoofedHeader
-    | ForeignHostSpeaks
+    | TokenIsViewer
+    | BelievesHeader
+    | BelievesArgument
+    | OtherHostSpeaks
     | OldTabSpeaks
-    | SkipHereProject
-    | SkipHereBatch
-    | SkipHereDelete
-    | SkipRecheckAfterYield
-    | RetiredSocketWrites
-    | TrustExpectedSession
-    | AllowUnlistedTool
-    | HolderCanTransfer
-    | PartialBatchRefusal
+    | EndedTabSpeaks
+    | AnyProject
+    | SkipsHereProject
+    | SkipsHereBatch
+    | SkipsHereDelete
+    | UnlistedTool
+    | UnlistedParses
+    | PassesNoCaller
+    | DeleteAnswersEarly
+    | FailureIsSuccess
+    | ArchiveWaitsForAnother
+    | AnyTarget
+    // Only with a wait
+    | NoSecondLook
+    | ReplacedSocketWrites
+    | HereOnArrival
+    | AuthorityOnArrival
 
 const FAULT: Fault;
+// Whether something can come between the first look and the transition.
+const YIELDS: Bool;
+// Whether the state keeps the last answer and which projects were renamed. Both are judged in the step itself, and no
+// step or rule reads them again. So the models that look at every state forget them, and lose no behavior by it.
+// The witnesses about answers keep them, and a drive has to as well.
+const KEEPS_ANSWERS: Bool;
 
-// Pending async `#changeRole` call across `await callTool(otp, change)`.
-// Initial `current()` passed when queued; `complete_ws_change` must re-verify `current()`,
-// `command.name === change.name`, and `here(command)` against current state.
-struct InFlight {
+// Boss starts as the orchestrator of Mine, Member with its custom role. By has none. Far is in Other, on Linux.
+type Agent = | Boss | Member | By | Far
+type Project = | Mine | Other
+type Place = | In(Project) | New | Nowhere
+type Life = | Live | Closing | Ended
+type Host = | Mac | Linux
+// Member can be resumed: then NextTab is its tab, and MemberTab was.
+type Tab = | BossTab | MemberTab | NextTab | ByTab | FarTab
+type Role = | Orch | Build
+
+type Command =
+    | Give(Role, Option<Agent>)
+    // projects_role with expectedSession, which names a session and proves nothing.
+    | GiveExpecting(Agent, Agent)
+    | Move(Set<Agent>)
+    | Create(Set<Agent>)
+    | Archive(Agent)
+    | Rename(Project)
+    | Shelve
+    | Prompt
+
+type From =
+    | Viewer
+    // A token, and whether it also says in a header or an argument that it is the viewer.
+    | Token { claims: Bool }
+    | Speaks { host: Host, tab: Tab, project: Project }
+
+type Principal = | Anyone | Nobody_ | Agent_(Agent)
+
+type Answer =
+    | Quiet
+    | Accepted
+    // `current()` said no, `here()` said no, or the rule did.
+    | NotCurrent | NotHere | Forbidden
+    | Refused
+    // The host has not closed the tab yet, or could not.
+    | Waiting | HostFailed
+    // No answer: the message ended the connection, or another connection has replaced it.
+    | Closed
+
+type Asker = | NoneWaits | OverWeb | OverSocket(Host)
+
+type Verdict = | Fine | Wronged | Overruled | Torn | Strayed | Misled
+
+struct World {
+    place: Map<Agent, Place>,
+    life: Map<Agent, Life>,
+    held: Map<Role, Option<Agent>>,
+    last: Map<Role, Option<Agent>>,
+    archived: Bool,
+    created: Bool,
+    renamed: Map<Project, Bool>,
+    resumed: Bool,
+    mac_online: Bool,
+}
+
+struct Flight {
     host: Host,
-    tab: TabId,
+    tab: Tab,
     project: Project,
-    tool: RoleTool,
-    target_project: Project,
-    target_agent: Agent,
-    batch_other: Bool,
-    to_null: Bool,
-    claims_expected_boss: Bool,
-    socket_open: Bool,
-    socket_retired: Bool,
-    // True iff the initial arrival passed strict host/tab/project identity before any yield change.
-    strict_at_arrival: Bool,
+    command: Command,
+    // The connection it came on has been replaced by another one.
+    replaced: Bool,
+    // Only kept by the two faults that go by what was so on arrival.
+    was_here: Bool,
+    had_say: Bool,
 }
 
 struct Worker {
-    mine_archived: Bool,
-    mine_orch: Option<Agent>,
-    mine_custom: Option<Agent>,
-    other_renamed: Bool,
-    boss_proj: Option<Project>,
-    boss_life: Life,
-    member_proj: Option<Project>,
-    member_life: Life,
-    // When true, Member's current tab is MemberTab2 and MemberTab1 is an older tab.
-    member_reopened: Bool,
-    far_proj: Option<Project>,
-    far_life: Life,
-    created_projects: Int,
-    in_flight: Option<InFlight>,
-    // Safety audit flags recorded when a transition commits.
-    bad_principal_wrote: Bool,
-    cross_project_wrote: Bool,
-    stale_yield_wrote: Bool,
-    unlisted_tool_ran: Bool,
-    partial_batch_occurred: Bool,
+    world: World,
+    flight: Option<Flight>,
+    // The host is asked to close this agent. Whoever asked waits for that, unless its own connection is gone.
+    asked: Option<Agent>,
+    asker: Asker,
+    answer: Answer,
+    // What the two states and the real speaker say about the last request.
+    verdict: Verdict,
+}
+
+const COMMANDS: Set<Command>;
+const SPEAKERS: Set<From>;
+
+const ALL_SPEAKERS: Set<From> = {
+    Viewer, Token { claims: false }, Token { claims: true },
+    Speaks { host: Mac, tab: BossTab, project: Mine }, Speaks { host: Linux, tab: BossTab, project: Mine },
+    Speaks { host: Mac, tab: BossTab, project: Other },
+    Speaks { host: Mac, tab: MemberTab, project: Mine }, Speaks { host: Mac, tab: NextTab, project: Mine },
+    Speaks { host: Mac, tab: ByTab, project: Mine },
+    Speaks { host: Linux, tab: FarTab, project: Other }, Speaks { host: Linux, tab: FarTab, project: Mine },
+};
+
+const ALL_COMMANDS: Set<Command> = {
+    Give(Orch, Some(Member)), Give(Orch, Some(Boss)), Give(Orch, Some(Far)),
+    Give(Build, None), Give(Build, Some(By)), Give(Build, Some(Boss)), Give(Build, Some(Far)),
+    GiveExpecting(By, Boss),
+    Move({Member}), Move({Boss}), Move({By}), Move({By, Member}), Move({Member, Boss}), Move({By, Far}),
+    Create({By, Member}), Create({Member, Boss}), Create({By, Far}),
+    Archive(Member), Archive(Boss), Archive(By), Archive(Far),
+    Rename(Other), Shelve, Prompt,
+};
+
+fn kept(answer: Answer) -> Answer {
+    if KEEPS_ANSWERS { answer } else { Quiet }
+}
+
+fn host_of(a: Agent) -> Host {
+    if a == Far { Linux } else { Mac }
+}
+
+impl World {
+    fn start() -> World {
+        World {
+            place: { a -> if a == Far { In(Other) } else { In(Mine) } for a: Agent },
+            life: { a -> Live for a: Agent },
+            held: { r -> if r == Orch { Some(Boss) } else { Some(Member) } for r: Role },
+            last: { r -> None for r: Role },
+            archived: false,
+            created: false,
+            renamed: { p -> false for p: Project },
+            resumed: false,
+            mac_online: true,
+        }
+    }
+
+    fn kept(self) -> World {
+        if KEEPS_ANSWERS { self } else { Self { ..self, renamed: { p -> false for p: Project } } }
+    }
+
+    fn holds(self, r: Role, a: Agent) -> Bool {
+        self.held[r] == Some(a) && !self.archived && self.life[a] == Live
+    }
+
+    // What the session held, it held last.
+    fn ended(self, a: Agent) -> World {
+        Self {
+            ..self,
+            life: self.life.update(a, Ended),
+            held: { r -> if self.held[r] == Some(a) { None } else { self.held[r] } for r: Role },
+            last: { r -> if self.held[r] == Some(a) { self.held[r] } else { self.last[r] } for r: Role },
+        }
+    }
+
+    fn online(self, a: Agent) -> Bool {
+        host_of(a) == Linux || self.mac_online
+    }
+
+    // ─── ono-otp, as role-change-otp.spock has it ────────────────────────────
+
+    fn may(self, who: Principal, r: Role, leaves: Bool) -> Bool {
+        match who {
+            Anyone => true,
+            Nobody_ => false,
+            Agent_(a) => self.holds(Orch, a) || (leaves && self.holds(r, a)),
+        }
+    }
+
+    fn may_remove(self, who: Principal, gone: Set<Agent>) -> Bool {
+        all r: Role { (exists a in gone { self.held[r] == Some(a) || self.last[r] == Some(a) }) ==> self.may(who, r, true) }
+    }
+
+    fn refile(self, batch: Set<Agent>, to: Place) -> World {
+        Self {
+            ..self,
+            place: { a -> if a in batch { to } else { self.place[a] } for a: Agent },
+            held: { r -> if exists a in batch { self.held[r] == Some(a) } { None } else { self.held[r] } for r: Role },
+            last: { r -> if exists a in batch { self.last[r] == Some(a) } { None } else { self.last[r] } for r: Role },
+        }
+    }
+
+    fn give(self, who: Principal, r: Role, to: Option<Agent>) -> (World, Answer) {
+        if !self.may(who, r, to == None) {
+            (self, Forbidden)
+        } else if self.archived {
+            (self, Refused)
+        } else {
+            match to {
+                None => (Self { ..self, held: self.held.update(r, None), last: self.last.update(r, None) }, Accepted),
+                Some(a) => if self.life[a] != Live {
+                    (self, Refused)
+                } else if self.place[a] == In(Mine) || FAULT == AnyTarget {
+                    (Self { ..self, held: self.held.update(r, to), last: self.last.update(r, None) }, Accepted)
+                } else if r == Orch && self.place[a] == Nowhere {
+                    let here = Self { ..self, place: self.place.update(a, In(Mine)) };
+                    (Self { ..here, held: here.held.update(r, to), last: here.last.update(r, None) }, Accepted)
+                } else {
+                    (self, Refused)
+                },
+            }
+        }
+    }
+
+    fn apply(self, who: Principal, command: Command) -> (World, Answer) {
+        match command {
+            Give(r, to) => self.give(who, r, to),
+            GiveExpecting(to, expected) => {
+                let (next, answer) = self.give(who, Build, Some(to));
+                if answer != Forbidden && !self.holds(Build, expected) { (self, Refused) } else { (next, answer) }
+            },
+            Move(batch) => {
+                let moving = { a for a in batch if self.place[a] != Nowhere };
+                if self.may_remove(who, moving) { (self.refile(moving, Nowhere), Accepted) } else { (self, Forbidden) }
+            },
+            Create(batch) => if self.may_remove(who, batch) {
+                (Self { ..self.refile(batch, New), created: true }, Accepted)
+            } else {
+                (self, Forbidden)
+            },
+            Archive(a) => if self.held[Orch] == Some(a) {
+                (self, Refused)
+            } else if self.life[a] == Ended {
+                (self, Accepted)
+            } else if !self.may_remove(who, {a}) {
+                (self, Forbidden)
+            } else if !self.online(a) {
+                (self, Refused)
+            } else {
+                (Self { ..self, life: self.life.update(a, Closing) }, Waiting)
+            },
+            Rename(p) => (Self { ..self, renamed: self.renamed.update(p, true) }, Accepted),
+            Shelve => if self.archived || self.may_remove(who, { a for a: Agent }) {
+                (Self { ..self, archived: true }, Accepted)
+            } else {
+                (self, Forbidden)
+            },
+            // The model does not go into what a prompt does.
+            Prompt => (self, Accepted),
+        }
+    }
+
+    // ─── The worker, with one rule broken ────────────────────────────────────
+
+    // #workerOn
+    fn worker_on(self, host: Host, tab: Tab) -> Option<Agent> {
+        let named = match tab {
+            BossTab => Some(Boss),
+            MemberTab => if self.resumed && FAULT != OldTabSpeaks { None } else { Some(Member) },
+            NextTab => if self.resumed { Some(Member) } else { None },
+            ByTab => Some(By),
+            FarTab => Some(Far),
+        };
+        match named {
+            Some(a) => if host_of(a) == host || FAULT == OtherHostSpeaks { named } else { None },
+            None => None,
+        }
+    }
+
+    // current()
+    fn is_current(self, host: Host, tab: Tab, project: Project) -> Bool {
+        match self.worker_on(host, tab) {
+            None => false,
+            Some(a) => (self.life[a] != Ended || FAULT == EndedTabSpeaks) && (self.place[a] == In(project) || FAULT == AnyProject),
+        }
+    }
+
+    // here()
+    fn is_here(self, project: Project, command: Command) -> Bool {
+        match command {
+            Archive(a) => self.place[a] == In(project) || FAULT == SkipsHereDelete,
+            Move(batch) => FAULT == SkipsHereBatch || all a in batch { self.place[a] == In(project) },
+            Create(batch) => FAULT == SkipsHereBatch || all a in batch { self.place[a] == In(project) },
+            Rename(p) => p == project || FAULT == SkipsHereProject,
+            Give(_, _) => project == Mine || FAULT == SkipsHereProject,
+            GiveExpecting(_, _) => project == Mine || FAULT == SkipsHereProject,
+            Shelve => project == Mine || FAULT == SkipsHereProject,
+            Prompt => FAULT == UnlistedTool,
+        }
+    }
+
+    // The caller that ono-otp is given: the tab, never what the message says of itself.
+    fn caller(self, host: Host, tab: Tab, command: Command) -> Principal {
+        if FAULT == PassesNoCaller {
+            Anyone
+        } else {
+            match (FAULT, command) {
+                (BelievesArgument, GiveExpecting(_, expected)) => Agent_(expected),
+                _ => match self.worker_on(host, tab) {
+                    None => Nobody_,
+                    Some(a) => if self.life[a] == Ended && FAULT != EndedTabSpeaks { Nobody_ } else { Agent_(a) },
+                },
+            }
+        }
+    }
+
+    // ─── What is true, from RFD 0018 §4 and not from the code ────────────────
+
+    fn speaker(self, from: From) -> Principal {
+        match from {
+            Viewer => Anyone,
+            Token { .. } => Nobody_,
+            Speaks { host, tab, project } => {
+                let member = if self.resumed { NextTab } else { MemberTab };
+                let of = if host == Mac && tab == BossTab { Some(Boss) }
+                    else if host == Mac && tab == member { Some(Member) }
+                    else if host == Mac && tab == ByTab { Some(By) }
+                    else if host == Linux && tab == FarTab { Some(Far) }
+                    else { None };
+                match of {
+                    None => Nobody_,
+                    Some(a) => if self.life[a] != Ended && self.place[a] == In(project) { Agent_(a) } else { Nobody_ },
+                }
+            },
+        }
+    }
+
+    fn has_say(self, who: Principal, r: Role, leaves: Bool) -> Bool {
+        match who {
+            Anyone => true,
+            Nobody_ => false,
+            Agent_(a) => self.holds(Orch, a) || (leaves && self.holds(r, a)),
+        }
+    }
+
+    // A role is taken, given, wiped or suspended, also for a second reason.
+    fn touches_without_say(self, next: World, who: Principal) -> Bool {
+        exists r: Role {
+            let changed = self.held[r] != next.held[r] || self.last[r] != next.last[r]
+                || (!self.archived && next.archived && (self.held[r] != None || self.last[r] != None))
+                || exists a: Agent { self.held[r] == Some(a) && self.life[a] == Live && next.life[a] != Live };
+            let nobody_gets_it = !(exists a: Agent { next.holds(r, a) });
+            changed && !self.has_say(who, r, nobody_gets_it)
+        }
+    }
+
+    fn lacks_say(self, who: Principal, command: Command) -> Bool {
+        match command {
+            Give(r, to) => !self.has_say(who, r, to == None),
+            GiveExpecting(_, _) => !self.has_say(who, Build, false),
+            _ => {
+                // The rule comes before the host: what a delete would do if the host were there.
+                let (would, _) = (World { ..self, mac_online: true }).apply(Anyone, command);
+                self.touches_without_say(would, who)
+            },
+        }
+    }
+
+    // A tab only reaches the project that it is in. An agent in no project may be taken in, as the viewer may do.
+    fn strays(self, next: World, from: From) -> Bool {
+        match from {
+            Viewer => false,
+            Token { .. } => false,
+            Speaks { project, .. } => (exists a: Agent { self.place[a] != In(project) && self.place[a] != Nowhere && (self.place[a] != next.place[a] || self.life[a] != next.life[a]) })
+                || (exists p: Project { p != project && self.renamed[p] != next.renamed[p] })
+                || (project != Mine && (self.held != next.held || self.archived != next.archived)),
+        }
+    }
 }
 
 impl Worker {
     action init() -> Worker {
-        Worker {
-            mine_archived: false,
-            mine_orch: Some(Boss),
-            mine_custom: Some(Member),
-            other_renamed: false,
-            boss_proj: Some(Mine),
-            boss_life: Live,
-            member_proj: Some(Mine),
-            member_life: Live,
-            member_reopened: false,
-            far_proj: Some(Other),
-            far_life: Live,
-            created_projects: 0,
-            in_flight: None,
-            bad_principal_wrote: false,
-            cross_project_wrote: false,
-            stale_yield_wrote: false,
-            unlisted_tool_ran: false,
-            partial_batch_occurred: false,
-        }
+        Worker { world: World::start(), flight: None, asked: None, asker: NoneWaits, answer: Quiet, verdict: Fine }
     }
 
-    fn host_of(self, a: Agent) -> Host {
-        if a == Far { Linux } else { Mac }
-    }
-
-    fn proj_of(self, a: Agent) -> Option<Project> {
-        match a {
-            Boss => self.boss_proj,
-            Member => self.member_proj,
-            Far => self.far_proj,
-        }
-    }
-
-    fn life_of(self, a: Agent) -> Life {
-        match a {
-            Boss => self.boss_life,
-            Member => self.member_life,
-            Far => self.far_life,
-        }
-    }
-
-    // Strict workerOf(state, tab): only the worker's CURRENT tab matches.
-    fn strict_worker_of_tab(self, tab: TabId) -> Option<Agent> {
-        match tab {
-            BossTab => Some(Boss),
-            MemberTab1 => if self.member_reopened { None } else { Some(Member) },
-            MemberTab2 => if self.member_reopened { Some(Member) } else { None },
-            FarTab => Some(Far),
-        }
-    }
-
-    // Implementation under test (or mutant) for `#workerOn(host, tab)`.
-    fn impl_worker_on(self, host: Host, tab: TabId) -> Option<Agent> {
-        let raw = match tab {
-            BossTab => Some(Boss),
-            MemberTab1 => if !self.member_reopened || FAULT == OldTabSpeaks { Some(Member) } else { None },
-            MemberTab2 => if self.member_reopened { Some(Member) } else { None },
-            FarTab => Some(Far),
+    fn judge(self, who: Principal, from: From, command: Command, next: World, answer: Answer) -> Verdict {
+        let before = self.world;
+        let lacks = before.lacks_say(who, command);
+        let over_socket = match from { Speaks { .. } => true, _ => false };
+        let takes = answer == Accepted || answer == Waiting;
+        // A message that the parser does not know ends the connection, and its host is offline.
+        let same = next == before || (answer == Closed && next == World { ..before, mac_online: next.mac_online });
+        // An archive is done once the host has closed the tab, and at once if there is no tab.
+        let misled = match command {
+            Archive(a) => takes && (answer == Accepted) != (before.life[a] == Ended),
+            Prompt => over_socket && answer != Closed && answer != NotCurrent,
+            _ => answer == Waiting,
         };
-        match raw {
+        if !takes && !same {
+            Torn
+        } else if over_socket && takes && (who == Nobody_ || before.strays(next, from) || command == Prompt) {
+            Strayed
+        } else if before.touches_without_say(next, who) || (takes && lacks) {
+            Wronged
+        } else if (answer == Forbidden && !lacks) || (answer == NotCurrent && who != Nobody_) {
+            Overruled
+        } else if misled {
+            Misled
+        } else {
+            Fine
+        }
+    }
+
+    // Left out: a second delete of a closing session, and a second new project. Overlapping deletes are in role-change-otp.spock.
+    fn is_asked(self, command: Command) -> Bool {
+        match command {
+            Archive(a) => self.world.life[a] == Ended || (self.world.life[a] == Live && self.asked == None),
+            Create(_) => !self.world.created,
+            _ => true,
+        }
+    }
+
+    // #hostAnswer. An archive of an ended session has sent no command, so it has nobody to wait for.
+    fn heard(self, command: Command, answer: Answer) -> Answer {
+        match command {
+            Archive(a) => if answer == Waiting && FAULT == DeleteAnswersEarly {
+                Accepted
+            } else if answer == Accepted && FAULT == ArchiveWaitsForAnother && self.asked == Some(a) {
+                Waiting
+            } else {
+                answer
+            },
+            _ => answer,
+        }
+    }
+
+    // `who` is who really speaks. `caller` is who ono-otp is told.
+    fn runs(self, who: Principal, from: From, caller: Principal, command: Command) -> Worker {
+        let (next, result) = self.world.apply(caller, command);
+        let answer = self.heard(command, result);
+        let done = Self { ..self, world: next.kept(), answer: kept(answer), verdict: self.judge(who, from, command, next, answer) };
+        match command {
+            Archive(a) => if result == Waiting {
+                Self { ..done, asked: Some(a), asker: match from { Speaks { host, .. } => OverSocket(host), _ => OverWeb } }
+            } else {
+                done
+            },
+            _ => done,
+        }
+    }
+
+    fn refuses(self, who: Principal, from: From, command: Command, answer: Answer) -> Worker {
+        Self { ..self, answer: kept(answer), verdict: self.judge(who, from, command, self.world, answer) }
+    }
+
+    // ─── `/mcp` ──────────────────────────────────────────────────────────────
+
+    // Also while a message from an onod waits.
+    action calls(self, from: From, command: Command) -> Worker {
+        require self.is_asked(command);
+        let caller = match from {
+            Viewer => Anyone,
+            Token { claims } => if FAULT == TokenIsViewer || (claims && FAULT == BelievesHeader) { Anyone } else { Nobody_ },
+            Speaks { .. } => Nobody_,
+        };
+        require from == Viewer || from == Token { claims: false } || from == Token { claims: true };
+        self.runs(self.world.speaker(from), from, caller, command)
+    }
+
+    // ─── `role_change` from an onod ──────────────────────────────────────────
+
+    // What runs right before the transition, with nothing in between.
+    fn lands(self, f: Flight, waited: Bool) -> Worker {
+        let from = Speaks { host: f.host, tab: f.tab, project: f.project };
+        // Whoever speaks on a connection that was replaced is nobody.
+        let who = if f.replaced { Nobody_ } else { self.world.speaker(from) };
+        let is_current = self.world.is_current(f.host, f.tab, f.project) && (!f.replaced || FAULT == ReplacedSocketWrites);
+        let landed = Self { ..self, flight: None };
+        let done = if !is_current && !(waited && FAULT == NoSecondLook) {
+            landed.refuses(who, from, f.command, NotCurrent)
+        } else if !self.world.is_here(f.project, f.command) && !f.was_here {
+            landed.refuses(who, from, f.command, NotHere)
+        } else {
+            landed.runs(who, from, if f.had_say { Anyone } else { self.world.caller(f.host, f.tab, f.command) }, f.command)
+        };
+        // Nobody hears an answer on it either.
+        if f.replaced { Self { ..done, answer: kept(Closed) } } else { done }
+    }
+
+    // Answers that were to come over this connection are lost.
+    fn without_asker(self, host: Host) -> Asker {
+        if self.asker == OverSocket(host) { NoneWaits } else { self.asker }
+    }
+
+    action sends(self, host: Host, tab: Tab, project: Project, command: Command) -> Worker {
+        let from = Speaks { host, tab, project };
+        require self.flight == None && self.is_asked(command) && from in SPEAKERS;
+        require host == Linux || self.world.mac_online;
+        let who = self.world.speaker(from);
+        let (_, now) = self.world.apply(self.world.caller(host, tab, command), command);
+        let f = Flight {
+            host, tab, project, command, replaced: false,
+            was_here: FAULT == HereOnArrival && self.world.is_here(project, command),
+            had_say: FAULT == AuthorityOnArrival && now != Forbidden,
+        };
+        if command == Prompt && FAULT != UnlistedTool && FAULT != UnlistedParses {
+            // Linux connects again at once, and nothing here depends on it.
+            let next = World { ..self.world, mac_online: self.world.mac_online && host != Mac };
+            Self {
+                ..self,
+                world: next,
+                answer: kept(Closed),
+                asker: self.without_asker(host),
+                verdict: self.judge(who, from, command, next, Closed),
+            }
+        } else if !YIELDS {
+            self.lands(f, false)
+        } else if !self.world.is_current(host, tab, project) {
+            self.refuses(who, from, command, NotCurrent)
+        } else {
+            Self { ..self, flight: Some(f), answer: Quiet }
+        }
+    }
+
+    action goes_on(self) -> Worker {
+        require let Some(f) = self.flight;
+        require self.is_asked(f.command);
+        self.lands(f, true)
+    }
+
+    // ─── What else happens ───────────────────────────────────────────────────
+
+    action resumes(self) -> Worker {
+        require self.world.life[Member] == Live && !self.world.resumed;
+        Self { ..self, world: World { ..self.world, resumed: true }, answer: Quiet }
+    }
+
+    // By itself, or ahead of the host's answer to a delete.
+    action ends(self, a: Agent) -> Worker {
+        require (a == Boss || a == Member) && self.world.life[a] != Ended && self.world.mac_online;
+        Self { ..self, world: self.world.ended(a), answer: Quiet }
+    }
+
+    // The host has closed the tab, and the session has ended. Or it could not. Only now is a delete answered.
+    action host_answers(self, ok: Bool) -> Worker {
+        require let Some(a) = self.asked;
+        require self.world.online(a);
+        let life = self.world.life[a];
+        let world = if life != Closing {
+            self.world
+        } else if ok {
+            self.world.ended(a)
+        } else {
+            World { ..self.world, life: self.world.life.update(a, Live) }
+        };
+        let said = if ok || FAULT == FailureIsSuccess { Accepted } else { HostFailed };
+        Self {
+            ..self,
+            world,
+            asked: None,
+            asker: NoneWaits,
+            answer: if self.asker == NoneWaits { Quiet } else { kept(said) },
+            verdict: if ok == (said == Accepted) { Fine } else { Misled },
+        }
+    }
+
+    // The Mac connects anew. What came on the old connection is void, and its answers are lost.
+    action reconnects(self) -> Worker {
+        require !self.world.mac_online || self.flight != None;
+        let flight = match self.flight {
             None => None,
-            Some(a) => if self.host_of(a) == host || FAULT == ForeignHostSpeaks { Some(a) } else { None },
-        }
-    }
-
-    // True iff (host, tab, project) is strictly current on an open, non-retired socket.
-    fn strict_current(self, host: Host, tab: TabId, project: Project, open: Bool, retired: Bool) -> Bool {
-        if !open || retired {
-            false
-        } else {
-            match self.strict_worker_of_tab(tab) {
-                None => false,
-                Some(a) => self.host_of(a) == host && self.life_of(a) == Live && self.proj_of(a) == Some(project),
-            }
-        }
-    }
-
-    // Implementation under test for `current()`.
-    fn impl_current(self, host: Host, tab: TabId, project: Project, open: Bool, retired: Bool) -> Bool {
-        if !open || (retired && FAULT != RetiredSocketWrites) {
-            false
-        } else {
-            match self.impl_worker_on(host, tab) {
-                None => false,
-                Some(a) => self.life_of(a) == Live && self.proj_of(a) == Some(project),
-            }
-        }
-    }
-
-    // Strict `here(command)` for the six allowlisted tools.
-    fn strict_here(self, project: Project, tool: RoleTool, target_project: Project, target_agent: Agent, batch_other: Bool) -> Bool {
-        match tool {
-            AgentsPrompt => false,
-            ProjectsUpdate => target_project == project,
-            ProjectsRole => target_project == project,
-            ProjectsOrchestrate => target_project == project,
-            AgentsDelete => self.proj_of(target_agent) == Some(project),
-            ProjectsMove => self.proj_of(target_agent) == Some(project) && (!batch_other || self.far_proj == Some(project)),
-            ProjectsCreate => self.proj_of(target_agent) == Some(project) && (!batch_other || self.far_proj == Some(project)),
-        }
-    }
-
-    // Implementation under test for `here(command)`.
-    fn impl_here(self, project: Project, tool: RoleTool, target_project: Project, target_agent: Agent, batch_other: Bool) -> Bool {
-        match tool {
-            AgentsPrompt => FAULT == AllowUnlistedTool,
-            ProjectsUpdate => target_project == project || FAULT == SkipHereProject,
-            ProjectsRole => target_project == project || FAULT == SkipHereProject,
-            ProjectsOrchestrate => target_project == project || FAULT == SkipHereProject,
-            AgentsDelete => self.proj_of(target_agent) == Some(project) || FAULT == SkipHereDelete,
-            ProjectsMove => self.proj_of(target_agent) == Some(project)
-                && (!batch_other || self.far_proj == Some(project) || FAULT == SkipHereBatch),
-            ProjectsCreate => self.proj_of(target_agent) == Some(project)
-                && (!batch_other || self.far_proj == Some(project) || FAULT == SkipHereBatch),
-        }
-    }
-
-    // Strict FromAbove authority for an authenticated live actor on Mine.
-    fn strict_may_change_mine(self, actor: Agent, tool: RoleTool, to_null: Bool) -> Bool {
-        if self.mine_archived || self.life_of(actor) != Live {
-            false
-        } else if self.mine_orch == Some(actor) {
-            true
-        } else {
-            // Custom holder may only resign its own custom role (to == null) or move/delete itself.
-            self.mine_custom == Some(actor)
-                && (tool == ProjectsRole && to_null)
-        }
-    }
-
-    // Implementation under test for FromAbove authority on Mine.
-    fn impl_may_change_mine(self, actor: Agent, tool: RoleTool, to_null: Bool, claims_expected_boss: Bool) -> Bool {
-        let effective = if FAULT == TrustExpectedSession && claims_expected_boss { Boss } else { actor };
-        if self.mine_archived || self.life_of(effective) != Live {
-            false
-        } else if self.mine_orch == Some(effective) {
-            true
-        } else if self.mine_custom == Some(effective) && tool == ProjectsRole {
-            to_null || FAULT == HolderCanTransfer
-        } else {
-            false
-        }
-    }
-
-    // ─── HTTP /mcp channel (viewer vs mcp token vs spoofed header) ───────────
-
-    action http_mcp_token_attempts_role_change(self, spoof_header: Bool) -> Worker {
-        require self.in_flight == None && !self.mine_archived;
-        let allowed = (FAULT == TokenAsViewer) || (spoof_header && FAULT == TrustSpoofedHeader);
-        if allowed {
-            Worker {
-                ..self,
-                mine_orch: Some(Member),
-                bad_principal_wrote: true,
-            }
-        } else {
-            self
-        }
-    }
-
-    action http_viewer_hands_over(self) -> Worker {
-        require self.in_flight == None && !self.mine_archived && self.member_life == Live && self.member_proj == Some(Mine);
-        let next_orch = if self.mine_orch == Some(Boss) { Some(Member) } else { Some(Boss) };
-        Worker { ..self, mine_orch: next_orch }
-    }
-
-    // ─── WebSocket `role_change` Phase 1: parse + initial `current()` ────────
-
-    action begin_ws_change(
-        self,
-        host: Host,
-        tab: TabId,
-        project: Project,
-        tool: RoleTool,
-        target_project: Project,
-        target_agent: Agent,
-        batch_other: Bool,
-        to_null: Bool,
-        claims_expected_boss: Bool,
-    ) -> Worker {
-        require self.in_flight == None;
-        // Restrict to meaningful combinations so state space stays small and sharp.
-        require project == Mine;
-        require tool != AgentsPrompt || (!batch_other && !to_null && !claims_expected_boss && target_project == Mine && target_agent == Member);
-        require !claims_expected_boss || (tool == ProjectsRole && !to_null && target_agent == Member && target_project == Mine && !batch_other);
-        require !batch_other || (tool == ProjectsMove || tool == ProjectsCreate);
-        require !to_null || tool == ProjectsRole;
-        require !(tool == ProjectsCreate && self.created_projects >= 1);
-
-        // protocol.ts rejects non-allowlisted tools unless mutated.
-        let parsed = tool != AgentsPrompt || FAULT == AllowUnlistedTool;
-        let passes_initial = parsed && self.impl_current(host, tab, project, true, false);
-        let strict_initial = self.strict_current(host, tab, project, true, false);
-        if !passes_initial {
-            self
-        } else {
-            Worker {
-                ..self,
-                in_flight: Some(InFlight {
-                    host,
-                    tab,
-                    project,
-                    tool,
-                    target_project,
-                    target_agent,
-                    batch_other,
-                    to_null,
-                    claims_expected_boss,
-                    socket_open: true,
-                    socket_retired: false,
-                    strict_at_arrival: strict_initial,
-                }),
-            }
-        }
-    }
-
-    // ─── Concurrent events (can occur before OR during async yield!) ─────────
-
-    action retire_inflight_socket(self) -> Worker {
-        match self.in_flight {
-            None => { require false; self }
-            Some(f) => {
-                require !f.socket_retired;
-                Worker { ..self, in_flight: Some(InFlight { ..f, socket_retired: true }) }
-            }
-        }
-    }
-
-    action close_inflight_socket(self) -> Worker {
-        match self.in_flight {
-            None => { require false; self }
-            Some(f) => {
-                require f.socket_open;
-                Worker { ..self, in_flight: Some(InFlight { ..f, socket_open: false }) }
-            }
-        }
-    }
-
-    action reopen_member_tab(self) -> Worker {
-        require !self.member_reopened && self.member_life == Live;
-        Worker { ..self, member_reopened: true }
-    }
-
-    action move_member_to_other(self) -> Worker {
-        require self.member_proj == Some(Mine) && self.member_life == Live;
-        Worker {
+            Some(f) => Some(Flight { ..f, replaced: f.replaced || f.host == Mac }),
+        };
+        Self {
             ..self,
-            member_proj: Some(Other),
-            mine_custom: if self.mine_custom == Some(Member) { None } else { self.mine_custom },
-            mine_orch: if self.mine_orch == Some(Member) { None } else { self.mine_orch },
-        }
-    }
-
-    action end_boss(self) -> Worker {
-        require self.boss_life == Live;
-        Worker {
-            ..self,
-            boss_life: Ended,
-            mine_orch: if self.mine_orch == Some(Boss) { None } else { self.mine_orch },
-            mine_custom: if self.mine_custom == Some(Boss) { None } else { self.mine_custom },
-        }
-    }
-
-    // ─── WebSocket `role_change` Phase 2: `otp.run()` recheck + transition ───
-
-    action complete_ws_change(self) -> Worker {
-        match self.in_flight {
-            None => { require false; self }
-            Some(f) => {
-                let strict_ok_conn = self.strict_current(f.host, f.tab, f.project, f.socket_open, f.socket_retired);
-                let impl_ok_conn = if FAULT == SkipRecheckAfterYield {
-                    true
-                } else {
-                    self.impl_current(f.host, f.tab, f.project, f.socket_open, f.socket_retired)
-                };
-                let impl_ok_here = self.impl_here(f.project, f.tool, f.target_project, f.target_agent, f.batch_other);
-                let strict_ok_here = self.strict_here(f.project, f.tool, f.target_project, f.target_agent, f.batch_other);
-
-                // Resolve actor (falling back to Boss/Member only when SkipRecheckAfterYield bypassed current()).
-                let actor = match self.impl_worker_on(f.host, f.tab) {
-                    Some(a) => a,
-                    None => if f.tab == BossTab { Boss } else if f.tab == FarTab { Far } else { Member },
-                };
-
-                if !impl_ok_conn || !impl_ok_here {
-                    Worker { ..self, in_flight: None }
-                } else if f.tool == AgentsPrompt {
-                    Worker {
-                        ..self,
-                        in_flight: None,
-                        unlisted_tool_ran: true,
-                    }
-                } else if f.tool == ProjectsUpdate && f.target_project == Other {
-                    // Cross-project update on Other (only reachable if SkipHereProject!).
-                    Worker {
-                        ..self,
-                        in_flight: None,
-                        other_renamed: true,
-                        cross_project_wrote: !strict_ok_here,
-                        stale_yield_wrote: !strict_ok_conn,
-                    }
-                } else if f.tool == ProjectsCreate || f.tool == ProjectsMove {
-                    // Multi-session batch: if batch_other includes Far (in Other) or target_agent is Boss (orch),
-                    // check authority atomically.
-                    let touches_role = f.target_agent == Boss || (f.target_agent == Member && self.mine_custom == Some(Member));
-                    let strict_auth = !touches_role || self.strict_may_change_mine(actor, f.tool, false);
-                    let impl_auth = !touches_role || self.impl_may_change_mine(actor, f.tool, false, false);
-                    if !impl_auth {
-                        // Refused in-project batch `[Member, Boss]`: both pass `here()`, then `Boss` fails
-                        // `checkRemoval`. If PartialBatchRefusal mutant is active, leak a partial mutation!
-                        let leaked = FAULT == PartialBatchRefusal && !f.batch_other && f.target_agent == Boss;
-                        Worker {
-                            ..self,
-                            in_flight: None,
-                            created_projects: if leaked && f.tool == ProjectsCreate { self.created_projects + 1 } else { self.created_projects },
-                            partial_batch_occurred: self.partial_batch_occurred || leaked,
-                        }
-                    } else {
-                        Worker {
-                            ..self,
-                            in_flight: None,
-                            created_projects: if f.tool == ProjectsCreate { self.created_projects + 1 } else { self.created_projects },
-                            cross_project_wrote: self.cross_project_wrote || !strict_ok_here,
-                            stale_yield_wrote: self.stale_yield_wrote || (f.strict_at_arrival && !strict_ok_conn),
-                            bad_principal_wrote: self.bad_principal_wrote || !f.strict_at_arrival || (strict_ok_conn && !strict_auth),
-                        }
-                    }
-                } else if f.tool == AgentsDelete {
-                    // Deleting Far (in Other) or Member (custom holder)
-                    let target_in_mine = self.proj_of(f.target_agent) == Some(Mine);
-                    let needs_auth = target_in_mine && (self.mine_custom == Some(f.target_agent) || self.mine_orch == Some(f.target_agent));
-                    let strict_auth = !needs_auth || self.strict_may_change_mine(actor, AgentsDelete, false);
-                    let impl_auth = !needs_auth || self.impl_may_change_mine(actor, AgentsDelete, false, false);
-                    if !impl_auth || f.target_agent == Boss {
-                        Worker { ..self, in_flight: None }
-                    } else {
-                        Worker {
-                            ..self,
-                            in_flight: None,
-                            cross_project_wrote: self.cross_project_wrote || !strict_ok_here,
-                            stale_yield_wrote: self.stale_yield_wrote || (f.strict_at_arrival && !strict_ok_conn),
-                            bad_principal_wrote: self.bad_principal_wrote || !f.strict_at_arrival || (strict_ok_conn && !strict_auth),
-                        }
-                    }
-                } else {
-                    // ProjectsRole / ProjectsOrchestrate / ProjectsUpdate(Mine)
-                    let strict_auth = self.strict_may_change_mine(actor, f.tool, f.to_null);
-                    let impl_auth = self.impl_may_change_mine(actor, f.tool, f.to_null, f.claims_expected_boss);
-                    if !impl_auth {
-                        Worker { ..self, in_flight: None }
-                    } else {
-                        let next_custom = if f.tool == ProjectsRole {
-                            if f.to_null { None } else { Some(f.target_agent) }
-                        } else {
-                            self.mine_custom
-                        };
-                        let next_orch = if f.tool == ProjectsOrchestrate {
-                            Some(f.target_agent)
-                        } else {
-                            self.mine_orch
-                        };
-                        let next_archived = if f.tool == ProjectsUpdate && f.target_project == Mine {
-                            true
-                        } else {
-                            self.mine_archived
-                        };
-                        Worker {
-                            ..self,
-                            in_flight: None,
-                            mine_custom: next_custom,
-                            mine_orch: next_orch,
-                            mine_archived: next_archived,
-                            cross_project_wrote: self.cross_project_wrote || !strict_ok_here,
-                            stale_yield_wrote: self.stale_yield_wrote || (f.strict_at_arrival && !strict_ok_conn),
-                            bad_principal_wrote: self.bad_principal_wrote || !f.strict_at_arrival || (strict_ok_conn && !strict_auth),
-                        }
-                    }
-                }
-            }
+            world: World { ..self.world, mac_online: true },
+            flight,
+            asker: self.without_asker(Mac),
+            answer: Quiet,
         }
     }
 
     action next(self) -> Worker {
         any {
-            any spoof: Bool { self.http_mcp_token_attempts_role_change(spoof) },
-            self.http_viewer_hands_over(),
-            any host: Host {
-                any tab: TabId {
-                    any tool: RoleTool {
-                        any tp: Project {
-                            any ta: Agent {
-                                any batch_other: Bool {
-                                    any to_null: Bool {
-                                        any claims: Bool {
-                                            self.begin_ws_change(host, tab, Mine, tool, tp, ta, batch_other, to_null, claims)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            self.retire_inflight_socket(),
-            self.close_inflight_socket(),
-            self.reopen_member_tab(),
-            self.move_member_to_other(),
-            self.end_boss(),
-            self.complete_ws_change(),
+            any from in SPEAKERS { any command in COMMANDS { self.calls(from, command) } },
+            any host: Host { any tab: Tab { any project: Project { any command in COMMANDS { self.sends(host, tab, project, command) } } } },
+            self.goes_on(),
+            self.resumes(),
+            any a: Agent { self.ends(a) },
+            any ok: Bool { self.host_answers(ok) },
+            self.reconnects(),
         }
     }
 
-    // ─── Invariants ──────────────────────────────────────────────────────────
+    fn nobody_is_wronged(self) -> Bool { self.verdict != Wronged }
+    fn nobody_is_overruled(self) -> Bool { self.verdict != Overruled }
+    fn refused_changes_nothing(self) -> Bool { self.verdict != Torn }
+    fn a_tab_stays_in_its_project(self) -> Bool { self.verdict != Strayed }
+    fn answers_are_true(self) -> Bool { self.verdict != Misled }
 
-    fn only_verified_principal_mutates(self) -> Bool {
-        !self.bad_principal_wrote
+    // Whoever holds a role is in the project and has not ended. The orchestrator is not being deleted either.
+    fn holders_are_members(self) -> Bool {
+        all r: Role {
+            all a: Agent {
+                self.world.held[r] == Some(a) ==> self.world.place[a] == In(Mine) && self.world.life[a] != Ended
+                    && (r == Orch ==> self.world.life[a] == Live)
+            }
+        }
     }
 
-    fn cross_project_here_enforced(self) -> Bool {
-        !self.cross_project_wrote && !self.other_renamed
-    }
+    // ─── Can it happen at all? Each of these must be broken. ─────────────────
 
-    fn rechecked_after_yield(self) -> Bool {
-        !self.stale_yield_wrote
-    }
-
-    fn no_unlisted_tool_over_ws(self) -> Bool {
-        !self.unlisted_tool_ran
-    }
-
-    fn batch_is_atomic(self) -> Bool {
-        !self.partial_batch_occurred
+    fn never_resigns(self) -> Bool { !(self.world.place[Member] == In(Mine) && self.world.held[Build] == None) }
+    fn never_moves_itself(self) -> Bool { self.world.place[Member] != Nowhere }
+    fn never_creates_with_itself(self) -> Bool { !(self.world.place[Member] == New && self.world.place[By] == New) }
+    fn never_hears_of_its_delete(self) -> Bool { !(self.world.life[Member] == Ended && self.answer == Accepted) }
+    fn never_fails_to_delete(self) -> Bool { self.answer != HostFailed }
+    fn never_loses_an_answer(self) -> Bool { !(self.asked != None && self.asker == NoneWaits) }
+    fn never_hands_over(self) -> Bool { self.world.held[Orch] != Some(Member) }
+    fn never_changes_hands_in_flight(self) -> Bool {
+        match self.flight { None => true, Some(f) => !(f.tab == BossTab && self.world.held[Orch] == Some(Member)) }
     }
 }
 
-model role_change_worker {
+// The worker as it is.
+model worker {
     const FAULT = Sound;
+    const YIELDS = false;
+    const KEEPS_ANSWERS = false;
+    const COMMANDS = ALL_COMMANDS;
+    const SPEAKERS = ALL_SPEAKERS;
     init = Worker::init;
     next = Worker::next;
     invariants = [
-        Worker::only_verified_principal_mutates,
-        Worker::cross_project_here_enforced,
-        Worker::rechecked_after_yield,
-        Worker::no_unlisted_tool_over_ws,
-        Worker::batch_is_atomic,
+        Worker::nobody_is_wronged,
+        Worker::nobody_is_overruled,
+        Worker::refused_changes_nothing,
+        Worker::a_tab_stays_in_its_project,
+        Worker::answers_are_true,
+        Worker::holders_are_members,
     ];
     deadlock = false;
 }
 
-// ─── Negative Mutants (one broken transport/enforcement rule each) ───────────
-
-model token_treated_as_viewer {
-    ..role_change_worker;
-    const FAULT = TokenAsViewer;
-    expect = invariant(Worker::only_verified_principal_mutates);
+// Only Member speaks.
+model alone { ..worker; const KEEPS_ANSWERS = true; const SPEAKERS = {Speaks { host: Mac, tab: MemberTab, project: Mine }}; }
+model holder_can_resign { ..alone; invariants = [Worker::never_resigns]; expect = invariant(Worker::never_resigns); }
+model holder_can_move_itself { ..alone; invariants = [Worker::never_moves_itself]; expect = invariant(Worker::never_moves_itself); }
+model holder_can_create_with_itself { ..alone; invariants = [Worker::never_creates_with_itself]; expect = invariant(Worker::never_creates_with_itself); }
+model holder_can_delete_itself { ..alone; invariants = [Worker::never_hears_of_its_delete]; expect = invariant(Worker::never_hears_of_its_delete); }
+model delete_can_fail { ..alone; invariants = [Worker::never_fails_to_delete]; expect = invariant(Worker::never_fails_to_delete); }
+model answer_can_be_lost { ..alone; invariants = [Worker::never_loses_an_answer]; expect = invariant(Worker::never_loses_an_answer); }
+model holder_cannot_take_the_lead { ..alone; invariants = [Worker::never_hands_over]; }
+model boss_can_hand_over {
+    ..worker;
+    const SPEAKERS = {Speaks { host: Mac, tab: BossTab, project: Mine }};
+    invariants = [Worker::never_hands_over];
+    expect = invariant(Worker::never_hands_over);
 }
 
-model spoofed_principal_header_trusted {
-    ..role_change_worker;
-    const FAULT = TrustSpoofedHeader;
-    expect = invariant(Worker::only_verified_principal_mutates);
-}
+model token_is_viewer { ..worker; const FAULT = TokenIsViewer; expect = invariant(Worker::nobody_is_wronged); }
+model believes_header { ..worker; const FAULT = BelievesHeader; expect = invariant(Worker::nobody_is_wronged); }
+// It also refuses whoever names somebody without a say.
+model believes_argument { ..worker; const FAULT = BelievesArgument; invariants = [Worker::nobody_is_wronged]; expect = invariant(Worker::nobody_is_wronged); }
+model passes_no_caller { ..worker; const FAULT = PassesNoCaller; expect = invariant(Worker::nobody_is_wronged); }
+model other_host_speaks { ..worker; const FAULT = OtherHostSpeaks; expect = invariant(Worker::a_tab_stays_in_its_project); }
+model old_tab_speaks { ..worker; const FAULT = OldTabSpeaks; expect = invariant(Worker::a_tab_stays_in_its_project); }
+model ended_tab_speaks { ..worker; const FAULT = EndedTabSpeaks; expect = invariant(Worker::a_tab_stays_in_its_project); }
+model any_project { ..worker; const FAULT = AnyProject; expect = invariant(Worker::a_tab_stays_in_its_project); }
+model skips_here_project { ..worker; const FAULT = SkipsHereProject; expect = invariant(Worker::a_tab_stays_in_its_project); }
+model skips_here_batch { ..worker; const FAULT = SkipsHereBatch; expect = invariant(Worker::a_tab_stays_in_its_project); }
+model skips_here_delete { ..worker; const FAULT = SkipsHereDelete; expect = invariant(Worker::a_tab_stays_in_its_project); }
+model unlisted_tool { ..worker; const FAULT = UnlistedTool; expect = invariant(Worker::a_tab_stays_in_its_project); }
+model unlisted_parses { ..worker; const FAULT = UnlistedParses; expect = invariant(Worker::answers_are_true); }
+model delete_answers_early { ..worker; const FAULT = DeleteAnswersEarly; expect = invariant(Worker::answers_are_true); }
+model failure_is_success { ..worker; const FAULT = FailureIsSuccess; expect = invariant(Worker::answers_are_true); }
+model any_target { ..worker; const FAULT = AnyTarget; expect = invariant(Worker::holders_are_members); }
+// The code at 1a55ec90.
+model archive_waits_for_another { ..worker; const FAULT = ArchiveWaitsForAnother; expect = invariant(Worker::answers_are_true); }
 
-model foreign_host_speaks_for_tab {
-    ..role_change_worker;
-    const FAULT = ForeignHostSpeaks;
-    expect = invariant(Worker::only_verified_principal_mutates);
+// A worker with a wait added before the transition.
+model yields {
+    ..worker;
+    const YIELDS = true;
+    const SPEAKERS = {
+        Viewer,
+        Speaks { host: Mac, tab: BossTab, project: Mine },
+        Speaks { host: Mac, tab: MemberTab, project: Mine },
+        Speaks { host: Mac, tab: NextTab, project: Mine },
+    };
+    const COMMANDS = {
+        Give(Orch, Some(Member)), Give(Build, None), Give(Build, Some(By)),
+        Move({Member}), Create({By, Member}), Archive(By), Shelve,
+    };
 }
-
-model old_tab_speaks_for_worker {
-    ..role_change_worker;
-    const FAULT = OldTabSpeaks;
-    invariants = [Worker::only_verified_principal_mutates];
-    expect = invariant(Worker::only_verified_principal_mutates);
+model can_change_hands_in_flight {
+    ..yields;
+    invariants = [Worker::never_changes_hands_in_flight];
+    expect = invariant(Worker::never_changes_hands_in_flight);
 }
-
-model skips_here_on_other_project {
-    ..role_change_worker;
-    const FAULT = SkipHereProject;
-    expect = invariant(Worker::cross_project_here_enforced);
-}
-
-model skips_here_on_batch_create_or_move {
-    ..role_change_worker;
-    const FAULT = SkipHereBatch;
-    expect = invariant(Worker::cross_project_here_enforced);
-}
-
-model skips_here_on_delete {
-    ..role_change_worker;
-    const FAULT = SkipHereDelete;
-    expect = invariant(Worker::cross_project_here_enforced);
-}
-
-model skips_recheck_after_yield {
-    ..role_change_worker;
-    const FAULT = SkipRecheckAfterYield;
-    expect = invariant(Worker::rechecked_after_yield);
-}
-
-model retired_socket_still_writes {
-    ..role_change_worker;
-    const FAULT = RetiredSocketWrites;
-    expect = invariant(Worker::rechecked_after_yield);
-}
-
-model believes_expected_session_as_caller {
-    ..role_change_worker;
-    const FAULT = TrustExpectedSession;
-    expect = invariant(Worker::only_verified_principal_mutates);
-}
-
-model allows_unlisted_tool_over_ws {
-    ..role_change_worker;
-    const FAULT = AllowUnlistedTool;
-    expect = invariant(Worker::no_unlisted_tool_over_ws);
-}
-
-model holder_can_transfer_custom_role {
-    ..role_change_worker;
-    const FAULT = HolderCanTransfer;
-    expect = invariant(Worker::only_verified_principal_mutates);
-}
-
-model partial_batch_on_refusal {
-    ..role_change_worker;
-    const FAULT = PartialBatchRefusal;
-    expect = invariant(Worker::batch_is_atomic);
-}
+model no_second_look { ..yields; const FAULT = NoSecondLook; expect = invariant(Worker::a_tab_stays_in_its_project); }
+model replaced_socket_writes { ..yields; const FAULT = ReplacedSocketWrites; expect = invariant(Worker::a_tab_stays_in_its_project); }
+model here_on_arrival { ..yields; const FAULT = HereOnArrival; expect = invariant(Worker::a_tab_stays_in_its_project); }
+model authority_on_arrival { ..yields; const FAULT = AuthorityOnArrival; expect = invariant(Worker::nobody_is_wronged); }

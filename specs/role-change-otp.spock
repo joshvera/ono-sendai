@@ -1,679 +1,790 @@
-// RFD 0018 §4. Focused ono-otp models for:
-// 1. Overlapping `agents_delete` (archive/erase) + confirmed archive + session end + late failure
-//    (packages/ono-otp/src/host.ts, events.ts, agents.ts).
-// 2. Restored lost controls (`holder_can_transfer`, `anybody_can_drop_a_role`) and OTP edge cases:
-//    - `agents_adopt(orchestrator: true)` (first call + idempotent retry)
-//    - `projects_create(sessions: [...])` and multi-session batch `projects_move` atomicity
-//    - combined `projects_update(archived: false, workerRoles: { build: null })` by suspended orch
-//    - multi-tab (`workerOf` vs `ownerOf`) and wrong-host caller identity
-//    - archive vs erase on ended sessions with `lastHolders`
+// RFD 0018 §4 in ono-otp, for the two parts that custom-worker-roles.spock leaves out.
 //
-// Planned real drives:
-// - packages/ono-otp/drive/role-change-edge.mjs (driving Overlap and Authority)
-// - restoring `holder_can_transfer` and `anybody_can_drop_a_role` in specs/custom-worker-roles.spock
+// 1. Deletes: several `agents_delete` of one session, whose answers come in any order, also after its end.
+//    The design here differs from the code at 1a55ec90. Model `shipped` is that code, and fails.
+// 2. Account: who may change a role through each command, also a holder that takes itself away.
+//
+// Nothing here is a flag that a broken branch sets about itself. Deletes compares what is stored with
+// what the host has answered. Account compares the states before and after a command, for the real speaker.
+//
+// Real code: packages/ono-otp/src/{host,agents,events,adoption,projects,role-changes}.ts.
+// Drives are planned in docs/research/2026-12-31-role-change-models.md. None exists yet.
 
 type Fault =
     | Sound
-    // Overlap faults
-    | LateFailUnarchivesAfterConfirmedEnd
-    | LateFailUnarchivesAfterPostEndArchive
-    | FirstFailUnsuspendsWhilePending
-    | ArchiveStripsLastHolder
-    | UnconfirmedEraseErasesOnEnd
-    // Authority & edge-case faults
+    // Deletes
+    | Shipped
+    | ForgetsAtEnd
+    | ForgetsAfterEnd
+    | ForgetsByHand
+    | FirstFailureRestores
+    | NeverRestores
+    | NeverRestoresEnded
+    | SecondAnswerCounts
+    | ErasesUnconfirmed
+    | ArchiveErases
+    | LosesErase
+    | ArchiveStripsLast
+    | CertainLingers
+    // Account
     | HolderCanTransfer
-    | AnybodyCanDropARole
-    | SuspendedOrchDropsRoleOnRestore
-    | UncheckedOrchAdoption
-    | ProjectsCreateSkipsRemovalCheck
-    | PartialBatchOnRefusal
-    | OldTabKeepsAuthority
-    | WrongHostKeepsAuthority
-    | EraseEndedSkipsLastHolderCheck
+    | HolderCannotLeave
+    | SuspendedHasSay
+    | RestoringHasSay
+    | AnybodyDrops
+    | AnybodyAdopts
+    | AnybodyRetries
+    | AnybodyCreates
+    | AnybodyErases
+    | LastIsUnprotected
+    | EndedArchiveNeedsSay
+    | PartialBatch
+    | AnyTarget
+    | DeletesTheLead
+    | OldTabSpeaks
+    | OtherHostSpeaks
 
 const FAULT: Fault;
 
-// ─── Sub-model A: Overlapping archive/erase deletes across session end ───────
+type Mode = | Archiving | Erasing
 
-type Life = | Live | Ended | Erased
-type ReqState = | Absent | Pending | Confirmed
+// ─── 1. Overlapping deletes ──────────────────────────────────────────────────
 
-struct Overlap {
-    life: Life,
+const DELETES: Int;
+type Req = 0..DELETES;
+
+type Session = | Running | Over | Erased
+type HasRole = | Held | Last | Nobody
+
+// What pendingHostCommands has of a request. `Certain` is its `confirmed: true`, which exists already.
+type Stored = | NotStored | Unanswered(Mode) | Certain(Mode)
+// What really happened to it. No rule reads this.
+type Told = | Unasked | Waiting(Mode) | Done(Mode) | Failed
+
+struct Deletes {
+    session: Session,
     archived: Bool,
-    // Confirmed via `host_result: ok` on an archive delete while live or ended.
-    confirmed_before_end: Bool,
-    // Explicitly archived via synchronous post-end `agents_delete(mode: "archive")`.
-    post_end_archived: Bool,
-    // Two overlapping archive requests + one erase request for the same session W.
-    arch1: ReqState,
-    arch2: ReqState,
-    erase_req: ReqState,
-    // Custom role `build` held by W while live, moving to `lastHolders` on end, stripped on erase.
-    stored_held: Bool,
-    last_holder: Bool,
-    erased_unconfirmed: Bool,
+    role: HasRole,
+    stored: Map<Req, Stored>,
+    // An archive that the host had no part in, kept as one more confirmed delete.
+    mark: Bool,
+    told: Map<Req, Told>,
+    by_hand: Bool,
+    wiped: Bool,
 }
 
-impl Overlap {
-    action init() -> Overlap {
-        Overlap {
-            life: Live,
+impl Deletes {
+    action init() -> Deletes {
+        Deletes {
+            session: Running,
             archived: false,
-            confirmed_before_end: false,
-            post_end_archived: false,
-            arch1: Absent,
-            arch2: Absent,
-            erase_req: Absent,
-            stored_held: true,
-            last_holder: false,
-            erased_unconfirmed: false,
+            role: Held,
+            stored: { r -> NotStored for r: Req },
+            mark: false,
+            told: { r -> Unasked for r: Req },
+            by_hand: false,
+            wiped: false,
         }
     }
 
-    fn archive_confirmed(self) -> Bool {
-        self.confirmed_before_end || self.post_end_archived
+    fn unanswered(self) -> Bool {
+        exists r: Req { exists m in {Archiving, Erasing} { self.stored[r] == Unanswered(m) } }
     }
 
-    fn has_any_delete(self) -> Bool {
-        self.arch1 != Absent || self.arch2 != Absent || self.erase_req != Absent
+    fn is_certain(self) -> Bool {
+        self.mark || exists r: Req { exists m in {Archiving, Erasing} { self.stored[r] == Certain(m) } }
     }
 
-    // Live `agents_delete(W, mode: "archive")` #1
-    action start_archive_1(self) -> Overlap {
-        require self.life == Live && self.arch1 == Absent;
-        Overlap { ..self, archived: true, arch1: Pending }
+    fn without_certain(self) -> Deletes {
+        Self {
+            ..self,
+            mark: false,
+            stored: { r -> if self.stored[r] == Certain(Archiving) || self.stored[r] == Certain(Erasing) { NotStored } else { self.stored[r] } for r: Req },
+        }
     }
 
-    // Overlapping live `agents_delete(W, mode: "archive")` #2
-    action start_archive_2(self) -> Overlap {
-        require self.life == Live && self.arch2 == Absent && (self.arch1 != Absent || self.erase_req != Absent);
-        Overlap { ..self, archived: true, arch2: Pending }
+    // Certainty is only needed while a failure can still come in, or an end.
+    fn settled(self) -> Deletes {
+        if self.session == Running || self.unanswered() || FAULT == CertainLingers { self } else { self.without_certain() }
     }
 
-    // Overlapping live `agents_delete(W, mode: "erase")`
-    action start_erase(self) -> Overlap {
-        require self.life == Live && self.erase_req == Absent;
-        Overlap { ..self, archived: true, erase_req: Pending }
+    fn erased(self) -> Deletes {
+        Self { ..self, session: Erased, archived: false, role: Nobody }
     }
 
-    // Post-end `agents_delete(W, mode: "archive")`: synchronous, preserves `lastHolders`.
-    action post_end_archive(self) -> Overlap {
-        require self.life == Ended;
-        Overlap {
+    // agents_delete of a live session. Each call sends one more command.
+    action ask(self, r: Req, mode: Mode) -> Deletes {
+        require self.session == Running && self.told[r] == Unasked;
+        require all q: Req { q < r ==> self.told[q] != Unasked };
+        Self {
             ..self,
             archived: true,
-            post_end_archived: true,
-            last_holder: if FAULT == ArchiveStripsLastHolder { false } else { self.last_holder },
+            stored: self.stored.update(r, Unanswered(mode)),
+            told: self.told.update(r, Waiting(mode)),
         }
     }
 
-    // Post-end `agents_delete(W, mode: "erase")`: synchronous erase, strips `lastHolders`.
-    action post_end_erase(self) -> Overlap {
-        require self.life == Ended;
-        Overlap {
-            ..self,
-            life: Erased,
-            archived: true,
-            stored_held: false,
-            last_holder: false,
-        }
-    }
-
-    // `host_result: ok` for arch1
-    action ok_arch1(self) -> Overlap {
-        require self.arch1 == Pending && self.life != Erased;
-        if self.life == Live {
-            Overlap { ..self, arch1: Confirmed, confirmed_before_end: true }
-        } else {
-            // Already ended: consume immediately, latch confirmed archive.
-            Overlap { ..self, arch1: Absent, archived: true, confirmed_before_end: true }
-        }
-    }
-
-    // `host_result: ok` for arch2
-    action ok_arch2(self) -> Overlap {
-        require self.arch2 == Pending && self.life != Erased;
-        if self.life == Live {
-            Overlap { ..self, arch2: Confirmed, confirmed_before_end: true }
-        } else {
-            Overlap { ..self, arch2: Absent, archived: true, confirmed_before_end: true }
-        }
-    }
-
-    // `host_result: ok` for erase_req
-    action ok_erase(self) -> Overlap {
-        require self.erase_req == Pending && self.life != Erased;
-        if self.life == Live {
-            Overlap { ..self, erase_req: Confirmed }
-        } else {
-            Overlap {
+    // agents_delete of an ended session. The host has no part in it.
+    action delete_ended(self, mode: Mode) -> Deletes {
+        require self.session == Over;
+        match mode {
+            Erasing => (Self { ..self.erased(), wiped: true }).settled(),
+            Archiving => Self {
                 ..self,
-                life: Erased,
-                erase_req: Absent,
-                stored_held: false,
-                last_holder: false,
-            }
+                archived: true,
+                by_hand: true,
+                role: if FAULT == ArchiveStripsLast { Nobody } else { self.role },
+                mark: self.mark || (self.unanswered() && !self.is_certain() && FAULT != ForgetsByHand && FAULT != Shipped),
+            },
         }
     }
 
-    // Helper for `host_result: failed` on a delete command.
-    fn apply_delete_failure(self, rem_arch1: ReqState, rem_arch2: ReqState, rem_erase: ReqState) -> Overlap {
-        let other_pending = rem_arch1 != Absent || rem_arch2 != Absent || rem_erase != Absent;
-        let revert = if FAULT == FirstFailUnsuspendsWhilePending {
-            // Bug: ignores other pending/confirmed deletes!
-            self.life == Live
-        } else if other_pending {
-            false
-        } else if self.life == Ended {
-            // Finding 4 / Probe 1A & 1B:
-            // On an already-ended session, a late failure MUST NOT flip `archived` to false
-            // if an archive was already confirmed (via req1 ok before end OR post-end archive)!
-            if FAULT == LateFailUnarchivesAfterConfirmedEnd && self.confirmed_before_end {
-                true
-            } else if FAULT == LateFailUnarchivesAfterPostEndArchive && self.post_end_archived {
-                true
-            } else {
-                !self.archive_confirmed()
-            }
-        } else {
-            true
+    action end(self) -> Deletes {
+        require self.session == Running;
+        let over = Self { ..self, session: Over, role: Last };
+        let erases = exists r: Req {
+            self.stored[r] == Certain(Erasing)
+                || (FAULT == ErasesUnconfirmed && self.stored[r] == Unanswered(Erasing))
+                || (FAULT == ArchiveErases && self.stored[r] == Certain(Archiving))
         };
-        Overlap {
-            ..self,
-            arch1: rem_arch1,
-            arch2: rem_arch2,
-            erase_req: rem_erase,
-            archived: if revert { false } else { self.archived },
+        if erases {
+            over.erased().settled()
+        } else if FAULT == ForgetsAtEnd || FAULT == Shipped {
+            over.without_certain()
+        } else {
+            over.settled()
         }
     }
 
-    action fail_arch1(self) -> Overlap {
-        require self.arch1 == Pending && self.life != Erased;
-        self.apply_delete_failure(Absent, self.arch2, self.erase_req)
+    fn failed(self, r: Req) -> Deletes {
+        let left = Self { ..self, stored: self.stored.update(r, NotStored) };
+        let keeps = left.is_certain() || (left.unanswered() && FAULT != FirstFailureRestores)
+            || FAULT == NeverRestores || (FAULT == NeverRestoresEnded && self.session == Over);
+        if self.session == Erased || keeps { left.settled() } else { Self { ..left, archived: false } }
     }
 
-    action fail_arch2(self) -> Overlap {
-        require self.arch2 == Pending && self.life != Erased;
-        self.apply_delete_failure(self.arch1, Absent, self.erase_req)
-    }
-
-    action fail_erase(self) -> Overlap {
-        require self.erase_req == Pending && self.life != Erased;
-        self.apply_delete_failure(self.arch1, self.arch2, Absent)
-    }
-
-    // `ended` event arrives: `end(draft, W)` moves held -> lastHolders, then `eraseEnded(draft, W)`
-    // consumes confirmed deletes (erasing if confirmed erase, preserving `archived` if confirmed archive).
-    action session_ends(self) -> Overlap {
-        require self.life == Live;
-        let premature_erase = FAULT == UnconfirmedEraseErasesOnEnd && self.erase_req == Pending;
-        let should_erase = self.erase_req == Confirmed || premature_erase;
-        let next_arch1 = if self.arch1 == Confirmed { Absent } else { self.arch1 };
-        let next_arch2 = if self.arch2 == Confirmed { Absent } else { self.arch2 };
-        let next_erase = if self.erase_req == Confirmed { Absent } else { self.erase_req };
-        let keep_last = !should_erase && !(FAULT == ArchiveStripsLastHolder && self.archive_confirmed());
-        Overlap {
-            ..self,
-            life: if should_erase { Erased } else { Ended },
-            arch1: next_arch1,
-            arch2: next_arch2,
-            erase_req: if should_erase { Absent } else { next_erase },
-            stored_held: false,
-            last_holder: keep_last,
-            erased_unconfirmed: self.erased_unconfirmed || premature_erase,
+    fn succeeded(self, r: Req, mode: Mode) -> Deletes {
+        let left = Self { ..self, stored: self.stored.update(r, NotStored) };
+        let kept = Self { ..self, stored: self.stored.update(r, Certain(mode)) };
+        match self.session {
+            Running => kept,
+            Erased => left.settled(),
+            Over => if mode == Erasing && FAULT != LosesErase {
+                left.erased().settled()
+            } else if FAULT == ForgetsAfterEnd || FAULT == Shipped {
+                left.settled()
+            } else {
+                kept.settled()
+            },
         }
     }
 
-    action next(self) -> Overlap {
+    // A host_result. The same request can be answered again, also differently, and after the session is gone.
+    action answer(self, r: Req, ok: Bool) -> Deletes {
+        require self.told[r] != Unasked;
+        let told = match self.told[r] {
+            Waiting(mode) => self.told.update(r, if ok { Done(mode) } else { Failed }),
+            Unasked => self.told,
+            Done(_) => self.told,
+            Failed => self.told,
+        };
+        let next = match self.stored[r] {
+            Unanswered(mode) => if ok { self.succeeded(r, mode) } else { self.failed(r) },
+            Certain(_) => if !ok && FAULT == SecondAnswerCounts { self.failed(r) } else { self },
+            NotStored => self,
+        };
+        Self { ..next, told }
+    }
+
+    action next(self) -> Deletes {
         any {
-            self.start_archive_1(),
-            self.start_archive_2(),
-            self.start_erase(),
-            self.post_end_archive(),
-            self.post_end_erase(),
-            self.ok_arch1(),
-            self.ok_arch2(),
-            self.ok_erase(),
-            self.fail_arch1(),
-            self.fail_arch2(),
-            self.fail_erase(),
-            self.session_ends(),
+            any r: Req { any mode in {Archiving, Erasing} { self.ask(r, mode) } },
+            any mode in {Archiving, Erasing} { self.delete_ended(mode) },
+            self.end(),
+            any r: Req { any ok: Bool { self.answer(r, ok) } },
         }
     }
 
-    // ─── Overlap Invariants ──────────────────────────────────────────────────
-
-    fn confirmed_archive_never_reverts(self) -> Bool {
-        self.life != Erased && self.archive_confirmed() ==> self.archived
+    // From here on only `told`, `by_hand` and `wiped` say what is true.
+    fn waits(self) -> Bool {
+        exists r: Req { exists m in {Archiving, Erasing} { self.told[r] == Waiting(m) } }
     }
 
-    fn pending_delete_keeps_suspended(self) -> Bool {
-        self.life == Live && self.has_any_delete() ==> self.archived
+    fn sure(self) -> Bool {
+        self.by_hand || exists r: Req { exists m in {Archiving, Erasing} { self.told[r] == Done(m) } }
     }
 
-    fn ended_confirmed_erase_erases(self) -> Bool {
-        self.life == Ended ==> self.erase_req != Confirmed
+    fn certain_archive_stays(self) -> Bool {
+        self.session != Erased && self.sure() ==> self.archived
     }
 
-    fn archive_never_strips_last_holder(self) -> Bool {
-        self.life != Erased ==> (self.stored_held || self.last_holder)
+    fn waiting_delete_suspends(self) -> Bool {
+        self.session != Erased && self.waits() ==> self.archived
     }
 
-    fn unconfirmed_erase_never_erases(self) -> Bool {
-        !self.erased_unconfirmed && (self.life == Erased ==> !self.stored_held && !self.last_holder)
+    // The last failure gives a live session its roles back, and an ended one its place in the list.
+    fn failure_restores(self) -> Bool {
+        self.session != Erased && !self.waits() && !self.sure() ==> !self.archived
+    }
+
+    fn roles_follow_the_session(self) -> Bool {
+        match self.session {
+            Running => self.role == Held,
+            Over => self.role == Last,
+            Erased => self.role == Nobody,
+        }
+    }
+
+    fn erases_only_when_told(self) -> Bool {
+        let told = exists r: Req { self.told[r] == Done(Erasing) };
+        (self.session == Erased ==> told || self.wiped) && (self.session == Over ==> !told)
+    }
+
+    fn nothing_lingers(self) -> Bool {
+        self.session != Running && !self.waits() ==> !self.mark && all r: Req { self.stored[r] == NotStored }
+    }
+
+    fn erased_is_final(self, next: Deletes) -> Bool {
+        self.session == Erased ==> next.session == Erased && next.role == Nobody
+    }
+
+    // ─── Can it happen at all? Each of these must be broken. ─────────────────
+
+    fn never_back_after_two(self) -> Bool {
+        !(self.session == Running && !self.archived && self.told[0] == Failed && self.told[1] == Failed)
+    }
+
+    fn never_certain_past_a_failure(self) -> Bool {
+        !(self.session == Over && self.archived && !self.by_hand && self.told[1] == Failed && self.told[0] == Done(Archiving))
+    }
+
+    fn never_back_after_the_end(self) -> Bool {
+        !(self.session == Over && !self.archived && self.told[0] == Failed)
     }
 }
 
-model otp_delete_overlap {
+model deletes {
     const FAULT = Sound;
-    init = Overlap::init;
-    next = Overlap::next;
+    const DELETES = 3;
+    // Of part 2. Without a value, Spock would try to prove this model instead.
+    const CALLERS = {};
+    const EVENTS = false;
+    const KEEPS_ANSWERS = false;
+    init = Deletes::init;
+    next = Deletes::next;
     invariants = [
-        Overlap::confirmed_archive_never_reverts,
-        Overlap::pending_delete_keeps_suspended,
-        Overlap::ended_confirmed_erase_erases,
-        Overlap::archive_never_strips_last_holder,
-        Overlap::unconfirmed_erase_never_erases,
+        Deletes::certain_archive_stays,
+        Deletes::waiting_delete_suspends,
+        Deletes::failure_restores,
+        Deletes::roles_follow_the_session,
+        Deletes::erases_only_when_told,
+        Deletes::nothing_lingers,
     ];
+    step_properties = [Deletes::erased_is_final];
     deadlock = false;
 }
 
-// ─── Sub-model B: OTP role authority, lost controls & side-door edge cases ───
+model can_come_back_after_two_failures {
+    ..deletes;
+    invariants = [Deletes::never_back_after_two];
+    expect = invariant(Deletes::never_back_after_two);
+}
+
+model can_stay_certain_past_a_failure {
+    ..deletes;
+    invariants = [Deletes::never_certain_past_a_failure];
+    expect = invariant(Deletes::never_certain_past_a_failure);
+}
+
+model can_come_back_after_the_end {
+    ..deletes;
+    invariants = [Deletes::never_back_after_the_end];
+    expect = invariant(Deletes::never_back_after_the_end);
+}
+
+// The code at 1a55ec90.
+model shipped { ..deletes; const FAULT = Shipped; expect = invariant(Deletes::certain_archive_stays); }
+model forgets_at_end { ..deletes; const FAULT = ForgetsAtEnd; expect = invariant(Deletes::certain_archive_stays); }
+model forgets_after_end { ..deletes; const FAULT = ForgetsAfterEnd; expect = invariant(Deletes::certain_archive_stays); }
+model forgets_by_hand { ..deletes; const FAULT = ForgetsByHand; expect = invariant(Deletes::certain_archive_stays); }
+model second_answer_counts { ..deletes; const FAULT = SecondAnswerCounts; expect = invariant(Deletes::certain_archive_stays); }
+model first_failure_restores { ..deletes; const FAULT = FirstFailureRestores; expect = invariant(Deletes::waiting_delete_suspends); }
+model never_restores { ..deletes; const FAULT = NeverRestores; expect = invariant(Deletes::failure_restores); }
+model never_restores_ended { ..deletes; const FAULT = NeverRestoresEnded; expect = invariant(Deletes::failure_restores); }
+model erases_unconfirmed { ..deletes; const FAULT = ErasesUnconfirmed; expect = invariant(Deletes::erases_only_when_told); }
+model archive_erases { ..deletes; const FAULT = ArchiveErases; expect = invariant(Deletes::erases_only_when_told); }
+model loses_erase { ..deletes; const FAULT = LosesErase; expect = invariant(Deletes::erases_only_when_told); }
+model archive_strips_last { ..deletes; const FAULT = ArchiveStripsLast; expect = invariant(Deletes::roles_follow_the_session); }
+model certain_lingers { ..deletes; const FAULT = CertainLingers; expect = invariant(Deletes::nothing_lingers); }
+
+// ─── 2. Who may change a role ────────────────────────────────────────────────
+
+// Boss starts as the orchestrator of Mine, Member with its custom role. By has no role, Far is in Other
+// on another machine, and Guest is an agent that a person has started.
+type Agent = | Boss | Member | By | Far | Guest
+type Role = | Orch | Build
+type Place = | Mine | Other | New | Nowhere | Unadopted
+type Life = | Live | Closing(Mode) | Ended | Gone
 
 type Host = | Mac | Linux
-type Caller =
-    | Viewer
-    | McpToken
-    | BossTab1
-    | BossTab2
-    | BossWrongHost
-    | HolderTab
-    | BystanderTab
+// Member was resumed before this starts: OldTab was its tab, MemberTab is.
+type Tab = | BossTab | OldTab | MemberTab | ByTab | FarTab
+type From = | Viewer | Token | Speaks(Host, Tab)
+type Principal = | Anyone | Nobody_ | Agent_(Agent)
 
-struct Authority {
-    // Project P1 has orchestrator Boss (on Mac, tab1 -> reopened to tab2), custom holder Holder, plain Bystander.
-    // Project P2 has custom holder OtherHolder (orchestrated by nobody live here).
-    p1_archived: Bool,
-    p1_role_defined: Bool,
-    p1_orch_live: Bool,
-    p1_orch_reopened: Bool,
-    p1_custom_holder: Bool,
-    p1_custom_ended: Bool,
-    p1_custom_last: Bool,
-    p1_custom_archived: Bool,
-    p1_bystander_in_p1: Bool,
-    p2_holder_in_p2: Bool,
-    guest_adopted_as_orch: Bool,
-    new_project_count: Int,
-    // Audit flags for sharp fault isolation.
-    unauthorized_transfer: Bool,
-    unauthorized_role_drop: Bool,
-    unauthorized_orch_adopt: Bool,
-    unauthorized_create_strip: Bool,
-    partial_batch_mutation: Bool,
-    stale_tab_or_host_acted: Bool,
-    unauthorized_erase_last: Bool,
+type Command =
+    | Give(Role, Option<Agent>)
+    | Move(Set<Agent>, Place)
+    | Create(Set<Agent>)
+    | Delete(Agent, Mode)
+    | Shelve
+    | Patch { restores: Bool, drops: Bool }
+    | Adopt { orchestrator: Bool }
+
+type Answer =
+    | Quiet | Accepted | Forbidden
+    | Archived | SessionEnded | NotMember | InOther | Protected | Invalid | Managed
+
+type Verdict = | Fine | Wronged | Overruled | Torn
+
+struct Slot { held: Option<Agent>, last: Option<Agent> }
+
+struct Account {
+    place: Map<Agent, Place>,
+    life: Map<Agent, Life>,
+    roles: Map<Role, Slot>,
+    archived: Bool,
+    has_build: Bool,
+    created: Bool,
+    answer: Answer,
+    // What the two states and the real speaker say about the last command.
+    verdict: Verdict,
 }
 
-impl Authority {
-    action init() -> Authority {
-        Authority {
-            p1_archived: false,
-            p1_role_defined: true,
-            p1_orch_live: true,
-            p1_orch_reopened: false,
-            p1_custom_holder: true,
-            p1_custom_ended: false,
-            p1_custom_last: false,
-            p1_custom_archived: false,
-            p1_bystander_in_p1: true,
-            p2_holder_in_p2: true,
-            guest_adopted_as_orch: false,
-            new_project_count: 0,
-            unauthorized_transfer: false,
-            unauthorized_role_drop: false,
-            unauthorized_orch_adopt: false,
-            unauthorized_create_strip: false,
-            partial_batch_mutation: false,
-            stale_tab_or_host_acted: false,
-            unauthorized_erase_last: false,
+const CALLERS: Set<From>;
+const EVENTS: Bool;
+// Whether the state keeps the last answer. It is judged in the step itself, and no step or rule reads it again. So
+// `account` forgets it, and loses no behavior by it. A drive has to keep it.
+const KEEPS_ANSWERS: Bool;
+
+const COMMANDS: Set<Command> = {
+    Give(Orch, Some(Member)), Give(Orch, Some(By)), Give(Orch, Some(Far)), Give(Orch, Some(Boss)),
+    Give(Build, None), Give(Build, Some(Member)), Give(Build, Some(By)), Give(Build, Some(Far)), Give(Build, Some(Boss)),
+    Move({Member}, Nowhere), Move({Boss}, Nowhere), Move({By}, Nowhere), Move({By, Member}, Nowhere),
+    Move({Member, Boss}, Nowhere), Move({By, Far}, Nowhere), Move({Member}, Mine), Move({By}, Mine), Move({Far}, Mine),
+    Create({Member}), Create({By, Member}), Create({Member, Boss}), Create({By}),
+    Delete(Member, Archiving), Delete(Member, Erasing), Delete(Boss, Archiving), Delete(Boss, Erasing), Delete(By, Archiving),
+    Shelve,
+    Patch { restores: true, drops: false }, Patch { restores: false, drops: true }, Patch { restores: true, drops: true },
+    Adopt { orchestrator: true }, Adopt { orchestrator: false },
+};
+
+fn host_of(a: Agent) -> Host {
+    if a == Far { Linux } else { Mac }
+}
+
+impl Account {
+    action init() -> Account {
+        Account {
+            place: { a -> match a { Far => Other, Guest => Unadopted, Boss => Mine, Member => Mine, By => Mine } for a: Agent },
+            life: { a -> Live for a: Agent },
+            roles: { r -> Slot { held: if r == Orch { Some(Boss) } else { Some(Member) }, last: None } for r: Role },
+            archived: false,
+            has_build: true,
+            created: false,
+            answer: Quiet,
+            verdict: Fine,
         }
     }
 
-    // Strict check: is `c` currently the live orchestrator of P1 via current tab and matching host?
-    fn strict_is_orch(self, c: Caller) -> Bool {
-        if self.p1_archived || !self.p1_orch_live {
-            false
-        } else if self.p1_orch_reopened {
-            c == BossTab2
-        } else {
-            c == BossTab1
-        }
+    fn holds(self, r: Role, a: Agent) -> Bool {
+        self.roles[r].held == Some(a) && !self.archived && self.life[a] == Live
     }
 
-    // Implementation under test for orchestrator identity (including multi-tab / wrong-host mutants).
-    fn impl_is_orch(self, c: Caller) -> Bool {
-        if self.p1_archived || !self.p1_orch_live {
-            false
-        } else if c == BossTab2 {
-            self.p1_orch_reopened
-        } else if c == BossTab1 {
-            !self.p1_orch_reopened || FAULT == OldTabKeepsAuthority
-        } else if c == BossWrongHost {
-            FAULT == WrongHostKeepsAuthority
-        } else {
-            false
-        }
-    }
+    // ─── The code, with one rule broken ──────────────────────────────────────
 
-    fn strict_is_custom_holder(self, c: Caller) -> Bool {
-        !self.p1_archived && self.p1_custom_holder && !self.p1_custom_ended && c == HolderTab
-    }
-
-    // 1. Custom holder tries to transfer custom role to Bystander (lost control: `holder_can_transfer`).
-    action custom_transfer(self, c: Caller) -> Authority {
-        require self.p1_role_defined && !self.p1_archived && self.p1_custom_holder && !self.p1_custom_ended;
-        let strict_ok = c == Viewer || self.strict_is_orch(c);
-        let impl_ok = c == Viewer || self.impl_is_orch(c)
-            || (FAULT == HolderCanTransfer && self.strict_is_custom_holder(c));
-        if !impl_ok {
-            self
-        } else {
-            Authority {
-                ..self,
-                unauthorized_transfer: self.unauthorized_transfer || !strict_ok,
-                stale_tab_or_host_acted: self.stale_tab_or_host_acted || (!strict_ok && (c == BossTab1 || c == BossWrongHost)),
-            }
-        }
-    }
-
-    // 2. Vacant role with `lastHolders` deleted via `projects_update(workerRoles: { build: null })`
-    //    (lost control: `anybody_can_drop_a_role`), OR combined restore+delete while archived!
-    action drop_vacant_role(self, c: Caller, also_restore: Bool) -> Authority {
-        require self.p1_role_defined && !self.p1_custom_holder && self.p1_custom_last;
-        require !also_restore || self.p1_archived;
-        // Strict: authority comes from `draft.before` — suspended orchestrator has NO vote even when restoring!
-        let strict_ok = c == Viewer || self.strict_is_orch(c);
-        let restored_orch = also_restore && self.p1_orch_live
-            && ((self.p1_orch_reopened && c == BossTab2) || (!self.p1_orch_reopened && c == BossTab1));
-        let impl_ok = c == Viewer
-            || self.impl_is_orch(c)
-            || FAULT == AnybodyCanDropARole
-            || (FAULT == SuspendedOrchDropsRoleOnRestore && restored_orch);
-        if !impl_ok {
-            self
-        } else {
-            Authority {
-                ..self,
-                p1_role_defined: false,
-                p1_custom_last: false,
-                p1_archived: if also_restore { false } else { self.p1_archived },
-                unauthorized_role_drop: self.unauthorized_role_drop || !strict_ok,
-                stale_tab_or_host_acted: self.stale_tab_or_host_acted || (!strict_ok && (c == BossTab1 || c == BossWrongHost)),
-            }
-        }
-    }
-
-    // 3. `agents_adopt(projectId: P1, agentId: guest, orchestrator: true)` into a vacant project (or retry).
-    action adopt_orchestrator(self, c: Caller) -> Authority {
-        require !self.p1_archived && !self.p1_orch_live && !self.guest_adopted_as_orch;
-        // When vacant, only Viewer can adopt an orchestrator!
-        let strict_ok = c == Viewer;
-        let impl_ok = strict_ok || FAULT == UncheckedOrchAdoption;
-        if !impl_ok {
-            self
-        } else {
-            Authority {
-                ..self,
-                guest_adopted_as_orch: true,
-                unauthorized_orch_adopt: self.unauthorized_orch_adopt || !strict_ok,
-            }
-        }
-    }
-
-    // 4. `projects_create(name: "New", sessions: [Bystander, Holder])`: must check removal & be atomic!
-    action create_project_with_sessions(self, c: Caller) -> Authority {
-        require self.new_project_count == 0 && self.p1_bystander_in_p1 && self.p1_custom_holder;
-        let strict_ok = c == Viewer || self.strict_is_orch(c);
-        let impl_ok = c == Viewer || self.impl_is_orch(c) || FAULT == ProjectsCreateSkipsRemovalCheck;
-        if !impl_ok {
-            let partial = FAULT == PartialBatchOnRefusal;
-            Authority {
-                ..self,
-                new_project_count: if partial { 1 } else { 0 },
-                p1_bystander_in_p1: if partial { false } else { self.p1_bystander_in_p1 },
-                partial_batch_mutation: self.partial_batch_mutation || partial,
-            }
-        } else {
-            Authority {
-                ..self,
-                new_project_count: 1,
-                p1_bystander_in_p1: false,
-                p1_custom_holder: false,
-                unauthorized_create_strip: self.unauthorized_create_strip || !strict_ok,
-                stale_tab_or_host_acted: self.stale_tab_or_host_acted || (!strict_ok && (c == BossTab1 || c == BossWrongHost)),
-            }
-        }
-    }
-
-    // 5. Cross-project multi-session `projects_move(projectId: null, sessions: [Bystander(P1), OtherHolder(P2)])`:
-    //    Even P1's orchestrator lacks authority over P2's holder! Whole batch must roll back atomically!
-    action cross_project_batch_move(self, c: Caller) -> Authority {
-        require self.p1_bystander_in_p1 && self.p2_holder_in_p2;
-        let strict_ok = c == Viewer;
-        if !strict_ok {
-            let partial = FAULT == PartialBatchOnRefusal;
-            Authority {
-                ..self,
-                p1_bystander_in_p1: if partial { false } else { self.p1_bystander_in_p1 },
-                partial_batch_mutation: self.partial_batch_mutation || partial,
-            }
-        } else {
-            Authority {
-                ..self,
-                p1_bystander_in_p1: false,
-                p2_holder_in_p2: false,
-            }
-        }
-    }
-
-    // 6. `agents_delete` on ended custom holder with `lastHolders`:
-    //    `mode: "archive"` keeps `lastHolders` (open to any caller);
-    //    `mode: "erase"` strips `lastHolders` (MUST check FromAbove authority!).
-    action delete_ended_custom(self, c: Caller, is_erase: Bool) -> Authority {
-        require self.p1_custom_ended && self.p1_custom_last;
-        if !is_erase {
-            Authority { ..self, p1_custom_archived: true }
-        } else {
-            let strict_ok = c == Viewer || self.strict_is_orch(c);
-            let impl_ok = c == Viewer || self.impl_is_orch(c) || FAULT == EraseEndedSkipsLastHolderCheck;
-            if !impl_ok {
-                self
-            } else {
-                Authority {
-                    ..self,
-                    p1_custom_last: false,
-                    unauthorized_erase_last: self.unauthorized_erase_last || !strict_ok,
-                    stale_tab_or_host_acted: self.stale_tab_or_host_acted || (!strict_ok && (c == BossTab1 || c == BossWrongHost)),
-                }
-            }
-        }
-    }
-
-    // Lifecycle transitions to reach all edge states.
-    action reopen_boss_tab(self) -> Authority {
-        require self.p1_orch_live && !self.p1_orch_reopened;
-        Authority { ..self, p1_orch_reopened: true }
-    }
-
-    action end_custom_holder(self) -> Authority {
-        require self.p1_custom_holder && !self.p1_custom_ended;
-        Authority { ..self, p1_custom_holder: false, p1_custom_ended: true, p1_custom_last: true }
-    }
-
-    action end_boss(self) -> Authority {
-        require self.p1_orch_live;
-        Authority { ..self, p1_orch_live: false }
-    }
-
-    action archive_p1(self) -> Authority {
-        require !self.p1_archived;
-        Authority { ..self, p1_archived: true }
-    }
-
-    action next(self) -> Authority {
-        any {
-            any c: Caller {
-                any {
-                    self.custom_transfer(c),
-                    any r: Bool { self.drop_vacant_role(c, r) },
-                    self.adopt_orchestrator(c),
-                    self.create_project_with_sessions(c),
-                    self.cross_project_batch_move(c),
-                    any e: Bool { self.delete_ended_custom(c, e) },
+    fn actor(self, from: From, bug: Fault) -> Principal {
+        match from {
+            Viewer => Anyone,
+            Token => Nobody_,
+            Speaks(host, tab) => {
+                let named = match tab {
+                    BossTab => Some(Boss),
+                    OldTab => if bug == OldTabSpeaks { Some(Member) } else { None },
+                    MemberTab => Some(Member),
+                    ByTab => Some(By),
+                    FarTab => Some(Far),
+                };
+                match named {
+                    None => Nobody_,
+                    Some(a) => if host_of(a) == host || bug == OtherHostSpeaks { Agent_(a) } else { Nobody_ },
                 }
             },
-            self.reopen_boss_tab(),
-            self.end_custom_holder(),
-            self.end_boss(),
-            self.archive_p1(),
         }
     }
 
-    // ─── Authority Invariants ────────────────────────────────────────────────
-
-    fn custom_holder_cannot_transfer(self) -> Bool {
-        !self.unauthorized_transfer
+    // checkChange
+    fn may(self, who: Principal, r: Role, to: Option<Agent>, bug: Fault) -> Bool {
+        match who {
+            Anyone => true,
+            Nobody_ => false,
+            Agent_(a) => {
+                let suspended = bug == SuspendedHasSay && self.life[a] != Ended && self.life[a] != Gone;
+                self.holds(Orch, a) || (suspended && self.roles[Orch].held == Some(a))
+                    || ((to == None || bug == HolderCanTransfer) && bug != HolderCannotLeave && self.holds(r, a))
+            },
+        }
     }
 
-    fn vacant_role_with_last_holder_protected(self) -> Bool {
-        !self.unauthorized_role_drop
+    // checkRemoval: whoever holds a role or had it last
+    fn may_remove(self, who: Principal, gone: Set<Agent>, bug: Fault) -> Bool {
+        all r: Role {
+            let slot = self.roles[r];
+            let at_stake = exists a in gone { slot.held == Some(a) || (slot.last == Some(a) && bug != LastIsUnprotected) };
+            at_stake ==> self.may(who, r, None, bug)
+        }
     }
 
-    fn orchestrator_adoption_gated(self) -> Bool {
-        !self.unauthorized_orch_adopt
+    fn strip(self, gone: Set<Agent>) -> Map<Role, Slot> {
+        { r -> Slot {
+            held: if exists a in gone { self.roles[r].held == Some(a) } { None } else { self.roles[r].held },
+            last: if exists a in gone { self.roles[r].last == Some(a) } { None } else { self.roles[r].last },
+        } for r: Role }
     }
 
-    fn create_with_sessions_gated(self) -> Bool {
-        !self.unauthorized_create_strip
+    fn refile(self, moving: Set<Agent>, to: Place) -> Account {
+        Self { ..self, place: { a -> if a in moving { to } else { self.place[a] } for a: Agent }, roles: self.strip(moving) }
     }
 
-    fn batches_are_atomic(self) -> Bool {
-        !self.partial_batch_mutation
+    fn give(self, r: Role, a: Agent) -> Account {
+        Self { ..self, roles: self.roles.update(r, Slot { held: Some(a), last: None }) }
     }
 
-    fn only_current_tab_on_matching_host_has_authority(self) -> Bool {
-        !self.stale_tab_or_host_acted
+    fn move_all(self, who: Principal, batch: Set<Agent>, to: Place, bug: Fault) -> (Account, Answer) {
+        let moving = { a for a in batch if self.place[a] != to };
+        if to == Mine && self.archived {
+            (self, Archived)
+        } else if self.may_remove(who, moving, bug) || (to == New && bug == AnybodyCreates) {
+            (self.refile(moving, to), Accepted)
+        } else if bug == PartialBatch {
+            (self.refile({ a for a in moving if self.may_remove(who, {a}, bug) }, to), Forbidden)
+        } else {
+            (self, Forbidden)
+        }
     }
 
-    fn erase_ended_protects_last_holder(self) -> Bool {
-        !self.unauthorized_erase_last
+    fn give_role(self, who: Principal, r: Role, to: Option<Agent>, bug: Fault) -> (Account, Answer) {
+        if !self.may(who, r, to, bug) {
+            (self, Forbidden)
+        } else if self.archived {
+            (self, Archived)
+        } else if r == Build && !self.has_build {
+            (self, Invalid)
+        } else {
+            match to {
+                None => (Self { ..self, roles: self.roles.update(r, Slot { held: None, last: None }) }, Accepted),
+                Some(a) => if self.life[a] != Live {
+                    (self, SessionEnded)
+                } else if self.place[a] == Mine || bug == AnyTarget {
+                    (self.give(r, a), Accepted)
+                } else if r == Build {
+                    (self, NotMember)
+                } else if self.place[a] == Nowhere {
+                    (self.refile({a}, Mine).give(r, a), Accepted)
+                } else {
+                    (self, InOther)
+                },
+            }
+        }
     }
+
+    fn delete(self, who: Principal, a: Agent, mode: Mode, bug: Fault) -> (Account, Answer) {
+        let over = self.life[a] == Ended;
+        if self.roles[Orch].held == Some(a) && bug != DeletesTheLead {
+            (self, Protected)
+        } else if (!over || (mode == Erasing && bug != AnybodyErases) || bug == EndedArchiveNeedsSay) && !self.may_remove(who, {a}, bug) {
+            (self, Forbidden)
+        } else if !over {
+            (Self { ..self, life: self.life.update(a, Closing(mode)) }, Accepted)
+        } else if mode == Erasing {
+            (Self { ..self, life: self.life.update(a, Gone), roles: self.strip({a}) }, Accepted)
+        } else {
+            (self, Accepted)
+        }
+    }
+
+    fn patch(self, who: Principal, restores: Bool, drops: Bool, bug: Fault) -> (Account, Answer) {
+        let back = Self { ..self, archived: self.archived && !restores };
+        // Authority comes from before the whole patch.
+        let judge = if bug == RestoringHasSay { back } else { self };
+        if !drops {
+            (back, Accepted)
+        } else if self.roles[Build].held != None {
+            (self, Invalid)
+        } else if self.roles[Build].last != None && bug != AnybodyDrops && !judge.may(who, Build, None, bug) {
+            (self, Forbidden)
+        } else {
+            (Self { ..back, has_build: false, roles: self.roles.update(Build, Slot { held: None, last: None }) }, Accepted)
+        }
+    }
+
+    fn adopt(self, who: Principal, orchestrator: Bool, bug: Fault) -> (Account, Answer) {
+        let known = self.place[Guest] != Unadopted;
+        let unchecked = bug == AnybodyAdopts && !known || bug == AnybodyRetries && known;
+        let taken = exists a: Agent { self.holds(Orch, a) };
+        if orchestrator && !unchecked && !self.may(who, Orch, Some(Guest), bug) {
+            (self, Forbidden)
+        } else if known {
+            (self, if orchestrator && !self.holds(Orch, Guest) { Managed } else { Accepted })
+        } else if self.archived {
+            (self, Archived)
+        } else if orchestrator && taken {
+            (self, Protected)
+        } else {
+            let here = Self { ..self, place: self.place.update(Guest, Mine) };
+            (if orchestrator { here.give(Orch, Guest) } else { here }, Accepted)
+        }
+    }
+
+    fn apply(self, who: Principal, command: Command, bug: Fault) -> (Account, Answer) {
+        match command {
+            Give(r, to) => self.give_role(who, r, to, bug),
+            Move(batch, to) => self.move_all(who, batch, to, bug),
+            Create(batch) => {
+                let (next, answer) = self.move_all(who, batch, New, bug);
+                (Self { ..next, created: self.created || answer == Accepted }, answer)
+            },
+            Delete(a, mode) => self.delete(who, a, mode, bug),
+            Shelve => if self.archived || self.may_remove(who, { a for a: Agent }, bug) {
+                (Self { ..self, archived: true }, Accepted)
+            } else {
+                (self, Forbidden)
+            },
+            Patch { restores, drops } => self.patch(who, restores, drops, bug),
+            Adopt { orchestrator } => self.adopt(who, orchestrator, bug),
+        }
+    }
+
+    // ─── The rule, from RFD 0018 §4 and not from the code ────────────────────
+
+    fn speaker(self, from: From) -> Principal {
+        match from {
+            Viewer => Anyone,
+            Token => Nobody_,
+            Speaks(host, tab) => match (host, tab) {
+                (Mac, BossTab) => Agent_(Boss),
+                (Mac, MemberTab) => Agent_(Member),
+                (Mac, ByTab) => Agent_(By),
+                (Linux, FarTab) => Agent_(Far),
+                _ => Nobody_,
+            },
+        }
+    }
+
+    fn has_say(self, who: Principal, r: Role, leaves: Bool) -> Bool {
+        match who {
+            Anyone => true,
+            Nobody_ => false,
+            Agent_(a) => self.holds(Orch, a) || (leaves && self.holds(r, a)),
+        }
+    }
+
+    // A role is taken, given, wiped or suspended, also for a second reason. Giving it back is none of these.
+    fn touches(self, next: Account, r: Role) -> Bool {
+        let was = self.roles[r];
+        let closes = exists a: Agent { was.held == Some(a) && self.life[a] == Live && next.life[a] != Live };
+        was != next.roles[r] || closes || (!self.archived && next.archived && (was.held != None || was.last != None))
+    }
+
+    fn touches_without_say(self, next: Account, who: Principal) -> Bool {
+        exists r: Role {
+            let nobody_gets_it = !(exists a: Agent { next.holds(r, a) });
+            self.touches(next, r) && !self.has_say(who, r, nobody_gets_it)
+        }
+    }
+
+    // A command that names a role needs a say in it, also if nothing would change.
+    fn lacks_say(self, who: Principal, command: Command) -> Bool {
+        let (would, _) = self.apply(Anyone, command, Sound);
+        match command {
+            Give(r, to) => !self.has_say(who, r, to == None),
+            Adopt { orchestrator } => orchestrator && !self.has_say(who, Orch, false),
+            _ => self.touches_without_say(would, who),
+        }
+    }
+
+    fn is_same(self, next: Account) -> Bool {
+        next == Self { ..self, answer: next.answer, verdict: next.verdict }
+    }
+
+    fn judge(self, from: From, command: Command, next: Account, answer: Answer) -> Verdict {
+        let who = self.speaker(from);
+        let lacks = self.lacks_say(who, command);
+        if answer != Accepted && !self.is_same(next) {
+            Torn
+        } else if self.touches_without_say(next, who) || (answer == Accepted && lacks) {
+            Wronged
+        } else if answer == Forbidden && !lacks {
+            Overruled
+        } else {
+            Fine
+        }
+    }
+
+    // ─── Steps ───────────────────────────────────────────────────────────────
+
+    // Left out: a second delete of a closing session, which is part 1, and agents that are gone.
+    fn is_asked(self, command: Command) -> Bool {
+        match command {
+            Give(_, to) => all a: Agent { to == Some(a) ==> self.life[a] != Gone },
+            Move(batch, _) => all a in batch { self.life[a] != Gone },
+            Create(batch) => !self.created && all a in batch { self.life[a] != Gone },
+            Delete(a, _) => self.life[a] == Live || self.life[a] == Ended,
+            Patch { drops, .. } => drops ==> self.has_build,
+            _ => true,
+        }
+    }
+
+    action command(self, from: From, command: Command) -> Account {
+        require self.is_asked(command);
+        let (next, answer) = self.apply(self.actor(from, FAULT), command, FAULT);
+        Self { ..next, answer: if KEEPS_ANSWERS { answer } else { Quiet }, verdict: self.judge(from, command, next, answer) }
+    }
+
+    fn after_end(self, a: Agent, life: Life) -> Account {
+        let lost = { r -> if self.roles[r].held == Some(a) { Slot { held: None, last: Some(a) } } else { self.roles[r] } for r: Role };
+        Self { ..self, life: self.life.update(a, life), roles: lost, answer: Quiet }
+    }
+
+    action end(self, a: Agent) -> Account {
+        require EVENTS && (a == Boss || a == Member) && self.life[a] == Live;
+        self.after_end(a, Ended)
+    }
+
+    // The host has closed the tab, and the session has ended. Or it could not.
+    action closed(self, a: Agent, ok: Bool) -> Account {
+        require EVENTS;
+        require let Closing(mode) = self.life[a];
+        if !ok {
+            Self { ..self, life: self.life.update(a, Live), answer: Quiet }
+        } else if mode == Erasing {
+            Self { ..self, life: self.life.update(a, Gone), roles: self.strip({a}), answer: Quiet }
+        } else {
+            self.after_end(a, Ended)
+        }
+    }
+
+    action next(self) -> Account {
+        any {
+            any from in CALLERS { any command in COMMANDS { self.command(from, command) } },
+            any a: Agent { self.end(a) },
+            any a: Agent { any ok: Bool { self.closed(a, ok) } },
+        }
+    }
+
+    fn nobody_is_wronged(self) -> Bool { self.verdict != Wronged }
+    fn nobody_is_overruled(self) -> Bool { self.verdict != Overruled }
+    fn refused_changes_nothing(self) -> Bool { self.verdict != Torn }
+
+    fn one_holder(self) -> Bool {
+        all r: Role { self.roles[r].held == None || self.roles[r].last == None }
+    }
+
+    // Whoever holds a role is in the project and has not ended. Whoever had it last is in the project and has.
+    fn holders_are_members(self) -> Bool {
+        all r: Role {
+            all a: Agent {
+                let is_over = self.life[a] == Ended;
+                (self.roles[r].held == Some(a) ==> self.place[a] == Mine && !is_over && self.life[a] != Gone)
+                    && (self.roles[r].last == Some(a) ==> self.place[a] == Mine && is_over)
+            }
+        }
+    }
+
+    fn the_lead_is_not_deleted(self) -> Bool {
+        all a: Agent { self.roles[Orch].held == Some(a) ==> self.life[a] == Live }
+    }
+
+    // ─── Can it happen at all? Each of these must be broken. ─────────────────
+
+    fn never_resigns(self) -> Bool { !(self.place[Member] == Mine && self.life[Member] == Live && self.roles[Build].held == None) }
+    fn never_moves_itself(self) -> Bool { self.place[Member] != Nowhere }
+    fn never_creates_with_itself(self) -> Bool { self.place[Member] != New || self.place[By] != New }
+    fn never_deletes_itself(self) -> Bool { self.life[Member] != Closing(Archiving) }
+    fn never_hands_over(self) -> Bool { self.roles[Orch].held != Some(Member) }
+    fn never_adopts_orchestrator(self) -> Bool { self.roles[Orch].held != Some(Guest) }
+    fn never_drops(self) -> Bool { self.has_build }
+    fn never_erases_last(self) -> Bool { self.life[Member] != Gone }
 }
 
-model otp_role_authority_edges {
+model account {
     const FAULT = Sound;
-    init = Authority::init;
-    next = Authority::next;
+    const DELETES = 1;
+    const CALLERS = {
+        Viewer, Token, Speaks(Mac, BossTab), Speaks(Linux, BossTab), Speaks(Mac, OldTab),
+        Speaks(Mac, MemberTab), Speaks(Mac, ByTab), Speaks(Linux, FarTab),
+    };
+    const EVENTS = true;
+    const KEEPS_ANSWERS = false;
+    init = Account::init;
+    next = Account::next;
     invariants = [
-        Authority::custom_holder_cannot_transfer,
-        Authority::vacant_role_with_last_holder_protected,
-        Authority::orchestrator_adoption_gated,
-        Authority::create_with_sessions_gated,
-        Authority::batches_are_atomic,
-        Authority::only_current_tab_on_matching_host_has_authority,
-        Authority::erase_ended_protects_last_holder,
+        Account::nobody_is_wronged,
+        Account::nobody_is_overruled,
+        Account::refused_changes_nothing,
+        Account::one_holder,
+        Account::holders_are_members,
+        Account::the_lead_is_not_deleted,
     ];
     deadlock = false;
 }
 
-// ─── Negative Mutants: Overlap (5 mutants) ───────────────────────────────────
-
-model late_failure_unarchives_after_confirmed_archive_and_end {
-    ..otp_delete_overlap;
-    const FAULT = LateFailUnarchivesAfterConfirmedEnd;
-    expect = invariant(Overlap::confirmed_archive_never_reverts);
+// Only the holder speaks, and nothing else happens.
+model alone { ..account; const CALLERS = {Speaks(Mac, MemberTab)}; const EVENTS = false; const KEEPS_ANSWERS = true; }
+model holder_can_resign { ..alone; invariants = [Account::never_resigns]; expect = invariant(Account::never_resigns); }
+model holder_can_move_itself { ..alone; invariants = [Account::never_moves_itself]; expect = invariant(Account::never_moves_itself); }
+model holder_can_create_with_itself { ..alone; invariants = [Account::never_creates_with_itself]; expect = invariant(Account::never_creates_with_itself); }
+model holder_can_delete_itself { ..alone; invariants = [Account::never_deletes_itself]; expect = invariant(Account::never_deletes_itself); }
+model holder_cannot_take_the_lead { ..alone; invariants = [Account::never_hands_over]; }
+model boss_can_hand_over {
+    ..alone;
+    const CALLERS = {Speaks(Mac, BossTab)};
+    invariants = [Account::never_hands_over];
+    expect = invariant(Account::never_hands_over);
+}
+model viewer_can_adopt_an_orchestrator {
+    ..account;
+    const CALLERS = {Viewer};
+    invariants = [Account::never_adopts_orchestrator];
+    expect = invariant(Account::never_adopts_orchestrator);
+}
+model boss_can_drop_a_last_role {
+    ..account;
+    const CALLERS = {Speaks(Mac, BossTab)};
+    invariants = [Account::never_drops];
+    expect = invariant(Account::never_drops);
+}
+model boss_can_erase_a_last_holder {
+    ..account;
+    const CALLERS = {Speaks(Mac, BossTab)};
+    invariants = [Account::never_erases_last];
+    expect = invariant(Account::never_erases_last);
 }
 
-model late_failure_unarchives_after_post_end_archive {
-    ..otp_delete_overlap;
-    const FAULT = LateFailUnarchivesAfterPostEndArchive;
-    expect = invariant(Overlap::confirmed_archive_never_reverts);
-}
-
-model first_failure_unsuspends_while_second_pending {
-    ..otp_delete_overlap;
-    const FAULT = FirstFailUnsuspendsWhilePending;
-    expect = invariant(Overlap::pending_delete_keeps_suspended);
-}
-
-model archive_strips_last_holder {
-    ..otp_delete_overlap;
-    const FAULT = ArchiveStripsLastHolder;
-    expect = invariant(Overlap::archive_never_strips_last_holder);
-}
-
-model unconfirmed_erase_erases_on_end {
-    ..otp_delete_overlap;
-    const FAULT = UnconfirmedEraseErasesOnEnd;
-    expect = invariant(Overlap::unconfirmed_erase_never_erases);
-}
-
-// ─── Negative Mutants: Lost Controls & OTP Edge Cases (9 mutants) ────────────
-
-model holder_can_transfer {
-    ..otp_role_authority_edges;
-    const FAULT = HolderCanTransfer;
-    expect = invariant(Authority::custom_holder_cannot_transfer);
-}
-
-model anybody_can_drop_a_role {
-    ..otp_role_authority_edges;
-    const FAULT = AnybodyCanDropARole;
-    expect = invariant(Authority::vacant_role_with_last_holder_protected);
-}
-
-model suspended_orch_drops_role_on_restore {
-    ..otp_role_authority_edges;
-    const FAULT = SuspendedOrchDropsRoleOnRestore;
-    expect = invariant(Authority::vacant_role_with_last_holder_protected);
-}
-
-model unchecked_orchestrator_adoption {
-    ..otp_role_authority_edges;
-    const FAULT = UncheckedOrchAdoption;
-    expect = invariant(Authority::orchestrator_adoption_gated);
-}
-
-model projects_create_skips_removal_check {
-    ..otp_role_authority_edges;
-    const FAULT = ProjectsCreateSkipsRemovalCheck;
-    expect = invariant(Authority::create_with_sessions_gated);
-}
-
-model partial_batch_move_on_refusal {
-    ..otp_role_authority_edges;
-    const FAULT = PartialBatchOnRefusal;
-    expect = invariant(Authority::batches_are_atomic);
-}
-
-model old_tab_keeps_authority {
-    ..otp_role_authority_edges;
-    const FAULT = OldTabKeepsAuthority;
-    invariants = [Authority::only_current_tab_on_matching_host_has_authority];
-    expect = invariant(Authority::only_current_tab_on_matching_host_has_authority);
-}
-
-model wrong_host_keeps_authority {
-    ..otp_role_authority_edges;
-    const FAULT = WrongHostKeepsAuthority;
-    invariants = [Authority::only_current_tab_on_matching_host_has_authority];
-    expect = invariant(Authority::only_current_tab_on_matching_host_has_authority);
-}
-
-model erase_ended_skips_last_holder_check {
-    ..otp_role_authority_edges;
-    const FAULT = EraseEndedSkipsLastHolderCheck;
-    expect = invariant(Authority::erase_ended_protects_last_holder);
-}
+model holder_can_transfer { ..account; const FAULT = HolderCanTransfer; expect = invariant(Account::nobody_is_wronged); }
+model suspended_has_say { ..account; const FAULT = SuspendedHasSay; expect = invariant(Account::nobody_is_wronged); }
+model restoring_has_say { ..account; const FAULT = RestoringHasSay; expect = invariant(Account::nobody_is_wronged); }
+model anybody_can_drop_a_role { ..account; const FAULT = AnybodyDrops; expect = invariant(Account::nobody_is_wronged); }
+model anybody_can_adopt_an_orchestrator { ..account; const FAULT = AnybodyAdopts; expect = invariant(Account::nobody_is_wronged); }
+model anybody_can_retry_an_adoption { ..account; const FAULT = AnybodyRetries; expect = invariant(Account::nobody_is_wronged); }
+model anybody_can_create_with_a_holder { ..account; const FAULT = AnybodyCreates; expect = invariant(Account::nobody_is_wronged); }
+model anybody_can_erase_a_last_holder { ..account; const FAULT = AnybodyErases; expect = invariant(Account::nobody_is_wronged); }
+model last_is_unprotected { ..account; const FAULT = LastIsUnprotected; expect = invariant(Account::nobody_is_wronged); }
+model old_tab_speaks { ..account; const FAULT = OldTabSpeaks; expect = invariant(Account::nobody_is_wronged); }
+model other_host_speaks { ..account; const FAULT = OtherHostSpeaks; expect = invariant(Account::nobody_is_wronged); }
+// Too strict is also wrong. The first is what 9b43647e had as its rule.
+model holder_cannot_leave { ..account; const FAULT = HolderCannotLeave; expect = invariant(Account::nobody_is_overruled); }
+model ended_archive_needs_say { ..account; const FAULT = EndedArchiveNeedsSay; expect = invariant(Account::nobody_is_overruled); }
+model partial_batch { ..account; const FAULT = PartialBatch; expect = invariant(Account::refused_changes_nothing); }
+model any_target { ..account; const FAULT = AnyTarget; expect = invariant(Account::holders_are_members); }
+model deletes_the_lead { ..account; const FAULT = DeletesTheLead; expect = invariant(Account::the_lead_is_not_deleted); }
