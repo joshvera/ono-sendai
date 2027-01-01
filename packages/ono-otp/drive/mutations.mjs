@@ -10,6 +10,7 @@ export const mutations = {
   viewer_cannot_assign: ["role-changes", 'if (caller === "viewer") return undefined;', ""],
   orchestrator_cannot_assign: ["role-changes", "if (holderOf(before, project, ORCHESTRATOR) === actor.id)", "if (false)"],
   holder_cannot_resign: ["role-changes", "to === null && holderOf", "false && holderOf"],
+  holder_can_transfer: ["role-changes", "to === null && holderOf", "holderOf"],
   suspended_has_a_vote: ["role-changes", "holderOf(before, project, role)", "storedIn(before.projects.get(project)).held.get(role)"],
   suspended_is_unprotected: ["role-changes", "if (session !== undefined && session !== id)", "if ((held.has(role) && holderOf(draft.before, project.id, role) !== id) || (session !== undefined && session !== id))"],
   last_is_unprotected: ["role-changes", "[...held, ...last]", "[...held]"],
@@ -19,6 +20,7 @@ export const mutations = {
   first_failure_restores_roles: ["host", 'if (other.command.name === "agents_delete" && workerOfCommand(other) === worker) {\n            settleDeletes(draft, worker);\n            return undefined;\n          }', ""],
   anybody_can_delete: ["agents", "checkRemoval(draft, project, agentId)", "undefined"],
   anybody_can_archive: ["projects", "checkRemoval(draft, old)", "undefined"],
+  anybody_can_drop_a_role: ["projects", "checkChange(draft, old.id, role, null)", "undefined"],
   // mailbox.spock
   settled_when_busy: ["host", 'const pending = busy(draft, key, state === "typing");', "taken(draft, key, null); const pending = undefined;"],
   old_orchestrator_settles: ["wakes", "recipient(draft.next, unit.mail.target) === session && unit.events.every", "unit.events.every"],
@@ -471,6 +473,171 @@ Object.assign(mutations, {
     "host",
     "    if (pending.confirmed) draft.next.pendingHostCommands = without(draft.next.pendingHostCommands, pending.request);",
     "    void pending;",
+  ],
+  // specs/role-change-otp.spock (part 2: account)
+  account_holder_can_transfer: ["role-changes", "to === null && holderOf", "holderOf"],
+  suspended_has_say: [
+    "role-changes",
+    "holderOf(before, project, ORCHESTRATOR)",
+    "(project !== null && before.projects.has(project) ? storedIn(before.projects.get(project)!).held.get(ORCHESTRATOR) : null)",
+  ],
+  restoring_has_say: [
+    "projects",
+    "const denied = checkChange(draft, old.id, role, null);",
+    "const denied = checkChange({ ...draft, before: { ...draft.before, projects: new Map(draft.before.projects).set(old.id, patched) } }, old.id, role, null);",
+  ],
+  account_anybody_can_drop_a_role: ["projects", "checkChange(draft, old.id, role, null)", "undefined"],
+  anybody_can_adopt_an_orchestrator: ["adoption", "if (orchestrator) {", "if (orchestrator && known) {"],
+  anybody_can_retry_an_adoption: ["adoption", "if (orchestrator) {", "if (orchestrator && !known) {"],
+  anybody_can_create_with_a_holder: [
+    "projects",
+    "const denied = checkRemoval(draft, source, id);",
+    "const denied = projectId !== null && !draft.before.projects.has(projectId) ? undefined : checkRemoval(draft, source, id);",
+  ],
+  anybody_can_erase_a_last_holder: ["agents", 'if (project && (!session.ended || mode === "erase")) {', "if (project && !session.ended) {"],
+  account_last_is_unprotected: ["role-changes", "[...held, ...last]", "[...held]"],
+  old_tab_speaks: [
+    "role-changes",
+    "workerOf(before, caller.tab)",
+    "(before.sessions.get(caller.tab) ?? [...before.sessions.values()].find(({ tabs }) => tabs?.includes(caller.tab)))",
+  ],
+  other_host_speaks: ["role-changes", "actor && actor.host === caller.host && !actor.ended", "actor && !actor.ended"],
+  holder_cannot_leave: ["role-changes", "to === null && holderOf", "false && holderOf"],
+  ended_archive_needs_say: ["agents", 'if (project && (!session.ended || mode === "erase")) {', "if (project) {"],
+  // Refusal with mutated state: allowed entries in a mixed batch leak into `draft.before` even though `refile` returns `forbidden` (`verdict = Torn`).
+  partial_batch: [
+    "projects",
+    `  for (const id of sessions) {
+    const session = draft.next.sessions.get(id);
+    if (!session) return notFound("session", id);
+    const old = session.assignment.projectId;
+    if (old === projectId) continue;
+    if (old !== null) {
+      const source = draft.before.projects.get(old);
+      if (!source) return notFound("project", old);
+      const denied = checkRemoval(draft, source, id);
+      if (denied) return denied;
+    }
+    const watchers = [...draft.next.supervisions.values()].filter(({ worker }) => worker === id);
+    draft.assign(id, assignmentFor(project, []));
+    if (old !== null) {
+      const role = { orchestratorOf: old };
+      unsupervise(draft, ({ worker, target }) => worker === id && sameTarget(target, role));
+      strip(draft, old, id);
+    }
+    const explicit = watchers.length > 0 && watchers.every(({ target }) => "session" in target);
+    if (projectId !== null && !session.ended && !explicit) superviseByRole(draft, id, projectId);
+  }
+  releaseMisdirected(draft);
+  draft.next.revision += 1;
+  return undefined;`,
+    `  let refused: Refusal;
+  let moved = false;
+  for (const id of sessions) {
+    const session = draft.next.sessions.get(id);
+    if (!session) return notFound("session", id);
+    const old = session.assignment.projectId;
+    if (old === projectId) continue;
+    if (old !== null) {
+      const source = draft.before.projects.get(old);
+      if (!source) return notFound("project", old);
+      const denied = checkRemoval(draft, source, id);
+      if (denied) { refused ??= denied; continue; }
+    }
+    moved = true;
+    const watchers = [...draft.next.supervisions.values()].filter(({ worker }) => worker === id);
+    draft.assign(id, assignmentFor(project, []));
+    if (old !== null) {
+      const role = { orchestratorOf: old };
+      unsupervise(draft, ({ worker, target }) => worker === id && sameTarget(target, role));
+      strip(draft, old, id);
+    }
+    const explicit = watchers.length > 0 && watchers.every(({ target }) => "session" in target);
+    if (projectId !== null && !session.ended && !explicit) superviseByRole(draft, id, projectId);
+  }
+  if (refused) {
+    if (moved) {
+      for (const [sid, s] of draft.next.sessions) (draft.before.sessions as Map<string, typeof s>).set(sid, s);
+      for (const [pid, p] of draft.next.projects) (draft.before.projects as Map<string, typeof p>).set(pid, p);
+    }
+    return refused;
+  }
+  releaseMisdirected(draft);
+  draft.next.revision += 1;
+  return undefined;`,
+  ],
+  // Accepted subset: skips denied entries in a mixed batch and commits the allowed subset with `Accepted` (`verdict = Wronged`, not `Torn`).
+  partial_batch_accepted: [
+    "projects",
+    `  for (const id of sessions) {
+    const session = draft.next.sessions.get(id);
+    if (!session) return notFound("session", id);
+    const old = session.assignment.projectId;
+    if (old === projectId) continue;
+    if (old !== null) {
+      const source = draft.before.projects.get(old);
+      if (!source) return notFound("project", old);
+      const denied = checkRemoval(draft, source, id);
+      if (denied) return denied;
+    }
+    const watchers = [...draft.next.supervisions.values()].filter(({ worker }) => worker === id);
+    draft.assign(id, assignmentFor(project, []));
+    if (old !== null) {
+      const role = { orchestratorOf: old };
+      unsupervise(draft, ({ worker, target }) => worker === id && sameTarget(target, role));
+      strip(draft, old, id);
+    }
+    const explicit = watchers.length > 0 && watchers.every(({ target }) => "session" in target);
+    if (projectId !== null && !session.ended && !explicit) superviseByRole(draft, id, projectId);
+  }
+  releaseMisdirected(draft);
+  draft.next.revision += 1;
+  return undefined;`,
+    `  let refused: Refusal;
+  let moved = false;
+  for (const id of sessions) {
+    const session = draft.next.sessions.get(id);
+    if (!session) return notFound("session", id);
+    const old = session.assignment.projectId;
+    if (old === projectId) continue;
+    if (old !== null) {
+      const source = draft.before.projects.get(old);
+      if (!source) return notFound("project", old);
+      const denied = checkRemoval(draft, source, id);
+      if (denied) { refused ??= denied; continue; }
+    }
+    moved = true;
+    const watchers = [...draft.next.supervisions.values()].filter(({ worker }) => worker === id);
+    draft.assign(id, assignmentFor(project, []));
+    if (old !== null) {
+      const role = { orchestratorOf: old };
+      unsupervise(draft, ({ worker, target }) => worker === id && sameTarget(target, role));
+      strip(draft, old, id);
+    }
+    const explicit = watchers.length > 0 && watchers.every(({ target }) => "session" in target);
+    if (projectId !== null && !session.ended && !explicit) superviseByRole(draft, id, projectId);
+  }
+  if (refused && !moved) return refused;
+  releaseMisdirected(draft);
+  draft.next.revision += 1;
+  return undefined;`,
+  ],
+  any_target: [
+    [
+      "projects",
+      'if (session.assignment.projectId !== projectId) return { code: "not_a_member" };',
+      'if (false && session.assignment.projectId !== projectId) return { code: "not_a_member" };',
+    ],
+    [
+      "projects",
+      'if (member !== projectId && member !== null) return { code: "session_in_other_project" };',
+      'if (false && member !== projectId && member !== null) return { code: "session_in_other_project" };',
+    ],
+  ],
+  deletes_the_lead: [
+    "agents",
+    "if (project && storedFor(project, ORCHESTRATOR) === agentId) {",
+    "if (false && project && storedFor(project, ORCHESTRATOR) === agentId) {",
   ],
 });
 

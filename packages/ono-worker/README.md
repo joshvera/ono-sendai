@@ -182,7 +182,7 @@ and `Effect` wherever there is one.
 - The same goes for `continued` and a `hello` that names `continued`.
 - Send `activity` only after a `hello` that names `activity`: which agents in a turn have written to their transcripts since the last one, and how many seconds ago.
   It is no event, and nobody acknowledges it ([RFD 0009](../../docs/rfds/RFD0009-transcript-activity.md)).
-- After a `hello` with `role_changes`, onod can pass a `role_change` for a direct child of a managed tab. It carries `request`, `session`, `project` and `change` (the tool name and arguments). The worker verifies the host, current tab and project again when applying the command. A `role_change_result` with `error: null` means the command was accepted. A lost answer leaves the result unknown. Check the project before trying again. There is no retry on reconnect.
+- After a `hello` with `role_changes`, onod can pass a `role_change` for a direct child of a managed tab. It carries `request`, `session`, `project` and `change` (the tool name and arguments). The worker verifies the host, current tab and project again when applying the command. A `role_change_result` with `error: null` means the command was accepted (for a live `agents_delete` whose host does not answer within 30 seconds, the worker still replies with `error: null` while the delete stays pending; `onod`'s 10-second timeout reports unknown first for `ono mcp handoff`). A lost answer leaves the result unknown. Check the project before trying again. There is no retry on reconnect.
 - Send `found`, `adopt` and `renamed` only after a `hello` that names `adopt` or `names`. `found` is the whole list of agents that a person started and nobody
   has adopted, on each connection and after each change. `adopt` is `ono adopt`, and `adopt_result` its answer: `error` is `null` once the agent is registered, and the host command
   `agents_adopt` follows ([RFD 0003](../../docs/rfds/RFD0003-tab-adoption-and-rename-sync.md)).
@@ -223,8 +223,8 @@ The ping is as above. Nothing that happens on this connection changes whether th
 - **An alarm that is overdue is set again** by the next input, and `alarm()` asks for another one a minute later if it fails. The runtime gives up on an alarm after
   seven failures and tells nobody ([measurements](../../docs/research/2026-12-23-durable-object-alarms.md)).
 - **After a crash or a deploy every host is offline** until it connects again. After hibernation the connections are still there.
-- **A tool call waits for the host**: 30 seconds for an open, a delete or a new configuration, 15 for a `turn`, 10 for a stop. After that it answers with what is
-  known: the session as `starting`, the submission as queued, the stop as `uncertain`. The request itself stays in force.
+- **A tool call waits for the host**: 30 seconds for an open, an adoption, a delete or a new configuration, 15 for a `turn`, 10 for a stop. After that it answers with what is
+  known: the session as `starting` for opens and adoptions, `archived` (or `{}` for `erase`, and `error: null` on `role_change_result`) for a live delete, the session as-is for a configuration, the submission as queued, the stop as `uncertain`. The request itself stays in force — for a live delete that timed out, a late failure from `onod` unarchives the session and restores its suspended roles. Ended `agents_delete` calls emit no host command and return at once without waiting on earlier live deletes; idempotent replays of `agents_create`, `agents_adopt`, and `agents_wake` join any in-flight unconfirmed command.
 - Questions from `elicitation_create` are not stored. They end with the call that asked.
 - **An answer with text from a transcript is checked again on its way out.** The Worker in front asks once more who is calling, and sends no text to someone whose sign-in ended during the read.
   A token that was just taken out of `ONO_ACCESS` may still get the answer to a read that had begun.

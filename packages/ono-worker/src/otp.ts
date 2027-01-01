@@ -1,7 +1,7 @@
 // ono-otp's query and command interface over one account. Commands that a host has to carry out wait
 // for its answer, for a while. The state keeps what was asked, so giving up waiting loses nothing.
 import type {
-  Command, Commands, ContractError, HistoryPage, HostResult, Otp, Queries, Result, ShownProject, State, Stop, Submission,
+  Command, Commands, ContractError, HistoryPage, HostCommand, HostResult, Otp, Queries, Result, ShownProject, State, Stop, Submission,
 } from "ono-otp/contract";
 import { shown } from "ono-otp/holders";
 import * as queries from "ono-otp/queries";
@@ -9,6 +9,8 @@ import { waitsOn } from "ono-otp/queued";
 import { ownerOf, workerOfCommand } from "ono-otp/tabs";
 import type { Applied, Machine } from "#worker/machine";
 import type { Answer } from "#worker/protocol";
+
+type WaitedHostCommand = Pick<HostCommand, "request" | "session" | "command">;
 
 type Handlers<T extends Record<keyof T, { args: unknown; value: unknown }>> = {
   [K in keyof T]: (args: T[K]["args"]) => Result<T[K]["value"]> | Promise<Result<T[K]["value"]>>;
@@ -110,7 +112,7 @@ export class AccountOtp implements Otp {
       if (!applied.ok) return applied;
       const { response } = applied.value;
       if (!response || !("session" in response) || !("created" in response)) return no({ code: "unavailable", reason: "No session was created." });
-      const failed = await this.#hostAnswer(response.session.id, "agents_create");
+      const failed = await this.#hostAnswer(this.#replayHostCommand(applied.value, response.session.id, "agents_create"));
       if (failed) return failed;
       return ok({ ...response, session: this.#state.sessions.get(response.session.id) ?? response.session });
     },
@@ -119,7 +121,7 @@ export class AccountOtp implements Otp {
       if (!applied.ok) return applied;
       const { response } = applied.value;
       if (!response || !("adopted" in response)) return no({ code: "unavailable", reason: "Nothing was adopted." });
-      const failed = await this.#hostAnswer(args.agentId, "agents_adopt");
+      const failed = await this.#hostAnswer(this.#replayHostCommand(applied.value, args.agentId, "agents_adopt"));
       if (failed) return failed;
       const session = this.#session(args.agentId);
       return session.ok ? ok({ ...response, session: session.value }) : session;
@@ -131,7 +133,7 @@ export class AccountOtp implements Otp {
       const open = [...applied.value.state.sessions.values()]
         .find(({ resumedFrom, ended }) => resumedFrom === args.agentId && !ended);
       const id = applied.value.before.sessions.get(args.agentId)?.ended ? open?.id ?? args.agentId : args.agentId;
-      return await this.#hostAnswer(id, "agents_wake") ?? this.#session(id);
+      return await this.#hostAnswer(this.#replayHostCommand(applied.value, id, "agents_wake")) ?? this.#session(id);
     },
     agents_update: args => {
       const applied = this.#run({ name: "agents_update", args });
@@ -140,12 +142,12 @@ export class AccountOtp implements Otp {
     agents_configure: async args => {
       const applied = this.#run({ name: "agents_configure", args });
       if (!applied.ok) return applied;
-      return await this.#hostAnswer(args.agentId, "agents_configure") ?? this.#session(args.agentId);
+      return await this.#hostAnswer(this.#emittedHostCommand(applied.value, "agents_configure")) ?? this.#session(args.agentId);
     },
     agents_delete: async args => {
       const applied = this.#run({ name: "agents_delete", args });
       if (!applied.ok) return applied;
-      return await this.#hostAnswer(args.agentId, "agents_delete") ?? ok(undefined);
+      return await this.#hostAnswer(this.#emittedHostCommand(applied.value, "agents_delete")) ?? ok(undefined);
     },
 
     agents_prompt: async args => {
@@ -207,18 +209,32 @@ export class AccountOtp implements Otp {
     return project.ok ? ok(shown(applied.value.state, project.value)) : project;
   }
 
-  /** Waits for the host_result of a command just sent. Only a failure is returned. */
-  async #hostAnswer(worker: string, name: Command["name"]): Promise<{ ok: false; error: ContractError } | null> {
-    const pending = [...this.#state.pendingHostCommands.values()]
-      .findLast(other => workerOfCommand(other) === worker && other.command.name === name && !other.confirmed);
+  /** The host_command emitted by this transition for `name`, if any. */
+  #emittedHostCommand(applied: Applied, name: HostCommand["command"]["name"]): WaitedHostCommand | undefined {
+    return applied.effects.find(
+      (effect): effect is HostCommand => effect.type === "host_command" && effect.command.name === name,
+    );
+  }
+
+  /** The host_command emitted by this transition, or an in-flight unconfirmed one that an idempotent replay joins. */
+  #replayHostCommand(applied: Applied, worker: string, name: HostCommand["command"]["name"]): WaitedHostCommand | undefined {
+    return this.#emittedHostCommand(applied, name)
+      ?? [...this.#state.pendingHostCommands.values()]
+        .findLast(other => workerOfCommand(other) === worker && other.command.name === name && !other.confirmed);
+  }
+
+  /** Waits for the host_result of a specific command. Only a failure is returned; on timeout the command stays pending. */
+  async #hostAnswer(pending: WaitedHostCommand | undefined): Promise<{ ok: false; error: ContractError } | null> {
     if (!pending) return null;
     const result = await this.#machine.until<HostResult>(
       // It names the tab that the command was sent with. ono-otp ignores one that names another, so it must not count here either.
       input => {
         if (input.type === "host_result" && input.request === pending.request && input.session === pending.session) return input.result;
-        // Only an adoption is given up without an answer.
-        return this.#state.pendingHostCommands.has(pending.request) ? undefined
-          : { type: "failed", reason: "The machine is connected with an ono that is too old to adopt an agent. Update it there." };
+        // Only an adoption is given up without an answer when an older onod connects.
+        if (pending.command.name === "agents_adopt" && !this.#state.pendingHostCommands.has(pending.request)) {
+          return { type: "failed", reason: "The machine is connected with an ono that is too old to adopt an agent. Update it there." };
+        }
+        return undefined;
       }, HOST_WAIT_MS);
     return result?.type === "failed" ? no({ code: "unavailable", reason: result.reason }) : null;
   }
