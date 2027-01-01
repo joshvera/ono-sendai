@@ -46,10 +46,10 @@ Each is a model that fails today.
 |---|---|
 | `shipped` in `role-change-otp` | A confirmed archive is kept until every other delete of that session has its answer. See below |
 | `archive_waits_for_another` in `role-change-worker` | `agents_delete` waits only for a command that this very call has sent, and that is in the effects of its step |
-| `tab_before_hello` in `role-change-protocol` | `Request::ChangeRole` waits for the tab, then for hello, and only then asks `reader()`. All of it shares one limit of 10 s |
-| `poses_for_nobody` in `role-change-protocol` | It looks whether the client has gone right before it poses, also if hello was there already |
+| `tab_before_hello` in `role-change-protocol` | `Request::ChangeRole` waits for the tab, then for hello, and only then asks `reader()`. All of it shares one 10 s budget (`WORKER_ANSWERS`, strictly below the worker's 30 s `HOST_WAIT_MS` delete timeout — not `adapter_limits().with_ono` = 50 s). **Implemented in `crates/onod/src/daemon.rs`.** |
+| `poses_for_nobody` in `role-change-protocol` | `ask_worker` checks `gone(stream)` and `!has_time()` **under the engine lock** inside `change(shared, \|engine\| ...)` right before `engine.pose(question)`, also when hello was there already. Eliminates the lock-wait race window. **Implemented in `crates/onod/src/daemon.rs`.** |
 
-For the last two, main has the form already: `ready()` and `ask()` in `daemon/inbox.rs`, with `worker_clock`.
+For the last two, main's `daemon/inbox.rs::ready()` gives the structure (`wait_for_tab`, then `wait_for_hello` + `gone` with `worker_clock`), while `Request::ChangeRole` keeps the 10 s `WORKER_ANSWERS` budget (not `with_ono` = 50 s) so the post-pose wait stays strictly below `otp.ts`'s `HOST_WAIT_MS` (30 s).
 
 ### A certain archive stays
 
@@ -100,8 +100,8 @@ None exists. Every mutant changes one expression of the source, and each of thos
 | `packages/ono-otp/drive/role-account.mjs`, model `account` | `transition` with a real `caller`, two hosts, a resumed tab | The tabs and the host | Of `role-changes.ts`: who holds (`suspended_has_say`, `restoring_has_say`), `to === null` (`holder_can_transfer`, `holder_cannot_leave`), `workerOf` (`old_tab_speaks`), the host (`other_host_speaks`), `...last` (`last_is_unprotected`). Of `projects.ts`: `refile`, and the check of a dropped role. Of `adoption.ts` and `agents.ts`: the check of an adoption, of its retry and of an erase |
 | `packages/ono-worker/drive/role-changes.mjs`, model `worker` | The Worker in Miniflare, as `test/support/worker.mjs` bundles it, with `breaking.mjs` | Two onods, the viewer and a token | Of `access.ts` and `account.ts`: the caller of `/mcp`, `#workerOn`, `ended`, the project in `current()`, the four answers of `here()`, the caller that is passed on. Of `protocol.ts`: the list of tools. Of `otp.ts`: the three about the answer to a delete |
 | The same with `--wait`, model `yields` | The same Worker with an awaited wait before the transition | Also a handover, a resumed tab and a new connection meanwhile | `current()`, `retired`, `here()` and the caller, each taken before the wait |
-| `crates/onod/examples/role_change.rs`, model `call` | The daemon, over its IPC socket. Base: main's `record_calls.rs` and `tests/common/served.rs` | The worker's end of the WebSocket, the tab in Rex, the client, and `WorkerClock` | In `crates/onod/drive/mutant.mjs`: the order of hello and `reader()`, the two looks at the client, the wait for the tab, `is_sent`, the three places that say "unknown", `forget_question`, the features that end with a connection, the feature's name, the missing `error` |
-| `crates/ono/drive/role-change-mcp.mjs`, model `call` cut down to what the client sees | `ono mcp handoff` over stdio. Base: main's `record-mcp.mjs` | onod's socket | A lost answer that is no longer unknown, a second try, a cancel that leaves the socket open |
+| `crates/onod/drive/role-change.spock` + `crates/onod/examples/role_change.rs` (**implemented**) | The daemon, over its IPC socket, with `RexServer`, fake WebSocket worker, and paused `WorkerClock` | The worker's end of the WebSocket, the tab in Rex, the client, and `WorkerClock` | All 15 `onod` mutants in `crates/onod/drive/mutant.mjs`: `tab_before_hello`, `skips_tab_wait`, `poses_for_nobody`, `missing_error_is_done`, `missing_error_is_refusal`, `lost_is_refusal`, `timeout_is_refusal`, `replays`, `sends_twice`, `forgets_nothing`, `keeps_features`, `inbox_is_enough`, `needs_inbox`, `asks_for_strangers`, `reuses_request` |
+| `crates/ono/drive/role-change-mcp.spock` + `crates/ono/drive/role-change-mcp.mjs` (**implemented**) | `ono mcp handoff` over stdio. Base: main's `record-mcp.mjs` | onod's socket | All 4 `ono` mutants in `crates/onod/drive/mutant.mjs`: `cancel_stays_open`, `unknown_is_refusal` (`crates/ono/src/mcp_server.rs` `if changing \|\| writing`), `hangup_is_refusal`, `retries_after_hangup` |
 
 - The models that are driven set `KEEPS_ANSWERS`.
 - In each, the driver works out the verdict itself from what it reads before and after, and who it let speak. It never copies the model's.
@@ -118,7 +118,7 @@ Compared with `61bc00b6`. Nothing was rebased.
 
 - Five files conflict: `ono-harnesses/src/lib.rs`, `ono-harnesses/src/report.rs`, `ono/src/mcp_server.rs`, `onod/src/engine/deciding.rs` and `onod/src/ipc.rs`. All three specs and this note are new there.
 - Keep main's launch of Codex and its `vouch`, which leaves `change_role` out already.
-- Take the limits and the clock from main's `ready()`. A role change then shares them with the inbox and the records.
+- Take the wait structure and `worker_clock` from main's `ready()`, while keeping `WORKER_ANSWERS` (10 s) as the single total budget for `Request::ChangeRole` (rather than `adapter_limits().with_ono` = 50 s) so the post-pose reply wait stays strictly below `otp.ts`'s `HOST_WAIT_MS` (30 s). Check `gone(stream)` and `!has_time()` inside `ask_worker`'s `change(shared, |engine| ...)` engine-lock critical section right before `engine.pose(question)`.
 - `hello` has one feature more there, `records`. It is independent of `role_changes` in both directions, as the inbox is here (`inbox_is_enough`, `needs_inbox`).
 - Main forgets every confirmed archive, and its first failure restores. So the whole of part 1 is a change there.
 - `tools/spock/discover.mjs` on main throws for a spec that has neither a `test` nor an entry in `designOnly`. At the rebase, each of the three needs one, until its drive is there.
@@ -135,7 +135,7 @@ Spock 0.21.0, built from `74bd177d1e5e6f3e5429b30f288bd98eb78ea900`, and the rep
 
 - "Fail as expected" are the witnesses that something can happen, and the negative controls. Each fails on the property that it names.
 - `account`, `worker` and `yields` do not keep the last answer in the state (`KEEPS_ANSWERS`), nor does the worker keep renames. Both are judged in the step, and nothing reads them later. No bound was made smaller. **A drive has to keep them.**
-- 33 more single changes to the intact models, none of them a named fault, were tried by hand: 32 are caught. The one that is not leaves a question open in a daemon that has died, where nothing can answer it.
+- 33 more single changes to the intact models, none of them a named fault, were tried by hand: 32 are caught. The one that was not (removing `queued: false` from `let down = ...` in `Daemon::hangs_up`) is a no-op mutation for `FAULT == Sound`, because `down.told(Unsure)` (`specs/role-change-protocol.spock:138`) immediately resets `queued: self.call.queued && FAULT == ForgetsNothing` (`false`). Moreover, `hangs_up()` does not prevent subsequent `connects()` steps, so a real fault that keeps `queued: true` past `hangs_up()` (`told()` / `ForgetsNothing`) allows `connects()` -> `is_sent()` after `phase == Ended` and is caught by `nothing_is_sent_after_the_end`. There is no invariant gap.
 - The prototype of part 1 followed the model `deletes` in 150 random runs of 14 steps, and the code at `1a55ec90` diverged from it. That was a scratch driver, and is no drive of this repo.
 - **Not checked:** the code of the other three changes, which does not exist yet, and every drive in the table above.
 

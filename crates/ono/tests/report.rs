@@ -753,6 +753,68 @@ fn a_role_call_can_name_neither_its_caller_nor_an_unrelated_tool_and_is_never_re
 }
 
 #[test]
+fn role_change_rejects_missing_or_null_fields_and_preserves_uncertain_without_status_probe() {
+    let mut mcp = Mcp::serving("handoff");
+    for (id, bad) in [
+        (1, json!({"arguments": {}})),
+        (2, json!({"name": "projects_role"})),
+        (3, json!({"name": null, "arguments": {}})),
+        (4, json!({"name": "projects_role", "arguments": null})),
+        (
+            5,
+            json!({"name": "projects_role", "arguments": {}, "host": "mac"}),
+        ),
+    ] {
+        mcp.say(&reads(id, "change_role", bad));
+        let (failed, text) = mcp.told(id);
+        assert!(failed, "{id}: {text}");
+        assert!(text.starts_with("Nothing was written."), "{id}: {text}");
+    }
+    mcp.nobody_asks_onod();
+
+    // Valid call without `_meta` vouch sends `Request::ChangeRole` directly (no `Request::Status` probe).
+    let change = json!({
+        "name": "projects_orchestrate",
+        "arguments": {"projectId": "forecast", "session": "mac:next"},
+    });
+    for (id, reply) in [
+        (
+            6,
+            Some(Response::Error {
+                message: ipc::ROLE_UNCERTAIN.into(),
+            }),
+        ),
+        (7, Some(Response::NotApproved)),
+    ] {
+        mcp.say(&reads(id, "change_role", change.clone()));
+        let socket = mcp.accept();
+        let request: Request = Receiver::new(&socket).receive().unwrap().unwrap();
+        assert!(
+            matches!(request, Request::ChangeRole { .. }),
+            "expected direct ChangeRole without Status probe, got {request:?}"
+        );
+        if let Some(reply) = reply {
+            ipc::send(&socket, &reply).unwrap();
+        }
+        let (failed, text) = mcp.told(id);
+        assert!(failed);
+        assert_eq!(text, ipc::ROLE_UNCERTAIN, "{id}: {text}");
+    }
+    mcp.nobody_asks_onod();
+
+    // When onod is absent, `change_role` returns a definite refusal ("Nothing was written.").
+    std::fs::remove_file(&mcp.socket).unwrap();
+    mcp.say(&reads(8, "change_role", change));
+    let (failed, text) = mcp.told(8);
+    std::fs::write(&mcp.socket, b"").unwrap();
+    assert!(failed);
+    assert!(
+        text.starts_with("Nothing was written. Cannot reach onod"),
+        "{text}"
+    );
+}
+
+#[test]
 fn the_server_for_handoffs_separates_reads_from_writes() {
     let mut mcp = Mcp::serving("handoff");
     let params = json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {}});

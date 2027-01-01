@@ -500,4 +500,34 @@ mod tests {
         assert!(matches!(said.receive(), Ok(Some(Request::Status))));
         assert_eq!(said.patience(), Patience::GaveUp);
     }
+
+    #[test]
+    fn role_change_rejects_missing_null_extra_and_unlisted_fields() {
+        for name in [
+            "projects_orchestrate",
+            "projects_role",
+            "projects_move",
+            "projects_create",
+            "projects_update",
+            "agents_delete",
+        ] {
+            let raw = format!(r#"{{"name":"{name}","arguments":{{}}}}"#);
+            assert!(serde_json::from_str::<RoleChange>(&raw).is_ok(), "{raw}");
+        }
+        for bad in [
+            r#"{"arguments":{}}"#,
+            r#"{"name":"projects_role"}"#,
+            r#"{"name":null,"arguments":{}}"#,
+            r#"{"name":"projects_role","arguments":null}"#,
+            r#"{"name":"projects_role","arguments":{},"session":"mac:a"}"#,
+            r#"{"name":"projects_role","arguments":{},"host":"mac"}"#,
+            r#"{"name":"projects_role","arguments":{},"caller":{"host":"mac","tab":"a"}}"#,
+            r#"{"name":"agents_prompt","arguments":{}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<RoleChange>(bad).is_err(),
+                "must reject invalid RoleChange: {bad}"
+            );
+        }
+    }
 }

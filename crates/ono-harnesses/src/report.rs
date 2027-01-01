@@ -296,3 +296,53 @@ fn edit_rules(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_vouch_hook_covers_handoff_writes_and_excludes_change_role() {
+        let [(_, mcp_config), (_, settings)] = claude_arguments("/usr/local/bin/ono");
+        let mcp_config: Value = serde_json::from_str(&mcp_config).unwrap();
+        assert_eq!(
+            mcp_config["mcpServers"]["ono_handoff"],
+            json!({"command": "/usr/local/bin/ono", "args": ["mcp", "handoff"]})
+        );
+
+        let settings: Value = serde_json::from_str(&settings).unwrap();
+        let hooks = settings["hooks"]["PreToolUse"].as_array().unwrap();
+        let vouch = hooks
+            .iter()
+            .find(|entry| entry["matcher"].as_str() != Some(CLAUDE_TOOL))
+            .expect("vouch PreToolUse hook entry");
+        let matcher = vouch["matcher"].as_str().unwrap();
+        let listed = matcher
+            .strip_prefix("^mcp__ono_handoff__(")
+            .and_then(|s| s.strip_suffix(")$"))
+            .expect("anchored ono_handoff write matcher");
+        let tools: Vec<_> = listed.split('|').collect();
+        for write in [
+            "record",
+            "offer",
+            "accept",
+            "decline",
+            "result",
+            "close",
+            "challenge",
+            "answer",
+            "deliver",
+        ] {
+            assert!(tools.contains(&write), "missing vouch tool {write}");
+        }
+        assert!(
+            !tools.contains(&"change_role"),
+            "vouch hook must leave change_role out: {matcher}"
+        );
+        assert_eq!(
+            vouch["hooks"][0]["args"],
+            json!(["hook", "--harness", "claude", "--event", "PreToolUse"])
+        );
+        assert_eq!(vouch["hooks"][0]["onFailure"], "block");
+    }
+}

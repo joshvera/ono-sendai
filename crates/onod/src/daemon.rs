@@ -378,33 +378,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             };
             ipc::send(stream, &response)
         }
-        Request::ChangeRole { change } => {
-            // The same direct process check as a handoff read. There is no store, signing hook
-            // or claim of main-agent identity here. The trust boundary is the tab (RFD 0018).
-            wait_for_tab(shared, &caller)?;
-            let reader = shared.engine()?.reader(&caller);
-            let response = match reader {
-                Err(why) => Response::Error {
-                    message: why.to_string(),
-                },
-                Ok(reader) => {
-                    let question = Question::RoleChange {
-                        session: reader.session,
-                        project: reader.project,
-                        change,
-                    };
-                    let until = shared.worker_clock.now() + WORKER_ANSWERS;
-                    match ask_worker(shared, stream, question, Some(until))? {
-                        Ok(Told::RoleChanged) => Response::Done,
-                        Ok(_) => Response::Error {
-                            message: ipc::ROLE_UNCERTAIN.into(),
-                        },
-                        Err(message) => Response::Error { message },
-                    }
-                }
-            };
-            ipc::send(stream, &response)
-        }
+        Request::ChangeRole { change } => change_role(shared, stream, &caller, change),
         Request::Inbox { read } => inbox::read(shared, stream, &caller, read),
         Request::InboxWrite { sign, entry } => inbox::write(shared, stream, &caller, sign, *entry),
         Request::Record { sign, proposal } => {
@@ -624,6 +598,56 @@ fn adopt(
     Ok(Err("nobody waits for it".into()))
 }
 
+/// The same direct process check as a handoff read. There is no store, signing hook
+/// or claim of main-agent identity here. The trust boundary is the tab (RFD 0018).
+/// Tab wait, hello wait, and worker reply share one 10 s budget (`WORKER_ANSWERS`,
+/// strictly below the worker's 30 s `HOST_WAIT_MS` delete timeout).
+fn change_role(
+    shared: &Shared,
+    stream: &UnixStream,
+    caller: &Caller,
+    change: ipc::RoleChange,
+) -> io::Result<()> {
+    let until = shared.worker_clock.now() + WORKER_ANSWERS;
+    wait_for_tab(shared, caller)?;
+    let waiting = || shared.worker_clock.now() < until && !gone(stream);
+    if !wait_for_hello(shared, waiting)? || shared.worker_clock.now() >= until {
+        if gone(stream) {
+            return Ok(());
+        }
+        return ipc::send(
+            stream,
+            &Response::Error {
+                message: "the time for this call was over".into(),
+            },
+        );
+    }
+    let reader = shared.engine()?.reader(caller);
+    let response = match reader {
+        Err(why) => Response::Error {
+            message: why.to_string(),
+        },
+        Ok(reader) => {
+            let question = Question::RoleChange {
+                session: reader.session,
+                project: reader.project,
+                change,
+            };
+            match ask_worker(shared, stream, question, Some(until))? {
+                Ok(Told::RoleChanged) => Response::Done,
+                Ok(_) => Response::Error {
+                    message: ipc::ROLE_UNCERTAIN.into(),
+                },
+                Err(message) => Response::Error { message },
+            }
+        }
+    };
+    if gone(stream) {
+        return Ok(());
+    }
+    ipc::send(stream, &response)
+}
+
 /// For `ono settle`, and for what an agent reads of a task. `until` is when the whole call has to be over, if it has an end.
 fn ask_worker(
     shared: &Shared,
@@ -646,7 +670,15 @@ fn ask_worker(
             "the worker did not answer in time, so it is not known whether the prompt was settled: run this again"
         }
     };
-    let request = match change(shared, |engine| engine.pose(question))? {
+    let request = match change(shared, |engine| {
+        if gone(stream) {
+            return Ok(Err("nobody waits for the answer".into()));
+        }
+        if !has_time() {
+            return Ok(Err("the time for this call was over".into()));
+        }
+        engine.pose(question)
+    })? {
         Ok(request) => request,
         Err(message) => return Ok(Err(message)),
     };

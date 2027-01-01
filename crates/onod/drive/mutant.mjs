@@ -24,6 +24,7 @@ const files = {
   deciding: "crates/onod/src/engine/deciding.rs",
   daemon: "crates/onod/src/daemon.rs",
   connection: "crates/onod/src/worker/connection.rs",
+  wire: "crates/onod/src/worker/wire.rs",
   worker: "crates/onod/src/worker/mod.rs",
   engine: "crates/onod/src/engine.rs",
   link: "crates/onod/src/link.rs",
@@ -76,6 +77,48 @@ const files = {
 };
 // [module, unique expression, replacement]
 const rules = {
+  // RFD 0018 §4, role-change protocol (crates/onod/drive/role-change.spock and crates/ono/drive/role-change-mcp.spock).
+  tab_before_hello: ["daemon", `    if !wait_for_hello(shared, waiting)? || shared.worker_clock.now() >= until {
+        if gone(stream) {
+            return Ok(());
+        }
+        return ipc::send(
+            stream,
+            &Response::Error {
+                message: "the time for this call was over".into(),
+            },
+        );
+    }
+    let reader = shared.engine()?.reader(caller);`, `    let reader = shared.engine()?.reader(caller);
+    if reader.is_ok() && (!wait_for_hello(shared, waiting)? || shared.worker_clock.now() >= until) {
+        if gone(stream) {
+            return Ok(());
+        }
+        return ipc::send(
+            stream,
+            &Response::Error {
+                message: "the time for this call was over".into(),
+            },
+        );
+    }`],
+  skips_tab_wait: ["daemon", "    let until = shared.worker_clock.now() + WORKER_ANSWERS;\n    wait_for_tab(shared, caller)?;", "    let until = shared.worker_clock.now() + WORKER_ANSWERS;"],
+  poses_for_nobody: ["daemon", "    let request = match change(shared, |engine| {\n        if gone(stream) {", "    let request = match change(shared, |engine| {\n        if false && gone(stream) {"],
+  timeout_is_refusal: ["daemon", "        Question::RoleChange { .. } => ipc::ROLE_UNCERTAIN,", "        Question::RoleChange { .. } => \"the time for this call was over\","],
+  forgets_nothing: ["daemon", "    shared.engine()?.forget_question(&request);", "    let _ = &request;"],
+  missing_error_is_done: ["wire", "        #[serde(deserialize_with = \"Option::deserialize\")]\n        error: Option<String>,", "        #[serde(default)]\n        error: Option<String>,"],
+  missing_error_is_refusal: ["connection", "                Err(error) => {\n                    // Without its text, which can be somebody's prompt.", "                Err(error) => {\n                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text)\n                        && v.get(\"type\").and_then(|t| t.as_str()) == Some(\"role_change_result\")\n                        && v.get(\"error\").is_none()\n                        && let Some(req) = v.get(\"request\").and_then(|r| r.as_str())\n                    {\n                        return orders.send(Heard::Message(Box::new(WorkerMessage::RoleChangeResult { request: req.to_owned(), error: Some(\"missing error\".into()) }))).map_err(|_| End::Stopping);\n                    }\n                    // Without its text, which can be somebody's prompt."],
+  lost_is_refusal: ["deciding", "                    Question::RoleChange { .. } => crate::ipc::ROLE_UNCERTAIN,", "                    Question::RoleChange { .. } => \"onod is not connected to a worker\","],
+  replays: ["deciding", "        for posed in self.questions.posed.values_mut() {\n            posed.told.get_or_insert_with(|| {", "        for posed in self.questions.posed.values_mut() {\n            if matches!(posed.question, Question::RoleChange { .. }) { posed.is_sent = false; continue; }\n            posed.told.get_or_insert_with(|| {"],
+  sends_twice: ["deciding", "            .map(|(request, posed)| {\n                posed.is_sent = true;", "            .map(|(request, posed)| {\n                if !matches!(posed.question, Question::RoleChange { .. }) { posed.is_sent = true; }"],
+  keeps_features: ["deciding", "        self.questions.takes_role_changes = false;", "        let _ = self.questions.takes_role_changes;"],
+  reuses_request: ["deciding", "        if let Some(posed) = self.questions.posed.get_mut(request) {", "        if let Some(posed) = self.questions.posed.values_mut().next() {"],
+  inbox_is_enough: ["connection", "engine.worker_takes_role_changes(features.iter().any(|f| f == \"role_changes\"));", "engine.worker_takes_role_changes(features.iter().any(|f| f == \"role_changes\" || f == \"inbox\"));"],
+  needs_inbox: ["connection", "engine.worker_takes_role_changes(features.iter().any(|f| f == \"role_changes\"));", "engine.worker_takes_role_changes(features.iter().any(|f| f == \"role_changes\") && features.iter().any(|f| f == \"inbox\"));"],
+  asks_for_strangers: ["handoff", "    if !session.is_managed() {\n        return Err(Refused::NotAdopted);\n    }", "    if false && !session.is_managed() {\n        return Err(Refused::NotAdopted);\n    }"],
+  cancel_stays_open: ["mcp", "            let _ = stream.shutdown(Shutdown::Both);\n        }\n    }", "            let _ = stream;\n        }\n    }"],
+  unknown_is_refusal: ["mcp", "            Ok(Some(Response::Error { message })) if changing || writing => Err(message),", "            Ok(Some(Response::Error { message })) if writing => Err(message),"],
+  hangup_is_refusal: ["mcp", "            _ if changing => Err(ipc::ROLE_UNCERTAIN.into()),", "            Ok(Some(_)) if changing => Err(ipc::ROLE_UNCERTAIN.into()),"],
+  retries_after_hangup: ["mcp", "        let answer = exchange();", "        let mut answer = exchange();\n        if changing && matches!(answer, Ok(None) | Err(_)) {\n            if let Ok(retry) = UnixStream::connect(&self.socket) {\n                let _ = ipc::send(&retry, request);\n                answer = Receiver::new(&retry).receive();\n            }\n        }"],
   // RFD 0016 §9. Host commitments, recovery and launch.
   waits_for_features: ["inboxCalls","wait_for_hello(shared, waiting)? && waiting()","waiting()"],
   keeps_offline_sign: ["inboxCalls","Ok(_) if !engine.records_available() => {","Ok(_) if !engine.records_available() => { let _ = engine.writer(caller, sign)?;"],
@@ -705,7 +748,7 @@ function put(path, data) {
   if (!existsSync(to) || read(to) !== data) writeFileSync(to, data);
 }
 // These are of commands of "ono" with onod, so they need a copy of both.
-const isOfOno = ["settle", "approval", "record_mcp"].includes(model);
+const isOfOno = ["settle", "approval", "record_mcp", "role_change_mcp"].includes(model);
 put("Cargo.toml", read("Cargo.toml").replace(/^members = .*$/m, 'members = ["crates/onod"' + (isOfOno ? ', "crates/ono"' : "") + ']\nexclude = ["crates/ono-harnesses"]'));
 put("Cargo.lock", read("Cargo.lock"));
 const target = files[moduleName];
@@ -758,16 +801,21 @@ if (isOfOno) {
     .replace('name = "ono"', 'name = "ono-' + fault + '"')
     .replace(/^onod = .*$/m, 'onod = { package = "' + pkg + '", path = "../onod" }'));
   tree("crates/ono/src").forEach(path => copy(path));
-  if (model === "record_mcp") {
+  if (model === "record_mcp" || model === "role_change_mcp") {
     const command = "ono-" + fault;
     const targetDir = resolve("target/onod-drive/build");
     const built = spawnSync("cargo", ["build", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
       "--target-dir", targetDir, "-p", command, "--bin", command], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: "-Awarnings" } });
     if (built.status !== 0) process.exit(built.status ?? 1);
-    const result = spawnSync(process.execPath, ["crates/ono/drive/record-mcp.mjs", resolve(targetDir, "debug", command)], { stdio: "inherit" });
+    const script = model === "record_mcp" ? "crates/ono/drive/record-mcp.mjs" : "crates/ono/drive/role-change-mcp.mjs";
+    const result = spawnSync(process.execPath, [script, resolve(targetDir, "debug", command)], { stdio: "inherit" });
     process.exit(result.status ?? 1);
   }
   copy("crates/ono/examples/" + (model === "settle" ? "settle" : "handoff_approval") + ".rs", "crates/ono/examples/" + example + ".rs");
+} else if (model.startsWith("role_change_")) {
+  copy("crates/onod/examples/role_change.rs", "crates/onod/examples/" + example + ".rs");
+  copy("crates/onod/tests/common/machine.rs");
+  copy("crates/onod/tests/common/rex_server.rs");
 } else if (["rex_answers", "close_answers", "key_breaks"].includes(model)) {
   copy("crates/onod/examples/rex_answers.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/rex_peer.rs");
@@ -809,7 +857,8 @@ if (isOfOno) {
 } else copy("crates/onod/examples/" + (["open", "names", "rename", "restart", "background", "resting", "many_closed", "late_hook", "freeing", "orchestrator_autocompact", "report_tool", "ws_backpressure"].includes(model) ? model : model === "launch_policy" ? "orchestrator_autocompact" : ["agy_start", "agy_waits", "agy_answers_late", "agy_asks", "a_start_without_a_prompt", "another_harness"].includes(model) ? "agy_start" : model === "beside_shells" ? "resting" : ["heard", "shared", "shared_same"].includes(model) ? "late_hook" : "drive") + ".rs", "crates/onod/examples/" + example + ".rs");
 copy("crates/onod/tests/common/mod.rs");
 copy("crates/onod/tests/common/family.rs");
+const runArg = model === "settle" ? "daemon" : model.startsWith("role_change_") ? model.slice("role_change_".length) : model;
 const build = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
-  "--target-dir", resolve("target/onod-drive/build"), "-p", isOfOno ? "ono-" + fault : pkg, "--example", example, "--", model === "settle" ? "daemon" : model],
+  "--target-dir", resolve("target/onod-drive/build"), "-p", isOfOno ? "ono-" + fault : pkg, "--example", example, "--", runArg],
   { stdio: "inherit", env: { ...process.env, RUSTFLAGS: "-Awarnings" } });
 process.exitCode = build.status ?? 1;

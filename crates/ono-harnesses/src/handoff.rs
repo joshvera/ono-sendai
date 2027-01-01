@@ -176,6 +176,8 @@ mod tests {
         for params in [
             json!({"name":"record","arguments":{"_meta":claude}}),
             json!({"name":"read","_meta":claude}),
+            json!({"name":"change_role","_meta":claude}),
+            json!({"name":"change_role","_meta":{"x-codex-turn-metadata":{"thread_source":"user","thread_id":"a"}}}),
             json!({"name":"record","_meta":{"claudecode/toolUseId":""}}),
             json!({"name":"offer","_meta":{"claudecode/toolUseId":"use","x-codex-turn-metadata":{"thread_source":"user","thread_id":"a"}}}),
             json!({"name":"offer","_meta":{"x-codex-turn-metadata":{"thread_source":"user","thread_id":null}}}),
@@ -189,7 +191,12 @@ mod tests {
 
     #[test]
     fn only_the_handoff_write_hook_can_vouch() {
-        for name in ["mcp__other__record", "mcp__ono_handoff__pending", "offer"] {
+        for name in [
+            "mcp__other__record",
+            "mcp__ono_handoff__pending",
+            "mcp__ono_handoff__change_role",
+            "offer",
+        ] {
             let body = json!({"hook_event_name":"PreToolUse","session_id":"a","tool_use_id":"use","tool_name":name});
             assert_eq!(
                 Note::parse(

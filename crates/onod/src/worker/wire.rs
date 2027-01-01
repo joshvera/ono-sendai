@@ -528,4 +528,42 @@ mod tests {
             assert_eq!(tab.role, expected);
         }
     }
+
+    #[test]
+    fn role_change_result_requires_explicit_null_or_string_error() {
+        let ok: WorkerMessage =
+            serde_json::from_str(r#"{"type":"role_change_result","request":"r1","error":null}"#)
+                .unwrap();
+        assert!(matches!(
+            ok,
+            WorkerMessage::RoleChangeResult {
+                request,
+                error: None
+            } if request == "r1"
+        ));
+
+        let refused: WorkerMessage = serde_json::from_str(
+            r#"{"type":"role_change_result","request":"r2","error":"forbidden"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            refused,
+            WorkerMessage::RoleChangeResult {
+                request,
+                error: Some(message)
+            } if request == "r2" && message == "forbidden"
+        ));
+
+        for malformed in [
+            r#"{"type":"role_change_result","request":"r3"}"#,
+            r#"{"type":"role_change_result","request":"r4","error":123}"#,
+            r#"{"type":"role_change_result","request":"r5","error":false}"#,
+            r#"{"type":"role_change_result","error":null}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<WorkerMessage>(malformed).is_err(),
+                "must reject malformed role_change_result: {malformed}"
+            );
+        }
+    }
 }

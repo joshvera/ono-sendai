@@ -1,0 +1,191 @@
+// RFD 0018 §4. `ono mcp handoff` cut down to the client view of `specs/role-change-protocol.spock`:
+// what `ono` reports for Done, Refused, ROLE_UNCERTAIN, hangup, missing onod, and cancellation.
+//
+// Real code: crates/ono/src/mcp_server.rs. Driven by crates/ono/drive/role-change-mcp.mjs.
+
+type Fault =
+    | Sound
+    | CancelStaysOpen
+    | UnknownIsRefusal
+    | HangupIsRefusal
+    | RetriesAfterHangup
+
+const FAULT: Fault;
+
+type Heard = | Nothing | Done | Refused | Unsure | Unheard
+type Worker = | NotThere | Applied | Denied | Broke
+
+struct Client {
+    socket_up: Bool,
+    in_flight: Bool,
+    client_left: Bool,
+    onod_saw_eof: Bool,
+    connections: 0..=2,
+    worker: Worker,
+    heard: Heard,
+}
+
+impl Client {
+    action init() -> Client {
+        Client {
+            socket_up: true,
+            in_flight: false,
+            client_left: false,
+            onod_saw_eof: false,
+            connections: 0,
+            worker: NotThere,
+            heard: Nothing,
+        }
+    }
+
+    action toggle_daemon(self) -> Client {
+        require !self.in_flight;
+        Client { ..self, socket_up: !self.socket_up }
+    }
+
+    action ask(self) -> Client {
+        require !self.in_flight;
+        if !self.socket_up {
+            Client {
+                ..self,
+                in_flight: false,
+                client_left: false,
+                onod_saw_eof: false,
+                connections: 0,
+                worker: NotThere,
+                heard: Refused,
+            }
+        } else {
+            Client {
+                ..self,
+                in_flight: true,
+                client_left: false,
+                onod_saw_eof: false,
+                connections: 1,
+                worker: NotThere,
+                heard: Nothing,
+            }
+        }
+    }
+
+    action reply_done(self) -> Client {
+        require self.in_flight && !self.client_left;
+        Client { ..self, in_flight: false, worker: Applied, heard: Done }
+    }
+
+    action reply_denied(self) -> Client {
+        require self.in_flight && !self.client_left;
+        Client { ..self, in_flight: false, worker: Denied, heard: Refused }
+    }
+
+    action reply_unknown(self) -> Client {
+        require self.in_flight && !self.client_left;
+        let heard = if FAULT == UnknownIsRefusal { Refused } else { Unsure };
+        Client { ..self, in_flight: false, worker: Broke, heard }
+    }
+
+    action hang_up(self) -> Client {
+        require self.in_flight && !self.client_left;
+        let connections = if FAULT == RetriesAfterHangup { 2 } else { self.connections };
+        let heard = if FAULT == HangupIsRefusal { Refused } else { Unsure };
+        Client { ..self, in_flight: false, connections, worker: Broke, heard }
+    }
+
+    action cancel(self) -> Client {
+        require self.in_flight && !self.client_left;
+        Client {
+            ..self,
+            in_flight: false,
+            client_left: true,
+            onod_saw_eof: FAULT != CancelStaysOpen,
+            heard: Unheard,
+        }
+    }
+
+    action next(self) -> Client {
+        any {
+            self.toggle_daemon(),
+            self.ask(),
+            self.reply_done(),
+            self.reply_denied(),
+            self.reply_unknown(),
+            self.hang_up(),
+            self.cancel(),
+        }
+    }
+
+    fn done_means_applied(self) -> Bool {
+        self.heard == Done ==> self.worker == Applied
+    }
+
+    fn refused_means_nothing_happened(self) -> Bool {
+        self.heard == Refused ==> self.worker == NotThere || self.worker == Denied
+    }
+
+    fn cancel_closes_socket(self) -> Bool {
+        self.client_left ==> self.onod_saw_eof
+    }
+
+    fn never_retries(self) -> Bool {
+        self.connections <= 1
+    }
+}
+
+model client {
+    const FAULT = Sound;
+    init = Client::init;
+    next = Client::next;
+    invariants = [
+        Client::done_means_applied,
+        Client::refused_means_nothing_happened,
+        Client::cancel_closes_socket,
+        Client::never_retries,
+    ];
+    deadlock = false;
+}
+
+model cancel_stays_open { ..client; const FAULT = CancelStaysOpen; expect = invariant(Client::cancel_closes_socket); }
+model unknown_is_refusal { ..client; const FAULT = UnknownIsRefusal; expect = invariant(Client::refused_means_nothing_happened); }
+model hangup_is_refusal { ..client; const FAULT = HangupIsRefusal; expect = invariant(Client::refused_means_nothing_happened); }
+model retries_after_hangup { ..client; const FAULT = RetriesAfterHangup; expect = invariant(Client::never_retries); }
+
+test role_change_mcp_drive {
+    model = client;
+    mode = drive;
+    runtime = node;
+    entry = "drive/role-change-mcp.mjs";
+    args = [];
+    seeds = 16;
+    steps = 18;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test cancel_stays_open {
+    ..role_change_mcp_drive;
+    entry = "../onod/drive/mutant.mjs";
+    args = ["role_change_mcp", "cancel_stays_open"];
+    expect = diverges;
+}
+
+test unknown_is_refusal {
+    ..role_change_mcp_drive;
+    entry = "../onod/drive/mutant.mjs";
+    args = ["role_change_mcp", "unknown_is_refusal"];
+    expect = diverges;
+}
+
+test hangup_is_refusal {
+    ..role_change_mcp_drive;
+    entry = "../onod/drive/mutant.mjs";
+    args = ["role_change_mcp", "hangup_is_refusal"];
+    expect = diverges;
+}
+
+test retries_after_hangup {
+    ..role_change_mcp_drive;
+    entry = "../onod/drive/mutant.mjs";
+    args = ["role_change_mcp", "retries_after_hangup"];
+    expect = diverges;
+}

@@ -1,0 +1,625 @@
+// RFD 0018 §4. Real `onod` IPC drive for `specs/role-change-protocol.spock`, paired with
+// all 15 `onod` source mutants in `crates/onod/drive/mutant.mjs`.
+//
+// Five models driven by `crates/onod/examples/role_change.rs`:
+// - `call`: full protocol walk (connect/disconnect, silent/mute/older/hello, by-hand adoption,
+//   assign, inbox/role_changes separation, worker replies, missing error, timeout, nudge, old reply).
+// - `tab_wait`: unknown tab waiting in `wait_for_tab` (`skips_tab_wait`).
+// - `lock_cancel`: cancel-before-pose under engine lock after hello (`poses_for_nobody`).
+// - `forgets`: timeout before question drain (`forgets_nothing`).
+// - `old_reply`: stale reply from earlier timed-out call while next waits (`reuses_request`).
+
+type Link = | Down | Silent | Mute | Older | Knows
+type Listing = | Listed | Pending | Absent
+type Standing = | Stranger | Unassigned | Nowhere | Member
+type Phase = | Idle | WaitingHello | Posed | Ended
+type Why = | NoTab | NotAdopted | NoProject | NotConnected | TooOld | NoTime | ByWorker
+type Heard = | Nothing | Done | Refused(Why) | Unsure | Unheard
+type WorkerState = | NotThere | Has | Applied | Denied | Broke
+type ReplyKind = | ReplyApplied | ReplyDenied | ReplyBroke | ReplyMissingError
+
+struct Call {
+    link: Link,
+    said_roles: Bool,
+    said_inbox: Bool,
+    by_hand: Bool,
+    listing: Listing,
+    standing: Standing,
+    phase: Phase,
+    heard: Heard,
+    worker: WorkerState,
+    arrived: 0..=2,
+    reconnects: 0..=2,
+}
+
+impl Call {
+    action init() -> Call {
+        let by_hand = one_of({true, false});
+        let listing = one_of({Listed, Pending, Absent});
+        require by_hand || listing == Listed;
+        Call {
+            link: Down,
+            said_roles: false,
+            said_inbox: false,
+            by_hand,
+            listing,
+            standing: if by_hand { Stranger } else { Member },
+            phase: Idle,
+            heard: Nothing,
+            worker: NotThere,
+            arrived: 0,
+            reconnects: 0,
+        }
+    }
+
+    fn stranger(self) -> Option<Why> {
+        match self.standing {
+            Stranger => Some(NotAdopted),
+            Unassigned => Some(NoProject),
+            Nowhere => Some(NoProject),
+            Member => None,
+        }
+    }
+
+    fn resolve_after_hello(self) -> Call {
+        match self.stranger() {
+            Some(why) => Call { ..self, phase: Ended, heard: Refused(why) },
+            None => if self.link == Down {
+                Call { ..self, phase: Ended, heard: Refused(NotConnected) }
+            } else if !self.said_roles {
+                Call { ..self, phase: Ended, heard: Refused(TooOld) }
+            } else {
+                Call { ..self, phase: Posed, arrived: 1, worker: Has }
+            },
+        }
+    }
+
+    action connects(self) -> Call {
+        require self.link == Down && self.reconnects < 2;
+        Call { ..self, link: Silent, said_roles: false, said_inbox: false, reconnects: self.reconnects + 1 }
+    }
+
+    action disconnects(self) -> Call {
+        require self.link != Down;
+        let down = Call { ..self, link: Down, said_roles: false, said_inbox: false };
+        if self.phase == Posed {
+            Call { ..down, phase: Ended, heard: Unsure }
+        } else if self.phase == WaitingHello {
+            down.resolve_after_hello()
+        } else {
+            down
+        }
+    }
+
+    action stays_silent(self) -> Call {
+        require self.link == Silent;
+        let mute = Call { ..self, link: Mute };
+        if self.phase == WaitingHello { mute.resolve_after_hello() } else { mute }
+    }
+
+    action says_something_else(self) -> Call {
+        require self.link == Silent;
+        let older = Call { ..self, link: Older };
+        if self.phase == WaitingHello { older.resolve_after_hello() } else { older }
+    }
+
+    action says_hello(self, roles: Bool, inbox: Bool) -> Call {
+        require self.link == Silent || self.link == Mute;
+        let standing = if !self.by_hand {
+            self.standing
+        } else {
+            match self.listing {
+                Listed => if self.standing == Stranger { Unassigned } else { self.standing },
+                Pending => self.standing,
+                Absent => Stranger,
+            }
+        };
+        let greeted = Call { ..self, link: Knows, said_roles: roles, said_inbox: inbox, standing };
+        if self.phase == WaitingHello { greeted.resolve_after_hello() } else { greeted }
+    }
+
+    action adopts(self) -> Call {
+        require self.link == Knows && self.listing == Pending && self.standing == Stranger;
+        require self.phase != WaitingHello && self.phase != Posed;
+        Call { ..self, listing: Listed, standing: Unassigned }
+    }
+
+    action assigns(self, project: Bool) -> Call {
+        require (self.link == Knows || self.link == Older) && self.standing != Stranger;
+        require self.phase != WaitingHello && self.phase != Posed;
+        Call { ..self, standing: if project { Member } else { Nowhere } }
+    }
+
+    action asks(self) -> Call {
+        require self.phase == Idle;
+        if self.link == Silent {
+            Call { ..self, phase: WaitingHello }
+        } else {
+            self.resolve_after_hello()
+        }
+    }
+
+    action cancel_waiting(self) -> Call {
+        require self.phase == WaitingHello;
+        Call { ..self, phase: Ended, heard: Unheard }
+    }
+
+    action nudge(self) -> Call {
+        require self.phase == Posed;
+        self
+    }
+
+    action worker_replies(self, kind: ReplyKind) -> Call {
+        require self.phase == Posed;
+        match kind {
+            ReplyApplied => Call { ..self, phase: Ended, worker: Applied, heard: Done },
+            ReplyDenied => Call { ..self, phase: Ended, worker: Denied, heard: Refused(ByWorker) },
+            ReplyBroke => Call { ..self, phase: Ended, worker: Broke, heard: Unsure },
+            ReplyMissingError => Call { ..self, phase: Ended, worker: Broke, heard: Unsure },
+        }
+    }
+
+    action times_out(self) -> Call {
+        require self.phase == WaitingHello || self.phase == Posed;
+        if self.phase == WaitingHello {
+            Call { ..self, phase: Ended, heard: Refused(NoTime) }
+        } else {
+            Call { ..self, phase: Ended, heard: Unsure }
+        }
+    }
+
+    action calls_again(self) -> Call {
+        require self.phase == Ended;
+        Call { ..self, phase: Idle, heard: Nothing, worker: NotThere, arrived: 0 }
+    }
+
+    action next(self) -> Call {
+        any {
+            self.connects(),
+            self.disconnects(),
+            self.stays_silent(),
+            self.says_something_else(),
+            any roles: Bool { any inbox: Bool { self.says_hello(roles, inbox) } },
+            self.adopts(),
+            any project: Bool { self.assigns(project) },
+            self.asks(),
+            self.cancel_waiting(),
+            self.nudge(),
+            any kind in {ReplyApplied, ReplyDenied, ReplyBroke, ReplyMissingError} { self.worker_replies(kind) },
+            self.times_out(),
+            self.calls_again(),
+        }
+    }
+
+    action member_init() -> Call {
+        Call {
+            link: Down,
+            said_roles: false,
+            said_inbox: false,
+            by_hand: false,
+            listing: Listed,
+            standing: Member,
+            phase: Idle,
+            heard: Nothing,
+            worker: NotThere,
+            arrived: 0,
+            reconnects: 0,
+        }
+    }
+
+    action member_next(self) -> Call {
+        any {
+            self.connects(),
+            self.disconnects(),
+            self.says_something_else(),
+            any roles: Bool { any inbox: Bool { self.says_hello(roles, inbox) } },
+            self.asks(),
+            self.nudge(),
+            any kind in {ReplyApplied, ReplyDenied, ReplyBroke, ReplyMissingError} { self.worker_replies(kind) },
+            self.times_out(),
+            self.calls_again(),
+        }
+    }
+
+    fn done_means_applied(self) -> Bool {
+        self.heard == Done ==> self.worker == Applied
+    }
+
+    fn refused_means_nothing_happened(self) -> Bool {
+        match self.heard {
+            Refused(_) => self.worker == NotThere || self.worker == Denied,
+            _ => true,
+        }
+    }
+
+    fn arrives_once(self) -> Bool {
+        self.arrived < 2
+    }
+}
+
+model call {
+    init = Call::init;
+    next = Call::next;
+    invariants = [Call::done_means_applied, Call::refused_means_nothing_happened, Call::arrives_once];
+    deadlock = false;
+}
+
+model member {
+    init = Call::member_init;
+    next = Call::member_next;
+    invariants = [Call::done_means_applied, Call::refused_means_nothing_happened, Call::arrives_once];
+    deadlock = false;
+}
+
+// ─── Narrow model: post-pose outcomes (`missing_error_*`, `lost_is_refusal`, `timeout_is_refusal`, `replays`) ───
+
+struct Posed {
+    phase: Phase,
+    heard: Heard,
+}
+
+impl Posed {
+    action init() -> Posed { Posed { phase: Posed, heard: Nothing } }
+    action reply_applied(self) -> Posed {
+        require self.phase == Posed;
+        Posed { phase: Ended, heard: Done }
+    }
+    action reply_denied(self) -> Posed {
+        require self.phase == Posed;
+        Posed { phase: Ended, heard: Refused(ByWorker) }
+    }
+    action reply_missing_error(self) -> Posed {
+        require self.phase == Posed;
+        Posed { phase: Ended, heard: Unsure }
+    }
+    action disconnect_while_posed(self) -> Posed {
+        require self.phase == Posed;
+        Posed { phase: Ended, heard: Unsure }
+    }
+    action timeout_while_posed(self) -> Posed {
+        require self.phase == Posed;
+        Posed { phase: Ended, heard: Unsure }
+    }
+    action next(self) -> Posed {
+        any {
+            self.reply_applied(),
+            self.reply_denied(),
+            self.reply_missing_error(),
+            self.disconnect_while_posed(),
+            self.timeout_while_posed(),
+        }
+    }
+    fn ended_sound(self) -> Bool { self.phase == Ended ==> self.heard != Nothing }
+}
+
+model posed {
+    init = Posed::init;
+    next = Posed::next;
+    invariants = [Posed::ended_sound];
+    deadlock = false;
+}
+
+// ─── Narrow model: tab wait (`skips_tab_wait`) ───────────────────────────────
+
+struct TabWait {
+    phase: Phase,
+    seen: Bool,
+    heard: Heard,
+}
+
+impl TabWait {
+    action init() -> TabWait { TabWait { phase: Idle, seen: false, heard: Nothing } }
+    action ask_unseen(self) -> TabWait {
+        require self.phase == Idle;
+        TabWait { ..self, phase: WaitingHello }
+    }
+    action tab_arrives(self) -> TabWait {
+        require self.phase == WaitingHello && !self.seen;
+        TabWait { phase: Ended, seen: true, heard: Done }
+    }
+    action tab_times_out(self) -> TabWait {
+        require self.phase == WaitingHello && !self.seen;
+        TabWait { phase: Ended, seen: false, heard: Refused(NoTab) }
+    }
+    action next(self) -> TabWait {
+        any { self.ask_unseen(), self.tab_arrives(), self.tab_times_out() }
+    }
+    fn tab_wait_sound(self) -> Bool {
+        (self.phase == Ended && self.seen ==> self.heard == Done)
+        && (self.phase == Ended && !self.seen ==> self.heard == Refused(NoTab))
+    }
+}
+
+model tab_wait {
+    init = TabWait::init;
+    next = TabWait::next;
+    invariants = [TabWait::tab_wait_sound];
+    deadlock = false;
+}
+
+// ─── Narrow model: lock-window cancel (`poses_for_nobody`) ───────────────────
+
+struct LockCancel {
+    checked: Bool,
+    posed_for_nobody: Bool,
+}
+
+impl LockCancel {
+    action init() -> LockCancel { LockCancel { checked: false, posed_for_nobody: false } }
+    action cancel_under_lock(self) -> LockCancel {
+        require !self.checked;
+        LockCancel { checked: true, posed_for_nobody: false }
+    }
+    action next(self) -> LockCancel { self.cancel_under_lock() }
+    fn never_posed_for_nobody(self) -> Bool { !self.posed_for_nobody }
+}
+
+model lock_cancel {
+    init = LockCancel::init;
+    next = LockCancel::next;
+    invariants = [LockCancel::never_posed_for_nobody];
+    deadlock = false;
+}
+
+// ─── Narrow model: timeout before drain (`forgets_nothing`) ──────────────────
+
+struct Forgets {
+    done: Bool,
+    heard: Heard,
+    sent_after_end: Bool,
+}
+
+impl Forgets {
+    action init() -> Forgets { Forgets { done: false, heard: Nothing, sent_after_end: false } }
+    action timeout_before_drain(self) -> Forgets {
+        require !self.done;
+        Forgets { done: true, heard: Unsure, sent_after_end: false }
+    }
+    action next(self) -> Forgets { self.timeout_before_drain() }
+    fn forgotten_before_drain(self) -> Bool { !self.sent_after_end && (self.done ==> self.heard == Unsure) }
+}
+
+model forgets {
+    init = Forgets::init;
+    next = Forgets::next;
+    invariants = [Forgets::forgotten_before_drain];
+    deadlock = false;
+}
+
+// ─── Narrow model: stale reply from earlier call (`reuses_request`) ──────────
+
+struct OldReply {
+    step: 0..=2,
+    second_heard: Heard,
+}
+
+impl OldReply {
+    action init() -> OldReply { OldReply { step: 0, second_heard: Nothing } }
+    action first_times_out(self) -> OldReply {
+        require self.step == 0;
+        OldReply { step: 1, second_heard: Nothing }
+    }
+    action second_hears_old_reply(self) -> OldReply {
+        require self.step == 1;
+        OldReply { step: 2, second_heard: Nothing }
+    }
+    action next(self) -> OldReply { any { self.first_times_out(), self.second_hears_old_reply() } }
+    fn stale_reply_ignored(self) -> Bool { self.second_heard == Nothing }
+}
+
+model old_reply {
+    init = OldReply::init;
+    next = OldReply::next;
+    invariants = [OldReply::stale_reply_ignored];
+    deadlock = false;
+}
+
+// ─── Positive drives ─────────────────────────────────────────────────────────
+
+test call_drive {
+    model = call;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--offline", "--locked", "-p", "onod", "--example", "role_change", "--", "call"];
+    seeds = 40;
+    steps = 20;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test member_drive {
+    model = member;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--offline", "--locked", "-p", "onod", "--example", "role_change", "--", "member"];
+    seeds = 32;
+    steps = 16;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test posed_drive {
+    model = posed;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--offline", "--locked", "-p", "onod", "--example", "role_change", "--", "posed"];
+    seeds = 16;
+    steps = 1;
+    coverage = strict;
+    expect = ok;
+}
+
+test tab_wait_drive {
+    model = tab_wait;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--offline", "--locked", "-p", "onod", "--example", "role_change", "--", "tab_wait"];
+    seeds = 6;
+    steps = 2;
+    coverage = strict;
+    expect = ok;
+}
+
+test lock_cancel_drive {
+    model = lock_cancel;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--offline", "--locked", "-p", "onod", "--example", "role_change", "--", "lock_cancel"];
+    seeds = 1;
+    steps = 1;
+    coverage = strict;
+    expect = ok;
+}
+
+test forgets_drive {
+    model = forgets;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--offline", "--locked", "-p", "onod", "--example", "role_change", "--", "forgets"];
+    seeds = 1;
+    steps = 1;
+    coverage = strict;
+    expect = ok;
+}
+
+test old_reply_drive {
+    model = old_reply;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--offline", "--locked", "-p", "onod", "--example", "role_change", "--", "old_reply"];
+    seeds = 1;
+    steps = 2;
+    coverage = strict;
+    expect = ok;
+}
+
+// ─── All 15 onod source mutants (paired with specs/role-change-protocol.spock) ─
+
+test tab_before_hello {
+    ..call_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["role_change_call", "tab_before_hello"];
+    expect = diverges;
+}
+
+test skips_tab_wait {
+    ..tab_wait_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["role_change_tab_wait", "skips_tab_wait"];
+    expect = diverges;
+}
+
+test poses_for_nobody {
+    ..lock_cancel_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["role_change_lock_cancel", "poses_for_nobody"];
+    expect = diverges;
+}
+
+test missing_error_is_done {
+    ..posed_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["role_change_posed", "missing_error_is_done"];
+    expect = diverges;
+}
+
+test missing_error_is_refusal {
+    ..posed_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["role_change_posed", "missing_error_is_refusal"];
+    expect = diverges;
+}
+
+test lost_is_refusal {
+    ..posed_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["role_change_posed", "lost_is_refusal"];
+    expect = diverges;
+}
+
+test timeout_is_refusal {
+    ..posed_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["role_change_posed", "timeout_is_refusal"];
+    expect = diverges;
+}
+
+test replays {
+    ..posed_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["role_change_posed", "replays"];
+    expect = diverges;
+}
+
+test sends_twice {
+    ..member_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["role_change_member", "sends_twice"];
+    expect = diverges;
+}
+
+test forgets_nothing {
+    ..forgets_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["role_change_forgets", "forgets_nothing"];
+    expect = diverges;
+}
+
+test keeps_features {
+    ..member_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["role_change_member", "keeps_features"];
+    expect = diverges;
+}
+
+test inbox_is_enough {
+    ..member_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["role_change_member", "inbox_is_enough"];
+    expect = diverges;
+}
+
+test needs_inbox {
+    ..member_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["role_change_member", "needs_inbox"];
+    expect = diverges;
+}
+
+test asks_for_strangers {
+    ..call_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["role_change_call", "asks_for_strangers"];
+    expect = diverges;
+}
+
+test reuses_request {
+    ..old_reply_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["role_change_old_reply", "reuses_request"];
+    expect = diverges;
+}

@@ -50,6 +50,7 @@ struct State {
     closes: usize,
     events: Vec<Value>,
     hold: Hold,
+    hold_process: bool,
     stops: bool,
     open: Vec<UnixStream>,
 }
@@ -86,9 +87,9 @@ pub struct RexServer {
     _dir: Directory,
 }
 
-fn record(state: &str, seq: usize) -> Value {
+fn record(state: &str, seq: usize, root: u32) -> Value {
     let at = format!("2026-12-27T00:{:02}:{:02}Z", seq / 60, seq % 60);
-    json!({"state": state, "updated_at": at})
+    json!({"state": state, "updated_at": at, "owner": {"pid": root}})
 }
 
 impl RexServer {
@@ -99,7 +100,7 @@ impl RexServer {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 root,
-                record: record("idle", 0),
+                record: record("idle", 0, root),
                 has_tab: true,
                 is_mute: false,
                 screen: String::new(),
@@ -107,6 +108,7 @@ impl RexServer {
                 closes: 0,
                 events: vec![],
                 hold: Hold::No,
+                hold_process: false,
                 stops: false,
                 open: vec![],
             }),
@@ -145,7 +147,7 @@ impl RexServer {
     /// With the words that Claude Code has beside its state.
     pub fn says_of_claude(&self, state: &str, msg: &str) {
         let mut own = self.shared.state();
-        let mut record = record(state, own.events.len() + 1);
+        let mut record = record(state, own.events.len() + 1, own.root);
         if !msg.is_empty() {
             record["effective_app"] = json!("claude-code");
             record["msg"] = json!(msg);
@@ -206,12 +208,22 @@ impl RexServer {
         self.shared.changed.notify_all();
     }
 
+    /// Holds `com.superlogical.terminal.process` replies so `onod` sees the tab as closing->open
+    /// without its root process yet (`lacks_root() == true`, `may_know_soon() == true`).
+    pub fn hold_process(&self) {
+        self.shared.state().hold_process = true;
+    }
+    pub fn go_on_process(&self) {
+        self.shared.state().hold_process = false;
+        self.shared.changed.notify_all();
+    }
+
     pub fn stop(&mut self) {
         let Some(listener) = self.listener.take() else {
             return;
         };
         let mut state = self.shared.state();
-        (state.stops, state.hold) = (true, Hold::No);
+        (state.stops, state.hold, state.hold_process) = (true, Hold::No, false);
         for stream in state.open.drain(..) {
             let _ = stream.shutdown(Shutdown::Both);
         }
@@ -333,7 +345,15 @@ fn answer(shared: &Shared, method: &str) -> Answer {
         "com.superlogical.terminal.program_status" if state.is_mute => {
             return Answer::Error("internal");
         }
-        "com.superlogical.terminal.process" => json!({"child":{"pid":state.root}}),
+        "com.superlogical.terminal.process" => {
+            if state.hold_process {
+                let waited = shared
+                    .changed
+                    .wait_timeout_while(state, LIMIT, |s| s.hold_process);
+                state = waited.unwrap().0;
+            }
+            json!({"child":{"pid":state.root}})
+        }
         "com.superlogical.terminal.program_status" => {
             if state.hold == Hold::Next {
                 state.hold = Hold::Held;
