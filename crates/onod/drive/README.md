@@ -48,6 +48,16 @@ shrunk trace. Build errors and missing coverage do not satisfy `diverges`.
 | report-tool | Who gets the tool for reports and who is told of it, from `specs/report-tool.spock` (`examples/report_tool.rs`): the files of `agy` as the installer writes them and as a person changes them, `Engine::opening_launch` with its command line for all four harnesses, new and resumed, agents that a person or an older onod started, changes of role, restarts, the assignment in the answer to a hook and in a typed prompt, and the hook of Claude Code that refuses a subagent's report, run from the command line. Whether an agent has the tool is read from its command line or, for `agy`, from the files at its start, not from what onod says. A second, narrower walk has only new `agy`s and their files, since the first seldom gets to each state of those. No tab is opened: the way from the launch into the log is tested with a real Rex in `src/engine.rs`, on macOS only |
 | orchestrator-autocompact | Role resolution (`self.early` over `Open.role`, never `resumed_from`) and autocompact flags/env across all four harness adapters (`examples/orchestrator_autocompact.rs`), three mutants in `drive/mutant.mjs`, plus Pi's extension auto-compact guard (`drive/pi-guard.mjs`) from `specs/orchestrator-autocompact.spock` |
 
+[`specs/nested-hooks.spock`](../../../specs/nested-hooks.spock) drives `caller::session_of`.
+`examples/nested_hooks.rs` renames two running copies of itself in separate directories
+and looks up a real hook descendant after each change. On macOS the executable path
+followed the rename, while the short process name used by host-watch stayed put.
+Running `agy` instances were observed with both `agy` and `agy.<digits>.old` paths.
+Claude and Codex kept their plain names. Pi's launcher runs a Node script, so
+two copies of Node still look alike and a Node executable alone cannot identify Pi.
+Rex's app labels and the placeholder check in `opens` do not compare harness filenames.
+The drive checks the nesting decision and Codex refusal, without starting any agent.
+
 [`specs/handoff-line.spock`](../../../specs/handoff-line.spock) drives the first session
 lookup in RFD 0017 (r, t) through `examples/handoff_line.rs`. The first tab has ended
 and the next is opening. The driver uses the real request file, session log and the

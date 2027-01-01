@@ -24,19 +24,21 @@ async function withPasskey(t, options) {
 
 const bearer = token => ({ authorization: `Bearer ${token}` });
 
-test("if another listener takes the port, the passkey follows the new origin", async t => {
-  const other = createServer().listen(0, "127.0.0.1");
-  await once(other, "listening");
-  t.after(() => new Promise(resolve => other.close(resolve)));
-  let passkey;
-  const local = await Local.start(t, candidate => {
-    if (!passkey) candidate.port = other.address().port;
-    passkey = new Authenticator(candidate.origin);
-    candidate.passkeys = JSON.stringify([passkey.entry]);
+for (const address of ["127.0.0.1", "::1"]) {
+  test(`if another listener takes the port on ${address}, the passkey follows the new origin`, async t => {
+    const other = createServer().listen(0, address);
+    await once(other, "listening");
+    t.after(() => new Promise(resolve => other.close(resolve)));
+    let passkey;
+    const local = await Local.start(t, candidate => {
+      if (!passkey) candidate.port = other.address().port;
+      passkey = new Authenticator(candidate.origin);
+      candidate.passkeys = JSON.stringify([passkey.entry]);
+    });
+    assert.notEqual(local.port, other.address().port);
+    assert.equal((await local.signIn(passkey)).status, 200);
   });
-  assert.notEqual(local.port, other.address().port);
-  assert.equal((await local.signIn(passkey)).status, 200);
-});
+}
 
 for (const alg of ["ES256", "RS256"]) {
   test(`a person signs in with an ${alg} passkey and sees what agents and hosts did`, async t => {
@@ -208,23 +210,28 @@ test("ono-web is served from the same origin, at localhost only", async t => {
   assert.deepEqual([moved.status, moved.headers.location], [307, "http://localhost:5000/projects/x?y=1"]);
 });
 
-test("a list of passkeys with a mistake lets nobody sign in, and leaves the tokens alone", async t => {
-  const local = await Local.start(t);
-  const [good, other] = [new Authenticator(local.origin), new Authenticator(local.origin, { alg: "RS256" })];
-  // The last two look right until the key is read.
-  for (const wrong of [{}, { ...other.entry, publicKey: "AAAA" }, { ...other.entry, alg: "ES256" }]) {
-    await local.stop("SIGKILL");
-    local.passkeys = JSON.stringify([good.entry, wrong]);
-    local.log = "";
-    await local.boot();
+// Each bad list can use a fresh origin. Let Local.start retry a bind collision
+// and build both passkeys for the port that workerd actually gets.
+for (const [mistake, corrupt] of [
+  ["an empty entry", () => ({})],
+  ["a broken key", entry => ({ ...entry, publicKey: "AAAA" })],
+  ["the wrong algorithm", entry => ({ ...entry, alg: "ES256" })],
+]) {
+  test(`a passkey list with ${mistake} blocks sign-in and leaves the tokens alone`, async t => {
+    let good;
+    const local = await Local.start(t, candidate => {
+      good = new Authenticator(candidate.origin);
+      const other = new Authenticator(candidate.origin, { alg: "RS256" });
+      candidate.passkeys = JSON.stringify([good.entry, corrupt(other.entry)]);
+    });
     for (const path of ["/api/signin/options", "/api/signin"]) {
       const answer = await local.ask(path, { method: "POST", body: JSON.stringify(good.assert("AAAA")) });
       assert.deepEqual([answer.status, answer.json().error.code], [500, "misconfigured"], path);
     }
     await eventually(() => local.log.includes("ONO_PASSKEYS is wrong: ONO_PASSKEYS[1]"));
     await local.tool("projects_list");
-  }
-});
+  });
+}
 
 test("kill -9 loses no stored state, and ends every session", async t => {
   const { local, passkey } = await withPasskey(t);

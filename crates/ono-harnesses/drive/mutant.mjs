@@ -1,5 +1,5 @@
 // Compile an isolated copy of ono-harnesses with one fault in it, and run its adapter for
-// specs/assignment-block.spock or specs/codex-mcp.spock. The checkout stays as it is.
+// specs/assignment-block.spock, specs/codex-mcp.spock or specs/recalld.spock. The checkout stays as it is.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -9,7 +9,13 @@ const files = {
   history: "crates/ono-harnesses/src/history/mod.rs",
   agy: "crates/ono-harnesses/src/agy.rs",
   mcp: "crates/ono-harnesses/src/mcp.rs",
+  redact: "crates/ono-harnesses/src/history/redact.rs",
+  known: "crates/ono-harnesses/src/history/redact/known.rs",
+  line: "crates/ono-harnesses/src/history/redact/line.rs",
+  more: "crates/ono-harnesses/src/history/redact/more.rs",
 };
+// The modules whose faults another adapter has to notice.
+const examples = { mcp: "codex_mcp", redact: "session_secrets", known: "session_secrets", line: "session_secrets", more: "session_secrets" };
 const linked = "behind_block(text).unwrap_or(text).to_owned()";
 const unlinked = "None => without_assignment(prompt.text),";
 // [module, unique expression, replacement]
@@ -47,6 +53,28 @@ const rules = {
   // `agy`.
   a_mention_counts: ["agy", "is_typed_with_assignment(requested(content))", "content.contains(\"<ono-assignment\")"],
   a_quote_typed_by_hand_counts: ["agy", "is_typed_with_assignment(requested(content))", "is_typed_with_assignment(requested(content)) || behind_block(requested(content)).is_some()"],
+  // What a session has named as secret.
+  others_are_not_looked_for: ["redact", "let known = self.known.find(text);", "let known: Vec<Span> = vec![];"],
+  any_word_is_for_all: ["known", "    has_digit(secret)\n        ||", "    !secret.is_empty()\n        ||"],
+  a_placeholder_is_for_all: ["known", "(!is_usual(secret)\n            && ", "("],
+  a_cache_key_is_skipped: ["redact", "if marks.is_empty() || text.len() < SHORTEST {", 'if marks.is_empty() || text.len() < SHORTEST || text.starts_with("cache key:") {'],
+  a_port_is_not_a_password: ["more", "let run = &text[from..end];", "let run = &text[from..end]; if run.split('/').next().is_some_and(|s| s.parse::<u16>().is_ok()) { return; }"],
+  the_first_at_ends_a_password: ["more", "rest.rsplit_once('@')", "rest.rsplit_once('@').filter(|_| false)"],
+  a_later_login_is_skipped: ["more", "rest.rsplit_once('@')", "rest.rsplit_once('@').filter(|_| !text[..begin - 3].contains(\"://\"))"],
+  a_port_swallows_the_next_login: ["more", "if from < end {", "if from < end && (first || text[..at].contains('@')) {"],
+  ignores_the_header_field: ["more", "|| header.is_some_and", "|| false && header.is_some_and"],
+  echoes_over_the_tag: ["redact", "|| is_assignment_marker(secret) ||", "||"],
+  hides_the_block: ["line", "if kind == more::Field::Vague", "if false && kind == more::Field::Vague"],
+  shares_the_last_slot: ["redact", "let budget = if vague {", 'let budget = if vague || rule == "named-secret" && self.vague.count == MOST {'],
+  a_call_is_not_a_credential: ["line", "if marks.is_empty() || text.len() < SHORTEST {", "if marks.is_empty() || text.len() < SHORTEST || text.ends_with(')') {"],
+  fields_have_no_name: ["line", "let Some(name) = self.name.map(end_of_name) else {", "let Some(name) = self.name.map(end_of_name).filter(|_| false) else {"],
+  names_are_not_read: ["line", "                    if is_name {\n                        name = Some(raw);\n                    }", "                    if is_name {\n                        name = Some(raw);\n                        continue;\n                    }"],
+  results_are_not_gathered: ["redact", "        self.gather(text, &marked(text));", "        let _ = text;"],
+  an_ampersand_ends_a_value: ["more", "'&' if !is_in_url =>", "'&' if false =>"],
+  one_less_is_kept: ["redact", "!prefix && budget.count == MOST)", "!prefix && budget.count == MOST - 1)"],
+  one_more_is_kept: ["redact", "!prefix && budget.count == MOST)", "!prefix && budget.count == MOST + 1)"],
+  nobody_hears_of_more: ["redact", "            self.has_more = true;\n", ""],
+  one_value_counts_twice: ["redact", "Some(to) if self.known.has(&text[span.from..*to]) => {", "Some(to) if self.known.has(&text[span.from..*to]) && false => {"],
   any_system_message_counts: ["agy", "added_by_hook(content).and_then(behind_block).is_some()", "content.contains(\"<ono-assignment\")"],
 };
 
@@ -57,6 +85,7 @@ const [moduleName, before, after] = rules[fault];
 // Cargo tells workspace members apart by their relative paths, so each copy needs a name of its own.
 const root = resolve("target/ono-harnesses-drive/isolated", fault);
 const name = "harnesses-" + fault;
+const adapter = process.argv[3] === "secret_echoes" ? "secret_echoes" : examples[moduleName] ?? "assignment_block";
 const example = "block_" + fault;
 const crate = "crates/ono-harnesses";
 const read = path => readFileSync(path, "utf8");
@@ -80,7 +109,6 @@ for (const entry of readdirSync(crate + "/src", { recursive: true, withFileTypes
   }
   put(path, source);
 }
-const adapter = moduleName === "mcp" ? "codex_mcp" : "assignment_block";
 put(`${crate}/examples/${example}.rs`, read(`${crate}/examples/${adapter}.rs`));
 const run = spawnSync("cargo", ["run", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
   "--target-dir", resolve("target/ono-harnesses-drive/build"), "-p", name, "--example", example],

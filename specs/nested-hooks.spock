@@ -1,0 +1,239 @@
+// #102. The hook runs below a shell, the inner program, another shell and the
+// tab's root, in that order. File names come from the kernel, not the command
+// line. Pi can appear as Node. Two nodes still look alike, but a node and a
+// program called pi do not. Only agy was seen renaming a live executable.
+//
+// Old and Older have distinct nonempty ASCII decimal stamps. Older is too
+// large for a machine integer. The other names represent near misses and
+// exact names, including those of other harnesses. Cross both positions.
+type File =
+    | Agy | Old | Older | Empty | Text | Numerals | Prefix | Tail
+    | Claude | ClaudeOld | Codex | CodexOld | Pi | PiOld | Node | Tool
+
+type Fault =
+    | Raw | InnerOnly | OuterOnly | OneOld | Bounded | NoDigits | AnyStamp
+    | AnyDigit | LooseHead | LooseTail | EveryProgram | Runtime | AnyCodex | KnownOnly
+const BROKEN: Set<Fault>;
+
+fn program(file: File) -> File {
+    if Raw in BROKEN { file }
+    else if file == Old || file == Older && !(Bounded in BROKEN)
+        || file == Empty && NoDigits in BROKEN || file == Text && AnyStamp in BROKEN
+        || file == Numerals && AnyDigit in BROKEN || file == Prefix && LooseHead in BROKEN
+        || file == Tail && LooseTail in BROKEN { Agy }
+    else if file == ClaudeOld && EveryProgram in BROKEN { Claude }
+    else if file == CodexOld && EveryProgram in BROKEN { Codex }
+    else if file == PiOld && EveryProgram in BROKEN { Pi }
+    else if file == Node && Runtime in BROKEN { Pi }
+    else { file }
+}
+
+type Verdict = | Own | Nested | OtherCodex
+// Reuse each inner name as the next outer one. The drive only considers the
+// first 128 enabled choices per step. Sixteen choices here reach every pair.
+struct Hook { outer: File, verdict: Verdict, #wanted: Verdict }
+
+impl Hook {
+    action init() -> Hook { Hook { outer: Agy, verdict: Own, #wanted: Own } }
+
+    action compare(self, inner: File) -> Hook {
+        let outer = self.outer;
+        let first = if OuterOnly in BROKEN { inner } else { program(inner) };
+        let second = if InnerOnly in BROKEN { outer } else { program(outer) };
+        let old_pair = inner in {Old, Older} && outer in {Old, Older};
+        let same = first == second && !(old_pair && OneOld in BROKEN)
+            && (!(KnownOnly in BROKEN) || first in {Agy, Claude, Codex, Pi});
+        let shared = inner == Codex || inner == CodexOld && AnyCodex in BROKEN;
+
+        // Independently of how names are compared, exactly one class has
+        // more than one spelling. Codex alone has a separate refusal route.
+        let copies = {Agy, Old, Older};
+        let nested = inner == outer || inner in copies && outer in copies;
+        Hook {
+            outer: inner,
+            verdict: if !same { Own } else if shared { OtherCodex } else { Nested },
+            #wanted: if !nested { Own } else if inner == Codex { OtherCodex } else { Nested },
+        }
+    }
+    action next(self) -> Hook {
+        any inner: File { self.compare(inner) }
+    }
+    fn only_the_same_program(self) -> Bool { self.verdict == self.#wanted }
+}
+
+model nested_hooks {
+    const BROKEN = {};
+    init = Hook::init;
+    next = Hook::next;
+    invariants = [Hook::only_the_same_program];
+}
+
+model an_update_hides_the_outer_agent {
+    ..nested_hooks;
+    const BROKEN = {Raw};
+    expect = invariant(Hook::only_the_same_program);
+}
+
+model only_the_inner_name_changes {
+    ..nested_hooks;
+    const BROKEN = {InnerOnly};
+    expect = invariant(Hook::only_the_same_program);
+}
+
+model only_the_outer_name_changes {
+    ..nested_hooks;
+    const BROKEN = {OuterOnly};
+    expect = invariant(Hook::only_the_same_program);
+}
+
+model two_old_copies_differ {
+    ..nested_hooks;
+    const BROKEN = {OneOld};
+    expect = invariant(Hook::only_the_same_program);
+}
+
+model digits_must_fit_a_number {
+    ..nested_hooks;
+    const BROKEN = {Bounded};
+    expect = invariant(Hook::only_the_same_program);
+}
+
+model the_stamp_can_be_empty {
+    ..nested_hooks;
+    const BROKEN = {NoDigits};
+    expect = invariant(Hook::only_the_same_program);
+}
+
+model the_stamp_can_be_text {
+    ..nested_hooks;
+    const BROKEN = {AnyStamp};
+    expect = invariant(Hook::only_the_same_program);
+}
+
+model other_numerals_count {
+    ..nested_hooks;
+    const BROKEN = {AnyDigit};
+    expect = invariant(Hook::only_the_same_program);
+}
+
+model a_prefix_is_enough {
+    ..nested_hooks;
+    const BROKEN = {LooseHead};
+    expect = invariant(Hook::only_the_same_program);
+}
+
+model the_ending_is_optional {
+    ..nested_hooks;
+    const BROKEN = {LooseTail};
+    expect = invariant(Hook::only_the_same_program);
+}
+
+model all_programs_update_like_agy {
+    ..nested_hooks;
+    const BROKEN = {EveryProgram};
+    expect = invariant(Hook::only_the_same_program);
+}
+
+model node_is_pi {
+    ..nested_hooks;
+    const BROKEN = {Runtime};
+    expect = invariant(Hook::only_the_same_program);
+}
+
+model a_lookalike_is_the_shared_codex {
+    ..nested_hooks;
+    const BROKEN = {AnyCodex};
+    expect = invariant(Hook::only_the_same_program);
+}
+
+model only_named_harnesses_can_nest {
+    ..nested_hooks;
+    const BROKEN = {KnownOnly};
+    expect = invariant(Hook::only_the_same_program);
+}
+
+test nested_hooks_drive {
+    model = nested_hooks;
+    mode = drive;
+    runtime = exec;
+    entry = "cargo";
+    args = ["run", "-q", "--locked", "-p", "onod", "--example", "nested_hooks"];
+    coverage = strict;
+    seeds = 32;
+    steps = 96;
+    shrink = false;
+    expect = ok;
+}
+
+test an_update_hides_the_outer_agent {
+    ..nested_hooks_drive;
+    runtime = node;
+    entry = "crates/onod/drive/mutant.mjs";
+    args = ["nested_hooks", "an_update_hides_the_outer_agent"];
+    expect = diverges;
+}
+
+test only_the_inner_name_changes {
+    ..an_update_hides_the_outer_agent;
+    args = ["nested_hooks", "only_the_inner_name_changes"];
+}
+
+test only_the_outer_name_changes {
+    ..an_update_hides_the_outer_agent;
+    args = ["nested_hooks", "only_the_outer_name_changes"];
+}
+
+test two_old_copies_differ {
+    ..an_update_hides_the_outer_agent;
+    args = ["nested_hooks", "two_old_copies_differ"];
+}
+
+test digits_must_fit_a_number {
+    ..an_update_hides_the_outer_agent;
+    args = ["nested_hooks", "digits_must_fit_a_number"];
+}
+
+test the_stamp_can_be_empty {
+    ..an_update_hides_the_outer_agent;
+    args = ["nested_hooks", "the_stamp_can_be_empty"];
+}
+
+test the_stamp_can_be_text {
+    ..an_update_hides_the_outer_agent;
+    args = ["nested_hooks", "the_stamp_can_be_text"];
+}
+
+test other_numerals_count {
+    ..an_update_hides_the_outer_agent;
+    args = ["nested_hooks", "other_numerals_count"];
+}
+
+test a_prefix_is_enough {
+    ..an_update_hides_the_outer_agent;
+    args = ["nested_hooks", "a_prefix_is_enough"];
+}
+
+test the_ending_is_optional {
+    ..an_update_hides_the_outer_agent;
+    args = ["nested_hooks", "the_ending_is_optional"];
+}
+
+test all_programs_update_like_agy {
+    ..an_update_hides_the_outer_agent;
+    args = ["nested_hooks", "all_programs_update_like_agy"];
+}
+
+test node_is_pi {
+    ..an_update_hides_the_outer_agent;
+    args = ["nested_hooks", "node_is_pi"];
+}
+
+test a_lookalike_is_the_shared_codex {
+    ..an_update_hides_the_outer_agent;
+    args = ["nested_hooks", "a_lookalike_is_the_shared_codex"];
+}
+
+test only_named_harnesses_can_nest {
+    ..an_update_hides_the_outer_agent;
+    args = ["nested_hooks", "only_named_harnesses_can_nest"];
+}
