@@ -1,0 +1,169 @@
+// The boundary between pr-retry-after.spock and pr-rate-limit.spock.
+// Seconds and FutureDate ask for two minutes. Zero, PaddedZero and
+// DateNow are not future deadlines. ProbeZero is a refusal of the quota
+// probe itself. Only an exhausted response includes a usable reset.
+// A refusal of a REST read is followed by
+// another repository's GraphQL read in the same poll, unless both pause.
+// An exhausted hour ends in four minutes. With no deadline we enter the
+// first refusal of pr-rate-limit.spock: one five-minute unit for both APIs,
+// two for the refused read. That model checks subsequent refusals.
+type Hint =
+    | Zero
+    | PaddedZero
+    | DateNow
+    | Seconds
+    | FutureDate
+
+type Quota =
+    | HeaderReset
+    | ProbeReset
+    | ProbeZero
+    | Available
+
+type Notice =
+    | NoneYet
+    // The drive rejects missing or incorrect deadlines and duplicate warnings.
+    | Invalid
+    | Retry
+    | RestHour
+    | Backoff
+
+const ACCEPT_ZERO: Bool;
+const ACCEPT_PROBE_ZERO: Bool;
+const ASK_IF_NEEDED: Bool;
+const REPORT_ZERO: Bool;
+
+struct Boundary {
+    minute: Int,
+    hint: Hint,
+    quota: Quota,
+    probed: Bool,
+    other: Bool,
+    required: Bool,
+    notice: Notice,
+    // Internal deadlines in minutes from the refusal.
+    shared: Int,
+    own: Int,
+}
+
+impl Boundary {
+    action init() -> Boundary {
+        Boundary {
+            minute: -1, hint: Zero, quota: Available, probed: false,
+            other: false, required: false, notice: NoneYet, shared: 0, own: 0,
+        }
+    }
+
+    action refuse(self, hint: Hint, quota: Quota) -> Boundary {
+        require self.minute == -1;
+        let future = hint == Seconds || hint == FutureDate;
+        let usable = future || (ACCEPT_ZERO && hint in {Zero, PaddedZero});
+        let probe = ASK_IF_NEEDED && !usable && quota != HeaderReset;
+        let retry = usable || (probe && quota == ProbeZero && ACCEPT_PROBE_ZERO);
+        let hour = quota == HeaderReset || (probe && quota == ProbeReset);
+        let pause = if future { 2 } else if retry || hour { 0 } else { 5 };
+        let wait = if hour { 4 } else if retry { pause } else { 10 };
+        Self {
+            minute: 0, hint: hint, quota: quota, probed: probe,
+            other: pause == 0, required: true, shared: pause, own: wait,
+            notice: if retry || REPORT_ZERO { Retry } else if hour { RestHour } else { Backoff },
+        }
+    }
+
+    action poll(self) -> Boundary {
+        require self.minute >= 0 && self.minute < 11;
+        let now = self.minute + 1;
+        Self { ..self, minute: now, other: now >= self.shared, required: now >= self.own }
+    }
+
+    action next(self) -> Boundary {
+        any {
+            any hint: Hint, quota: Quota { self.refuse(hint, quota) },
+            self.poll(),
+        }
+    }
+
+    fn needs_probe(self) -> Bool {
+        self.hint in {Zero, PaddedZero, DateNow} && self.quota != HeaderReset
+    }
+
+    fn probe_only_without_a_deadline(self) -> Bool {
+        self.minute < 0 || self.probed == self.needs_probe()
+    }
+
+    fn reads_at_the_deadlines(self) -> Bool {
+        if self.minute < 0 { true } else {
+            let positive = self.hint in {Seconds, FutureDate};
+            let exhausted = self.quota == HeaderReset || (!positive && self.quota == ProbeReset);
+            let other_due = if positive { 2 } else if exhausted { 0 } else { 5 };
+            let own_due = if exhausted { 4 } else if positive { 2 } else { 10 };
+            self.other == (self.minute >= other_due)
+            && self.required == (self.minute == 0 || self.minute >= own_due)
+        }
+    }
+
+    fn reports_the_actual_wait(self) -> Bool {
+        self.minute < 0 || self.notice == (if self.hint in {Seconds, FutureDate} {
+            Retry
+        } else if self.quota in {HeaderReset, ProbeReset} {
+            RestHour
+        } else {
+            Backoff
+        })
+    }
+}
+
+model boundary {
+    const ACCEPT_ZERO = false;
+    const ACCEPT_PROBE_ZERO = false;
+    const ASK_IF_NEEDED = true;
+    const REPORT_ZERO = false;
+    init = Boundary::init;
+    next = Boundary::next;
+    invariants = [
+        Boundary::probe_only_without_a_deadline,
+        Boundary::reads_at_the_deadlines,
+        Boundary::reports_the_actual_wait,
+    ];
+    deadlock = false;
+}
+
+model accepts_zero {
+    ..boundary;
+    const ACCEPT_ZERO = true;
+    invariants = [Boundary::reads_at_the_deadlines];
+    expect = invariant(Boundary::reads_at_the_deadlines);
+}
+
+model accepts_probe_zero {
+    ..boundary;
+    const ACCEPT_PROBE_ZERO = true;
+    invariants = [Boundary::reads_at_the_deadlines];
+    expect = invariant(Boundary::reads_at_the_deadlines);
+}
+
+model misses_the_probe {
+    ..boundary;
+    const ASK_IF_NEEDED = false;
+    invariants = [Boundary::probe_only_without_a_deadline];
+    expect = invariant(Boundary::probe_only_without_a_deadline);
+}
+
+model reports_a_zero_pause {
+    ..boundary;
+    const REPORT_ZERO = true;
+    invariants = [Boundary::reports_the_actual_wait];
+    expect = invariant(Boundary::reports_the_actual_wait);
+}
+
+test boundary_drive {
+    model = boundary;
+    mode = drive;
+    runtime = node;
+    entry = "tools/pr-watch/drive/retry-after.mjs";
+    args = ["boundary"];
+    seeds = 128;
+    steps = 12;
+    coverage = partial;
+    expect = ok;
+}

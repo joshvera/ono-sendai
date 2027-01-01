@@ -2,7 +2,7 @@
 // A minute per look. More jobs fail in minute one, the summary settles in
 // minute two. The wait can end before or after either that or the REST hour.
 // pr-watch.spock covers reruns and delivery, pr-rate-limit.spock the fallback
-// when there is no hint. Here even a single extra silent minute matters.
+// when there is no usable hint (see pr-retry-boundary.spock). Here even a single extra silent minute matters.
 const USE_HINT: Bool;
 const KEEP_RESET: Bool;
 const REPORT: Bool;

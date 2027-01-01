@@ -5,7 +5,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { createInterface } from "node:readline";
 import { breakRule } from "./mutations.mjs";
 
-const [broken] = process.argv.slice(2);
+const [scenario, mutation] = process.argv.slice(2);
+const broken = scenario === "boundary" ? mutation : scenario;
 if (broken) breakRule(broken);
 let exchange;
 childProcess.execFile = (file, args, { env }, done) => {
@@ -16,7 +17,69 @@ childProcess.execFile = (file, args, { env }, done) => {
 syncBuiltinESMExports();
 const { gh } = await import("../src/github.ts");
 const { setup } = await import("../test/support/watch.mjs");
-const { MINUTE } = await import("../test/support/hub.mjs");
+const { MINUTE, REPO } = await import("../test/support/hub.mjs");
+
+// Observe the next repository in the same poll and every minute thereafter.
+// Both refusals go through the real gh adapter, including the probe's own 403.
+async function boundary() {
+  const other = "example/second";
+  const it = setup({ passWhenRequired: REPO, others: { [other]: "p2" } });
+  const { hub } = it;
+  const answer = hub.gh;
+  const required = ([command, path]) => command === "api" && path.startsWith("repos/");
+  const probe = args => args[1] === "rate_limit";
+  let minute = -1, hint = "Zero", quota = "Available", probed = false;
+  const start = hub.now + 2 * MINUTE;
+  const at = n => new Date(start + n * MINUTE);
+  const reset = at(4).getTime() / 1000;
+  const values = { Zero: "0", PaddedZero: "00", DateNow: at(0).toUTCString(), Seconds: "120", FutureDate: at(2).toUTCString() };
+  hub.gh = async args => {
+    if (minute !== 0 || !(required(args) || (probe(args) && quota === "ProbeZero"))) return answer(args);
+    hub.calls.push(args);
+    exchange = [
+      "< HTTP/2.0 403 Forbidden",
+      "< Retry-After: " + (probe(args) ? "0" : values[hint]),
+      "< X-Ratelimit-Remaining: " + (quota.endsWith("Reset") ? 0 : 17),
+      ...(quota === "HeaderReset" ? ["< X-Ratelimit-Reset: " + reset] : []),
+      "", "{}", "* Request took 1ms", "",
+    ].join("\n");
+    return gh(args);
+  };
+  it.restart();
+  await it.poll();
+  hub.open(7);
+  hub.checks(7, { build: "SUCCESS" });
+  hub.calls = [];
+  it.said.length = 0;
+
+  function notice() {
+    if (it.said.length === 0) return "NoneYet";
+    const [line] = it.said;
+    const has = n => line.includes(at(n).toISOString());
+    if (it.said.length !== 1 || has(0)) return "Invalid";
+    if (line.includes("Retry-After")) return has(2) && (quota !== "HeaderReset" || has(4)) ? "Retry" : "Invalid";
+    if (line.includes("REST") && has(4)) return "RestHour";
+    return has(5) && has(10) ? "Backoff" : "Invalid";
+  }
+
+  const snapshot = () => ({
+    minute, hint, quota, probed, notice: notice(),
+    other: hub.calls.some(args => args.includes(other)), required: hub.calls.some(required),
+  });
+
+  async function step(action, args) {
+    if (action === "refuse" && minute === -1) {
+      [hint, quota] = args;
+      if (quota === "ProbeReset") Object.assign(hub, { remaining: 0, reset });
+    } else if (action !== "poll" || minute < 0 || minute >= 11) return false;
+    minute += 1;
+    hub.calls = [];
+    await it.poll();
+    probed ||= hub.calls.some(probe);
+    return true;
+  }
+  return { step, snapshot };
+}
 
 async function world() {
   const it = setup({ passWhenRequired: true });
@@ -70,12 +133,13 @@ async function world() {
   return { step, snapshot };
 }
 
-let fixture = await world();
+const create = scenario === "boundary" ? boundary : world;
+let fixture = await create();
 for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
   if (request.op === "quit") break;
   let outcome;
-  if (request.op === "reset") fixture = await world();
+  if (request.op === "reset") fixture = await create();
   else outcome = await fixture.step(request.action.split("::").pop(), request.args ?? []) ? "took" : "refused";
   console.log(JSON.stringify({ outcome, state: fixture.snapshot() }));
 }
