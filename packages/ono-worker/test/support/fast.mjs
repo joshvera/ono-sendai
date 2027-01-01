@@ -4,7 +4,7 @@ import worker, { Account as Shipped } from "../../src/index.ts";
 
 const { start, speed } = JSON.parse(env.CLOCK);
 const real = Date.now.bind(Date);
-// At speed zero the test advances time and delivers the alarm itself.
+// At speed zero the test advances time and workerd delivers due alarms.
 let elapsed = 0;
 Date.now = () => Math.floor(start + (real() - start) * speed + elapsed);
 const realTime = at => Math.ceil(start + (at - start) / speed);
@@ -12,14 +12,11 @@ const realTime = at => Math.ceil(start + (at - start) / speed);
 export class Account extends Shipped {
   #failures = 0;
   #lastPing = null;
-  #due = Infinity;
 
   constructor(ctx, bindings) {
     const { storage } = ctx;
     const setAlarm = storage.setAlarm.bind(storage);
-    storage.setAlarm = speed === 0
-      ? async at => { this.#due = at; }
-      : at => setAlarm(realTime(at));
+    if (speed !== 0) storage.setAlarm = at => setAlarm(realTime(at));
     // Ninety seconds are soon over. The host is taken to have sent its ping, until a test stops that.
     ctx.getWebSocketAutoResponseTimestamp = () => new Date(this.#lastPing ?? Date.now());
     super(ctx, bindings);
@@ -41,10 +38,8 @@ export class Account extends Shipped {
   async advance(ms) {
     if (speed !== 0) throw new Error("the clock is running");
     elapsed += ms;
-    if (this.#due <= Date.now()) {
-      this.#due = Infinity;
-      await this.alarm();
-    }
+    const at = await this.ctx.storage.getAlarm();
+    if (at !== null && at <= Date.now()) await this.ctx.storage.setAlarm(real());
   }
 
   /** How it is once the runtime has given up on an alarm. */

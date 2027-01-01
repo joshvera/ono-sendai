@@ -33,7 +33,6 @@ const slowSpecDrives = [
   "specs/report-tool.spock",
   "specs/rex-answers.spock",
   "specs/run-watch.spock",
-  "specs/settle.spock",
   "specs/waiting-prompts.spock",
   "specs/wake-batching.spock",
   "specs/assignment-rewind.spock",
@@ -126,10 +125,11 @@ const aloneDrives = [
   "specs/handoff-late-start.spock",
   "specs/handoff-record-commit.spock",
   "specs/handoff-record-calls.spock",
+  "specs/settle.spock",
 ];
 
 const RUST_DRIVE_SHARDS = 3;
-// With three shards, handoff-adapter and settle shared a job that hit 30 minutes.
+// With three shards, handoff-adapter shared a job with settle that hit 30 minutes. Settle is alone now.
 const SLOW_SPEC_DRIVE_SHARDS = 5;
 const OTHER_SPEC_SHARDS = 2;
 

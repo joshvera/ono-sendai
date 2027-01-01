@@ -1241,6 +1241,224 @@ impl State {
         }
     }
 
+    // One loss, a silent connection, then a request that must still be waiting
+    // one millisecond before the deadline. Only its last millisecond remains.
+    action driven_at_the_deadline(self) -> State {
+        any {
+            self.connection_breaks(),
+            self.connects(Older),
+            self.waiting_for_the_hello(),
+        }
+    }
+
+    action waiting_for_the_hello(self) -> State {
+        require self.link == Greeting(Older);
+        any {
+            self.ono_settle(Builder, Read, false),
+            self.with_a_waiter(),
+        }
+    }
+
+    action with_a_waiter(self) -> State {
+        require self.place_of_run() == Some(Waits);
+        any { self.hello_is_late(), }
+    }
+
+    // The same, but the first silent connection breaks too. What onod saw on it says nothing about the second.
+    action driven_to_a_second_silence(self) -> State {
+        any {
+            self.breaks_before_a_call(),
+            self.breaks_during_a_call(),
+            self.connects(Older),
+            self.calls_once_for_each_silence(),
+        }
+    }
+
+    action breaks_before_a_call(self) -> State {
+        require self.link == Up(New);
+        any { self.connection_breaks(), }
+    }
+
+    action breaks_during_a_call(self) -> State {
+        require self.losses == 1 && self.place_of_run() == Some(Waits);
+        any { self.connection_breaks(), }
+    }
+
+    action calls_once_for_each_silence(self) -> State {
+        require self.link == Greeting(Older);
+        any {
+            self.ono_settle(Builder, Read, false),
+            self.with_a_waiter_on_the_second(),
+        }
+    }
+
+    action with_a_waiter_on_the_second(self) -> State {
+        require self.losses == 2 && self.place_of_run() == Some(Waits);
+        any { self.hello_is_late(), }
+    }
+
+    // One "ono settle" lists its prompt on one connection, and asks for the decision on the next, which is silent.
+    action driven_to_a_late_password(self) -> State {
+        any {
+            self.reads_what_to_approve(),
+            self.breaks_at_the_password(),
+            self.connects(Older),
+            self.approves_during_the_silence(),
+            self.with_a_waiter(),
+        }
+    }
+
+    action reads_what_to_approve(self) -> State {
+        require self.link == Up(New) && self.file == None;
+        any {
+            self.ono_settle(Builder, Read, false),
+            self.worker_lists(),
+            self.run_hears_the_list(),
+        }
+    }
+
+    action breaks_at_the_password(self) -> State {
+        require self.run.stage == AtPassword;
+        any { self.connection_breaks(), }
+    }
+
+    action approves_during_the_silence(self) -> State {
+        require self.link == Greeting(Older);
+        any { self.person_gives_the_password(), }
+    }
+
+    // A person approves a decision, and the connection breaks with it. An agent asks for the same on the next one, which is silent.
+    action driven_to_the_deadline_of_an_agent(self) -> State {
+        any {
+            self.approves_on_the_first_connection(),
+            self.agent_asks_during_the_silence(),
+            self.with_a_waiting_agent(),
+        }
+    }
+
+    // And "ono settle" waits beside it.
+    action driven_to_the_deadline_of_both(self) -> State {
+        any {
+            self.approves_on_the_first_connection(),
+            self.run_asks_during_the_silence(),
+            self.agent_asks_beside_the_run(),
+            self.with_a_waiting_agent(),
+        }
+    }
+
+    action approves_on_the_first_connection(self) -> State {
+        any {
+            self.reads_what_to_approve(),
+            self.approves_at_once(),
+            self.breaks_with_the_decision(),
+            self.connects(Older),
+        }
+    }
+
+    action approves_at_once(self) -> State {
+        require self.link == Up(New);
+        any { self.person_gives_the_password(), }
+    }
+
+    action breaks_with_the_decision(self) -> State {
+        require self.run.question != None;
+        any { self.connection_breaks(), }
+    }
+
+    action run_asks_during_the_silence(self) -> State {
+        require self.link == Greeting(Older);
+        any { self.ono_settle(Builder, Read, false), }
+    }
+
+    action agent_asks_beside_the_run(self) -> State {
+        require self.place_of_run() == Some(Waits);
+        any { self.agent_asks_during_the_silence(), }
+    }
+
+    action agent_asks_during_the_silence(self) -> State {
+        require self.link == Greeting(Older) && self.agent.said == None;
+        any { self.agent_asks_onod(Build, Builder, First, Read), }
+    }
+
+    action with_a_waiting_agent(self) -> State {
+        require self.place_of_agent() == Some(Waits);
+        any { self.hello_is_late(), }
+    }
+
+    // Nobody has approved it, so the agent is told that at once, before the deadline.
+    action driven_without_an_approval(self) -> State {
+        any {
+            self.breaks_before_a_call(),
+            self.connects(Older),
+            self.agent_asks_during_the_silence(),
+            self.with_a_refused_agent(),
+        }
+    }
+
+    action with_a_refused_agent(self) -> State {
+        require self.agent.said == Some(NotApproved);
+        any { self.hello_is_late(), }
+    }
+
+    // A person gives up with the decision on its way, and it arrives after all.
+    action driven_to_a_stray(self) -> State {
+        any {
+            self.reads_what_to_approve(),
+            self.approves_at_once(),
+            self.gives_up_with_the_decision(),
+            self.worker_hears_a_stray(),
+        }
+    }
+
+    action gives_up_with_the_decision(self) -> State {
+        require self.run.question != None;
+        any { self.run_is_stopped(), }
+    }
+
+    // Reconnects, receives hello (a step with no waited-on decide), and immediately disconnects.
+    action driven_to_a_greeting_before_disconnect(self) -> State {
+        any {
+            self.breaks_initial(),
+            self.reconnects_new_for_greeting(),
+            self.hello_comes(),
+            self.breaks_after_greeting(),
+        }
+    }
+
+    action breaks_initial(self) -> State {
+        require self.losses == 0 && self.link == Up(New);
+        any { self.connection_breaks(), }
+    }
+
+    action reconnects_new_for_greeting(self) -> State {
+        require self.losses == 1 && self.link == Down;
+        any { self.connects(New), }
+    }
+
+    action breaks_after_greeting(self) -> State {
+        require self.losses == 1 && self.link == Up(New);
+        any { self.connection_breaks(), }
+    }
+
+    // Reaches run_is_stopped (populating stray) and then poses a second decision on driven_given_up.
+    action driven_to_a_colliding_stray(self) -> State {
+        any {
+            self.reads_what_to_approve(),
+            self.approves_at_once(),
+            self.gives_up_with_the_decision(),
+            self.reasks_beside_stray(),
+        }
+    }
+
+    action reasks_beside_stray(self) -> State {
+        require self.link == Up(New) && self.stray != None && self.file != None && self.run.stage != Asks;
+        any {
+            self.ono_settle(Builder, Read, false),
+            self.worker_lists(),
+            self.run_hears_the_list(),
+        }
+    }
+
     action driven_by_a_new_worker(self) -> State {
         require self.link == Up(New);
         any {
@@ -1368,11 +1586,31 @@ impl State {
         !(self.carried == None && next.carried == Some(0) && self.turn)
     }
 
+    fn no_agent_waits_in_vain(self, next: State) -> Bool {
+        !(self.place_of_agent() == Some(Waits) && next.agent.said == Some(TooOld))
+    }
+
+    fn no_run_waits_in_vain(self, next: State) -> Bool {
+        !(self.place_of_run() == Some(Waits) && next.run.said == Some(TooOld))
+    }
+
+    fn no_unapproved_agent_is_refused(self, next: State) -> Bool {
+        !(self.link == Greeting(Older) && self.file == None && next.agent.said == Some(NotApproved))
+    }
+
     fn no_stray_settles(self, next: State) -> Bool {
         !(
             self.stray != None && next.stray == None && self.first == Undecided
             && next.first != Undecided
         )
+    }
+
+    fn no_greeting_precedes_disconnect(self, next: State) -> Bool {
+        !(self.losses == 1 && self.link == Up(New) && next.losses == 2 && next.link == Down)
+    }
+
+    fn no_second_decision_beside_stray(self) -> Bool {
+        !(self.stray != None && self.run.stage == Asks && self.run.question != None)
     }
 }
 
@@ -1499,6 +1737,38 @@ model driven_with_an_older_worker {
     next = State::driven_to_an_older_worker;
 }
 
+model hello_deadline {
+    ..driven_with_an_older_worker;
+    next = State::driven_at_the_deadline;
+}
+
+model silent_twice {
+    ..hello_deadline;
+    const LOSSES = 2;
+    next = State::driven_to_a_second_silence;
+}
+
+model late_password {
+    ..hello_deadline;
+    next = State::driven_to_a_late_password;
+}
+
+model agent_deadline {
+    ..hello_deadline;
+    const HAS_AGENT = true;
+    next = State::driven_to_the_deadline_of_an_agent;
+}
+
+model agent_deadline_beside_a_run {
+    ..agent_deadline;
+    next = State::driven_to_the_deadline_of_both;
+}
+
+model agent_without_an_approval {
+    ..agent_deadline;
+    next = State::driven_without_an_approval;
+}
+
 model driven_beside_an_agent {
     ..settle_with_an_agent;
     const SENDS_AT_ONCE = true;
@@ -1522,6 +1792,21 @@ model driven_given_up {
     ..settle_given_up;
     const SENDS_AT_ONCE = true;
     next = State::driven;
+}
+
+model stray_decision {
+    ..driven_given_up;
+    next = State::driven_to_a_stray;
+}
+
+model stray_before_disconnect {
+    ..driven_run;
+    next = State::driven_to_a_greeting_before_disconnect;
+}
+
+model colliding_stray_schedule {
+    ..driven_given_up;
+    next = State::driven_to_a_colliding_stray;
 }
 
 model driven_without_a_password {
@@ -1718,6 +2003,1378 @@ model a_question_arrives_after_all {
     expect = step_property(State::no_stray_settles);
 }
 
+// Each of the directed models above gets to its end. There is one way through each, so the trace has all of its actions.
+
+model a_second_silence_ends {
+    ..silent_twice;
+    invariants = [];
+    step_properties = [State::no_run_waits_in_vain];
+    expect = step_property(State::no_run_waits_in_vain);
+}
+
+model a_late_password_waits_in_vain {
+    ..late_password;
+    invariants = [];
+    step_properties = [State::no_run_waits_in_vain];
+    expect = step_property(State::no_run_waits_in_vain);
+}
+
+model an_approved_agent_waits_in_vain {
+    ..agent_deadline;
+    invariants = [];
+    step_properties = [State::no_agent_waits_in_vain];
+    expect = step_property(State::no_agent_waits_in_vain);
+}
+
+model an_approved_agent_waits_beside_a_run {
+    ..agent_deadline_beside_a_run;
+    invariants = [];
+    step_properties = [State::no_agent_waits_in_vain];
+    expect = step_property(State::no_agent_waits_in_vain);
+}
+
+model an_unapproved_agent_does_not_wait {
+    ..agent_without_an_approval;
+    invariants = [];
+    step_properties = [State::no_unapproved_agent_is_refused];
+    expect = step_property(State::no_unapproved_agent_is_refused);
+}
+
+// Observation contract for both Greeting actions. The ordinary drive still
+// takes one State step per observation. Compute its expected readings here
+// from those same actions, independently of the rig and the daemon clock.
+type RequestKind = | ListPrompts | SettlePrompt
+type Invocation = | Current | Previous
+struct Call {
+    kind: RequestKind,
+    session: Session,
+    invocation: Invocation,
+}
+
+type HelloReading = | Unseen | Waiting | Rejected | Denied
+type Boundary = 1999..=2000;
+struct Notice {
+    call: Call,
+    at_ms: Boundary,
+    reading: HelloReading,
+}
+
+type Arrival = | Promptly | Delayed | AfterTick
+type Failure = | Watching | Crashed | Watchdog
+type ObservationFault =
+    | Reliable | IgnoreKind | IgnoreSession | IgnoreInvocation | IgnoreClock
+    | GuessBefore | GuessAfter | GuessOnTimeout
+
+struct HelloProbe {
+    call: Call,
+    approved: Bool,
+    expected_before: HelloReading,
+    expected_after: HelloReading,
+    limit_ms: 1..=2001,
+    elapsed_ms: Boundary,
+    arrival: Arrival,
+    quiet_after_tick: Bool,
+    // The daemon has evaluated the predicate. The result may still be
+    // travelling to the driver. A different request can be waiting too.
+    checked: Option<Notice>,
+    other: Option<Notice>,
+    other_first: Bool,
+    before: Option<Notice>,
+    after: Option<Notice>,
+    failure: Failure,
+}
+
+impl HelloProbe {
+    fn reading(state: State, kind: RequestKind) -> HelloReading {
+        let cli = kind == ListPrompts;
+        let place = if cli { state.place_of_run() } else { state.place_of_agent() };
+        let said = if cli { state.run.said } else { state.agent.said };
+        if place == Some(Waits) { Waiting } else {
+            if said == Some(TooOld) { Rejected } else {
+                if said == Some(NotApproved) { Denied } else { Unseen }
+            }
+        }
+    }
+
+    action init() -> HelloProbe {
+        let kind = one_of({ListPrompts, SettlePrompt});
+        let has_file = one_of({true, false});
+        let approved = kind == ListPrompts || has_file;
+        let limit_ms = one_of({1, 2000, 2001});
+        let initial = State::init();
+        let down = initial.connection_breaks();
+        let silent = down.connects(if kind == ListPrompts { Older } else { New });
+        let with_file = State { ..silent, file: if approved {
+            Some(Approval { decision: State::about(First, Read), seen: 0, by: Root })
+        } else { None } };
+        let listed = silent.ono_settle(Builder, Read, false);
+        let settled = with_file.agent_asks_onod(Build, Builder, First, Read);
+        let asked = if kind == ListPrompts { listed } else { settled };
+        let late = asked.hello_is_late();
+        Self {
+            call: Call { kind, session: Builder, invocation: Current }, approved,
+            expected_before: HelloProbe::reading(asked, kind),
+            expected_after: HelloProbe::reading(late, kind),
+            limit_ms, elapsed_ms: 1999,
+            arrival: Promptly, quiet_after_tick: false, checked: None, other: None, other_first: false,
+            before: None, after: None, failure: Watching,
+        }
+    }
+
+    fn at(self, reading: HelloReading) -> Notice {
+        Notice { call: self.call, at_ms: self.elapsed_ms, reading }
+    }
+    fn before_tick(self) -> HelloReading {
+        match self.before { Some(n) => n.reading, None => Unseen }
+    }
+    fn after_tick(self) -> HelloReading {
+        match self.after { Some(n) => n.reading, None => Unseen }
+    }
+    fn awaiting(self) -> Bool {
+        if self.elapsed_ms == 1999 { self.before == None } else { self.after == None }
+    }
+
+    // A list always goes through ask_worker. An unapproved decision returns
+    // NotApproved without entering wait_for_hello, even at an expired deadline.
+    action request_arrives(self) -> HelloProbe {
+        require self.checked == None;
+        let reading = if !self.approved { Denied } else {
+            if self.elapsed_ms < self.limit_ms { Waiting } else { Rejected }
+        };
+        Self { ..self, checked: Some(self.at(reading)),
+               arrival: if self.elapsed_ms == 2000 { AfterTick } else { self.arrival } }
+    }
+
+    // Order::Late changes only the clock. The old wait observation can
+    // still be delivered, even after an entire wall-clock poll window.
+    action last_millisecond(self) -> HelloProbe {
+        require self.elapsed_ms == 1999 && self.before_tick() == Waiting;
+        Self { ..self, elapsed_ms: 2000 }
+    }
+    action daemon_rechecks(self) -> HelloProbe {
+        require self.elapsed_ms == 2000;
+        require let Some(prior) = self.checked;
+        require prior.at_ms == 1999 && prior.reading == Waiting;
+        let reading = if self.elapsed_ms < self.limit_ms { Waiting } else { Rejected };
+        Self { ..self, checked: Some(self.at(reading)) }
+    }
+
+    // A second live waiter or a queued notification from an earlier call.
+    // Vary the key components independently. Sequence numbers are scoped to
+    // (kind, session) and include the run and connection generation.
+    action unrelated_wait(self, different: Call) -> HelloProbe {
+        require self.other == None;
+        require different.invocation == Previous || self.elapsed_ms < self.limit_ms;
+        require different != self.call;
+        Self { ..self, other_first: self.checked == None,
+               other: Some(Notice { call: different, at_ms: self.elapsed_ms, reading: Waiting }) }
+    }
+
+    fn record(self, notice: Notice) -> HelloProbe {
+        if self.elapsed_ms == 1999 { Self { ..self, before: Some(notice) } }
+        else { Self { ..self, after: Some(notice) } }
+    }
+
+    // Consume queued evidence. This includes a repeated pre-tick wait
+    // delivered after the tick, even if onod has since rechecked.
+    action observe(self, event: Option<Notice>, fault: ObservationFault) -> HelloProbe {
+        require self.awaiting();
+        require let Some(n) = event;
+        let mine = (n.call.kind == self.call.kind || fault == IgnoreKind)
+            && (n.call.session == self.call.session || fault == IgnoreSession)
+            && (n.call.invocation == self.call.invocation || fault == IgnoreInvocation)
+            && (n.at_ms == self.elapsed_ms || fault == IgnoreClock);
+        if mine { self.record(n) } else { self }
+    }
+
+    action quiet_window_ends(self, fault: ObservationFault) -> HelloProbe {
+        require self.awaiting();
+        let early = self.elapsed_ms == 1999;
+        let quiet = Self { ..self,
+            arrival: if early && self.checked == None { Delayed } else { self.arrival },
+            quiet_after_tick: self.quiet_after_tick || (!early && self.checked == self.before),
+        };
+        if (early && fault == GuessBefore) || (!early && fault == GuessAfter) {
+            quiet.record(self.at(Waiting))
+        } else { quiet }
+    }
+
+    // No connection, a missing recheck, and a lost reply are bounded drive
+    // failures. A client that exits without a valid reply fails immediately.
+    action fail(self, why: Failure, fault: ObservationFault) -> HelloProbe {
+        require self.awaiting() && why != Watching;
+        let failed = Self { ..self, failure: why };
+        if why == Watchdog && fault == GuessOnTimeout {
+            failed.record(self.at(Waiting))
+        } else { failed }
+    }
+
+    action events(self, fault: ObservationFault) -> HelloProbe {
+        require self.failure == Watching;
+        any {
+            self.request_arrives(), self.last_millisecond(), self.daemon_rechecks(),
+            any k: RequestKind, s: Session, i: Invocation {
+                self.unrelated_wait(Call { kind: k, session: s, invocation: i })
+            },
+            self.observe(self.checked, fault), self.observe(self.other, fault),
+            self.observe(self.before, fault),
+            self.quiet_window_ends(fault),
+            self.fail(Crashed, fault), self.fail(Watchdog, fault),
+        }
+    }
+
+    action next(self) -> HelloProbe { self.events(Reliable) }
+    action wrong_kind(self) -> HelloProbe { self.events(IgnoreKind) }
+    action wrong_session(self) -> HelloProbe { self.events(IgnoreSession) }
+    action wrong_invocation(self) -> HelloProbe { self.events(IgnoreInvocation) }
+    action stale_wait(self) -> HelloProbe { self.events(IgnoreClock) }
+    action quiet_before(self) -> HelloProbe { self.events(GuessBefore) }
+    action quiet_after(self) -> HelloProbe { self.events(GuessAfter) }
+    action quiet_timeout(self) -> HelloProbe { self.events(GuessOnTimeout) }
+
+    // Compare the observation to the actual evaluation *before* that step.
+    fn this_request_was_checked(self, next: HelloProbe) -> Bool {
+        (self.before == next.before || (next.before == self.checked && self.elapsed_ms == 1999))
+        && (self.after == next.after || (next.after == self.checked && self.elapsed_ms == 2000
+            && match self.checked { Some(n) => n.at_ms == 2000, None => false }))
+    }
+    fn failed_without_a_reading(self) -> Bool {
+        self.failure == Watching || self.awaiting()
+    }
+    fn only_two_seconds_match(self) -> Bool {
+        let before = self.before_tick();
+        let after = self.after_tick();
+        if !self.approved {
+            self.expected_before == Denied && (before == Unseen || before == Denied) && after == Unseen
+        } else {
+            self.expected_before == Waiting && self.expected_after == Rejected
+            && (before == Unseen || before == (if self.limit_ms == 1 { Rejected } else { self.expected_before }))
+            && (after == Unseen || (before == Waiting &&
+                after == (if self.limit_ms == 2001 { Waiting } else { self.expected_after })))
+        }
+    }
+
+    fn no_hidden_late_rejection(self) -> Bool {
+        !(self.call.kind == ListPrompts && self.arrival == AfterTick && self.limit_ms == 1
+            && self.before_tick() == Waiting && self.after_tick() == Rejected)
+    }
+    fn no_hidden_prompt_rejection(self) -> Bool {
+        !(self.call.kind == ListPrompts && self.arrival == Promptly && self.limit_ms == 1
+            && self.checked == Some(self.at(Rejected)) && self.before_tick() == Waiting)
+    }
+    fn no_hidden_denial(self) -> Bool {
+        !(self.call.kind == SettlePrompt && !self.approved && self.arrival == Delayed
+            && self.before_tick() == Waiting && self.checked == Some(self.at(Denied)))
+    }
+    fn no_late_cli_matches(self) -> Bool {
+        !(self.call.kind == ListPrompts && self.arrival == Delayed && self.other_first
+            && self.quiet_after_tick && self.after_tick() == Rejected)
+    }
+    fn no_short_hello_is_caught(self) -> Bool {
+        !(self.call.kind == ListPrompts && self.arrival == Delayed && self.other_first
+            && self.before_tick() == Rejected)
+    }
+    fn no_long_hello_is_caught(self) -> Bool {
+        !(self.call.kind == ListPrompts && self.arrival == Delayed && self.other_first
+            && self.quiet_after_tick && self.after_tick() == Waiting)
+    }
+    fn no_agent_waits(self) -> Bool {
+        !(self.call.kind == SettlePrompt && self.arrival == Delayed && self.other_first
+            && self.before_tick() == Waiting && self.after_tick() == Rejected)
+    }
+    fn no_agent_is_denied(self) -> Bool {
+        !(self.call.kind == SettlePrompt && self.arrival == Delayed && self.before_tick() == Denied)
+    }
+    fn no_agent_is_too_old(self) -> Bool {
+        !(self.call.kind == SettlePrompt && self.arrival == Delayed && self.before_tick() == Rejected)
+    }
+    fn no_missing_arrival(self) -> Bool { !(self.checked == None && self.failure == Watchdog) }
+    fn no_early_crash(self) -> Bool {
+        !(self.call.kind == ListPrompts && self.checked == None && self.failure == Crashed)
+    }
+    fn no_missing_recheck(self) -> Bool {
+        !(self.failure == Watchdog && self.elapsed_ms == 2000 && self.checked == self.before)
+    }
+}
+
+model observing_hello {
+    ..hello_deadline;
+    const HAS_AGENT = true;
+    init = HelloProbe::init;
+    next = HelloProbe::next;
+    invariants = [HelloProbe::only_two_seconds_match, HelloProbe::failed_without_a_reading];
+    step_properties = [HelloProbe::this_request_was_checked];
+}
+
+// Each mutant removes one part of the filter or substitutes a wall-clock
+// guess. The unrelated waiter and quiet windows exist in the sound model.
+model a_wait_for_another_request {
+    ..observing_hello;
+    next = HelloProbe::wrong_kind;
+    invariants = [];
+    expect = step_property(HelloProbe::this_request_was_checked);
+}
+model a_wait_for_checker {
+    ..a_wait_for_another_request;
+    next = HelloProbe::wrong_session;
+}
+model a_wait_for_a_previous_invocation {
+    ..a_wait_for_another_request;
+    next = HelloProbe::wrong_invocation;
+}
+model an_old_wait_survives_the_tick {
+    ..a_wait_for_another_request;
+    next = HelloProbe::stale_wait;
+}
+model silence_counts_as_arrival {
+    ..a_wait_for_another_request;
+    next = HelloProbe::quiet_before;
+}
+model silence_counts_as_a_recheck {
+    ..a_wait_for_another_request;
+    next = HelloProbe::quiet_after;
+}
+model watchdog_reports_a_wait {
+    ..observing_hello;
+    next = HelloProbe::quiet_timeout;
+    invariants = [HelloProbe::failed_without_a_reading];
+    step_properties = [];
+    expect = invariant(HelloProbe::failed_without_a_reading);
+}
+
+// Follow the broken drive beyond the first bad step to show how it hides
+// both an unstarted request and a refusal already on its way.
+model silence_hides_a_short_hello {
+    ..observing_hello;
+    next = HelloProbe::quiet_before;
+    step_properties = [];
+    invariants = [HelloProbe::no_hidden_late_rejection];
+    expect = invariant(HelloProbe::no_hidden_late_rejection);
+}
+model silence_hides_a_prompt_rejection {
+    ..silence_hides_a_short_hello;
+    invariants = [HelloProbe::no_hidden_prompt_rejection];
+    expect = invariant(HelloProbe::no_hidden_prompt_rejection);
+}
+model silence_hides_an_agent_denial {
+    ..silence_hides_a_short_hello;
+    invariants = [HelloProbe::no_hidden_denial];
+    expect = invariant(HelloProbe::no_hidden_denial);
+}
+model silence_breaks_the_deadline {
+    ..silence_hides_a_short_hello;
+    invariants = [HelloProbe::only_two_seconds_match];
+    expect = invariant(HelloProbe::only_two_seconds_match);
+}
+model post_tick_silence_breaks_the_deadline {
+    ..silence_breaks_the_deadline;
+    next = HelloProbe::quiet_after;
+}
+
+model a_late_cli_can_match {
+    ..observing_hello;
+    invariants = [HelloProbe::no_late_cli_matches];
+    expect = invariant(HelloProbe::no_late_cli_matches);
+}
+model a_late_cli_catches_a_short_hello {
+    ..observing_hello;
+    invariants = [HelloProbe::no_short_hello_is_caught];
+    expect = invariant(HelloProbe::no_short_hello_is_caught);
+}
+model a_late_cli_catches_a_long_hello {
+    ..observing_hello;
+    invariants = [HelloProbe::no_long_hello_is_caught];
+    expect = invariant(HelloProbe::no_long_hello_is_caught);
+}
+model a_late_agent_waits {
+    ..observing_hello;
+    invariants = [HelloProbe::no_agent_waits];
+    expect = invariant(HelloProbe::no_agent_waits);
+}
+model a_late_agent_needs_approval {
+    ..observing_hello;
+    invariants = [HelloProbe::no_agent_is_denied];
+    expect = invariant(HelloProbe::no_agent_is_denied);
+}
+model a_late_agent_catches_a_short_hello {
+    ..observing_hello;
+    invariants = [HelloProbe::no_agent_is_too_old];
+    expect = invariant(HelloProbe::no_agent_is_too_old);
+}
+model a_missing_request_times_out {
+    ..observing_hello;
+    invariants = [HelloProbe::no_missing_arrival];
+    expect = invariant(HelloProbe::no_missing_arrival);
+}
+model a_crashed_cli_fails {
+    ..observing_hello;
+    invariants = [HelloProbe::no_early_crash];
+    expect = invariant(HelloProbe::no_early_crash);
+}
+model a_missing_recheck_times_out {
+    ..observing_hello;
+    invariants = [HelloProbe::no_missing_recheck];
+    expect = invariant(HelloProbe::no_missing_recheck);
+}
+
+// The drive when evidence never comes. It has to fail within its bound, without a state and with nothing left running. Each step is one
+// such drive, in this order. OnlyStaleLooks: everything that arrives has one part wrong.
+type Gap =
+    | NeverConnects
+    | OnlyStaleLooks
+    | ExitsEarly
+    | LosesTheAnswer
+    | IsNotCheckedAgain
+    | TwoUnaskedDecisions
+    | CollidingStray
+
+struct Gaps {
+    gaps: 0..=7,
+    last: Option<Gap>,
+}
+
+impl Gaps {
+    action init() -> Gaps {
+        Gaps { gaps: 0, last: None }
+    }
+
+    fn nth(n: 0..=7) -> Option<Gap> {
+        if n == 0 { Some(NeverConnects) } else {
+            if n == 1 { Some(OnlyStaleLooks) } else {
+                if n == 2 { Some(ExitsEarly) } else {
+                    if n == 3 { Some(LosesTheAnswer) } else {
+                        if n == 4 { Some(IsNotCheckedAgain) } else {
+                            if n == 5 { Some(TwoUnaskedDecisions) } else {
+                                if n == 6 { Some(CollidingStray) } else { None }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    action drive_fails(self, gap: Gap) -> Gaps {
+        require Gaps::nth(self.gaps) == Some(gap);
+        Gaps { gaps: self.gaps + 1, last: Some(gap) }
+    }
+
+    action next(self) -> Gaps {
+        any {
+            any gap: Gap {
+                self.drive_fails(gap)
+            },
+        }
+    }
+
+    fn not_all_have_failed(self) -> Bool {
+        self.gaps < 7
+    }
+}
+
+model driven_without_evidence {
+    ..settle;
+    init = Gaps::init;
+    next = Gaps::next;
+    invariants = [];
+}
+
+model every_gap_is_driven {
+    ..driven_without_evidence;
+    invariants = [Gaps::not_all_have_failed];
+    expect = invariant(Gaps::not_all_have_failed);
+}
+
+model a_greeting_precedes_disconnect {
+    ..stray_before_disconnect;
+    invariants = [];
+    step_properties = [State::no_greeting_precedes_disconnect];
+    expect = step_property(State::no_greeting_precedes_disconnect);
+}
+
+model a_second_decision_runs_beside_a_stray {
+    ..colliding_stray_schedule;
+    invariants = [State::no_second_decision_beside_stray];
+    expect = invariant(State::no_second_decision_beside_stray);
+}
+
+// Observation contract for independently posed stray decisions, the 3-stage causal
+// drain barrier (PreDrain ping + hands inbox quiescence + per-epoch Dekker flush in
+// talk() + PostDrain wire ping), pre-disconnect wipe protection, mid-drain reconnect
+// generation scoping, and double-stray error enforcement.
+type StrayOrigin =
+    | NoStray
+    | UnsentInEngine
+    | QueuedByHands
+    | AsyncInbox
+    | ConcurrentDuringFlush
+    | TwoSimultaneous
+    | CollidingStray
+
+type StrayStage =
+    | Absent
+    | TellOnWire
+    | InInbox
+    | InEngine
+    | InOutgoing
+    | OnWire
+    | Received
+    | Wiped
+
+type TalkStage =
+    | AtTop
+    | AfterNews
+    | InHear
+
+type DrainPhase =
+    | DrainIdle
+    | PreDrain
+    | WaitingInbox
+    | WaitingFlush
+    | PingOne
+    | PingTwo
+    | Drained
+
+type NextAction =
+    | FinalStep
+    | Disconnect
+
+type BarrierMode =
+    | CausalBarrier
+    | NoBarrier
+    | PingRoundsTwo
+    | EngineOnly
+    | FlushWithoutPing
+    | IgnoreBackpressure
+    | IgnoreInbox
+    | IgnoreConcurrentRetry
+    | IgnoreEpochOnReconnect
+    | OverwriteDoubleStray
+    | DrainOnDisconnect
+
+type ProbeOutcome =
+    | Pending
+    | SnapZero
+    | SnapOne
+    | DriverError
+
+struct StrayProbe {
+    origin: StrayOrigin,
+    after: NextAction,
+    prior_stray: Bool,
+    stray_stage: StrayStage,
+    second_stray: Bool,
+    concurrent_posed: Bool,
+    outgoing_clean: Bool,
+    blocked: Bool,
+    had_backpressure: Bool,
+    talk: TalkStage,
+    conn_epoch: 1..=2,
+    drain_epoch: 0..=2,
+    flushed_epoch: 0..=2,
+    reconnected_mid_drain: Bool,
+    inbox_enqueued: 0..=1,
+    inbox_handled: 0..=1,
+    inbox_target: 0..=1,
+    tell_ahead_of_pre_ping: Bool,
+    pre_pong: Bool,
+    flush_wanted: 0..=2,
+    flush_target: 0..=2,
+    talk_seq: 0..=2,
+    flush_done: 0..=2,
+    drain: DrainPhase,
+    pong_on_wire: 0..=2,
+    stray_ahead_of_pong: Bool,
+    connected: Bool,
+    dropped_mid_drain: Bool,
+    step_outcome: ProbeOutcome,
+    finished: Bool,
+}
+
+impl StrayProbe {
+    action init() -> StrayProbe {
+        let origin = one_of({
+            NoStray,
+            UnsentInEngine,
+            QueuedByHands,
+            AsyncInbox,
+            ConcurrentDuringFlush,
+            TwoSimultaneous,
+            CollidingStray,
+        });
+        let after = one_of({FinalStep, Disconnect});
+        let talk = one_of({AtTop, AfterNews, InHear});
+        let double_stage = one_of({InEngine, InOutgoing});
+        let stray_stage = match origin {
+            NoStray => Absent,
+            UnsentInEngine => InEngine,
+            QueuedByHands => InOutgoing,
+            AsyncInbox => TellOnWire,
+            ConcurrentDuringFlush => Absent,
+            TwoSimultaneous => double_stage,
+            CollidingStray => double_stage,
+        };
+        Self {
+            origin,
+            after,
+            prior_stray: origin == CollidingStray,
+            stray_stage,
+            second_stray: origin == TwoSimultaneous,
+            concurrent_posed: false,
+            outgoing_clean: stray_stage != InOutgoing,
+            blocked: false,
+            had_backpressure: false,
+            talk,
+            conn_epoch: 1,
+            drain_epoch: 0,
+            flushed_epoch: 0,
+            reconnected_mid_drain: false,
+            inbox_enqueued: 0,
+            inbox_handled: 0,
+            inbox_target: 0,
+            tell_ahead_of_pre_ping: false,
+            pre_pong: false,
+            flush_wanted: 0,
+            flush_target: 0,
+            talk_seq: 0,
+            flush_done: 0,
+            drain: DrainIdle,
+            pong_on_wire: 0,
+            stray_ahead_of_pong: false,
+            connected: true,
+            dropped_mid_drain: false,
+            step_outcome: Pending,
+            finished: false,
+        }
+    }
+
+    action start_drain(self, mode: BarrierMode) -> StrayProbe {
+        require self.drain == DrainIdle && self.step_outcome == Pending && self.connected;
+        if mode == NoBarrier {
+            Self { ..self, drain: Drained, drain_epoch: self.conn_epoch }
+        } else {
+            if mode == PingRoundsTwo {
+                Self { ..self, drain: PingOne, drain_epoch: self.conn_epoch }
+            } else {
+                if mode == EngineOnly {
+                    require self.stray_stage != InEngine;
+                    Self { ..self, drain: PingOne, drain_epoch: self.conn_epoch }
+                } else {
+                    if mode != IgnoreInbox && (self.stray_stage == TellOnWire || self.stray_stage == InInbox) {
+                        Self {
+                            ..self,
+                            drain: PreDrain,
+                            drain_epoch: self.conn_epoch,
+                            tell_ahead_of_pre_ping: self.stray_stage == TellOnWire,
+                        }
+                    } else {
+                        Self {
+                            ..self,
+                            drain: WaitingFlush,
+                            drain_epoch: self.conn_epoch,
+                            flush_wanted: 1,
+                            flush_target: 1,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Socket::hear() reads an unawaited Order::Tell text frame and calls pass_on() -> inbox.
+    action talk_hear_tell(self) -> StrayProbe {
+        require self.connected && self.talk == InHear && self.stray_stage == TellOnWire;
+        Self {
+            ..self,
+            stray_stage: InInbox,
+            inbox_enqueued: 1,
+            tell_ahead_of_pre_ping: false,
+        }
+    }
+
+    // Socket::hear() reads PreDrain Ping behind any Order::Tell in FIFO TCP order.
+    action talk_hear_pre_ping(self) -> StrayProbe {
+        require self.connected && self.talk == InHear && self.drain == PreDrain;
+        require !self.tell_ahead_of_pre_ping && !self.pre_pong;
+        Self { ..self, pre_pong: true }
+    }
+
+    // carry() receives PreDrain Pong; wait_worker_flushed captures inbox_enqueued as inbox_target.
+    action carry_reads_pre_pong(self) -> StrayProbe {
+        require self.connected && self.drain == PreDrain && self.pre_pong;
+        Self {
+            ..self,
+            pre_pong: false,
+            inbox_target: self.inbox_enqueued,
+            drain: WaitingInbox,
+        }
+    }
+
+    // hands thread finishes Connection::take/obey for the inbox message (posing into Engine or Outgoing).
+    action hands_handles_inbox(self, target_stage: StrayStage) -> StrayProbe {
+        require self.connected && self.stray_stage == InInbox;
+        require target_stage == InEngine || target_stage == InOutgoing;
+        Self {
+            ..self,
+            stray_stage: target_stage,
+            outgoing_clean: if target_stage == InOutgoing { false } else { self.outgoing_clean },
+            inbox_handled: 1,
+        }
+    }
+
+    // wait_worker_flushed sees inbox_handled >= inbox_target and requests a fresh post-inbox talk() flush.
+    action barrier_inbox_done(self) -> StrayProbe {
+        require self.connected && self.drain == WaitingInbox && self.inbox_handled >= self.inbox_target;
+        Self {
+            ..self,
+            drain: WaitingFlush,
+            flush_wanted: 1,
+            flush_target: 1,
+        }
+    }
+
+    // A concurrent caller poses a stray into Engine after talk() already ran add_news for target 1.
+    action concurrent_pose(self) -> StrayProbe {
+        require self.connected && self.origin == ConcurrentDuringFlush && !self.concurrent_posed;
+        require self.drain == WaitingFlush && self.talk == AfterNews && self.talk_seq == 1;
+        Self { ..self, stray_stage: InEngine, concurrent_posed: true }
+    }
+
+    // talk() top of loop: loads flush_wanted (after draining waker) and runs outgoing.add_news(&mut engine).
+    action talk_add_news(self) -> StrayProbe {
+        require self.connected && self.talk == AtTop;
+        let next_stage = if self.stray_stage == InEngine { InOutgoing } else { self.stray_stage };
+        Self {
+            ..self,
+            talk_seq: self.flush_wanted,
+            stray_stage: next_stage,
+            outgoing_clean: if next_stage == InOutgoing { false } else { self.outgoing_clean },
+            talk: AfterNews,
+        }
+    }
+
+    // talk() say() succeeds without WouldBlock: outgoing.queue is empty and flushed into FIFO TCP.
+    action talk_say_flushes(self) -> StrayProbe {
+        require self.connected && self.talk == AfterNews;
+        let next_stage = if self.stray_stage == InOutgoing { OnWire } else { self.stray_stage };
+        let epoch_reset = self.flushed_epoch != self.conn_epoch;
+        let next_done = if self.talk_seq > 0 {
+            if epoch_reset || self.talk_seq > self.flush_done { self.talk_seq } else { self.flush_done }
+        } else { self.flush_done };
+        let next_flushed_epoch = if self.talk_seq > 0 { self.conn_epoch } else { self.flushed_epoch };
+        Self {
+            ..self,
+            stray_stage: next_stage,
+            outgoing_clean: true,
+            blocked: false,
+            flush_done: next_done,
+            flushed_epoch: next_flushed_epoch,
+            talk: InHear,
+        }
+    }
+
+    // talk() say() hits WouldBlock backpressure, leaving the stray in outgoing.queue.
+    action talk_say_blocks(self, mode: BarrierMode) -> StrayProbe {
+        require self.connected && self.talk == AfterNews && self.stray_stage == InOutgoing && !self.had_backpressure;
+        let ignore = mode == IgnoreBackpressure;
+        let epoch_reset = self.flushed_epoch != self.conn_epoch;
+        let next_done = if ignore && self.talk_seq > 0 {
+            if epoch_reset || self.talk_seq > self.flush_done { self.talk_seq } else { self.flush_done }
+        } else { self.flush_done };
+        let next_flushed_epoch = if ignore && self.talk_seq > 0 { self.conn_epoch } else { self.flushed_epoch };
+        Self {
+            ..self,
+            outgoing_clean: if ignore && self.talk_seq > 0 { true } else { false },
+            blocked: true,
+            had_backpressure: true,
+            flush_done: next_done,
+            flushed_epoch: next_flushed_epoch,
+            talk: InHear,
+        }
+    }
+
+    // Socket::hear() reads a PostDrain Ping and queues/flushes Pong while remaining in the same hear() loop.
+    action talk_hear_ping(self) -> StrayProbe {
+        require self.connected && self.talk == InHear && self.pong_on_wire == 0;
+        require self.drain == PingOne || self.drain == PingTwo;
+        let round = if self.drain == PingOne { 1 } else { 2 };
+        Self { ..self, pong_on_wire: round, stray_ahead_of_pong: self.stray_stage == OnWire }
+    }
+
+    // Socket::hear() observes WouldBlock, socket.wait() returns, talk() loops to AtTop.
+    action talk_end_hear(self) -> StrayProbe {
+        require self.connected && self.talk == InHear;
+        Self { ..self, talk: AtTop }
+    }
+
+    // wait_worker_flushed sees flush_done >= target on start_epoch, but Engine still has an unsent question or Outgoing is dirty: retry with target = 2.
+    action barrier_flush_retry(self, mode: BarrierMode) -> StrayProbe {
+        require self.connected && self.drain == WaitingFlush && mode != IgnoreConcurrentRetry;
+        require self.conn_epoch == self.drain_epoch && self.flushed_epoch == self.drain_epoch;
+        require self.flush_target == 1 && self.flush_done >= 1 && (self.stray_stage == InEngine || !self.outgoing_clean);
+        Self { ..self, flush_wanted: 2, flush_target: 2 }
+    }
+
+    // wait_worker_flushed() returns once flush_done >= flush_target on start_epoch, engine has no unsent questions, and outgoing_clean is true.
+    action barrier_flush_done(self, mode: BarrierMode) -> StrayProbe {
+        require self.connected && self.drain == WaitingFlush;
+        require mode == IgnoreEpochOnReconnect
+            || (self.conn_epoch == self.drain_epoch && self.flushed_epoch == self.drain_epoch);
+        require self.flush_target > 0 && self.flush_done >= self.flush_target;
+        require mode == IgnoreConcurrentRetry || (self.stray_stage != InEngine && self.outgoing_clean);
+        if mode == FlushWithoutPing {
+            Self { ..self, drain: Drained }
+        } else {
+            Self { ..self, drain: PingOne }
+        }
+    }
+
+    // Connection drops and reconnects to conn_epoch = 2 while Order::Drain is waiting for flush.
+    action reconnect_during_flush(self) -> StrayProbe {
+        require self.connected && self.conn_epoch == 1 && self.drain == WaitingFlush && self.step_outcome == Pending;
+        let next_stage = if self.stray_stage == Absent || self.stray_stage == Received {
+            self.stray_stage
+        } else { Wiped };
+        Self {
+            ..self,
+            conn_epoch: 2,
+            dropped_mid_drain: true,
+            reconnected_mid_drain: true,
+            stray_stage: next_stage,
+            talk: AtTop,
+            talk_seq: 0,
+            blocked: false,
+        }
+    }
+
+    // wait_worker_flushed observes conn_epoch != drain_epoch and fails cleanly without emitting "drained".
+    action barrier_epoch_mismatch(self, mode: BarrierMode) -> StrayProbe {
+        require self.connected && self.drain == WaitingFlush && self.step_outcome == Pending;
+        require mode != IgnoreEpochOnReconnect && self.conn_epoch != self.drain_epoch;
+        Self { ..self, step_outcome: DriverError, finished: true }
+    }
+
+    // examples/settle.rs::carry() reads a Decide text frame from TCP and emits "said".
+    action carry_reads_stray(self) -> StrayProbe {
+        require self.connected && self.stray_stage == OnWire;
+        Self { ..self, stray_stage: Received }
+    }
+
+    // examples/settle.rs::carry() reads PostDrain Pong in FIFO TCP order behind any stray written before Pong.
+    action carry_reads_pong(self, mode: BarrierMode) -> StrayProbe {
+        require self.connected && self.pong_on_wire > 0;
+        require !self.stray_ahead_of_pong || self.stray_stage != OnWire;
+        if mode == PingRoundsTwo && self.pong_on_wire == 1 {
+            Self { ..self, pong_on_wire: 0, stray_ahead_of_pong: false, drain: PingTwo }
+        } else {
+            Self { ..self, pong_on_wire: 0, stray_ahead_of_pong: false, drain: Drained }
+        }
+    }
+
+    // findStray() runs after "drained" and either emits a snapshot or exits 1 with { error }.
+    action take_snapshot(self, mode: BarrierMode) -> StrayProbe {
+        require self.drain == Drained && self.step_outcome == Pending;
+        let newly_seen = if self.stray_stage == Received {
+            if self.second_stray { 2 } else { 1 }
+        } else { 0 };
+        let total = (if self.prior_stray { 1 } else { 0 }) + newly_seen;
+        let outcome = if total >= 2 {
+            if mode == OverwriteDoubleStray { SnapOne } else { DriverError }
+        } else {
+            if total == 1 { SnapOne } else { SnapZero }
+        };
+        Self { ..self, step_outcome: outcome }
+    }
+
+    // Either the finite walk terminates (FinalStep) or connection_breaks wipes questions/stray.
+    action finish_step(self) -> StrayProbe {
+        require self.step_outcome != Pending && !self.finished;
+        if self.after == FinalStep {
+            Self { ..self, finished: true }
+        } else {
+            let next_stage = if self.stray_stage == Received || self.stray_stage == Absent {
+                self.stray_stage
+            } else { Wiped };
+            Self { ..self, finished: true, connected: false, stray_stage: next_stage }
+        }
+    }
+
+    // Connection drops unexpectedly while Order::Drain is waiting. Must fail immediately without a snapshot.
+    action disconnect_during_drain(self, mode: BarrierMode) -> StrayProbe {
+        require self.connected && self.step_outcome == Pending;
+        require self.drain == PreDrain
+            || self.drain == WaitingInbox
+            || self.drain == WaitingFlush
+            || self.drain == PingOne
+            || self.drain == PingTwo;
+        if mode == DrainOnDisconnect {
+            Self { ..self, connected: false, dropped_mid_drain: true, drain: Drained }
+        } else {
+            Self { ..self, connected: false, dropped_mid_drain: true, step_outcome: DriverError, finished: true }
+        }
+    }
+
+    action events(self, mode: BarrierMode) -> StrayProbe {
+        require !self.finished;
+        any {
+            self.start_drain(mode),
+            self.talk_hear_tell(),
+            self.talk_hear_pre_ping(),
+            self.carry_reads_pre_pong(),
+            self.hands_handles_inbox(InEngine),
+            self.hands_handles_inbox(InOutgoing),
+            self.barrier_inbox_done(),
+            self.concurrent_pose(),
+            self.talk_add_news(),
+            self.talk_say_flushes(),
+            self.talk_say_blocks(mode),
+            self.talk_hear_ping(),
+            self.talk_end_hear(),
+            self.barrier_flush_retry(mode),
+            self.barrier_flush_done(mode),
+            self.reconnect_during_flush(),
+            self.barrier_epoch_mismatch(mode),
+            self.carry_reads_stray(),
+            self.carry_reads_pong(mode),
+            self.take_snapshot(mode),
+            self.finish_step(),
+            self.disconnect_during_drain(mode),
+        }
+    }
+
+    action next(self) -> StrayProbe { self.events(CausalBarrier) }
+    action without_barrier(self) -> StrayProbe { self.events(NoBarrier) }
+    action with_two_pings(self) -> StrayProbe { self.events(PingRoundsTwo) }
+    action with_engine_only(self) -> StrayProbe { self.events(EngineOnly) }
+    action without_wire_ping(self) -> StrayProbe { self.events(FlushWithoutPing) }
+    action ignoring_backpressure(self) -> StrayProbe { self.events(IgnoreBackpressure) }
+    action ignoring_inbox(self) -> StrayProbe { self.events(IgnoreInbox) }
+    action ignoring_concurrent_retry(self) -> StrayProbe { self.events(IgnoreConcurrentRetry) }
+    action ignoring_epoch_on_reconnect(self) -> StrayProbe { self.events(IgnoreEpochOnReconnect) }
+    action overwriting_double_stray(self) -> StrayProbe { self.events(OverwriteDoubleStray) }
+    action draining_on_disconnect(self) -> StrayProbe { self.events(DrainOnDisconnect) }
+
+    // ─── Invariants ───
+    fn single_stray_never_missed(self) -> Bool {
+        self.step_outcome == Pending
+        || (self.dropped_mid_drain && self.step_outcome == DriverError)
+        || match self.origin {
+            NoStray => self.step_outcome == SnapZero,
+            UnsentInEngine => self.step_outcome == SnapOne,
+            QueuedByHands => self.step_outcome == SnapOne,
+            AsyncInbox => self.step_outcome == SnapOne,
+            ConcurrentDuringFlush => if self.concurrent_posed {
+                self.step_outcome == SnapOne
+            } else {
+                self.step_outcome == SnapZero
+            },
+            TwoSimultaneous => self.step_outcome == DriverError,
+            CollidingStray => self.step_outcome == DriverError,
+        }
+    }
+
+    fn no_final_step_miss(self) -> Bool {
+        !(self.finished && self.after == FinalStep && !self.dropped_mid_drain
+            && (self.origin == UnsentInEngine
+                || self.origin == QueuedByHands
+                || self.origin == AsyncInbox
+                || (self.origin == ConcurrentDuringFlush && self.concurrent_posed))
+            && self.step_outcome == SnapZero)
+    }
+
+    fn no_stray_wiped_unseen_by_disconnect(self) -> Bool {
+        !(self.finished && self.after == Disconnect && self.stray_stage == Wiped
+            && self.step_outcome != DriverError)
+    }
+
+    fn double_stray_never_emits_snapshot(self) -> Bool {
+        !((self.origin == TwoSimultaneous || self.origin == CollidingStray)
+            && (self.step_outcome == SnapZero || self.step_outcome == SnapOne))
+    }
+
+    fn disconnect_during_drain_never_snapshots(self) -> Bool {
+        !(self.dropped_mid_drain && (self.step_outcome == SnapZero || self.step_outcome == SnapOne))
+    }
+
+    // ─── Reachability witnesses ───
+    fn no_final_step_engine_stray_caught(self) -> Bool {
+        !(self.origin == UnsentInEngine && self.after == FinalStep && self.finished && self.step_outcome == SnapOne)
+    }
+
+    fn no_hands_queued_stray_caught(self) -> Bool {
+        !(self.origin == QueuedByHands && self.after == FinalStep && self.finished && self.step_outcome == SnapOne)
+    }
+
+    fn no_async_inbox_stray_caught(self) -> Bool {
+        !(self.origin == AsyncInbox && self.after == FinalStep && self.finished && self.step_outcome == SnapOne)
+    }
+
+    fn no_concurrent_retry_stray_caught(self) -> Bool {
+        !(self.origin == ConcurrentDuringFlush && self.concurrent_posed && self.flush_done == 2
+            && self.finished && self.step_outcome == SnapOne)
+    }
+
+    fn no_pre_disconnect_stray_caught(self) -> Bool {
+        !(self.origin == UnsentInEngine && self.after == Disconnect && self.finished
+            && self.step_outcome == SnapOne && self.stray_stage == Received)
+    }
+
+    fn no_backpressured_stray_caught(self) -> Bool {
+        !(self.origin == UnsentInEngine && self.had_backpressure && self.finished && self.step_outcome == SnapOne)
+    }
+
+    fn no_backpressured_hands_stray_caught(self) -> Bool {
+        !(self.origin == QueuedByHands && self.had_backpressure && self.finished && self.step_outcome == SnapOne)
+    }
+
+    fn no_simultaneous_double_stray_errors(self) -> Bool {
+        !(self.origin == TwoSimultaneous && !self.dropped_mid_drain && self.finished && self.step_outcome == DriverError)
+    }
+
+    fn no_colliding_stray_errors(self) -> Bool {
+        !(self.origin == CollidingStray && !self.dropped_mid_drain && self.finished && self.step_outcome == DriverError)
+    }
+
+    fn no_mid_drain_disconnect_errors(self) -> Bool {
+        !(self.dropped_mid_drain && !self.reconnected_mid_drain && self.finished && self.step_outcome == DriverError)
+    }
+
+    fn no_mid_drain_reconnect_errors(self) -> Bool {
+        !(self.reconnected_mid_drain && self.finished && self.step_outcome == DriverError)
+    }
+}
+
+model observing_stray {
+    ..stray_decision;
+    init = StrayProbe::init;
+    next = StrayProbe::next;
+    invariants = [
+        StrayProbe::single_stray_never_missed,
+        StrayProbe::no_final_step_miss,
+        StrayProbe::no_stray_wiped_unseen_by_disconnect,
+        StrayProbe::double_stray_never_emits_snapshot,
+        StrayProbe::disconnect_during_drain_never_snapshots,
+    ];
+}
+
+// Negative-control mutants for StrayProbe.
+model drain_without_barrier {
+    ..observing_stray;
+    next = StrayProbe::without_barrier;
+    invariants = [StrayProbe::single_stray_never_missed];
+    expect = invariant(StrayProbe::single_stray_never_missed);
+}
+
+model two_ping_rounds_misses_final_step {
+    ..observing_stray;
+    next = StrayProbe::with_two_pings;
+    invariants = [StrayProbe::no_final_step_miss];
+    expect = invariant(StrayProbe::no_final_step_miss);
+}
+
+model two_ping_rounds_wiped_before_disconnect {
+    ..observing_stray;
+    next = StrayProbe::with_two_pings;
+    invariants = [StrayProbe::no_stray_wiped_unseen_by_disconnect];
+    expect = invariant(StrayProbe::no_stray_wiped_unseen_by_disconnect);
+}
+
+model engine_check_alone_misses_hands_queue {
+    ..observing_stray;
+    next = StrayProbe::with_engine_only;
+    invariants = [StrayProbe::single_stray_never_missed];
+    expect = invariant(StrayProbe::single_stray_never_missed);
+}
+
+model flush_without_wire_ping_misses_in_flight {
+    ..observing_stray;
+    next = StrayProbe::without_wire_ping;
+    invariants = [StrayProbe::single_stray_never_missed];
+    expect = invariant(StrayProbe::single_stray_never_missed);
+}
+
+model backpressure_breaks_flush_barrier {
+    ..observing_stray;
+    next = StrayProbe::ignoring_backpressure;
+    invariants = [StrayProbe::single_stray_never_missed];
+    expect = invariant(StrayProbe::single_stray_never_missed);
+}
+
+model skipping_inbox_wait_misses_async_tell {
+    ..observing_stray;
+    next = StrayProbe::ignoring_inbox;
+    invariants = [StrayProbe::single_stray_never_missed];
+    expect = invariant(StrayProbe::single_stray_never_missed);
+}
+
+model missing_retry_misses_concurrent_pose {
+    ..observing_stray;
+    next = StrayProbe::ignoring_concurrent_retry;
+    invariants = [StrayProbe::single_stray_never_missed];
+    expect = invariant(StrayProbe::single_stray_never_missed);
+}
+
+model ignoring_epoch_satisfies_stale_drain {
+    ..observing_stray;
+    next = StrayProbe::ignoring_epoch_on_reconnect;
+    invariants = [StrayProbe::disconnect_during_drain_never_snapshots];
+    expect = invariant(StrayProbe::disconnect_during_drain_never_snapshots);
+}
+
+model double_stray_overwrite_emits_snapshot {
+    ..observing_stray;
+    next = StrayProbe::overwriting_double_stray;
+    invariants = [StrayProbe::double_stray_never_emits_snapshot];
+    expect = invariant(StrayProbe::double_stray_never_emits_snapshot);
+}
+
+model disconnect_during_drain_fabricates_snapshot {
+    ..observing_stray;
+    next = StrayProbe::draining_on_disconnect;
+    invariants = [StrayProbe::disconnect_during_drain_never_snapshots];
+    expect = invariant(StrayProbe::disconnect_during_drain_never_snapshots);
+}
+
+// Reachability witnesses proving observing_stray is nonvacuous across all paths.
+model causal_barrier_catches_final_step_engine_stray {
+    ..observing_stray;
+    invariants = [StrayProbe::no_final_step_engine_stray_caught];
+    expect = invariant(StrayProbe::no_final_step_engine_stray_caught);
+}
+
+model causal_barrier_catches_hands_queued_stray {
+    ..observing_stray;
+    invariants = [StrayProbe::no_hands_queued_stray_caught];
+    expect = invariant(StrayProbe::no_hands_queued_stray_caught);
+}
+
+model causal_barrier_catches_async_inbox_stray {
+    ..observing_stray;
+    invariants = [StrayProbe::no_async_inbox_stray_caught];
+    expect = invariant(StrayProbe::no_async_inbox_stray_caught);
+}
+
+model causal_barrier_retries_concurrent_pose {
+    ..observing_stray;
+    invariants = [StrayProbe::no_concurrent_retry_stray_caught];
+    expect = invariant(StrayProbe::no_concurrent_retry_stray_caught);
+}
+
+model causal_barrier_catches_stray_before_disconnect {
+    ..observing_stray;
+    invariants = [StrayProbe::no_pre_disconnect_stray_caught];
+    expect = invariant(StrayProbe::no_pre_disconnect_stray_caught);
+}
+
+model causal_barrier_survives_backpressure {
+    ..observing_stray;
+    invariants = [StrayProbe::no_backpressured_stray_caught];
+    expect = invariant(StrayProbe::no_backpressured_stray_caught);
+}
+
+model causal_barrier_survives_hands_backpressure {
+    ..observing_stray;
+    invariants = [StrayProbe::no_backpressured_hands_stray_caught];
+    expect = invariant(StrayProbe::no_backpressured_hands_stray_caught);
+}
+
+model simultaneous_double_stray_fails_cleanly {
+    ..observing_stray;
+    invariants = [StrayProbe::no_simultaneous_double_stray_errors];
+    expect = invariant(StrayProbe::no_simultaneous_double_stray_errors);
+}
+
+model colliding_stray_fails_cleanly {
+    ..observing_stray;
+    invariants = [StrayProbe::no_colliding_stray_errors];
+    expect = invariant(StrayProbe::no_colliding_stray_errors);
+}
+
+model mid_drain_disconnect_fails_cleanly {
+    ..observing_stray;
+    invariants = [StrayProbe::no_mid_drain_disconnect_errors];
+    expect = invariant(StrayProbe::no_mid_drain_disconnect_errors);
+}
+
+model mid_drain_reconnect_fails_cleanly {
+    ..observing_stray;
+    invariants = [StrayProbe::no_mid_drain_reconnect_errors];
+    expect = invariant(StrayProbe::no_mid_drain_reconnect_errors);
+}
+
+// Per-send, per-connection, and per-socket scoping of the worker answer map in settle.mjs.
+type AnswerMode =
+    | ScopedAnswers
+    | KeepAcrossResend
+    | KeepAcrossReconnect
+    | KeepOldSocketListener
+
+struct AnswerScope {
+    has_cached: Bool,
+    cache_generation: 0..=2,
+    cache_send: 0..=2,
+    generation: 1..=2,
+    send_count: 1..=2,
+    old_socket_open: Bool,
+    sent_second: Bool,
+    worker_replied: Bool,
+    observed_generation: 0..=2,
+    observed_send: 0..=2,
+    done: Bool,
+}
+
+impl AnswerScope {
+    // Begins right after the first toWorker(q) completed on generation 1, send 1.
+    action init() -> AnswerScope {
+        Self {
+            has_cached: true,
+            cache_generation: 1,
+            cache_send: 1,
+            generation: 1,
+            send_count: 1,
+            old_socket_open: true,
+            sent_second: false,
+            worker_replied: false,
+            observed_generation: 0,
+            observed_send: 0,
+            done: false,
+        }
+    }
+
+    // Same request ID resent on the same connection (e.g. duplicate decide).
+    action resend_same_request(self, mode: AnswerMode) -> AnswerScope {
+        require !self.sent_second && !self.done;
+        let cleared = mode != KeepAcrossResend;
+        Self {
+            ..self,
+            has_cached: if cleared { false } else { self.has_cached },
+            cache_generation: if cleared { 0 } else { self.cache_generation },
+            cache_send: if cleared { 0 } else { self.cache_send },
+            send_count: 2,
+            sent_second: true,
+        }
+    }
+
+    // Connection breaks and reconnects; same request ID appears on generation 2.
+    action reconnect_and_send(self, mode: AnswerMode) -> AnswerScope {
+        require !self.sent_second && !self.done;
+        let cleared = mode != KeepAcrossReconnect;
+        let keeps_old_listener = mode == KeepOldSocketListener;
+        Self {
+            ..self,
+            has_cached: if cleared { false } else { self.has_cached },
+            cache_generation: if cleared { 0 } else { self.cache_generation },
+            cache_send: if cleared { 0 } else { self.cache_send },
+            generation: 2,
+            send_count: 2,
+            old_socket_open: keeps_old_listener,
+            sent_second: true,
+        }
+    }
+
+    // Unguarded old WebSocket listener delivers a late generation-1 reply after plugIn() cleared answers.
+    action old_socket_delivers_late(self) -> AnswerScope {
+        require self.sent_second && self.generation == 2 && !self.has_cached && self.old_socket_open && !self.done;
+        Self {
+            ..self,
+            has_cached: true,
+            cache_generation: 1,
+            cache_send: 1,
+            old_socket_open: false,
+        }
+    }
+
+    action worker_replies_fresh(self) -> AnswerScope {
+        require self.sent_second && !self.worker_replied && !self.done;
+        Self {
+            ..self,
+            has_cached: true,
+            cache_generation: self.generation,
+            cache_send: self.send_count,
+            worker_replied: true,
+        }
+    }
+
+    action to_worker_consumes(self) -> AnswerScope {
+        require self.sent_second && self.has_cached && !self.done;
+        Self {
+            ..self,
+            has_cached: false,
+            observed_generation: self.cache_generation,
+            observed_send: self.cache_send,
+            done: true,
+        }
+    }
+
+    action events(self, mode: AnswerMode) -> AnswerScope {
+        require !self.done;
+        any {
+            self.resend_same_request(mode),
+            self.reconnect_and_send(mode),
+            self.old_socket_delivers_late(),
+            self.worker_replies_fresh(),
+            self.to_worker_consumes(),
+        }
+    }
+
+    action next(self) -> AnswerScope { self.events(ScopedAnswers) }
+    action stale_on_resend(self) -> AnswerScope { self.events(KeepAcrossResend) }
+    action stale_on_reconnect(self) -> AnswerScope { self.events(KeepAcrossReconnect) }
+    action stale_old_socket(self) -> AnswerScope { self.events(KeepOldSocketListener) }
+
+    fn answer_is_for_this_send(self) -> Bool {
+        !self.done
+        || (self.observed_generation == self.generation
+            && self.observed_send == self.send_count
+            && self.worker_replied)
+    }
+
+    fn no_fresh_answer_on_resend(self) -> Bool {
+        !(self.done && self.generation == 1 && self.observed_send == 2 && self.worker_replied)
+    }
+
+    fn no_fresh_answer_after_reconnect(self) -> Bool {
+        !(self.done && self.generation == 2 && self.observed_send == 2 && self.worker_replied)
+    }
+}
+
+model scoping_worker_answers {
+    ..stray_decision;
+    init = AnswerScope::init;
+    next = AnswerScope::next;
+    invariants = [AnswerScope::answer_is_for_this_send];
+}
+
+model stale_answer_survives_resend {
+    ..scoping_worker_answers;
+    next = AnswerScope::stale_on_resend;
+    expect = invariant(AnswerScope::answer_is_for_this_send);
+}
+
+model stale_answer_survives_disconnect {
+    ..scoping_worker_answers;
+    next = AnswerScope::stale_on_reconnect;
+    expect = invariant(AnswerScope::answer_is_for_this_send);
+}
+
+model stale_socket_pollutes_answers {
+    ..scoping_worker_answers;
+    next = AnswerScope::stale_old_socket;
+    expect = invariant(AnswerScope::answer_is_for_this_send);
+}
+
+model fresh_answer_on_resend {
+    ..scoping_worker_answers;
+    invariants = [AnswerScope::no_fresh_answer_on_resend];
+    expect = invariant(AnswerScope::no_fresh_answer_on_resend);
+}
+
+model fresh_answer_after_reconnect {
+    ..scoping_worker_answers;
+    invariants = [AnswerScope::no_fresh_answer_after_reconnect];
+    expect = invariant(AnswerScope::no_fresh_answer_after_reconnect);
+}
+
 // ─── The shipped code ────────────────────────────────────────────────────────
 
 test run_drive {
@@ -1759,6 +3416,211 @@ test older_worker_drive {
     disabled_every = 0;
 }
 
+test hello_deadline_drive {
+    ..older_worker_drive;
+    model = hello_deadline;
+    seeds = 1;
+    steps = 4;
+}
+
+// The conditions are explained in settle.mjs. They change when something is seen, and by whom, but not what.
+test delayed_deadline_drive {
+    ..hello_deadline_drive;
+    args = ["driven_with_an_older_worker", "--delayed"];
+}
+
+test disturbed_deadline_drive {
+    ..hello_deadline_drive;
+    args = ["driven_with_an_older_worker", "--delayed", "--beside", "--stale", "--held"];
+}
+
+test silent_twice_drive {
+    ..hello_deadline_drive;
+    model = silent_twice;
+    args = ["silent_twice", "--delayed", "--beside", "--stale", "--held"];
+    steps = 7;
+}
+
+test late_password_drive {
+    ..hello_deadline_drive;
+    model = late_password;
+    args = ["late_password", "--delayed", "--beside", "--stale", "--held"];
+    steps = 7;
+}
+
+test agent_deadline_drive {
+    ..hello_deadline_drive;
+    model = agent_deadline;
+    args = ["agent_deadline"];
+    steps = 8;
+}
+
+test disturbed_agent_drive {
+    ..agent_deadline_drive;
+    args = ["agent_deadline", "--delayed", "--beside", "--stale", "--held"];
+}
+
+test agent_beside_a_run_drive {
+    ..agent_deadline_drive;
+    model = agent_deadline_beside_a_run;
+    args = ["agent_deadline", "--delayed", "--beside", "--stale", "--held"];
+    steps = 9;
+}
+
+test unapproved_agent_drive {
+    ..agent_deadline_drive;
+    model = agent_without_an_approval;
+    args = ["agent_deadline", "--delayed", "--beside", "--stale", "--held"];
+    steps = 4;
+}
+
+// Where a deadline shows itself. Each way through has one order, so a fault that matches one step less, as in
+// "_matches_before", and then diverges, diverges at that step: at ono_settle if it is too short, and at hello_is_late if it is too long.
+test hello_takes_one_millisecond_matches_before {
+    ..hello_deadline_drive;
+    args = ["driven_with_an_older_worker", "hello_takes_one_millisecond"];
+    steps = 2;
+}
+
+test hello_takes_one_millisecond {
+    ..hello_takes_one_millisecond_matches_before;
+    steps = 3;
+    shrink = false;
+    expect = diverges;
+}
+
+test hello_gets_an_extra_millisecond_matches_before {
+    ..hello_deadline_drive;
+    args = ["driven_with_an_older_worker", "hello_gets_an_extra_millisecond"];
+    steps = 3;
+}
+
+test hello_gets_an_extra_millisecond {
+    ..hello_gets_an_extra_millisecond_matches_before;
+    steps = 4;
+    shrink = false;
+    expect = diverges;
+}
+
+test one_millisecond_is_seen_late_matches_before {
+    ..hello_deadline_drive;
+    args = ["driven_with_an_older_worker", "hello_takes_one_millisecond", "--delayed", "--beside", "--stale", "--held"];
+    steps = 2;
+}
+
+test one_millisecond_is_seen_late {
+    ..one_millisecond_is_seen_late_matches_before;
+    steps = 3;
+    shrink = false;
+    expect = diverges;
+}
+
+test an_extra_millisecond_is_seen_late_matches_before {
+    ..hello_deadline_drive;
+    args = ["driven_with_an_older_worker", "hello_gets_an_extra_millisecond", "--delayed", "--beside", "--stale", "--held"];
+    steps = 3;
+}
+
+test an_extra_millisecond_is_seen_late {
+    ..an_extra_millisecond_is_seen_late_matches_before;
+    steps = 4;
+    shrink = false;
+    expect = diverges;
+}
+
+// At agent_asks_onod, at hello_is_late, and again at agent_asks_onod.
+test agent_gets_one_millisecond_matches_before {
+    ..agent_deadline_drive;
+    args = ["agent_deadline", "hello_takes_one_millisecond", "--delayed", "--beside", "--stale", "--held"];
+    steps = 6;
+}
+
+test agent_gets_one_millisecond {
+    ..agent_gets_one_millisecond_matches_before;
+    steps = 7;
+    shrink = false;
+    expect = diverges;
+}
+
+test agent_gets_an_extra_millisecond_matches_before {
+    ..agent_deadline_drive;
+    args = ["agent_deadline", "hello_gets_an_extra_millisecond", "--delayed", "--beside", "--stale", "--held"];
+    steps = 7;
+}
+
+test agent_gets_an_extra_millisecond {
+    ..agent_gets_an_extra_millisecond_matches_before;
+    steps = 8;
+    shrink = false;
+    expect = diverges;
+}
+
+test agent_does_not_wait_matches_before {
+    ..agent_deadline_drive;
+    args = ["agent_deadline", "onod_does_not_wait_for_the_hello", "--delayed", "--beside", "--stale", "--held"];
+    steps = 6;
+}
+
+test agent_does_not_wait {
+    ..agent_does_not_wait_matches_before;
+    steps = 7;
+    shrink = false;
+    expect = diverges;
+}
+
+// At ono_settle.
+test run_beside_an_agent_does_not_wait_matches_before {
+    ..agent_beside_a_run_drive;
+    args = ["agent_deadline", "onod_does_not_wait_for_the_hello", "--delayed", "--beside", "--stale", "--held"];
+    steps = 6;
+}
+
+test run_beside_an_agent_does_not_wait {
+    ..run_beside_an_agent_does_not_wait_matches_before;
+    steps = 7;
+    shrink = false;
+    expect = diverges;
+}
+
+// At person_gives_the_password. onod sends the decision that somebody waits for, and one more: under a request of its own, or the same again.
+// Nobody waits for that one, so it is a stray, which the model does not have there.
+test a_decision_goes_out_unasked_matches_before {
+    ..agent_deadline_drive;
+    args = ["agent_deadline", "a_decision_goes_out_unasked"];
+    steps = 3;
+}
+
+test a_decision_goes_out_unasked {
+    ..a_decision_goes_out_unasked_matches_before;
+    steps = 4;
+    shrink = false;
+    expect = diverges;
+}
+
+test a_decision_goes_out_twice_matches_before {
+    ..agent_deadline_drive;
+    args = ["agent_deadline", "a_decision_goes_out_twice"];
+    steps = 3;
+}
+
+test a_decision_goes_out_twice {
+    ..a_decision_goes_out_twice_matches_before;
+    steps = 4;
+    shrink = false;
+    expect = diverges;
+}
+
+test missing_evidence_drive {
+    ..run_drive;
+    model = driven_without_evidence;
+    entry = "crates/ono/drive/settle-gaps.mjs";
+    args = [];
+    seeds = 1;
+    steps = 7;
+    coverage = strict;
+    disabled_every = 0;
+}
+
 test agent_drive {
     ..run_drive;
     model = driven_beside_an_agent;
@@ -1781,6 +3643,69 @@ test given_up_drive {
     ..run_drive;
     model = driven_given_up;
     args = ["driven_given_up"];
+}
+
+// By chance, no seed of given_up_drive comes to worker_hears_a_stray.
+// State omits 8 ghost invariant fields from snapshots, so coverage stays partial
+// (all 6/6 actions are verified in drive output).
+test stray_decision_drive {
+    ..given_up_drive;
+    model = stray_decision;
+    seeds = 1;
+    steps = 6;
+    disabled_every = 0;
+}
+
+// Reconnect, hello_comes (no waited-on decide), then immediate connection_breaks.
+test stray_before_disconnect_drive {
+    ..run_drive;
+    model = stray_before_disconnect;
+    args = ["driven_run"];
+    seeds = 1;
+    steps = 4;
+    disabled_every = 0;
+}
+
+test an_independent_stray_is_posed_in_engine_matches_before {
+    ..stray_before_disconnect_drive;
+    args = ["driven_run", "an_independent_stray_is_posed_in_engine"];
+    steps = 2;
+    coverage = partial;
+}
+
+test an_independent_stray_is_posed_in_engine {
+    ..an_independent_stray_is_posed_in_engine_matches_before;
+    steps = 3;
+    shrink = false;
+    expect = diverges;
+}
+
+test an_independent_stray_is_posed_in_engine_before_disconnect {
+    ..an_independent_stray_is_posed_in_engine_matches_before;
+    steps = 4;
+    shrink = false;
+    expect = diverges;
+}
+
+test an_independent_stray_is_queued_by_hands_matches_before {
+    ..stray_before_disconnect_drive;
+    args = ["driven_run", "an_independent_stray_is_queued_by_hands"];
+    steps = 2;
+    coverage = partial;
+}
+
+test an_independent_stray_is_queued_by_hands {
+    ..an_independent_stray_is_queued_by_hands_matches_before;
+    steps = 3;
+    shrink = false;
+    expect = diverges;
+}
+
+test an_independent_stray_is_queued_by_hands_before_disconnect {
+    ..an_independent_stray_is_queued_by_hands_matches_before;
+    steps = 4;
+    shrink = false;
+    expect = diverges;
 }
 
 test no_password_drive {

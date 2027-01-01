@@ -1,0 +1,479 @@
+// One detached session after installing persistent handlers, through the
+// wrapper's observation of leader exit. The wrapper is outside the group.
+// There may be a reader which survives every catchable signal.
+type Signal = | Term | Hup | IntSignal
+type Result =
+    | Pending | Passed | Failed | Killed(Signal) | Missing
+    | Deadline | Cancelled(Signal) | WrapperGone
+type Code = 0..=255;
+type End = | Live | Status(Code) | SpawnError | Unexpected | NobodyListening
+
+type Fault =
+    | Sound | NoOwner | SignalAgain | LeaveReader
+    | DefaultTerm | DefaultHup | DefaultInt | OnceOnly
+    | AbortGroup | KillWithoutReport | ReplaceWinner | LoseZero
+    | SendTwice | SendAfterClose | CrashOnError | SpawnAfterClose
+const FAULT: Fault;
+
+struct Group {
+    started: Bool,
+    reader: Bool,
+    command: Result,
+    seen: Set<Signal>,
+    repeated: Bool,
+    self_cleanup: Bool,
+    // connected is the leader's view. The wrapper may already be closing.
+    connected: Bool,
+    reports: 0..=2,
+    delivered: Bool,
+    timer_fired: Bool,
+    wrapper_signal: Option<Signal>,
+    winner: Result,
+    end: End,
+    orphan: Bool,
+    unowned: Bool,
+}
+
+impl Group {
+    action init() -> Group {
+        Self {
+            started: false, reader: false, command: Pending, seen: {}, repeated: false,
+            self_cleanup: false, connected: true, reports: 0, delivered: false,
+            timer_fired: false, wrapper_signal: None, winner: Pending, end: Live,
+            orphan: false, unowned: false,
+        }
+    }
+
+    action spawn(self, reader: Bool) -> Group {
+        require self.end == Live && !self.started && self.command == Pending;
+        require self.connected || FAULT == SpawnAfterClose;
+        Self { ..self, started: true, reader }
+    }
+
+    action spawn_fails(self) -> Group {
+        require self.end == Live && self.connected && !self.started && self.command == Pending;
+        Self { ..self, command: Missing }
+    }
+
+    action exits(self, success: Bool) -> Group {
+        require self.end == Live && self.started && self.command == Pending;
+        Self { ..self, command: if success { Passed } else { Failed } }
+    }
+
+    fn survivors(self) -> Bool { self.reader || (self.started && self.command == Pending) }
+
+    // Default disposition or an uncaught IPC error can kill the leader alone.
+    fn crashes(self) -> Group {
+        Self { ..self, end: Unexpected, orphan: self.survivors() }
+    }
+
+    // The leader cannot tell who sent a group signal. Its handler only
+    // absorbs it. A command may handle it too, or die with a signal status.
+    fn signal(self, sig: Signal) -> Group {
+        let dies = (FAULT == DefaultTerm && sig == Term)
+            || (FAULT == DefaultHup && sig == Hup)
+            || (FAULT == DefaultInt && sig == IntSignal)
+            || (FAULT == OnceOnly && sig in self.seen);
+        if dies {
+            self.crashes()
+        } else {
+            if FAULT == KillWithoutReport {
+                Self { ..self, end: Unexpected }
+            } else {
+                Self { ..self, seen: self.seen | {sig},
+                    repeated: self.repeated || sig in self.seen,
+                    winner: if FAULT == AbortGroup && self.started { Cancelled(sig) } else { self.winner } }
+            }
+        }
+    }
+
+    action command_cleans_up(self, sig: Signal) -> Group {
+        require self.end == Live && self.started && self.command == Pending;
+        Self { ..self, self_cleanup: true }.signal(sig)
+    }
+
+    // Also possible before spawn, after command exit and during IPC shutdown.
+    action private_signal(self, sig: Signal, fatal: Bool) -> Group {
+        require self.end == Live;
+        require !fatal || (self.started && self.command == Pending);
+        Self { ..self, command: if fatal { Killed(sig) } else { self.command } }.signal(sig)
+    }
+
+    // spawn error and exit share a single send site. No signal path sends.
+    action report(self) -> Group {
+        require self.end == Live && self.command != Pending;
+        require self.connected || FAULT == SendAfterClose;
+        require self.reports == 0 || (self.reports == 1 && FAULT == SendTwice);
+        Self { ..self, reports: if self.reports == 0 { 1 } else { 2 } }
+    }
+
+    // Only wrapper callbacks compete. Sending a result does not win the race.
+    fn finish(self, result: Result) -> Group {
+        if self.winner == Pending || FAULT == ReplaceWinner {
+            Self { ..self, winner: result }
+        } else { self }
+    }
+
+    action receive(self) -> Group {
+        require self.end == Live && self.reports == 1 && !self.delivered && self.winner != WrapperGone;
+        Self { ..self.finish(self.command), delivered: true }
+    }
+
+    action timeout(self) -> Group {
+        require self.end == Live && self.winner != WrapperGone && !self.timer_fired;
+        Self { ..self.finish(Deadline), timer_fired: true }
+    }
+
+    action interrupt(self, sig: Signal) -> Group {
+        require self.end == Live && self.winner != WrapperGone;
+        Self { ..self.finish(Cancelled(sig)),
+               wrapper_signal: if self.winner == Pending { Some(sig) } else { self.wrapper_signal } }
+    }
+
+    action wrapper_dies(self) -> Group {
+        require self.end == Live && self.winner == Pending;
+        Self { ..self, winner: WrapperGone }
+    }
+
+    action channel_closes(self) -> Group {
+        require self.end == Live && self.winner != Pending && self.connected;
+        Self { ..self, connected: false }
+    }
+
+    fn signal_status(sig: Signal) -> End {
+        match sig { Hup => Status(129), IntSignal => Status(130), Term => Status(143) }
+    }
+
+    // Only the live leader can safely kill the entire group (including
+    // itself). After reap even a saved, originally private ID is unsafe.
+    fn stop(self) -> Group {
+        let skip = FAULT == LeaveReader && self.command != Pending;
+        let end = match self.winner {
+            Passed => if FAULT == LoseZero { Status(1) } else { Status(0) },
+            Failed => Status(17),
+            Missing => SpawnError,
+            Killed(s) => Group::signal_status(s),
+            Deadline => Status(124),
+            Cancelled(s) => Group::signal_status(s),
+            WrapperGone => NobodyListening,
+            Pending => Unexpected,
+        };
+        // Without a supervisor, a saved number may already have been
+        // released, even while the JS exit callback is still queued.
+        Self { ..self, end, orphan: skip && self.survivors(),
+               unowned: !skip && FAULT == NoOwner && self.started }
+    }
+
+    action disconnect(self) -> Group {
+        require self.end == Live && !self.connected;
+        self.stop()
+    }
+
+    // The peer closed first, possibly before the leader learned of it.
+    action send_error(self) -> Group {
+        require self.end == Live && self.reports == 1 && !self.delivered && self.winner != Pending;
+        if FAULT == CrashOnError { self.crashes() } else { self.stop() }
+    }
+
+    action late_callback(self) -> Group {
+        require self.end != Live;
+        Self { ..self, unowned: self.unowned || FAULT == SignalAgain }
+    }
+
+    action next(self) -> Group {
+        any {
+            any b: Bool { self.spawn(b), self.exits(b) },
+            self.spawn_fails(),
+            any sig: Signal {
+                self.command_cleans_up(sig), self.private_signal(sig, false),
+                self.private_signal(sig, true), self.interrupt(sig),
+            },
+            self.timeout(), self.wrapper_dies(), self.report(), self.receive(),
+            self.channel_closes(), self.disconnect(), self.send_error(), self.late_callback(),
+        }
+    }
+
+    fn signals_only_its_own_group(self) -> Bool { !self.unowned }
+    fn no_child_left_running(self) -> Bool { !self.orphan }
+
+    fn status_matches_cause(self) -> Bool {
+        self.end == Live || match self.end {
+            Status(n) =>
+                (n == 0 && self.winner == Passed)
+                || (n == 17 && self.winner == Failed)
+                || (n == 124 && self.winner == Deadline)
+                || (n == 129 && self.winner in {Killed(Hup), Cancelled(Hup)})
+                || (n == 130 && self.winner in {Killed(IntSignal), Cancelled(IntSignal)})
+                || (n == 143 && self.winner in {Killed(Term), Cancelled(Term)}),
+            SpawnError => self.winner == Missing,
+            NobodyListening => self.winner == WrapperGone,
+            _ => false,
+        }
+    }
+
+    fn first_result_stands(self, next: Group) -> Bool {
+        self.winner == Pending || self.winner == next.winner
+    }
+    fn first_callback_has_evidence(self, next: Group) -> Bool {
+        self.winner != Pending || match next.winner {
+            Pending => true,
+            WrapperGone => true,
+            Deadline => next.timer_fired,
+            Cancelled(sig) => next.wrapper_signal == Some(sig),
+            _ => next.delivered && next.command == next.winner,
+        }
+    }
+    fn one_report(self) -> Bool {
+        self.reports <= 1 && (!self.delivered || self.reports == 1)
+    }
+    fn closed_means_no_new_work(self, next: Group) -> Bool {
+        self.connected || (self.started == next.started && self.reports == next.reports)
+    }
+
+    // Constrain the ordering for regressions which an earlier failure would mask.
+    action alone_loses_status(self) -> Group {
+        any { self.spawn(false), self.exits(false), self.signal_after_exit() }
+    }
+    action signal_after_exit(self) -> Group {
+        require self.command == Failed;
+        any { self.private_signal(Term, false), }
+    }
+    action after_exit(self) -> Group {
+        any {
+            self.spawn(true), self.exits(false), self.report(),
+            self.after_send(),
+        }
+    }
+    action after_send(self) -> Group {
+        require self.reports == 1;
+        any { self.private_signal(Term, false), self.receive(), self.timeout(),
+              self.channel_closes(), self.disconnect() }
+    }
+    action after_receipt(self) -> Group {
+        any {
+            self.spawn(true), self.exits(false), self.report(), self.receive(),
+            self.race_after_receipt(),
+        }
+    }
+    action race_after_receipt(self) -> Group {
+        require self.delivered;
+        any { self.private_signal(Term, false), self.timeout(), self.channel_closes(), self.disconnect() }
+    }
+
+    fn no_passing_cleanup(self) -> Bool { !(self.reader && self.self_cleanup && self.end == Status(0)) }
+    fn no_failing_cleanup(self) -> Bool { !(self.reader && self.self_cleanup && self.end == Status(17)) }
+    fn no_ignored_term_timeout(self) -> Bool {
+        !(self.reader && self.self_cleanup && Term in self.seen && self.command == Pending && self.end == Status(124))
+    }
+    fn no_fatal_term(self) -> Bool { !(self.reader && self.winner == Killed(Term) && self.end == Status(143)) }
+    fn no_timeout_beats_delivery(self) -> Bool {
+        !(self.delivered && self.end == Status(124))
+    }
+    fn no_report_beats_timeout(self) -> Bool {
+        !(self.timer_fired && self.end == Status(17) && self.repeated)
+    }
+
+    action existing_case(self, why: Cause) -> Group {
+        match why {
+            Timeout => self.timeout(),
+            Interrupt => self.interrupt(IntSignal),
+            _ => {
+                let exited = self.exits(false);
+                let sent = exited.report();
+                sent.receive()
+            },
+        }
+    }
+}
+
+model test_group {
+    const FAULT = Sound;
+    init = Group::init;
+    next = Group::next;
+    invariants = [Group::signals_only_its_own_group, Group::no_child_left_running,
+                  Group::status_matches_cause, Group::one_report];
+    step_properties = [Group::first_result_stands, Group::first_callback_has_evidence,
+                       Group::closed_means_no_new_work];
+    deadlock = false;
+}
+
+model reaps_before_sending {
+    ..test_group;
+    const FAULT = NoOwner;
+    expect = invariant(Group::signals_only_its_own_group);
+}
+model signals_a_second_time {
+    ..test_group;
+    const FAULT = SignalAgain;
+    expect = invariant(Group::signals_only_its_own_group);
+}
+model leaves_a_child {
+    ..test_group;
+    const FAULT = LeaveReader;
+    expect = invariant(Group::no_child_left_running);
+}
+model group_term_kills_the_leader {
+    ..test_group;
+    const FAULT = DefaultTerm;
+    invariants = [Group::no_child_left_running];
+    expect = invariant(Group::no_child_left_running);
+}
+model group_int_kills_the_leader {
+    ..group_term_kills_the_leader;
+    const FAULT = DefaultInt;
+}
+model group_hup_kills_the_leader {
+    ..group_term_kills_the_leader;
+    const FAULT = DefaultHup;
+}
+model leader_handles_term_only_once {
+    ..group_term_kills_the_leader;
+    next = Group::after_exit;
+    const FAULT = OnceOnly;
+}
+model private_signal_preempts_the_command {
+    ..test_group;
+    const FAULT = AbortGroup;
+    expect = step_property(Group::first_callback_has_evidence);
+}
+model kills_without_reporting {
+    ..test_group;
+    const FAULT = KillWithoutReport;
+    next = Group::alone_loses_status;
+    expect = invariant(Group::status_matches_cause);
+}
+model alone_loses_exit_code {
+    ..test_group;
+    const FAULT = DefaultTerm;
+    next = Group::alone_loses_status;
+    expect = invariant(Group::status_matches_cause);
+}
+model zero_mistaken_for_no_result {
+    ..test_group;
+    const FAULT = LoseZero;
+    expect = invariant(Group::status_matches_cause);
+}
+model group_term_overrides_a_result {
+    ..test_group;
+    const FAULT = AbortGroup;
+    next = Group::after_receipt;
+    step_properties = [Group::first_result_stands];
+    expect = step_property(Group::first_result_stands);
+}
+model a_later_callback_wins {
+    ..test_group;
+    const FAULT = ReplaceWinner;
+    next = Group::after_exit;
+    expect = step_property(Group::first_result_stands);
+}
+model reports_twice {
+    ..test_group;
+    const FAULT = SendTwice;
+    expect = invariant(Group::one_report);
+}
+model sends_on_a_closed_channel {
+    ..test_group;
+    const FAULT = SendAfterClose;
+    expect = step_property(Group::closed_means_no_new_work);
+}
+model spawns_on_a_closed_channel {
+    ..test_group;
+    const FAULT = SpawnAfterClose;
+    expect = step_property(Group::closed_means_no_new_work);
+}
+model unhandled_send_error {
+    ..group_term_kills_the_leader;
+    const FAULT = CrashOnError;
+}
+
+model self_cleanup_can_pass {
+    ..test_group;
+    invariants = [Group::no_passing_cleanup];
+    expect = invariant(Group::no_passing_cleanup);
+}
+model self_cleanup_can_fail {
+    ..test_group;
+    invariants = [Group::no_failing_cleanup];
+    expect = invariant(Group::no_failing_cleanup);
+}
+model timeout_can_end_a_survivor {
+    ..test_group;
+    invariants = [Group::no_ignored_term_timeout];
+    expect = invariant(Group::no_ignored_term_timeout);
+}
+model group_term_can_clean_up {
+    ..test_group;
+    invariants = [Group::no_fatal_term];
+    expect = invariant(Group::no_fatal_term);
+}
+model timeout_beats_a_message_in_flight {
+    ..test_group;
+    next = Group::after_exit;
+    invariants = [Group::no_timeout_beats_delivery];
+    expect = invariant(Group::no_timeout_beats_delivery);
+}
+model report_before_group_term {
+    ..test_group;
+    next = Group::after_receipt;
+    invariants = [Group::no_report_beats_timeout];
+    expect = invariant(Group::no_report_beats_timeout);
+}
+
+// Existing two-step wire format. Fold the same lifecycle into the four
+// cases the current drive can execute. It cannot schedule the races above.
+type Cause = | Running | Alone | First | Timeout | Interrupt
+struct Example {
+    cause: Cause,
+    status: 0..=255,
+    orphan: Bool,
+    unowned: Bool,
+}
+
+impl Example {
+    action init() -> Example {
+        Self { cause: Running, status: 0, orphan: false, unowned: false }
+    }
+    action stop(self, why: Cause) -> Example {
+        require self.cause == Running && why != Running;
+        Self { ..self, cause: why }
+    }
+    action cleanup(self) -> Example {
+        require self.cause != Running && self.status == 0;
+        let leader = Group::init();
+        let started = leader.spawn(self.cause != Alone);
+        let won = started.existing_case(self.cause);
+        let closed = won.channel_closes();
+        let done = closed.disconnect();
+        require let Status(n) = done.end;
+        Self { ..self, status: n, orphan: done.orphan, unowned: done.unowned }
+    }
+    action next(self) -> Example {
+        any { any why: Cause { self.stop(why) }, self.cleanup() }
+    }
+    fn matches(self) -> Bool {
+        !self.orphan && !self.unowned && (self.status == 0
+            || (self.cause in {Alone, First} && self.status == 17)
+            || (self.cause == Timeout && self.status == 124)
+            || (self.cause == Interrupt && self.status == 130))
+    }
+}
+
+model driven_group {
+    const FAULT = Sound;
+    init = Example::init;
+    next = Example::next;
+    invariants = [Example::matches];
+    deadlock = false;
+}
+
+test test_group_drive {
+    model = driven_group;
+    mode = drive;
+    runtime = node;
+    entry = "tools/spock/drive/test-group.mjs";
+    seeds = 16;
+    steps = 2;
+    disabled_every = 0;
+    coverage = strict;
+    expect = ok;
+}

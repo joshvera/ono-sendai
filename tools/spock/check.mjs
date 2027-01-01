@@ -4,6 +4,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runGroup } from "../test-group.mjs";
 import { checkReports } from "./check-spock-reports.mjs";
 import { drives, specs } from "./discover.mjs";
 import { ensureSpock } from "./ensure-spock.mjs";
@@ -16,7 +17,9 @@ if (!paths.length || drivesOnly) {
   const selected = paths.length > 1 ? paths.slice(1) : drives;
   for (const model of selected) {
     console.log(`Testing ${model}`);
-    execFileSync(spock, ["test", model], { cwd: root, stdio: "inherit" });
+    // The CI drive job allows 30 minutes. Include every mutant's descendants.
+    const status = await runGroup(spock, ["test", model], 30 * 60_000, root);
+    if (status !== 0) process.exit(status);
   }
   if (drivesOnly) process.exit(0);
 }

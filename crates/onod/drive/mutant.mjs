@@ -22,6 +22,7 @@ const files = {
   admin: "crates/onod/src/admin.rs",
   decision: "crates/onod/src/decision.rs",
   deciding: "crates/onod/src/engine/deciding.rs",
+  adoption: "crates/onod/src/engine/adoption.rs",
   daemon: "crates/onod/src/daemon.rs",
   connection: "crates/onod/src/worker/connection.rs",
   wire: "crates/onod/src/worker/wire.rs",
@@ -128,7 +129,7 @@ const rules = {
   status_needs_heads: ["daemon","if ono.verifies {\n                    handoff::records::status","if false {\n                    handoff::records::status"],
   pending_needs_heads: ["daemon","if ono.verifies {\n                    handoff::records::pending","if false {\n                    handoff::records::pending"],
   codex_handoff_launch: ["engine","reporter: if open.harness == Harness::Codex","reporter: if false"],
-  fresh_deadline: ["inboxCalls","ask_worker(shared, stream, question, Some(until))","ask_worker(shared, stream, question, None)"],
+  fresh_deadline: ["inboxCalls","ask_worker(shared, stream, question, Some(until), None)","ask_worker(shared, stream, question, None, None)"],
   bound_hello: ["inboxCalls","let waiting = || shared.worker_clock.now() < until && !gone(stream);","let waiting = || !gone(stream);"],
   record_probe: ["mcp","if status.records)","if status.inbox)"],
   record_uncertain: ["mcp","Err(handoff::inbox::UNCERTAIN.into())","Err(\"Nothing sent\".into())"],
@@ -326,6 +327,9 @@ const rules = {
         }`],
   // How many of them run at a time.
   runs_a_project_twice_at_once: ["adapter", "while !is_next(&lines) {", "while false && !is_next(&lines) {"],
+  swaps_the_two_waiters: ["adapter", ".push_back(number);", `.push_back(number);
+        let line = lines.of.get_mut(project).unwrap();
+        if line.len() == 3 { line.swap(1, 2); }`],
   leaves_the_program_when_it_is_answered: ["program", `        if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
             // SAFETY: kill has no preconditions, and the group is that of a child that nobody has waited for.
             unsafe { libc::kill(-group, libc::SIGKILL) };
@@ -589,6 +593,8 @@ const rules = {
   a_lost_tie_is_forgotten: ["tie","self.elsewhere |= self.background.take().is_some();","self.background = None;"],
   an_open_session_gets_the_note: ["background","let [session] = candidates[..] else {","let open: Vec<_> = candidates.iter().copied().filter(|s| !s.ended()).collect();\n    let candidates = if open.is_empty() { candidates } else { open };\n    let [session] = candidates[..] else {"],
   // crates/ono/drive/settle.mjs
+  hello_takes_one_millisecond: ["adoption", "const HELLO_MS: u64 = 2_000;", "const HELLO_MS: u64 = 1;"],
+  hello_gets_an_extra_millisecond: ["adoption", "const HELLO_MS: u64 = 2_000;", "const HELLO_MS: u64 = 2_001;"],
   no_approval_is_needed: ["deciding", "approved.map(Question::Decide)", "Some(Question::Decide(approved.unwrap_or_else(|| Decision { message: settle.message.clone(), session: settle.session.clone(), attempt: settle.attempt.clone(), action: settle.action, seen: 0 })))"],
   anybody_can_write_the_approval: ["admin", "!found.is_file() || !is_only_of(self.owner, &found)", "!found.is_file() || found.uid() != self.owner"],
   any_message_is_approved: ["decision", "(found.settle() == *settle).then_some(found)", "{ let mine = Decision { message: settle.message.clone(), ..found }; (mine.settle() == *settle).then_some(mine) }"],
@@ -598,11 +604,17 @@ const rules = {
   the_approval_forgets_what_was_shown: ["decision", "(found.settle() == *settle).then_some(found)", "(found.settle() == *settle).then_some(Decision { seen: u32::MAX, ..found })"],
   ono_settles_without_a_password: ["prompt", "if !machine.asks_for_a_password()? {", "if false {"],
   an_older_worker_is_asked: ["deciding", "                self.questions.is_known,\n", "                true,\n"],
-  onod_does_not_wait_for_the_hello: ["daemon", "    if !wait_for_hello(shared, || has_time() && (until.is_none() || !gone(stream)))? || !has_time()\n    {", "    if !has_time() {"],
+  onod_does_not_wait_for_the_hello: ["daemon", "    if !watch_for_hello(shared, watcher, is_worth_it)? || !has_time() {", "    if !has_time() {"],
   the_last_worker_counts_for_the_next: ["deciding", "self.questions.is_known = false;", ""],
   a_lost_connection_is_a_yes: ["deciding", "\"the connection to the worker broke, so it is not known whether the prompt was settled: run this again\"", "return Ok(Told::Settled)"],
   a_lost_connection_is_a_no: ["deciding", "\"the connection to the worker broke, so it is not known whether the prompt was settled: run this again\"", "\"Nobody has to decide about this prompt any more.\""],
   a_question_outlasts_its_connection: ["deciding", "for posed in self.questions.posed.values_mut() {", "for posed in self.questions.posed.values_mut() {\n            posed.is_sent = false;\n            continue;"],
+  a_decision_goes_out_unasked: ["deciding", "self.questions.posed.insert(request.clone(), posed);", "if matches!(posed.question, Question::Decide(_)) {\n            let unasked = Posed { question: posed.question.clone(), is_sent: false, told: None };\n            self.questions.posed.insert(new_id()?, unasked);\n        }\n        self.questions.posed.insert(request.clone(), posed);"],
+  a_decision_goes_out_twice: ["outgoing", "Question::Decide(decision) => Own::Decide { request, decision },", "Question::Decide(decision) => {\n                    self.queue.push_back(Own::Decide { request: request.clone(), decision: decision.clone() }.into());\n                    Own::Decide { request, decision }\n                }"],
+  two_decisions_go_out_unasked: ["deciding", "self.questions.posed.insert(request.clone(), posed);", "if matches!(posed.question, Question::Decide(_)) {\n            for _ in 0..2 {\n                let unasked = Posed { question: posed.question.clone(), is_sent: false, told: None };\n                self.questions.posed.insert(new_id()?, unasked);\n            }\n        }\n        self.questions.posed.insert(request.clone(), posed);"],
+  a_stray_collides_with_given_up: ["deciding", "self.questions.posed.insert(request.clone(), posed);", "if matches!(posed.question, Question::Decide(_)) {\n            if self.questions.posed.contains_key(\"__mutant_saw_decide\") {\n                let unasked = Posed { question: posed.question.clone(), is_sent: false, told: None };\n                self.questions.posed.insert(new_id()?, unasked);\n            } else {\n                let marker = Posed { question: posed.question.clone(), is_sent: true, told: Some(Err(String::new())) };\n                self.questions.posed.insert(\"__mutant_saw_decide\".into(), marker);\n            }\n        }\n        self.questions.posed.insert(request.clone(), posed);"],
+  an_independent_stray_is_posed_in_engine: ["connection", "self.outgoing().greeted(engine, &features);", "self.outgoing().greeted(engine, &features);\n                if self.epoch == 2 {\n                    let _ = engine.pose(crate::engine::Question::Decide(crate::decision::Decision {\n                        message: \"Build\".into(),\n                        session: \"Builder\".into(),\n                        attempt: \"First\".into(),\n                        action: ono_harnesses::event::SettleAction::Read,\n                        seen: 0,\n                    }));\n                }"],
+  an_independent_stray_is_queued_by_hands: ["connection", "self.outgoing().greeted(engine, &features);", "if self.epoch == 2 {\n                    let _ = engine.pose(crate::engine::Question::Decide(crate::decision::Decision {\n                        message: \"Build\".into(),\n                        session: \"Builder\".into(),\n                        attempt: \"First\".into(),\n                        action: ono_harnesses::event::SettleAction::Read,\n                        seen: 0,\n                    }));\n                }\n                self.outgoing().greeted(engine, &features);"],
   any_answer_will_do: ["deciding", "self.questions.posed.get_mut(request)", "self.questions.posed.values_mut().next()"],
   ono_uses_an_approval_before_it_refuses: ["prompt", "if !machine.asks_for_a_password()? {", "if pass_on(state, &Decision::new(prompt, action).settle())? {\n        return Ok(settled(action));\n    }\n    if !machine.asks_for_a_password()? {"],
   // drive/resting.spock
@@ -826,7 +838,7 @@ if (isOfOno) {
 } else if (["stops", "turns_alone", "switches", "files", "files_alone", "steps", "closes", "resumes"].includes(model)) {
   copy("crates/onod/examples/park.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/rex_server.rs");
-} else if (["asking", "asking_three_questions", "asking_one_that_only_answers", "asking_one_that_never_answers", "driven_runs", "driven_runs_of_which_two_hang", "driven_runs_whose_callers_hang_up"].includes(model)) {
+} else if (["asking", "asking_three_questions", "asking_one_that_only_answers", "asking_one_that_never_answers", "driven_runs", "two_waiters", "driven_runs_of_which_two_hang", "driven_runs_whose_callers_hang_up"].includes(model)) {
   copy("crates/onod/examples/handoff_adapter.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/examples/handoff_adapter/asking.rs");
   copy("crates/onod/examples/handoff_adapter/runs.rs");

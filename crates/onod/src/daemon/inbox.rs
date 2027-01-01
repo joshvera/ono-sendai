@@ -39,7 +39,7 @@ fn ask(
         project,
         query: Box::new(query),
     };
-    match ask_worker(shared, stream, question, Some(until)).map_err(|e| e.to_string())?? {
+    match ask_worker(shared, stream, question, Some(until), None).map_err(|e| e.to_string())?? {
         Told::Inbox(answer) => Ok(answer),
         _ => Err("The worker answered another question".into()),
     }

@@ -809,6 +809,7 @@ fn a_worker_that_does_not_answer_keeps_a_call_no_longer_than_its_limit() {
     served.answers(&first.request, &json!([project()]));
     let second = served.hears();
     assert_ne!(first.request, second.request);
+    assert_eq!(second.wanted[0]["tool"], "agents_submission");
     // The second question gets only the remainder, not another 1.5 or 10 seconds.
     assert!(!asked.is_finished());
     clock.advance_ms(1);

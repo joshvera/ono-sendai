@@ -114,6 +114,7 @@ fn begin(model: &str, root: PathBuf, seed: u64) -> Done<Box<dyn Driven>> {
             Box::new(runs::Machine::new(root, 1, seed)?)
         }
         "driven_runs_of_which_two_hang" => Box::new(runs::Machine::new(root, 2, seed)?),
+        "two_waiters" => Box::new(runs::Machine::new(root, 0, seed)?),
         _ => return Err(format!("there is no driver for {model}").into()),
     })
 }

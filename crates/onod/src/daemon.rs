@@ -20,15 +20,22 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::Sender,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 mod inbox;
+pub mod looks;
 mod park;
 mod reading;
 mod restart;
+
+use looks::{Awaits, Look, Watcher};
 
 /// How long a hook waits for its tab to become known. It still has to be
 /// answered within a second.
@@ -81,6 +88,29 @@ pub(crate) struct Shared {
     socket: PathBuf,
     /// Which call may run the adapter of a project.
     turns: Turns,
+    /// Per-daemon monotonic worker connection generation (drive flush barrier).
+    connection_epoch: AtomicU64,
+    /// Inbound worker messages pushed into `hands` on the current connection.
+    inbox_enqueued: AtomicU64,
+    /// Inbound worker messages finished by `hands` on the current connection.
+    inbox_handled: AtomicU64,
+    /// Active `Desk::wait_worker_flushed` callers awaiting `hands` inbox quiescence.
+    inbox_waiters: AtomicU64,
+    /// Flush sequence requested by `Desk::wait_worker_flushed`; stays 0 in production.
+    flush_wanted: AtomicU64,
+    /// Connection epoch of the last completed `talk()` flush.
+    flushed_epoch: AtomicU64,
+    /// Highest `flush_wanted` sequence flushed on `flushed_epoch`.
+    flush_done: AtomicU64,
+    /// True only when `Connection::outgoing` is empty and the last `say()` did not block.
+    outgoing_clean: AtomicBool,
+}
+
+pub(crate) struct InboxWaitGuard<'a>(&'a Shared);
+impl Drop for InboxWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.inbox_waiters.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Shared {
@@ -98,8 +128,121 @@ impl Shared {
             stopping: Condvar::new(),
             socket,
             turns: Turns::default(),
+            connection_epoch: AtomicU64::new(0),
+            inbox_enqueued: AtomicU64::new(0),
+            inbox_handled: AtomicU64::new(0),
+            inbox_waiters: AtomicU64::new(0),
+            flush_wanted: AtomicU64::new(0),
+            flushed_epoch: AtomicU64::new(0),
+            flush_done: AtomicU64::new(0),
+            outgoing_clean: AtomicBool::new(true),
         };
         Ok((shared, woken))
+    }
+
+    /// Starts a new worker connection generation under the `engine` lock, strictly after
+    /// any previous connection's `hands` thread has joined.
+    pub(crate) fn begin_connection(&self, outgoing_empty: bool) -> u64 {
+        self.inbox_enqueued.store(0, Ordering::SeqCst);
+        self.inbox_handled.store(0, Ordering::SeqCst);
+        self.outgoing_clean.store(outgoing_empty, Ordering::SeqCst);
+        self.connection_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(crate) fn connection_epoch(&self) -> u64 {
+        self.connection_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn mark_outgoing_dirty(&self) {
+        self.outgoing_clean.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn outgoing_clean(&self) -> bool {
+        self.outgoing_clean.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn note_inbox_enqueued(&self) {
+        self.inbox_enqueued.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn inbox_enqueued(&self) -> u64 {
+        self.inbox_enqueued.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn inbox_handled(&self) -> u64 {
+        self.inbox_handled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn enter_inbox_wait(&self) -> InboxWaitGuard<'_> {
+        self.inbox_waiters.fetch_add(1, Ordering::SeqCst);
+        InboxWaitGuard(self)
+    }
+
+    pub(crate) fn note_inbox_handled(&self) {
+        self.inbox_handled.fetch_add(1, Ordering::SeqCst);
+        if self.inbox_waiters.load(Ordering::SeqCst) != 0
+            && let Ok(_engine) = self.engine()
+        {
+            self.changed.notify_all();
+        }
+    }
+
+    pub(crate) fn request_flush(&self) -> u64 {
+        let target = self.flush_wanted.fetch_add(1, Ordering::SeqCst) + 1;
+        self.announce();
+        target
+    }
+
+    pub(crate) fn flush_wanted(&self) -> u64 {
+        self.flush_wanted.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn flushed_epoch(&self) -> u64 {
+        self.flushed_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn flush_done(&self) -> u64 {
+        self.flush_done.load(Ordering::SeqCst)
+    }
+
+    /// Records a completed non-blocked `talk()` flush on `epoch`, preserving the global
+    /// `engine -> outgoing` lock order and avoiding idle lock/notify churn when unchanged.
+    pub(crate) fn note_flushed(
+        &self,
+        epoch: u64,
+        seq: u64,
+        is_outgoing_empty: impl FnOnce() -> bool,
+    ) -> bool {
+        if self.flushed_epoch.load(Ordering::SeqCst) == epoch
+            && self.flush_done.load(Ordering::SeqCst) >= seq
+            && self.outgoing_clean.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let Ok(_engine) = self.engine() else {
+            return false;
+        };
+        if self.connection_epoch.load(Ordering::SeqCst) != epoch || !is_outgoing_empty() {
+            return false;
+        }
+        let prev_epoch = self.flushed_epoch.load(Ordering::SeqCst);
+        let prev_done = self.flush_done.load(Ordering::SeqCst);
+        let was_clean = self.outgoing_clean.load(Ordering::SeqCst);
+        let next_done = if prev_epoch != epoch {
+            self.flushed_epoch.store(epoch, Ordering::SeqCst);
+            self.flush_done.store(seq, Ordering::SeqCst);
+            seq
+        } else {
+            let max = prev_done.max(seq);
+            self.flush_done.store(max, Ordering::SeqCst);
+            max
+        };
+        self.outgoing_clean.store(true, Ordering::SeqCst);
+        let changed = prev_epoch != epoch || next_done != prev_done || !was_clean;
+        if changed {
+            self.changed.notify_all();
+        }
+        changed
     }
 
     /// A step that panicked may have left half a decision in memory, never on
@@ -268,7 +411,7 @@ fn accept(shared: &Arc<Shared>, listener: &UnixListener) {
         };
         let shared = Arc::clone(shared);
         thread::spawn(move || {
-            if let Err(error) = serve(&shared, &stream)
+            if let Err(error) = serve(&shared, &stream, None)
                 && let Ok(mut engine) = shared.engine()
             {
                 engine.note(&format!("a connection failed: {error}"));
@@ -304,7 +447,11 @@ pub fn hear(
     }
 }
 
-fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
+fn serve(
+    shared: &Arc<Shared>,
+    stream: &UnixStream,
+    looks: Option<&Sender<Look>>,
+) -> io::Result<()> {
     let caller = caller::connected(stream)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -460,7 +607,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             ipc::send(stream, &response)
         }
         Request::Undecided { session } => {
-            let told = ask_worker(shared, stream, Question::Prompts { session }, None)?;
+            let told = ask_worker(shared, stream, Question::Prompts { session }, None, looks)?;
             let response = match told {
                 Ok(Told::Prompts(prompts)) => Response::Undecided { prompts },
                 Ok(
@@ -478,7 +625,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
             let approved = shared.engine()?.approved(&settle);
             let response = match approved {
                 None => Response::NotApproved,
-                Some(decide) => match ask_worker(shared, stream, decide, None)? {
+                Some(decide) => match ask_worker(shared, stream, decide, None, looks)? {
                     Ok(_) => Response::Done,
                     Err(message) => Response::Error { message },
                 },
@@ -633,7 +780,7 @@ fn change_role(
                 project: reader.project,
                 change,
             };
-            match ask_worker(shared, stream, question, Some(until))? {
+            match ask_worker(shared, stream, question, Some(until), None)? {
                 Ok(Told::RoleChanged) => Response::Done,
                 Ok(_) => Response::Error {
                     message: ipc::ROLE_UNCERTAIN.into(),
@@ -654,10 +801,13 @@ fn ask_worker(
     stream: &UnixStream,
     question: Question,
     until: Option<Instant>,
+    looks: Option<&Sender<Look>>,
 ) -> io::Result<Result<Told, String>> {
+    let watcher = looks.and_then(|looks| Watcher::of(&question, looks));
+    let watcher = watcher.as_ref();
     let has_time = || until.is_none_or(|until| shared.worker_clock.now() < until);
-    if !wait_for_hello(shared, || has_time() && (until.is_none() || !gone(stream)))? || !has_time()
-    {
+    let is_worth_it = || has_time() && (until.is_none() || !gone(stream));
+    if !watch_for_hello(shared, watcher, is_worth_it)? || !has_time() {
         return Ok(Err("the time for this call was over".into()));
     }
     let late = match question {
@@ -684,7 +834,17 @@ fn ask_worker(
     };
     let deadline = shared.worker_clock.now() + WORKER_ANSWERS;
     let limit = Some(until.map_or(deadline, |until| until.min(deadline)));
-    if let Some(told) = wait_for(shared, stream, limit, |engine| engine.told(&request))? {
+    let answer = |engine: &mut Engine| {
+        let told = engine.told(&request);
+        if let (None, Some(watcher)) = (&told, watcher) {
+            watcher.saw(Awaits::Answer {
+                request: request.clone(),
+                is_connected: engine.has_connection(),
+            });
+        }
+        told
+    };
+    if let Some(told) = wait_for(shared, stream, limit, answer)? {
         return Ok(told);
     }
     shared.engine()?.forget_question(&request);
@@ -693,7 +853,23 @@ fn ask_worker(
 
 /// A worker may still say what it knows. False if it has not, and there is no more reason to wait for it.
 fn wait_for_hello(shared: &Shared, is_worth_it: impl Fn() -> bool) -> io::Result<bool> {
-    while shared.engine()?.awaits_hello() {
+    watch_for_hello(shared, None, is_worth_it)
+}
+
+fn watch_for_hello(
+    shared: &Shared,
+    watcher: Option<&Watcher<'_>>,
+    is_worth_it: impl Fn() -> bool,
+) -> io::Result<bool> {
+    let awaits_hello = || -> io::Result<bool> {
+        let engine = shared.engine()?;
+        let silent_ms = engine.silence_before_hello();
+        if let (Some(silent_ms), Some(watcher)) = (silent_ms, watcher) {
+            watcher.saw(Awaits::Hello { silent_ms });
+        }
+        Ok(silent_ms.is_some())
+    };
+    while awaits_hello()? {
         if !is_worth_it() {
             return Ok(false);
         }

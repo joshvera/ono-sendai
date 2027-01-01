@@ -217,14 +217,22 @@ impl Engine {
     }
 
     /// `Engine::worker` hears of a loss later than whoever waits for this connection.
-    pub(super) fn has_connection(&self) -> bool {
+    pub(crate) fn has_connection(&self) -> bool {
         !matches!(self.asks.worker, Reach::NotConnected)
     }
 
-    /// Whether the worker may still say what it knows.
-    pub(crate) fn awaits_hello(&self) -> bool {
+    /// For how long the worker has been silent, while it may still say what it knows.
+    pub(crate) fn silence_before_hello(&self) -> Option<u64> {
         let now = self.worker_clock.awake_ms();
-        matches!(self.asks.worker, Reach::Silent { since } if now < since + HELLO_MS)
+        match self.asks.worker {
+            Reach::Silent { since } if now < since + HELLO_MS => Some(now.saturating_sub(since)),
+            _ => None,
+        }
+    }
+
+    /// Whether the worker has said on this connection what it knows.
+    pub(crate) fn is_greeted(&self) -> bool {
+        matches!(self.asks.worker, Reach::Older | Reach::Knows)
     }
 
     /// Asks the worker to register the agent. Returns the request.

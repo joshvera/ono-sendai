@@ -20,7 +20,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, TryRecvError, channel},
+        mpsc::{Receiver, TryRecvError, channel, sync_channel},
     },
     thread,
     time::{Duration, Instant},
@@ -106,6 +106,8 @@ impl Machine {
         let first = next(3);
         let calls = CALLS.map(|name| {
             let of = match (kind, name) {
+                // In two_waiters all three calls are for the same answering project.
+                _ if how_many_hang == 0 => 0,
                 (0, Name::C1 | Name::C2) => first,
                 (1, _) => first + name as usize,
                 _ => next(3),
@@ -123,7 +125,11 @@ impl Machine {
             (name, call)
         });
         let hanging = (0..how_many_hang).map(|n| PROJECTS[(first + n) % 3]);
-        let leaves_a_child = PROJECTS.get(next(4)).copied();
+        let leaves_a_child = if how_many_hang == 0 {
+            None
+        } else {
+            PROJECTS.get(next(4)).copied()
+        };
         let limit = u64::try_from((STEP * LIMIT).as_millis())?;
         let setup = kept(Setup::new(&root).with_limits(600_000, limit));
         let machine = Self {
@@ -191,12 +197,18 @@ cat > /dev/null"#
             sha256: digest(),
         };
         let (tells, told) = channel();
+        let (arrived, in_line) = sync_channel(1);
         call.phase = Phase::Waits;
-        call.came = Some(Instant::now());
         call.result = Some(told);
         let is_waited_for = Arc::clone(&call.is_waited_for);
         thread::spawn(move || {
-            let is_waited_for = || is_waited_for.load(Ordering::Relaxed);
+            let began = Instant::now();
+            let is_waited_for = || {
+                // Turns checks for a caller after joining the line, whether waiting or first.
+                // This can run under the queue lock, so never block here.
+                let _ = arrived.try_send(began);
+                is_waited_for.load(Ordering::Relaxed)
+            };
             let mut asking = Asking::new(&setup.adapters, &id, &setup.turns, &is_waited_for);
             let answer = asking.ask(&OfContent {
                 task: &task,
@@ -206,6 +218,8 @@ cat > /dev/null"#
             asking.end();
             let _ = tells.send(answer.map(drop));
         });
+        // Spawning two threads in order does not put their calls in that order.
+        call.came = Some(in_line.recv_timeout(SOON)?);
         self.order.push(name);
         Ok(true)
     }
@@ -382,7 +396,16 @@ impl Driven for Machine {
                 } else {
                     A_MOMENT
                 };
-                if !self.sees(wait, |all| all.has_started(name))? {
+                // Once a later waiter has started, waiting for its timeout could
+                // make the right program appear to have been first.
+                let next = |all: &Self| {
+                    all.calls.iter().any(|(other, call)| {
+                        call.phase == Phase::Waits
+                            && call.project == project
+                            && all.has_started(*other)
+                    })
+                };
+                if !self.sees(wait, next)? || !self.has_started(name) {
                     return Ok(false);
                 }
                 Phase::Asks
