@@ -1,9 +1,9 @@
 import type {
-  ActiveHold, AttemptState, Clear, Command, DeliveryResult, FoundAgent, Host, HostCommand, HostReport, Input, OwnFeature, Session, Settle, State, Stop, Unresolved,
+  ActiveHold, Clear, Command, DeliveryResult, FoundAgent, Host, HostCommand, HostReport, Input, OwnFeature, Session, Settle, State, Stop, Unresolved,
 } from "./contract";
 import { notFound, sameKey, without, type Draft, type Refusal } from "#otp/draft";
 import { givenBack, rolesStoredFor, stripped } from "#otp/holders";
-import { replaceHostHolds } from "#otp/holds";
+import { names, replaceHostHolds, type Named } from "#otp/holds";
 import { readRename } from "#otp/label";
 import { abandoned, busy, forget, forgetAsked, isCurrent, receive, resolve, taken } from "#otp/mailbox";
 import { linkedOutcome } from "#otp/outcomes";
@@ -73,16 +73,6 @@ export function settle(draft: Draft, { action, seen, ...key }: Extract<Input, { 
   return undefined;
 }
 
-type Named = { session: string; attempt?: string; state?: AttemptState; hold?: string };
-
-/**
- * The parts of a clear are matched apart: one can be stale while the other still holds. An attempt that
- * has changed its state since is another matter as well.
- */
-const names = (clear: Named, { key, state }: ActiveHold) => clear.session === key.session
-  && ("hold" in key ? clear.hold === key.hold
-    : clear.attempt === key.attempt && (clear.state === undefined || clear.state === state));
-
 const sameClear = (a: Named, b: Named) =>
   a.session === b.session && a.attempt === b.attempt && a.state === b.state && a.hold === b.hold;
 
@@ -97,7 +87,10 @@ export function clear(draft: Draft, asked: Clear): Refusal {
     hold.state === "held" || !draft.knows(session, "recovery") ? hold.key : { ...hold.key, state: hold.state });
   if (!first) return { code: "stale_clear", key: asked };
   const key: Clear = second ? { ...first, ...second } : first;
-  draft.next.failedClears = without(draft.next.failedClears, session);
+  if ("attempt" in key && draft.next.failedClears.get(session) === key.attempt) {
+    draft.next.failedClears = without(draft.next.failedClears, session);
+  }
+  draft.next.clearSeqs = new Map(draft.next.clearSeqs).set(session, (draft.next.clearSeqs.get(session) ?? 0) + 1);
   if (!draft.next.pendingClears.some(other => sameClear(other, key))) {
     draft.next.pendingClears = [...draft.next.pendingClears, key];
   }
@@ -189,7 +182,7 @@ export function report(draft: Draft, input: HostReport): Refusal {
     case "clear_failed": {
       const { key } = input;
       draft.next.pendingClears = draft.next.pendingClears.filter(other => !sameClear(other, key));
-      if ("attempt" in key && draft.next.sessions.has(key.session)) {
+      if ("attempt" in key && draft.next.uncleared.some(hold => hold.state === "dirty" && names(key, hold))) {
         draft.next.failedClears = new Map(draft.next.failedClears).set(key.session, key.attempt);
       }
       return undefined;

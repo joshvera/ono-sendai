@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { said, Transcripts } from "../../ono-worker/test/support/transcripts.mjs";
 import { acknowledged, eventually, got, quiet, team, tokenOf, Worker } from "../../ono-worker/test/support/worker.mjs";
 import { parseView } from "../src/wire.ts";
+import { EventParser } from "../src/sse.ts";
 import { ENDPOINT, files, html, Page, script, VIEWER } from "./support/page.mjs";
 
 /** A prompt that was typed but never confirmed, because onod crashed. */
@@ -396,6 +397,164 @@ test("correcting the clock neither ends the stuck minute early nor starts it aga
   page.ahead = 60_000;
   await page.shows("over a minute ago");
   assert.equal(page.find("Clear").disabled, false);
+});
+
+const renderTurn = async () => {
+  for (let n = 0; n < 8; n++) await new Promise(resolve => setTimeout(resolve, 0));
+};
+
+function holdBetween(cloud) {
+  const frames = [];
+  let stream = null;
+  let onRead = () => {};
+  let answer = null;
+  const fetch = async (path, init) => {
+    const response = await cloud.fetch(path, init);
+    if (init.method !== "OPTIONS" && path === "/api/view/stream") {
+      const reader = response.body.getReader();
+      const events = new EventParser();
+      const decoder = new TextDecoder();
+      (async () => {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) return;
+          for (const { event, data } of events.push(decoder.decode(value, { stream: true }))) {
+            if (event === "view") frames.push(data);
+          }
+        }
+      })().catch(() => {});
+      return new Response(new ReadableStream({
+        start: c => { stream = c; },
+        pull: () => onRead(),
+        cancel: () => reader.cancel(),
+      }, { highWaterMark: 0 }), response);
+    }
+    if (init.method !== "POST" || path !== "/api/clear") return response;
+    const { status, headers } = response;
+    const body = await response.text();
+    return new Promise(resolve => {
+      answer = () => resolve(new Response(body, { status, headers }));
+    });
+  };
+  return {
+    fetch,
+    hasAnswer: () => answer !== null,
+    isSent: () => eventually(async () => frames.at(-1) === JSON.stringify(await cloud.view()), "view frame"),
+    async give({ onlyLast = false, count = undefined } = {}) {
+      const read = new Promise(resolve => { onRead = resolve; });
+      const batch = count === undefined ? frames.splice(0) : frames.splice(0, count);
+      const sent = onlyLast ? batch.slice(-1) : batch;
+      stream.enqueue(new TextEncoder().encode(sent.map(data => `event: view\ndata: ${data}\n\n`).join("")));
+      await read;
+      await renderTurn();
+    },
+    async respond() {
+      await eventually(() => answer, "held /api/clear response");
+      const give = answer;
+      answer = null;
+      give();
+      await renderTurn();
+    },
+  };
+}
+
+for (const order of ["resp-first", "sse-first"]) {
+  for (const kind of ["dirty-omitted", "dirty-coalesced", "repeated", "submitted", "held", "both"]) {
+    test(`omitted clearing: true on clear_failed stays retryable (${kind}, ${order})`, async t => {
+      const { worker: cloud, onod, boss, crew: [worker] } = await team(t);
+      worker.clear = () => {};
+      const settled = async () => { boss.work(); boss.finish(); await acknowledged(onod); };
+      const state = kind === "submitted" ? "submitted" : kind === "held" ? null : "dirty";
+      const holdId = kind === "held" || kind === "both" ? "hold-1" : null;
+      if (state) {
+        worker.gate = { state, key: { message: "m", session: worker.session, attempt: "att-1" } };
+        onod.say({ type: "tab_hold", state, key: { session: worker.session, attempt: "att-1" } });
+      }
+      if (holdId) onod.say({ type: "tab_hold", state: "held", key: { session: worker.session, hold: holdId } });
+      await settled();
+      const between = holdBetween(cloud);
+      const page = await Page.open(t, { fetch: between.fetch }, { path: "/tabs" });
+      await between.isSent();
+      await between.give();
+      const row = () => page.row(worker.agentId) ?? page.row("worker1");
+      await eventually(row, "tab row");
+      if (state === "submitted") {
+        page.ahead = 61_000;
+        await renderTurn();
+      }
+      const clearKey = state && holdId
+        ? { session: worker.session, attempt: "att-1", state, hold: holdId }
+        : state ? { session: worker.session, attempt: "att-1", state }
+        : { session: worker.session, hold: holdId };
+      const triggerClear = async () => {
+        await page.press("Clear", row);
+        await eventually(() => row().querySelectorAll("input[type=checkbox]").length > 0, "checkboxes");
+        for (const box of row().querySelectorAll("input[type=checkbox]")) { box.click(); await renderTurn(); }
+        row().querySelector(".asking button.primary").click();
+        await eventually(between.hasAnswer, "held /api/clear response");
+        await settled();
+      };
+      if (kind === "repeated") {
+        await triggerClear();
+        await between.isSent();
+        await between.give({ count: 1 });
+        onod.say({ type: "clear_failed", key: clearKey });
+        await settled();
+        await between.isSent();
+        await between.give();
+        await between.respond();
+        assert.equal(page.find("Clear", row())?.disabled, false);
+      }
+      await triggerClear();
+      onod.say({ type: "clear_failed", key: clearKey });
+      await settled();
+      await between.isSent();
+      const onlyLast = kind !== "dirty-coalesced";
+      if (order === "resp-first") {
+        await between.respond();
+        await between.give({ onlyLast });
+      } else {
+        await between.give({ onlyLast });
+        await between.respond();
+      }
+      assert.equal(row().querySelector(".decision[role=status]"), null, "must not stay stuck at Sent.");
+      assert.equal(page.find("Clear", row())?.disabled, false, "Clear button must be enabled for retry");
+    });
+  }
+}
+
+test("changing the clear key while asking resets checkboxes even when clearSeq stays zero", async t => {
+  const { worker: cloud, onod, crew: [worker] } = await team(t);
+  const page = await Page.open(t, cloud, { path: "/tabs" });
+  onod.say({ type: "tab_hold", state: "dirty", key: { session: worker.session, attempt: "att-1" } });
+  await page.shows("att-1");
+  const tickFirst = async () => {
+    await page.press("Clear");
+    const box = await eventually(() => page.document.querySelector("input[type=checkbox]"), "checkbox");
+    box.click();
+    await renderTurn();
+    assert.equal(page.document.querySelector("input[type=checkbox]").checked, true);
+  };
+  // 1) Host disconnect changes clear key (drops state: "dirty") without bumping clearSeq.
+  await tickFirst();
+  await cloud.disconnect(onod);
+  await eventually(async () => (await cloud.view()).uncleared[0]?.clear.state === undefined, "offline clear key");
+  await page.hides("Cancel");
+  assert.equal(page.document.querySelectorAll("input[type=checkbox]").length, 0);
+  await cloud.connect(onod);
+  onod.say({ type: "tab_hold", state: "dirty", key: { session: worker.session, attempt: "att-1" } });
+  await eventually(async () => (await cloud.view()).uncleared[0]?.clear.state === "dirty", "online clear key");
+  await page.shows("att-1");
+  // 2) Hold added beside the dirty attempt changes clear key without bumping clearSeq.
+  await tickFirst();
+  hold(onod, worker, "hold-2");
+  await page.shows("hold-2");
+  assert.equal(page.document.querySelectorAll("input[type=checkbox]").length, 0);
+  // 3) Attempt replaced changes clear key without bumping clearSeq.
+  await tickFirst();
+  onod.say({ type: "tab_hold", state: "dirty", key: { session: worker.session, attempt: "att-2" } });
+  await page.shows("att-2");
+  assert.equal(page.document.querySelectorAll("input[type=checkbox]").length, 0);
 });
 
 test("a promotion being confirmed does not follow its session into another project", async t => {

@@ -18,6 +18,7 @@ type DecisionKey =
 // Shipped.
     | ClearOnly
     | ClearAndFailed
+    | CountOnly
     | ClearAndCount
 
 type Clearing =
@@ -64,6 +65,7 @@ impl Row {
         match KEY {
             ClearOnly => self.clear == next.clear,
             ClearAndFailed => self.clear == next.clear && self.failed == next.failed,
+            CountOnly => self.count == next.count,
             ClearAndCount => self.clear == next.clear && self.count == next.count,
         }
     }
@@ -483,6 +485,27 @@ impl State {
         }
     }
 
+    // No clear is accepted, so the count stays 0 while the clear key changes beneath an open question.
+    action key_next(self) -> State {
+        any {
+            self.asks_first(),
+            self.ticks(),
+            self.view_arrives(),
+            self.attempt_goes(),
+            any n in 1..=2 {
+                self.attempt_comes(n)
+            },
+            self.hold_goes(),
+            any n in 1..=2 {
+                self.hold_comes(n)
+            },
+            self.connection_drops(),
+            any is_empty in {true, false} {
+                self.connection_returns(is_empty)
+            },
+        }
+    }
+
     // ─── What must hold ──────────────────────────────────────────────────────
 
     // There always is one: an accepted clear has changed the count, or the row has gone.
@@ -532,6 +555,16 @@ impl State {
         && !next.given.clearing;
         (self.page.step == Sent ==> next.page.step == Sent || self.given != next.given)
         && (self.page.step == Asks(true) && same ==> next.page.step in {Asks(true), Sends})
+    }
+
+    // A view that offers a different clear key ends an open ticked question even when the count has not moved.
+    fn a_new_key_ends_the_question(self, next: State) -> Bool {
+        self.page.step == Asks(true)
+        && self.given != next.given
+        && self.given.clear != next.given.clear
+        && self.answer == NoRequest
+        && next.answer == NoRequest
+        ==> next.page.step != Asks(true)
     }
 
     // ─── Witnesses ───────────────────────────────────────────────────────────
@@ -621,6 +654,7 @@ model clear_retry_view {
     step_properties = [
         State::done_says_sent,
         State::a_decision_stays,
+        State::a_new_key_ends_the_question,
     ];
     deadlock = false;
 }
@@ -643,6 +677,11 @@ model clear_retry_view_beside {
     next = State::beside_next;
 }
 
+model clear_retry_view_key {
+    ..clear_retry_view;
+    next = State::key_next;
+}
+
 // ─── One rule broken at a time ───────────────────────────────────────────────
 
 // Shipped.
@@ -660,6 +699,14 @@ model the_key_has_failed {
     invariants = [State::sent_ends_with_the_next_view];
     step_properties = [];
     expect = invariant(State::sent_ends_with_the_next_view);
+}
+
+model the_key_is_the_count {
+    ..clear_retry_view_key;
+    const KEY = CountOnly;
+    invariants = [];
+    step_properties = [State::a_new_key_ends_the_question];
+    expect = step_property(State::a_new_key_ends_the_question);
 }
 
 model sent_is_not_said {
@@ -759,4 +806,124 @@ model two_keys_for_one_attempt {
     invariants = [State::no_two_keys_for_one_attempt];
     step_properties = [];
     expect = invariant(State::no_two_keys_for_one_attempt);
+}
+
+// ─── The same, with the real page and worker ─────────────────────────────────
+
+test clear_retry_view_drive {
+    model = clear_retry_view;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-web/drive/clear-retry.mjs";
+    args = ["2", "0"];
+    seeds = 24;
+    steps = 24;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+test clear_retry_view_page_drive {
+    ..clear_retry_view_drive;
+    model = clear_retry_view_page;
+    args = ["4", "0"];
+}
+
+test clear_retry_view_parts_drive {
+    ..clear_retry_view_drive;
+    model = clear_retry_view_parts;
+    args = ["4", "1"];
+}
+
+test clear_retry_view_beside_drive {
+    ..clear_retry_view_parts_drive;
+    model = clear_retry_view_beside;
+}
+
+test the_key_is_the_clear {
+    ..clear_retry_view_page_drive;
+    args = ["4", "0", "the_key_is_the_clear"];
+    expect = diverges;
+}
+
+test the_key_has_failed {
+    ..clear_retry_view_page_drive;
+    args = ["4", "0", "the_key_has_failed"];
+    expect = diverges;
+}
+
+test the_key_is_the_count {
+    ..clear_retry_view_drive;
+    model = clear_retry_view_key;
+    args = ["2", "0", "the_key_is_the_count"];
+    expect = diverges;
+}
+
+test the_page_drops_the_count {
+    ..clear_retry_view_page_drive;
+    args = ["4", "0", "the_page_drops_the_count"];
+    expect = diverges;
+}
+
+test sent_is_not_said {
+    ..clear_retry_view_page_drive;
+    args = ["4", "0", "sent_is_not_said"];
+    expect = diverges;
+}
+
+test nothing_is_counted {
+    ..clear_retry_view_parts_drive;
+    args = ["4", "1", "nothing_is_counted"];
+    expect = diverges;
+}
+
+test a_failure_is_counted {
+    ..clear_retry_view_parts_drive;
+    args = ["4", "1", "a_failure_is_counted"];
+    expect = diverges;
+}
+
+test any_failure_counts {
+    ..clear_retry_view_parts_drive;
+    args = ["4", "1", "any_failure_counts"];
+    expect = diverges;
+}
+
+test any_clear_takes_back_the_failure {
+    ..clear_retry_view_beside_drive;
+    args = ["4", "1", "any_clear_takes_back_the_failure"];
+    expect = diverges;
+}
+
+test clearing_is_of_the_session {
+    ..clear_retry_view_parts_drive;
+    args = ["4", "1", "clearing_is_of_the_session"];
+    seeds = 64;
+    expect = diverges;
+}
+
+test clearing_is_of_any_part {
+    ..clear_retry_view_beside_drive;
+    args = ["4", "1", "clearing_is_of_any_part"];
+    seeds = 64;
+    expect = diverges;
+}
+
+test clearing_is_of_the_same_kind {
+    ..clear_retry_view_parts_drive;
+    args = ["4", "1", "clearing_is_of_the_same_kind"];
+    seeds = 64;
+    expect = diverges;
+}
+
+test one_count_for_everybody {
+    ..clear_retry_view_drive;
+    args = ["2", "0", "one_count_for_everybody"];
+    expect = diverges;
+}
+
+test nothing_is_sent_again {
+    ..clear_retry_view_drive;
+    args = ["2", "0", "nothing_is_sent_again"];
+    expect = diverges;
 }

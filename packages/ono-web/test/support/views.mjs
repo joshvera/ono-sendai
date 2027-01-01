@@ -12,7 +12,7 @@ export const view = (more = {}) => ({
   unresolved: [], uncleared: [], waits: [], stops: [], retained: [], ...more,
 });
 export const submitted = (attempt, more = {}) => ({
-  session: "s", agentId: "mac:s", states: ["submitted"], clear: { session: "s", attempt }, clearing: false, failed: false, ...more,
+  session: "s", agentId: "mac:s", states: ["submitted"], clear: { session: "s", attempt }, clearing: false, failed: false, clearSeq: 0, ...more,
 });
 export const wait = (more = {}) => ({ session: "s", agentId: "mac:s", reason: "composer", since: 5, ...more });
 export const stop = (more = {}) => ({ session: "s", agentId: "mac:s", turn: "t", requestedAt: 5, result: "sent", ...more });

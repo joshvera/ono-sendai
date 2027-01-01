@@ -178,6 +178,7 @@ export function addTab(draft: Draft, worker: string, tab: string): void {
   next.origins = others(next.origins);
   next.refusals = without(next.refusals, worker);
   next.failedClears = without(next.failedClears, worker);
+  next.clearSeqs = without(next.clearSeqs, worker);
   next.endedTurns = without(next.endedTurns, worker);
 }
 

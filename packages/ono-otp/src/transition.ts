@@ -23,7 +23,7 @@ export const empty: State = {
   revision: 0, hosts: new Map(), found: new Map(), projects: new Map(), sessions: new Map(), supervisions: new Map(), timers: new Map(),
   unplaced: new Map(), origins: new Map(), records: new Map(), endedTurns: new Map(), seenEvents: new Set(), submissions: new Map(), creations: new Map(), mailbox: [], inFlight: [],
   unresolved: [], uncleared: [], stops: [], pendingHostCommands: new Map(), pendingSettles: [],
-  pendingClears: [], failedClears: new Map(), refusals: new Map(), pendingConfirmations: [], retained: [],
+  pendingClears: [], failedClears: new Map(), clearSeqs: new Map(), refusals: new Map(), pendingConfirmations: [], retained: [],
   past: [], runs: new Map(), doubts: new Map(), windows: new Map(), stuck: new Map(), toldWaits: new Map(), catchingUp: new Map(),
 };
 

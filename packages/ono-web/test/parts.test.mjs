@@ -58,6 +58,14 @@ test("an older worker lists nothing to adopt, and an agent need not have a folde
   assert.deepEqual(parseView(view({ adoptable: [agent] }), "view").adoptable, [agent]);
 });
 
+test("uncleared rows from an older worker default clearSeq to zero, and invalid counts are refused", () => {
+  const { clearSeq: _omit, ...legacy } = submitted("a");
+  assert.equal(parseView(view({ uncleared: [legacy] }), "view").uncleared[0].clearSeq, 0);
+  for (const bad of [-1, 1.5, "2", null]) {
+    assert.throws(() => parseView(view({ uncleared: [submitted("a", { clearSeq: bad })] }), "view"), /clearSeq must be/);
+  }
+});
+
 test("a view that does not fit is refused, with the place", () => {
   const bad = [
     [{ sessions: [session("s", { placement: { splitWith: 42 } })] }, /placement\.splitWith must be a string/],

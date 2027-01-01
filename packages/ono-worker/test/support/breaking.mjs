@@ -6,7 +6,7 @@ export const patching = (label, edits) => ({
   name: `patch-${label}`,
   setup(build) {
     const applied = new Set();
-    build.onLoad({ filter: /\.ts$/ }, ({ path: found }) => {
+    build.onLoad({ filter: /\.tsx?$/ }, ({ path: found }) => {
       const matching = edits.map((edit, index) => [index, edit]).filter(([, [path]]) => found.endsWith("/" + path));
       if (!matching.length) return undefined;
       let source = readFileSync(found, "utf8");
@@ -15,7 +15,7 @@ export const patching = (label, edits) => ({
         source = source.replace(before, () => after);
         applied.add(index);
       }
-      return { contents: source, loader: "ts" };
+      return { contents: source, loader: found.endsWith("x") ? "tsx" : "ts" };
     });
     build.onEnd(() => {
       if (applied.size !== edits.length) throw new Error("nothing was broken for " + label);

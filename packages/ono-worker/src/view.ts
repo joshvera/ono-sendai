@@ -3,6 +3,7 @@ import type {
   Clear, EndReason, Harness, Host, Mail, Placement, Role, Sent, Session, SignalKind, State, StopResult, Unresolved,
 } from "ono-otp/contract";
 import { shown } from "ono-otp/holders";
+import { isAbout } from "ono-otp/holds";
 import { readLabel } from "ono-otp/label";
 import { adoptable, sessionStatus, waitsFor } from "ono-otp/queries";
 import type { SessionStatus } from "ono-otp/queries";
@@ -113,6 +114,8 @@ export type UnclearedView = {
   clear: Clear;
   /** A clear is on its way to the host. */
   clearing: boolean;
+  /** How many clears were accepted for this tab. A viewer that missed `clearing` can tell by it. */
+  clearSeq: number;
   /** The last clear could not empty the composer. */
   failed: boolean;
 };
@@ -234,10 +237,10 @@ function unclearedView(state: State, { id, host }: Session): UnclearedView[] {
     ? hold.key : { ...hold.key, state: hold.state }));
   const clear: Clear = { ...first.key, ...keys[0], ...keys[1] };
   const failed = state.failedClears.get(id);
-  const clearing = state.pendingClears.some(other => other.session === id);
+  const clearing = state.pendingClears.some(other => isAbout(other, holds));
   return [{
     session: id, agentId: `${host}:${id}`, states: holds.map(hold => hold.state), clear,
-    clearing,
+    clearing, clearSeq: state.clearSeqs.get(id) ?? 0,
     failed: !clearing && holds.some(({ state, key }) => state === "dirty" && key.attempt === failed),
   }];
 }
