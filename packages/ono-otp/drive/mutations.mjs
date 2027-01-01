@@ -504,15 +504,135 @@ Object.assign(mutations, {
   other_host_speaks: ["role-changes", "actor && actor.host === caller.host && !actor.ended", "actor && !actor.ended"],
   holder_cannot_leave: ["role-changes", "to === null && holderOf", "false && holderOf"],
   ended_archive_needs_say: ["agents", 'if (project && (!session.ended || mode === "erase")) {', "if (project) {"],
+  // Refusal with mutated state: allowed entries in a mixed batch leak into `draft.before` even though `refile` returns `forbidden` (`verdict = Torn`).
   partial_batch: [
     "projects",
-    "const denied = checkRemoval(draft, source, id);\n      if (denied) return denied;",
-    "const denied = checkRemoval(draft, source, id);\n      if (denied && sessions.length === 1) return denied;\n      if (denied) continue;",
+    `  for (const id of sessions) {
+    const session = draft.next.sessions.get(id);
+    if (!session) return notFound("session", id);
+    const old = session.assignment.projectId;
+    if (old === projectId) continue;
+    if (old !== null) {
+      const source = draft.before.projects.get(old);
+      if (!source) return notFound("project", old);
+      const denied = checkRemoval(draft, source, id);
+      if (denied) return denied;
+    }
+    const watchers = [...draft.next.supervisions.values()].filter(({ worker }) => worker === id);
+    draft.assign(id, assignmentFor(project, []));
+    if (old !== null) {
+      const role = { orchestratorOf: old };
+      unsupervise(draft, ({ worker, target }) => worker === id && sameTarget(target, role));
+      strip(draft, old, id);
+    }
+    const explicit = watchers.length > 0 && watchers.every(({ target }) => "session" in target);
+    if (projectId !== null && !session.ended && !explicit) superviseByRole(draft, id, projectId);
+  }
+  releaseMisdirected(draft);
+  draft.next.revision += 1;
+  return undefined;`,
+    `  let refused: Refusal;
+  let moved = false;
+  for (const id of sessions) {
+    const session = draft.next.sessions.get(id);
+    if (!session) return notFound("session", id);
+    const old = session.assignment.projectId;
+    if (old === projectId) continue;
+    if (old !== null) {
+      const source = draft.before.projects.get(old);
+      if (!source) return notFound("project", old);
+      const denied = checkRemoval(draft, source, id);
+      if (denied) { refused ??= denied; continue; }
+    }
+    moved = true;
+    const watchers = [...draft.next.supervisions.values()].filter(({ worker }) => worker === id);
+    draft.assign(id, assignmentFor(project, []));
+    if (old !== null) {
+      const role = { orchestratorOf: old };
+      unsupervise(draft, ({ worker, target }) => worker === id && sameTarget(target, role));
+      strip(draft, old, id);
+    }
+    const explicit = watchers.length > 0 && watchers.every(({ target }) => "session" in target);
+    if (projectId !== null && !session.ended && !explicit) superviseByRole(draft, id, projectId);
+  }
+  if (refused) {
+    if (moved) {
+      for (const [sid, s] of draft.next.sessions) (draft.before.sessions as Map<string, typeof s>).set(sid, s);
+      for (const [pid, p] of draft.next.projects) (draft.before.projects as Map<string, typeof p>).set(pid, p);
+    }
+    return refused;
+  }
+  releaseMisdirected(draft);
+  draft.next.revision += 1;
+  return undefined;`,
+  ],
+  // Accepted subset: skips denied entries in a mixed batch and commits the allowed subset with `Accepted` (`verdict = Wronged`, not `Torn`).
+  partial_batch_accepted: [
+    "projects",
+    `  for (const id of sessions) {
+    const session = draft.next.sessions.get(id);
+    if (!session) return notFound("session", id);
+    const old = session.assignment.projectId;
+    if (old === projectId) continue;
+    if (old !== null) {
+      const source = draft.before.projects.get(old);
+      if (!source) return notFound("project", old);
+      const denied = checkRemoval(draft, source, id);
+      if (denied) return denied;
+    }
+    const watchers = [...draft.next.supervisions.values()].filter(({ worker }) => worker === id);
+    draft.assign(id, assignmentFor(project, []));
+    if (old !== null) {
+      const role = { orchestratorOf: old };
+      unsupervise(draft, ({ worker, target }) => worker === id && sameTarget(target, role));
+      strip(draft, old, id);
+    }
+    const explicit = watchers.length > 0 && watchers.every(({ target }) => "session" in target);
+    if (projectId !== null && !session.ended && !explicit) superviseByRole(draft, id, projectId);
+  }
+  releaseMisdirected(draft);
+  draft.next.revision += 1;
+  return undefined;`,
+    `  let refused: Refusal;
+  let moved = false;
+  for (const id of sessions) {
+    const session = draft.next.sessions.get(id);
+    if (!session) return notFound("session", id);
+    const old = session.assignment.projectId;
+    if (old === projectId) continue;
+    if (old !== null) {
+      const source = draft.before.projects.get(old);
+      if (!source) return notFound("project", old);
+      const denied = checkRemoval(draft, source, id);
+      if (denied) { refused ??= denied; continue; }
+    }
+    moved = true;
+    const watchers = [...draft.next.supervisions.values()].filter(({ worker }) => worker === id);
+    draft.assign(id, assignmentFor(project, []));
+    if (old !== null) {
+      const role = { orchestratorOf: old };
+      unsupervise(draft, ({ worker, target }) => worker === id && sameTarget(target, role));
+      strip(draft, old, id);
+    }
+    const explicit = watchers.length > 0 && watchers.every(({ target }) => "session" in target);
+    if (projectId !== null && !session.ended && !explicit) superviseByRole(draft, id, projectId);
+  }
+  if (refused && !moved) return refused;
+  releaseMisdirected(draft);
+  draft.next.revision += 1;
+  return undefined;`,
   ],
   any_target: [
-    "projects",
-    'if (session.assignment.projectId !== projectId) return { code: "not_a_member" };',
-    'if (false && session.assignment.projectId !== projectId) return { code: "not_a_member" };',
+    [
+      "projects",
+      'if (session.assignment.projectId !== projectId) return { code: "not_a_member" };',
+      'if (false && session.assignment.projectId !== projectId) return { code: "not_a_member" };',
+    ],
+    [
+      "projects",
+      'if (member !== projectId && member !== null) return { code: "session_in_other_project" };',
+      'if (false && member !== projectId && member !== null) return { code: "session_in_other_project" };',
+    ],
   ],
   deletes_the_lead: [
     "agents",

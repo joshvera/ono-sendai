@@ -683,10 +683,12 @@ impl Account {
     }
 
     // Only for the drive: random walks over all 33 commands seldom archive while a last holder waits and then restore+drop in one patch.
+    // Includes both direct `end` and `Delete(Member, Archiving)` + `closed` so both ended-unarchived and ended-archived last holders are exercised.
     action next_restore(self) -> Account {
         any {
             any from in CALLERS {
                 any command in {
+                    Delete(Member, Archiving),
                     Shelve,
                     Patch { restores: true, drops: false },
                     Patch { restores: false, drops: true },
@@ -694,6 +696,28 @@ impl Account {
                 } { self.command(from, command) }
             },
             any a: Agent { self.end(a) },
+            any a: Agent { any ok: Bool { self.closed(a, ok) } },
+        }
+    }
+
+    // Only for the drive: focused 18-command slice covering all 7 command kinds and every post-change state
+    // so mixed-caller walks interleave Viewer/Boss/Member with strangers and forged tabs under the 128-transition cap.
+    action next_mixed(self) -> Account {
+        any {
+            any from in CALLERS {
+                any command in {
+                    Give(Orch, Some(Member)), Give(Orch, Some(By)), Give(Orch, Some(Far)),
+                    Give(Build, None), Give(Build, Some(By)), Give(Build, Some(Far)),
+                    Move({Member}, Nowhere), Move({Member, Boss}, Nowhere), Move({By, Member}, Nowhere), Move({Far}, Mine),
+                    Create({Member}),
+                    Delete(Member, Archiving), Delete(Member, Erasing),
+                    Shelve,
+                    Patch { restores: true, drops: false }, Patch { restores: false, drops: true },
+                    Adopt { orchestrator: true }, Adopt { orchestrator: false },
+                } { self.command(from, command) }
+            },
+            any a: Agent { self.end(a) },
+            any a: Agent { any ok: Bool { self.closed(a, ok) } },
         }
     }
 
@@ -936,6 +960,22 @@ model driven_restore {
     next = Account::next_restore;
 }
 
+// Mixed-caller walks proving post-change stranger and forged observations (archived, created, dropped
+// Build, Member/By/Far/Guest holding roles) within the 128-transition per-state drive cap (<=94/step).
+model driven_mixed_strangers {
+    ..account;
+    const CALLERS = {Viewer, Speaks(Mac, BossTab), Token, Speaks(Mac, ByTab), Speaks(Linux, FarTab)};
+    const KEEPS_ANSWERS = true;
+    next = Account::next_mixed;
+}
+
+model driven_mixed_forged {
+    ..account;
+    const CALLERS = {Viewer, Speaks(Mac, BossTab), Speaks(Mac, MemberTab), Speaks(Mac, OldTab), Speaks(Linux, BossTab)};
+    const KEEPS_ANSWERS = true;
+    next = Account::next_mixed;
+}
+
 // packages/ono-otp/drive/role-account.mjs drives `Account` with `KEEPS_ANSWERS = true` against
 // real `transition` with a real `caller`, two hosts, and a resumed tab.
 test role_account_holders_drive {
@@ -971,6 +1011,16 @@ test role_account_restore_drive {
     model = driven_restore;
     seeds = 128;
     steps = 15;
+}
+
+test role_account_mixed_strangers_drive {
+    ..role_account_holders_drive;
+    model = driven_mixed_strangers;
+}
+
+test role_account_mixed_forged_drive {
+    ..role_account_holders_drive;
+    model = driven_mixed_forged;
 }
 
 test account_holder_can_transfer {
@@ -1054,6 +1104,12 @@ test ended_archive_needs_say {
 test partial_batch {
     ..role_account_holders_drive;
     args = ["role_account", "partial_batch"];
+    expect = diverges;
+}
+
+test partial_batch_accepted {
+    ..role_account_holders_drive;
+    args = ["role_account", "partial_batch_accepted"];
     expect = diverges;
 }
 

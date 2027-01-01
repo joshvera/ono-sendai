@@ -176,9 +176,11 @@ export function roleAccount() {
     }
     if ("Move" in cmd) {
       const [batch, to] = cmd.Move;
+      const projectId = to === "Nowhere" ? null : to === "Mine" ? mine : undefined;
+      if (projectId === undefined) throw new Error(`unexpected Move target: ${to}`);
       return {
         name: "projects_move",
-        args: { projectId: to === "Nowhere" ? null : mine, sessions: batch.map(a => ids[a]) },
+        args: { projectId, sessions: batch.map(a => ids[a]) },
       };
     }
     if ("Create" in cmd) {
@@ -243,6 +245,12 @@ export function roleAccount() {
       const ok = w.send({ type: "command", command: raw });
       const answer = ok ? "Accepted" : ANSWERS[w.refused];
       if (!answer) throw new Error(`unexpected refusal code: ${w.refused}`);
+      if (ok && typeof cmd === "object" && "Adopt" in cmd) {
+        const adoptCmd = w.effects.find(effect => effect.type === "host_command" && effect.command.name === "agents_adopt");
+        if (adoptCmd) {
+          w.must({ type: "host_result", request: adoptCmd.request, session: adoptCmd.session, result: { type: "ok" } });
+        }
+      }
       for (const agent of AGENTS) {
         if (!w.state.sessions.has(ids[agent]) && before.place[agent] !== "Unadopted") {
           erasedPlace.set(agent, before.place[agent]);
