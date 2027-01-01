@@ -396,16 +396,35 @@ impl Driven for Machine {
                 } else {
                     A_MOMENT
                 };
-                // Once a later waiter has started, waiting for its timeout could
-                // make the right program appear to have been first.
-                let next = |all: &Self| {
-                    all.calls.iter().any(|(other, call)| {
-                        call.phase == Phase::Waits
-                            && call.project == project
-                            && all.has_started(*other)
-                    })
+                // Another waiter starting first may be a swapped queue or two
+                // programs running at once. Keep waiting for this call only
+                // while that waiter is still running and this call has not
+                // ended; if it stops first, refuse rather than let this call
+                // appear to have been first.
+                let mut other_started = None;
+                let mut other_stopped = false;
+                let finished = |all: &Self| {
+                    if other_started.is_none() {
+                        other_started = all
+                            .calls
+                            .iter()
+                            .find(|(other, call)| {
+                                **other != name
+                                    && call.phase == Phase::Waits
+                                    && call.project == project
+                                    && all.has_started(**other)
+                            })
+                            .map(|(other, _)| *other);
+                    }
+                    if let Some(other) = other_started
+                        && !all.is_running(other)
+                    {
+                        other_stopped = true;
+                        return true;
+                    }
+                    all.has_started(name) || all.calls[&name].end.is_some()
                 };
-                if !self.sees(wait, next)? || !self.has_started(name) {
+                if !self.sees(wait, finished)? || other_stopped || !self.has_started(name) {
                     return Ok(false);
                 }
                 Phase::Asks
