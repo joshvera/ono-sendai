@@ -85,6 +85,8 @@ impl Standing {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Recorded {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip: Option<Tip>,
     pub revision: Revision,
     /// Of the record. With the revision, this is what a wake names.
     pub digest: Digest,
@@ -150,6 +152,8 @@ pub struct Started {
     /// The revision that brought it.
     pub against: Revision,
     pub how: How,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late: Option<ono_handoff::record::Late>,
     /// None if it was no prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<Prompted>,
@@ -205,13 +209,14 @@ pub enum Offer {
     Named {
         digest: Digest,
         entry: Entry,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        whole: Option<bool>,
     },
     /// This holds nothing. It only says that the work cannot be credited to an offer.
-    Unknown {
-        why: String,
-    },
+    Unknown { why: String },
 }
-/// Whether the text of the offer is whole. The inbox is not built yet.
+/// Legacy readers only know Unknown. The additive whole field above
+/// carries the result for newer readers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Entry {
@@ -246,6 +251,8 @@ pub struct Listed {
     pub task: Scope,
     pub state: ListedState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<Digest>,
@@ -279,6 +286,11 @@ fn of_the_project(adapter: Option<&Approved>, failure: Option<&Failure>) -> Vec<
 }
 
 impl Status {
+    pub(crate) fn compared(&mut self) {
+        self.verified = true;
+        self.notes.retain(|note| note != NOT_VERIFIED);
+    }
+
     pub(super) fn without_record(task: Task) -> Self {
         Self {
             project: task.project,
@@ -318,6 +330,7 @@ impl Status {
         let texts = refs.into_iter().chain(evidence).zip(&found.contents);
         let starts = contents.starts.iter().zip(&found.starts);
         let recorded = Recorded {
+            tip: Some(tip.clone()),
             revision: tip.revision,
             digest: tip.record.clone(),
             owner: contents.owner.clone(),
@@ -394,7 +407,7 @@ fn text(
         ContentFact::Unknown => TextState::Unknown,
     };
     let why = (state == TextState::Unknown).then(|| match said.failure_of_content(of) {
-        _ if is_offer(of) => "ono has no inbox to look in yet".into(),
+        _ if is_offer(of) => "the offer could not be verified".into(),
         Some(why) => why.to_string(),
         None => CANNOT_TELL.into(),
     });
@@ -439,6 +452,7 @@ fn started(whole: &Whole, start: &Start, state: &StartState, said: &AboutTask) -
         id: start.id.clone(),
         against: start.against,
         how: start.how.clone(),
+        late: start.late.clone(),
         prompt: state.prompt.as_ref().map(|found| prompted(found, whole)),
         work: Begun {
             state: work,
@@ -447,11 +461,17 @@ fn started(whole: &Whole, start: &Start, state: &StartState, said: &AboutTask) -
         },
         offer: match whole.offer_behind(start) {
             Ok(digest) => Offer::Named {
+                whole: match said.offers.get(&digest) {
+                    Some(ContentFact::Matches) => Some(true),
+                    Some(ContentFact::Differs | ContentFact::Missing) => Some(false),
+                    _ => None,
+                },
                 digest,
                 entry: Entry::Unknown,
             },
             Err(why) => Offer::Unknown {
                 why: match why {
+                    NoOffer::Late => "a late start has no known offer",
                     NoOffer::None => "the revision that brought this start names no offer",
                     NoOffer::Several => "the revision that brought this start names several offers",
                     NoOffer::Misnamed => {
@@ -513,6 +533,22 @@ fn held_by(hold: &Hold) -> HeldBy {
 }
 
 impl Pending {
+    pub(crate) fn compared(&mut self, unseen: BTreeMap<Scope, String>) {
+        self.verified = unseen.is_empty() && self.unnamed.is_empty();
+        if self.verified {
+            self.notes.retain(|note| note != NOT_VERIFIED);
+        }
+        for item in &mut self.tasks {
+            let missed = unseen.get(&item.task);
+            item.verified = Some(missed.is_none());
+            if let Some(why) = missed {
+                item.state = ListedState::Unknown;
+                item.trouble = None;
+                item.why = Some(format!("Not verified: {why}"));
+            }
+        }
+    }
+
     pub(super) fn of(
         project: &ProjectId,
         found: pending::Pending,
@@ -531,6 +567,7 @@ impl Pending {
                 why.map_or_else(|| CANNOT_TELL.into(), Failure::to_string)
             });
             Listed {
+                verified: None,
                 task: of.task.scope,
                 state,
                 revision,

@@ -149,7 +149,7 @@ impl GitStore {
     }
 
     /// The whole history that the ref leads to. A commit that no ref leads to is not published, and is not looked for.
-    fn history(&self, task: &Task) -> Result<History, Trouble> {
+    pub fn history(&self, task: &Task) -> Result<History, Trouble> {
         let mut history = History::new(task.clone());
         let Some(tip) = self.tip(&ref_of(task))? else {
             return Ok(history);
@@ -433,16 +433,7 @@ impl Store for GitStore {
     }
 
     fn read_through(&self, task: &Task, wakes: &[Wake], now: Timestamp) -> Result<Whole, Trouble> {
-        let history = self.history(task)?;
-        let (record, tip) = history.latest(wakes)?;
-        Ok(Whole {
-            latest: Latest {
-                record,
-                tip,
-                read_at: now,
-            },
-            earlier: history.earlier(),
-        })
+        self.history(task)?.whole(wakes, now)
     }
 
     fn tasks(&self) -> Result<Vec<Listed>, Trouble> {

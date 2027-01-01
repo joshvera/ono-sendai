@@ -68,6 +68,14 @@ test("a new account starts empty", () => {
   same(new Store(new Storage()).load(), empty);
 });
 
+function recordFor(account, project, tab) {
+  const head = { task: "forecast", owner: "orchestrator", revision: 1, request: "a".repeat(64),
+    operation: "b".repeat(64), record: "c".repeat(64) };
+  account.must({ type: "record", call: { kind: "record", host: "h", tab, session: tab,
+    project, head, previous: null, ordinary: false, offer: null } });
+  assert.equal(account.response.recordAnswer.kind, "recorded");
+}
+
 function offerTo(account, projectId, tab) {
   account.command({ name: "projects_update", args: { projectId, workerRoles: { eng: "Build" } } });
   const call = {
@@ -83,12 +91,13 @@ test("an inbox entry and its hint survive or roll back together, including acros
   const a = Account.team();
   const storage = new Storage();
   const store = new Store(storage);
-  const legacy = ({ inbox, inboxHints, ...rest }) => rest;
+  const legacy = ({ inbox, inboxHints, recordHeads, ...rest }) => rest;
   store.commit(legacy(empty), legacy(a.state), NO_ALARM);
   same(store.load(), a.state);
 
   const before = a.state;
   const first = offerTo(a, a.projectId, a.orchestrator);
+  recordFor(a, a.projectId, a.orchestrator);
   store.commit(before, a.state, NO_ALARM);
   const offered = a.state;
   const amend = { ...first, operation: "amend", digest: "a".repeat(64),
@@ -136,6 +145,7 @@ test("every field of a busy account is read back as it was, after every input", 
     return isDone;
   };
 
+  recordFor(account, projectId, orchestrator);
   // An attempt with a link and an outcome that waits out a handover.
   account.ready(orchestrator);
   account.prompt(orchestrator, "linked");

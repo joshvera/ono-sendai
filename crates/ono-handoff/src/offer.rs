@@ -11,6 +11,7 @@ const SCHEME: &str = "ono-offer:";
 /// Why nobody can say for which offer a start was made. It neither permits nor forbids anything, and holds no task.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NoOffer {
+    Late,
     /// The revision that brought the start names none.
     None,
     /// It names several.

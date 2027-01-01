@@ -179,3 +179,72 @@ fn repairing_a_ref_cannot_write_through_a_link_or_steal_a_lock() {
     assert!(store.store_entry(&entry).is_err());
     assert_eq!(fs::read(elsewhere).unwrap(), b"unchanged");
 }
+
+#[test]
+fn staging_an_intact_request_never_contends_with_a_writer() {
+    let repo = Repository::new();
+    let store = GitStore::open(&repo.0).unwrap();
+    let req = request(
+        &task("forecast", "rain"),
+        "rain",
+        None,
+        contents("ready", vec![]),
+    );
+    let id = store.stage(&req).unwrap();
+    let name = ono_handoff::git::inbox::request_ref(&id);
+    let old = repo.line(&["rev-parse", &name]);
+    let lock = repo.0.join(&name).with_extension("lock");
+    fs::write(&lock, b"in progress").unwrap();
+    assert_eq!(store.stage(&req), Ok(id));
+    assert_eq!(fs::read(lock).unwrap(), b"in progress");
+    assert_eq!(repo.line(&["rev-parse", &name]), old);
+}
+
+#[test]
+fn staging_repairs_a_corrupt_loose_object_without_changing_the_request_digest() {
+    let repo = Repository::new();
+    let store = GitStore::open(&repo.0).unwrap();
+    let req = request(
+        &task("forecast", "rain"),
+        "rain",
+        None,
+        contents("ready", vec![]),
+    );
+    let id = store.stage(&req).unwrap();
+    let name = ono_handoff::git::inbox::request_ref(&id);
+    let object = repo.line(&["rev-parse", &name]);
+    fs::write(repo.object(&object), b"broken").unwrap();
+    assert!(matches!(store.staged(&id), Err(Trouble::Broken { .. })));
+    assert_eq!(store.stage(&req), Ok(id.clone()));
+    assert_ne!(repo.line(&["rev-parse", &name]), object);
+    assert_eq!(store.staged(&id).unwrap(), req);
+    assert!(store.tasks().unwrap().is_empty());
+}
+
+#[test]
+fn old_staged_requests_remain_readable_and_cannot_be_relabelled() {
+    let repo = Repository::new();
+    let store = GitStore::open(&repo.0).unwrap();
+    let req = request(
+        &task("forecast", "rain"),
+        "rain",
+        None,
+        contents("ready", vec![]),
+    );
+    let mut old = serde_json::to_vec_pretty(&req).unwrap();
+    old.push(b'\n');
+    let id = digest(&old);
+    let object = repo.write("blob", &old);
+    let link = |key| {
+        repo.line(&[
+            "update-ref",
+            &ono_handoff::git::inbox::request_ref(key),
+            &object,
+        ])
+    };
+    link(&id);
+    assert_eq!(store.staged(&id).unwrap(), req);
+    let other = digest(b"another request");
+    link(&other);
+    assert!(matches!(store.staged(&other), Err(Trouble::Broken { .. })));
+}

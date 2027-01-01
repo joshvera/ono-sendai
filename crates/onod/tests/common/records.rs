@@ -32,6 +32,7 @@ pub fn text(locator: &str, sha256: Digest) -> ContentRef {
 /// A start of this revision, by a prompt with this number.
 pub fn prompt(revision: u32, number: u32, session: &str) -> Start {
     Start {
+        late: None,
         id: StartId::try_from(format!("start-{number}")).unwrap(),
         against: Revision::new(revision).unwrap(),
         how: How::Prompt {

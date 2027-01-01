@@ -380,9 +380,16 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
         }
         Request::Inbox { read } => inbox::read(shared, stream, &caller, read),
         Request::InboxWrite { sign, entry } => inbox::write(shared, stream, &caller, sign, *entry),
+        Request::Record { sign, proposal } => {
+            inbox::record(shared, stream, &caller, sign, *proposal)
+        }
         Request::HandoffStatus { task, wakes } => {
             let found = reading::read(shared, stream, &caller, |store, project, ono, adapter| {
-                handoff::status(store, project, &task, wakes, ono, adapter)
+                if ono.verifies {
+                    handoff::records::status(store, project, &task, wakes, ono, adapter)
+                } else {
+                    handoff::status(store, project, &task, wakes, ono, adapter)
+                }
             })?;
             let response = match found {
                 Ok(status) => Response::HandoffStatus {
@@ -396,7 +403,11 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
         }
         Request::HandoffPending { wakes } => {
             let found = reading::read(shared, stream, &caller, |store, project, ono, adapter| {
-                handoff::pending(store, project, wakes, ono, adapter)
+                if ono.verifies {
+                    handoff::records::pending(store, project, wakes, ono, adapter)
+                } else {
+                    handoff::pending(store, project, wakes, ono, adapter)
+                }
             })?;
             let response = match found {
                 Ok(pending) => Response::HandoffPending { pending },

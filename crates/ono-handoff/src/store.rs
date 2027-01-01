@@ -116,6 +116,9 @@ impl Whole {
 
     /// For which offer a start of the latest revision was made: see [`crate::offer`].
     pub fn offer_behind(&self, start: &Start) -> Result<Digest, NoOffer> {
+        if start.late.is_some() {
+            return Err(NoOffer::Late);
+        }
         self.at(start.against)
             .ok_or(NoOffer::NoRevision)
             .and_then(offer::named_by)
@@ -142,6 +145,8 @@ pub enum Trouble {
     },
     /// Another record is at the revision that a wake names.
     Diverged(Revision),
+    /// The store was still ahead of the commitment on a second look.
+    NotCommitted(Revision),
     /// Something in the history is wrong. Without a revision, it is not clear where.
     Broken { at: Option<Revision>, why: Damage },
     /// The store does not answer. This says nothing of the task.
@@ -203,6 +208,9 @@ impl fmt::Display for Trouble {
                     f,
                     "revision {known} is known, and the last one there is {readable}"
                 )
+            }
+            Self::NotCommitted(revision) => {
+                write!(f, "revision {revision} in the store is not committed")
             }
             Self::Diverged(revision) => {
                 write!(f, "revision {revision} is another one than is known")

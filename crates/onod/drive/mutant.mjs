@@ -49,6 +49,8 @@ const files = {
   // What an agent reads of its project's tasks.
   handoff: "crates/onod/src/handoff.rs",
   inbox: "crates/onod/src/handoff/inbox.rs",
+  records: "crates/onod/src/handoff/records.rs",
+  codex: "crates/ono-harnesses/src/codex.rs",
   writer: "crates/onod/src/handoff/writer.rs",
   signs: "crates/ono-harnesses/src/handoff.rs",
   handoffView: "crates/onod/src/handoff/view.rs",
@@ -62,6 +64,13 @@ const files = {
   offer: "crates/ono-handoff/src/offer.rs",
   handoffAnswers: "crates/ono-handoff/src/adapter.rs",
   handoffFacts: "crates/ono-handoff/src/facts.rs",
+  handoffRecord: "crates/ono-handoff/src/record.rs",
+  inboxCalls: "crates/onod/src/daemon/inbox.rs",
+  mcp: "crates/ono/src/mcp_server.rs",
+  mcpInbox: "crates/ono/src/mcp_server/inbox.rs",
+  handoffHistory: "crates/ono-handoff/src/history.rs",
+  staging: "crates/ono-handoff/src/git/inbox.rs",
+  handoffGit: "crates/ono-handoff/src/git.rs",
   handoffStore: "crates/ono-handoff/src/store.rs",
   handoffPending: "crates/ono-handoff/src/pending.rs",
 };
@@ -69,6 +78,70 @@ const files = {
 const rules = {
   a_paste_never_repeats_ready: ["mod", "s.gate && !s.held_for_restart", "!r.typed && s.gate"],
   a_held_tab_repeats_ready: ["mod", "s.gate && !s.held_for_restart", "true"],
+  // RFD 0016 §9. Host commitments, recovery and launch.
+  waits_for_features: ["inboxCalls","wait_for_hello(shared, waiting)? && waiting()","waiting()"],
+  keeps_offline_sign: ["inboxCalls","Ok(_) if !engine.records_available() => {","Ok(_) if !engine.records_available() => { let _ = engine.writer(caller, sign)?;"],
+  keeps_unassigned_sign: ["inboxCalls","Err(why) => Err(why.to_string()),","Err(why) => { let _ = engine.writer(caller, sign)?; Err(why.to_string()) },"],
+  rejects_foreign_session: ["writer","session: tab.into(),","session: \"other\".into(),"],
+  rejects_wrong_tool: ["inboxCalls","sign.tool != ono_harnesses::handoff::Tool::Record","false"],
+  status_needs_heads: ["daemon","if ono.verifies {\n                    handoff::records::status","if false {\n                    handoff::records::status"],
+  pending_needs_heads: ["daemon","if ono.verifies {\n                    handoff::records::pending","if false {\n                    handoff::records::pending"],
+  codex_handoff_launch: ["engine","reporter: if open.harness == Harness::Codex","reporter: if false"],
+  fresh_deadline: ["inboxCalls","ask_worker(shared, stream, question, Some(until))","ask_worker(shared, stream, question, None)"],
+  bound_hello: ["inboxCalls","let waiting = || shared.worker_clock.now() < until && !gone(stream);","let waiting = || !gone(stream);"],
+  record_probe: ["mcp","if status.records)","if status.inbox)"],
+  record_uncertain: ["mcp","Err(handoff::inbox::UNCERTAIN.into())","Err(\"Nothing sent\".into())"],
+  record_nullable: ["mcpInbox","\"claimed\":{\"oneOf\":[revision,{\"type\":\"null\"}]}","\"claimed\":revision"],
+  keeps_turn_during_lookup: ["handoff","adapter.end();\n    if let Some(git) = entries {\n        said.offers(&whole, git, ono)?;\n    }","if let Some(git) = entries { said.offers(&whole, git, ono)?; } adapter.end();"],
+  drops_disclosed: ["handoffHistory","return Some(PublishError::LostStart(lost.id.clone()));","return None;"],
+  removes_late_mark: ["handoffHistory","return Some(PublishError::ChangedStart(changed.id.clone()));","if changed.late.is_some() && now.iter().any(|s|s.id == changed.id && s.late.is_none()) { return None; } return Some(PublishError::ChangedStart(changed.id.clone()));"],
+  adds_late_mark: ["handoffHistory","return Some(PublishError::ChangedStart(changed.id.clone()));","if changed.late.is_none() { return None; } return Some(PublishError::ChangedStart(changed.id.clone()));"],
+  revises_claim: ["handoffHistory","return Some(PublishError::ChangedStart(changed.id.clone()));","if changed.late.as_ref().is_some_and(|m|m.claimed.is_some()) {return None;} return Some(PublishError::ChangedStart(changed.id.clone()));"],
+  displaces_late_start: ["handoffHistory","return Some(PublishError::MovedStart(moved.id.clone()));","return None;"],
+  backdates_ordinary: ["handoffHistory","start.against != revision && !has_id(before, start)","start.late.is_some() && start.against != revision && !has_id(before, start)"],
+  backdates_mark: ["handoffHistory","start.against != revision && !has_id(before, start)","start.late.is_none() && start.against != revision && !has_id(before, start)"],
+  repeats_attempt: ["handoffRecord","other.id == start.id || other.how == start.how","other.id == start.id"],
+  orders_claims: ["handoffHistory","let has_id = |starts: &[Start]","if let Some(new) = now.get(before.len()) && let Some(n) = new.late.as_ref().and_then(|m|m.claimed) && before.iter().any(|s|s.against>n) { return Some(PublishError::LateStart(new.id.clone())); } let has_id = |starts: &[Start]"],
+  forgets_parent_damage: ["handoffGit","return Err(trouble(failure, before(newest_first.last())));","return Err(Trouble::Nothing);"],
+  hides_all_late_marks: ["handoffView","late: start.late.clone(),","late: None,"],
+  reports_claim_as_known: ["handoffView","late: start.late.clone(),","late: start.late.clone().filter(|m|m.claimed.is_none()),"],
+  guesses_claim: ["handoffView","late: start.late.clone(),","late: start.late.as_ref().map(|m|ono_handoff::record::Late{claimed:m.claimed.or(Some(start.against))}),"],
+  credits_claim: ["handoffStore","return Err(NoOffer::Late);","if let Some(n) = start.late.as_ref().and_then(|m|m.claimed) { return self.at(n).ok_or(NoOffer::NoRevision).and_then(offer::named_by); } return Err(NoOffer::Late);"],
+  credits_proof: ["handoffView","offer: match whole.offer_behind(start) {","offer: match if work == WorkState::Begun {let mut s=start.clone();s.late=None;whole.offer_behind(&s)} else {whole.offer_behind(start)} {"],
+  hides_ordinary_offer: ["handoffStore","if start.late.is_some() {","if self.latest.record.contents().starts.iter().any(|s|s.late.is_some()) {"],
+  two_offers_taken: ["offer","if offers.next().is_some() {","if false {"],
+  releases_late_start: ["handoffFacts","if !has_answered || !is_clear(start, &state, &evidence, is_over) {","if start.late.is_none() && (!has_answered || !is_clear(start, &state, &evidence, is_over)) {"],
+  holds_late_forever: ["handoffFacts","if !has_answered || !is_clear(start, &state, &evidence, is_over) {","if start.late.is_some() || !has_answered || !is_clear(start, &state, &evidence, is_over) {"],
+  stale_project_decision: ["handoffPending","WorkFact::Open if work.is_since(now) => State::Open(latest.tip),","WorkFact::Open if work.is_since(now) => continue,"],
+  drops_wake_only_task: ["records","known.iter().map(|wake|","known.iter().take(0).map(|wake|"],
+  claim_of_current_revision: ["handoffRecord","claimed >= start.against","claimed > start.against"],
+  late_start_needs_offer: ["records","&& s.late.is_none()",""],
+  mix_hides_ordinary_start: ["records","&& s.late.is_none()","&& false"],
+  old_starts_rechecked: ["records","s.against == record.revision() && s.late.is_none()","s.late.is_none()"],
+  calls_loss_a_refusal: ["records","{why}. Commit uncertain. Retry this exact request.","{why}. Refused for now."],
+  restages_intact: ["staging","Ok(found) if &found == request => return Ok(digest),","Ok(found) if &found == request => {},"],
+  reuses_damage: ["staging","copy: copy_number()?,","copy: 0,"],
+  commit_before_stage: ["records","store.stage(&request).map_err(|e| e.to_string())?","Digest::of(b\"unstaged\")"],
+  ignores_unpublished_head: ["records","recover(store, task, &history, head)?;","return Err(Trouble::Lost { known: Revision::FIRST, readable: None }.into());"],
+  loses_second_refusal: ["records","Untold::Refused(why) => Self::Access(why),","Untold::Refused(why) => Self::Task(Trouble::Unavailable(why.to_string())),"],
+  rewinds_on_late_finish: ["handoffGit","Verdict::Published(receipt) => return Ok(receipt),","Verdict::Published(receipt) => { let _ = self.git.run(&[\"update-ref\", &ref_of(&request.task), receipt.tip.position.as_str()], b\"\"); return Ok(receipt); }"],
+  trusts_missing_request: ["records","let request = store.staged(&digest).map_err","if store.staged(&digest).is_err() { return Ok(()); } let request = store.staged(&digest).map_err"],
+  skips_two_lost_revisions: ["records","readable.map_or(0, Revision::get) + 1 != head.revision","false"],
+  compares_only_record: ["records","&& op.as_str() == head.operation",""],
+  trusts_store_ahead: ["records","if matches_head(&history, found.tasks.get(name))","if !found.tasks.contains_key(name) || matches_head(&history, found.tasks.get(name))"],
+  no_second_look: ["records","if local > head.map_or(0, |h| h.revision) {","if false {"],
+  replays_as_new_record: ["records","Verdict::Published(done) => return Ok(receipt(done, &request.next)),","Verdict::Published(_) => return Err(\"stale\".into()),"],
+  shares_record_receipt: ["records","&(&found.session, proposal.operation)","&proposal.operation"],
+  no_record_retry: ["records","InboxAnswer::Changed => continue,","InboxAnswer::Changed => return Err(\"stale\".into()),"],
+  calls_busy_store_held: ["records","if let Err(Trouble::Unavailable(why)) = &result {","if let Err(Trouble::Unavailable(why)) = &result && false {"],
+  receipt_before_publish: ["records","let done = finish(store, &request).map_err(|why| why.to_string())?;","let done = match finish(store, &request) { Ok(done) => done, Err(_) => Receipt { task: request.task.clone(), operation: request.operation.clone(), tip: Tip { record: Digest::of(&record.to_stored()?), revision: record.revision(), position: \"0000000000000000000000000000000000000000\".try_into().map_err(|_| \"no name\")? } } };"],
+  accepts_bad_reference: ["records","Err(NoOffer::None) => None,","Err(NoOffer::None | NoOffer::Misnamed) => None,"],
+  credits_late_start: ["handoffStore","if start.late.is_some() {","if false {"],
+  ignores_offer_damage: ["handoffProject","Err(ono_handoff::store::Trouble::Nothing) => ContentFact::Missing,","Err(ono_handoff::store::Trouble::Nothing) => ContentFact::Matches,"],
+  omits_head_only_task: ["records","listed.extend(found.tasks.keys().cloned()","listed.extend(found.tasks.keys().take(0).cloned()"],
+  no_claude_vouch: ["tool","\"--event\", \"PreToolUse\"","\"--event\", \"PostToolUse\""],
+  no_codex_socket: ["codex","env_vars=[\"ONO_SOCKET\"]","env_vars=[]"],
+  records_without_capability: ["records"," && features.iter().any(|name| name == \"records\")",""],
   keeps_the_abandoned_assignment: ["parts", "s.forget_injected();", "() ;"],
   agy_trusts_abandoned_steps: ["agy", "step.step_index >= index", "false"],
   // RFD 0017, host side of the role inbox.
@@ -316,9 +389,9 @@ const rules = {
   a_hook_does_not_name_the_tool: ["engine", ".context(&parsed.hook, assignment, session.report_tool())", ".context(&parsed.hook, assignment, None)"],
   a_prompt_does_not_name_the_tool: ["input", "assignment_text(a, s.report_tool())", "assignment_text(a, None)"],
   agy_is_given_the_name_of_claudes_tool: ["tool", "Harness::Agy => Some(AGY_TOOL),", "Harness::Agy => Some(CLAUDE_TOOL),"],
-  no_hook_looks_at_reports: ["tool", '"hooks": {"PreToolUse": [{"matcher": CLAUDE_TOOL, "hooks": [check]}]},', '"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [check]}]},'],
+  no_hook_looks_at_reports: ["tool", '"matcher": CLAUDE_TOOL, "hooks": [check]', '"matcher": "Bash", "hooks": [check]'],
   a_subagent_of_claude_may_report: ["tool", "Ok(call.agent_id.map(|_| refusal.to_string()))", "Ok(call.agent_id.and_then(|_| None))"],
-  a_failed_check_lets_the_report_through: ["tool", '"onFailure": "block"', '"onFailure": "continue"'],
+  a_failed_check_lets_the_report_through: ["tool", '"timeout": CHECK_SECONDS,\n        "onFailure": "block"', '"timeout": CHECK_SECONDS,\n        "onFailure": "continue"'],
   an_agent_type_counts_as_a_subagent: ["tool", "    agent_id: Option<String>,\n", '    #[serde(rename = "agent_type")]\n    agent_id: Option<String>,\n'],
   // The effect of a late or lost Rex answer.
   close_breaks_the_link: ["engine", 'self.note(&format!("no answer closing {session}: {e}"));', "self.disconnect(&e)?;"],
@@ -649,7 +722,7 @@ function put(path, data) {
   if (!existsSync(to) || read(to) !== data) writeFileSync(to, data);
 }
 // These are of commands of "ono" with onod, so they need a copy of both.
-const isOfOno = ["settle", "approval"].includes(model);
+const isOfOno = ["settle", "approval", "record_mcp"].includes(model);
 put("Cargo.toml", read("Cargo.toml").replace(/^members = .*$/m, 'members = ["crates/onod"' + (isOfOno ? ', "crates/ono"' : "") + ']\nexclude = ["crates/ono-harnesses"]'));
 put("Cargo.lock", read("Cargo.lock"));
 const target = files[moduleName];
@@ -678,7 +751,7 @@ if (moduleName === "control") {
   tree(rex + "/src").forEach(path => copy(path));
   manifest = withRex(manifest);
 }
-if (["table", "kinds", "control", "agy", "claude", "context", "tool", "tab", "parked", "signs"].includes(moduleName)) {
+if (["table", "kinds", "control", "agy", "claude", "context", "tool", "tab", "parked", "signs", "codex"].includes(moduleName)) {
   const table = "crates/ono-harnesses";
   const harnesses = absolute(read(table + "/Cargo.toml"));
   put(table + "/Cargo.toml", (moduleName === "control" ? withRex(harnesses) : harnesses)
@@ -702,6 +775,15 @@ if (isOfOno) {
     .replace('name = "ono"', 'name = "ono-' + fault + '"')
     .replace(/^onod = .*$/m, 'onod = { package = "' + pkg + '", path = "../onod" }'));
   tree("crates/ono/src").forEach(path => copy(path));
+  if (model === "record_mcp") {
+    const command = "ono-" + fault;
+    const targetDir = resolve("target/onod-drive/build");
+    const built = spawnSync("cargo", ["build", "-q", "--offline", "--manifest-path", root + "/Cargo.toml",
+      "--target-dir", targetDir, "-p", command, "--bin", command], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: "-Awarnings" } });
+    if (built.status !== 0) process.exit(built.status ?? 1);
+    const result = spawnSync(process.execPath, ["crates/ono/drive/record-mcp.mjs", resolve(targetDir, "debug", command)], { stdio: "inherit" });
+    process.exit(result.status ?? 1);
+  }
   copy("crates/ono/examples/" + (model === "settle" ? "settle" : "handoff_approval") + ".rs", "crates/ono/examples/" + example + ".rs");
 } else if (["rex_answers", "close_answers", "key_breaks"].includes(model)) {
   copy("crates/onod/examples/rex_answers.rs", "crates/onod/examples/" + example + ".rs");
@@ -718,6 +800,17 @@ if (isOfOno) {
   copy("crates/onod/examples/handoff_adapter/asking.rs");
   copy("crates/onod/examples/handoff_adapter/runs.rs");
   copy("crates/onod/tests/common/adapters.rs");
+} else if (model === "record_calls") {
+  copy("crates/onod/examples/record_calls.rs", "crates/onod/examples/" + example + ".rs");
+  for (const file of ["records", "machine", "rex_server", "served"]) copy("crates/onod/tests/common/" + file + ".rs");
+} else if (["record_protocol", "late_history"].includes(model)) {
+  copy("crates/onod/examples/" + model + ".rs", "crates/onod/examples/" + example + ".rs");
+  copy("crates/onod/examples/record_protocol/peer.rs");
+  copy("crates/onod/tests/common/records.rs");
+  copy("crates/onod/tests/common/adapters.rs");
+} else if (model === "record_link") {
+  copy("crates/onod/examples/record_link.rs", "crates/onod/examples/" + example + ".rs");
+  copy("crates/onod/tests/common/records.rs");
 } else if (model === "inbox_link") {
   copy("crates/onod/examples/inbox_link.rs", "crates/onod/examples/" + example + ".rs");
 } else if (model === "handoff_callers" || model === "nested_hooks") {

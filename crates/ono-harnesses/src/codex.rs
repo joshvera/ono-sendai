@@ -68,9 +68,14 @@ pub(crate) const QUESTION_TOOL: &str = "request_user_input_async";
 
 impl Codex {
     fn command(&self, request: &LaunchRequest<'_>) -> Result<Command, HarnessError> {
+        let handoff = request.reporter.map(|ono| format!(
+            r#"mcp_servers.ono_handoff={{command={},args=["mcp","handoff"],env_vars=["ONO_SOCKET"]}}"#,
+            serde_json::Value::String(ono.to_owned())
+        ));
         Ok(Command::new(&self.program, request)?
             .env("CODEX_HOME", request.config_dir)
-            .arg("--no-daemon"))
+            .arg("--no-daemon")
+            .option("-c", handoff.as_deref()))
     }
 }
 
