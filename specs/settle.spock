@@ -1415,6 +1415,26 @@ impl State {
         any { self.run_is_stopped(), }
     }
 
+    // Reconnects, receives hello (a step with no waited-on decide), and immediately disconnects.
+    action driven_to_a_greeting_before_disconnect(self) -> State {
+        any {
+            self.breaks_before_a_call(),
+            self.reconnects_new_for_greeting(),
+            self.hello_comes(),
+            self.breaks_after_greeting(),
+        }
+    }
+
+    action reconnects_new_for_greeting(self) -> State {
+        require self.losses == 1 && self.link == Down;
+        any { self.connects(New), }
+    }
+
+    action breaks_after_greeting(self) -> State {
+        require self.losses == 1 && self.link == Up(New);
+        any { self.connection_breaks(), }
+    }
+
     action driven_by_a_new_worker(self) -> State {
         require self.link == Up(New);
         any {
@@ -1559,6 +1579,10 @@ impl State {
             self.stray != None && next.stray == None && self.first == Undecided
             && next.first != Undecided
         )
+    }
+
+    fn no_greeting_precedes_disconnect(self, next: State) -> Bool {
+        !(self.losses == 1 && self.link == Up(New) && next.losses == 2 && next.link == Down)
     }
 }
 
@@ -1745,6 +1769,11 @@ model driven_given_up {
 model stray_decision {
     ..driven_given_up;
     next = State::driven_to_a_stray;
+}
+
+model stray_before_disconnect {
+    ..driven_run;
+    next = State::driven_to_a_greeting_before_disconnect;
 }
 
 model driven_without_a_password {
@@ -2415,6 +2444,591 @@ model every_gap_is_driven {
     ..driven_without_evidence;
     invariants = [Gaps::not_all_have_failed];
     expect = invariant(Gaps::not_all_have_failed);
+}
+
+model a_greeting_precedes_disconnect {
+    ..stray_before_disconnect;
+    invariants = [];
+    step_properties = [State::no_greeting_precedes_disconnect];
+    expect = step_property(State::no_greeting_precedes_disconnect);
+}
+
+// Observation contract for independently posed stray decisions, the causal
+// drain barrier (Dekker flush epoch in talk() + single wire Ping), pre-disconnect
+// wipe protection, and double-stray error enforcement.
+type StrayOrigin =
+    | NoStray
+    | UnsentInEngine
+    | QueuedByHands
+    | TwoSimultaneous
+    | CollidingStray
+
+type StrayStage =
+    | Absent
+    | InEngine
+    | InOutgoing
+    | OnWire
+    | Received
+    | Wiped
+
+type TalkStage =
+    | AtTop
+    | AfterNews
+    | InHear
+
+type DrainPhase =
+    | DrainIdle
+    | WaitingFlush
+    | PingOne
+    | PingTwo
+    | Drained
+
+type NextAction =
+    | FinalStep
+    | Disconnect
+
+type BarrierMode =
+    | CausalBarrier
+    | NoBarrier
+    | PingRoundsTwo
+    | EngineOnly
+    | FlushWithoutPing
+    | IgnoreBackpressure
+    | OverwriteDoubleStray
+    | DrainOnDisconnect
+
+type ProbeOutcome =
+    | Pending
+    | SnapZero
+    | SnapOne
+    | DriverError
+
+struct StrayProbe {
+    origin: StrayOrigin,
+    after: NextAction,
+    prior_stray: Bool,
+    stray_stage: StrayStage,
+    second_stray: Bool,
+    blocked: Bool,
+    had_backpressure: Bool,
+    talk: TalkStage,
+    flush_wanted: 0..=1,
+    talk_seq: 0..=1,
+    flush_done: 0..=1,
+    drain: DrainPhase,
+    pong_on_wire: 0..=2,
+    stray_ahead_of_pong: Bool,
+    connected: Bool,
+    dropped_mid_drain: Bool,
+    step_outcome: ProbeOutcome,
+    finished: Bool,
+}
+
+impl StrayProbe {
+    action init() -> StrayProbe {
+        let origin = one_of({NoStray, UnsentInEngine, QueuedByHands, TwoSimultaneous, CollidingStray});
+        let after = one_of({FinalStep, Disconnect});
+        let talk = one_of({AtTop, AfterNews, InHear});
+        let stray_stage = if origin == NoStray { Absent } else {
+            if origin == QueuedByHands { InOutgoing } else { InEngine }
+        };
+        Self {
+            origin,
+            after,
+            prior_stray: origin == CollidingStray,
+            stray_stage,
+            second_stray: origin == TwoSimultaneous,
+            blocked: false,
+            had_backpressure: false,
+            talk,
+            flush_wanted: 0,
+            talk_seq: 0,
+            flush_done: 0,
+            drain: DrainIdle,
+            pong_on_wire: 0,
+            stray_ahead_of_pong: false,
+            connected: true,
+            dropped_mid_drain: false,
+            step_outcome: Pending,
+            finished: false,
+        }
+    }
+
+    action start_drain(self, mode: BarrierMode) -> StrayProbe {
+        require self.drain == DrainIdle && self.step_outcome == Pending && self.connected;
+        if mode == NoBarrier {
+            Self { ..self, drain: Drained }
+        } else {
+            if mode == PingRoundsTwo {
+                Self { ..self, drain: PingOne }
+            } else {
+                if mode == EngineOnly {
+                    require self.stray_stage != InEngine;
+                    Self { ..self, drain: PingOne }
+                } else {
+                    Self { ..self, flush_wanted: 1, drain: WaitingFlush }
+                }
+            }
+        }
+    }
+
+    // talk() top of loop: loads flush_wanted (after draining waker) and runs outgoing.add_news(&mut engine).
+    action talk_add_news(self) -> StrayProbe {
+        require self.connected && self.talk == AtTop;
+        let next_stage = if self.stray_stage == InEngine { InOutgoing } else { self.stray_stage };
+        Self { ..self, talk_seq: self.flush_wanted, stray_stage: next_stage, talk: AfterNews }
+    }
+
+    // talk() say() succeeds without WouldBlock: outgoing.queue is empty and flushed into FIFO TCP.
+    action talk_say_flushes(self) -> StrayProbe {
+        require self.connected && self.talk == AfterNews;
+        let next_stage = if self.stray_stage == InOutgoing { OnWire } else { self.stray_stage };
+        let next_done = if self.talk_seq > self.flush_done { self.talk_seq } else { self.flush_done };
+        Self { ..self, stray_stage: next_stage, blocked: false, flush_done: next_done, talk: InHear }
+    }
+
+    // talk() say() hits WouldBlock backpressure, leaving the stray in outgoing.queue.
+    action talk_say_blocks(self, mode: BarrierMode) -> StrayProbe {
+        require self.connected && self.talk == AfterNews && self.stray_stage == InOutgoing && !self.had_backpressure;
+        let next_done = if mode == IgnoreBackpressure && self.talk_seq > self.flush_done {
+            self.talk_seq
+        } else {
+            self.flush_done
+        };
+        Self { ..self, blocked: true, had_backpressure: true, flush_done: next_done, talk: InHear }
+    }
+
+    // Socket::hear() reads a Ping and queues/flushes Pong while remaining in the same hear() loop.
+    action talk_hear_ping(self) -> StrayProbe {
+        require self.connected && self.talk == InHear && self.pong_on_wire == 0;
+        require self.drain == PingOne || self.drain == PingTwo;
+        let round = if self.drain == PingOne { 1 } else { 2 };
+        Self { ..self, pong_on_wire: round, stray_ahead_of_pong: self.stray_stage == OnWire }
+    }
+
+    // Socket::hear() observes WouldBlock, socket.wait() returns, talk() loops to AtTop.
+    action talk_end_hear(self) -> StrayProbe {
+        require self.connected && self.talk == InHear;
+        Self { ..self, talk: AtTop }
+    }
+
+    // wait_worker_flushed() returns once flush_done >= flush_wanted and engine has no unsent questions.
+    action barrier_flush_done(self, mode: BarrierMode) -> StrayProbe {
+        require self.connected && self.drain == WaitingFlush;
+        require self.flush_wanted == 1 && self.flush_done == 1 && self.stray_stage != InEngine;
+        if mode == FlushWithoutPing {
+            Self { ..self, drain: Drained }
+        } else {
+            Self { ..self, drain: PingOne }
+        }
+    }
+
+    // examples/settle.rs::carry() reads a Decide text frame from TCP and emits "said".
+    action carry_reads_stray(self) -> StrayProbe {
+        require self.connected && self.stray_stage == OnWire;
+        Self { ..self, stray_stage: Received }
+    }
+
+    // examples/settle.rs::carry() reads Pong in FIFO TCP order behind any stray written before Pong.
+    action carry_reads_pong(self, mode: BarrierMode) -> StrayProbe {
+        require self.connected && self.pong_on_wire > 0;
+        require !self.stray_ahead_of_pong || self.stray_stage != OnWire;
+        if mode == PingRoundsTwo && self.pong_on_wire == 1 {
+            Self { ..self, pong_on_wire: 0, stray_ahead_of_pong: false, drain: PingTwo }
+        } else {
+            Self { ..self, pong_on_wire: 0, stray_ahead_of_pong: false, drain: Drained }
+        }
+    }
+
+    // findStray() runs after "drained" and either emits a snapshot or exits 1 with { error }.
+    action take_snapshot(self, mode: BarrierMode) -> StrayProbe {
+        require self.drain == Drained && self.step_outcome == Pending;
+        let newly_seen = if self.stray_stage == Received {
+            if self.second_stray { 2 } else { 1 }
+        } else { 0 };
+        let total = (if self.prior_stray { 1 } else { 0 }) + newly_seen;
+        let outcome = if total >= 2 {
+            if mode == OverwriteDoubleStray { SnapOne } else { DriverError }
+        } else {
+            if total == 1 { SnapOne } else { SnapZero }
+        };
+        Self { ..self, step_outcome: outcome }
+    }
+
+    // Either the finite walk terminates (FinalStep) or connection_breaks wipes questions/stray.
+    action finish_step(self) -> StrayProbe {
+        require self.step_outcome != Pending && !self.finished;
+        if self.after == FinalStep {
+            Self { ..self, finished: true }
+        } else {
+            let next_stage = if self.stray_stage == Received || self.stray_stage == Absent {
+                self.stray_stage
+            } else { Wiped };
+            Self { ..self, finished: true, connected: false, stray_stage: next_stage }
+        }
+    }
+
+    // Connection drops unexpectedly while Order::Drain is waiting. Must fail without a snapshot.
+    action disconnect_during_drain(self, mode: BarrierMode) -> StrayProbe {
+        require self.connected && self.step_outcome == Pending;
+        require self.drain == WaitingFlush || self.drain == PingOne || self.drain == PingTwo;
+        if mode == DrainOnDisconnect {
+            Self { ..self, connected: false, dropped_mid_drain: true, drain: Drained }
+        } else {
+            Self { ..self, connected: false, dropped_mid_drain: true, step_outcome: DriverError, finished: true }
+        }
+    }
+
+    action events(self, mode: BarrierMode) -> StrayProbe {
+        require !self.finished;
+        any {
+            self.start_drain(mode),
+            self.talk_add_news(),
+            self.talk_say_flushes(),
+            self.talk_say_blocks(mode),
+            self.talk_hear_ping(),
+            self.talk_end_hear(),
+            self.barrier_flush_done(mode),
+            self.carry_reads_stray(),
+            self.carry_reads_pong(mode),
+            self.take_snapshot(mode),
+            self.finish_step(),
+            self.disconnect_during_drain(mode),
+        }
+    }
+
+    action next(self) -> StrayProbe { self.events(CausalBarrier) }
+    action without_barrier(self) -> StrayProbe { self.events(NoBarrier) }
+    action with_two_pings(self) -> StrayProbe { self.events(PingRoundsTwo) }
+    action with_engine_only(self) -> StrayProbe { self.events(EngineOnly) }
+    action without_wire_ping(self) -> StrayProbe { self.events(FlushWithoutPing) }
+    action ignoring_backpressure(self) -> StrayProbe { self.events(IgnoreBackpressure) }
+    action overwriting_double_stray(self) -> StrayProbe { self.events(OverwriteDoubleStray) }
+    action draining_on_disconnect(self) -> StrayProbe { self.events(DrainOnDisconnect) }
+
+    // ─── Invariants ───
+    fn single_stray_never_missed(self) -> Bool {
+        self.step_outcome == Pending
+        || (self.dropped_mid_drain && self.step_outcome == DriverError)
+        || match self.origin {
+            NoStray => self.step_outcome == SnapZero,
+            UnsentInEngine => self.step_outcome == SnapOne,
+            QueuedByHands => self.step_outcome == SnapOne,
+            TwoSimultaneous => self.step_outcome == DriverError,
+            CollidingStray => self.step_outcome == DriverError,
+        }
+    }
+
+    fn no_final_step_miss(self) -> Bool {
+        !(self.finished && self.after == FinalStep && !self.dropped_mid_drain
+            && (self.origin == UnsentInEngine || self.origin == QueuedByHands)
+            && self.step_outcome == SnapZero)
+    }
+
+    fn no_stray_wiped_unseen_by_disconnect(self) -> Bool {
+        !(self.finished && self.after == Disconnect && self.stray_stage == Wiped
+            && self.step_outcome != DriverError)
+    }
+
+    fn double_stray_never_emits_snapshot(self) -> Bool {
+        !((self.origin == TwoSimultaneous || self.origin == CollidingStray)
+            && (self.step_outcome == SnapZero || self.step_outcome == SnapOne))
+    }
+
+    fn disconnect_during_drain_never_snapshots(self) -> Bool {
+        !(self.dropped_mid_drain && (self.step_outcome == SnapZero || self.step_outcome == SnapOne))
+    }
+
+    // ─── Reachability witnesses ───
+    fn no_final_step_engine_stray_caught(self) -> Bool {
+        !(self.origin == UnsentInEngine && self.after == FinalStep && self.finished && self.step_outcome == SnapOne)
+    }
+
+    fn no_hands_queued_stray_caught(self) -> Bool {
+        !(self.origin == QueuedByHands && self.after == FinalStep && self.finished && self.step_outcome == SnapOne)
+    }
+
+    fn no_pre_disconnect_stray_caught(self) -> Bool {
+        !(self.origin == UnsentInEngine && self.after == Disconnect && self.finished
+            && self.step_outcome == SnapOne && self.stray_stage == Received)
+    }
+
+    fn no_backpressured_stray_caught(self) -> Bool {
+        !(self.origin == UnsentInEngine && self.had_backpressure && self.finished && self.step_outcome == SnapOne)
+    }
+
+    fn no_simultaneous_double_stray_errors(self) -> Bool {
+        !(self.origin == TwoSimultaneous && !self.dropped_mid_drain && self.finished && self.step_outcome == DriverError)
+    }
+
+    fn no_colliding_stray_errors(self) -> Bool {
+        !(self.origin == CollidingStray && !self.dropped_mid_drain && self.finished && self.step_outcome == DriverError)
+    }
+
+    fn no_mid_drain_disconnect_errors(self) -> Bool {
+        !(self.dropped_mid_drain && self.finished && self.step_outcome == DriverError)
+    }
+}
+
+model observing_stray {
+    ..stray_decision;
+    init = StrayProbe::init;
+    next = StrayProbe::next;
+    invariants = [
+        StrayProbe::single_stray_never_missed,
+        StrayProbe::no_final_step_miss,
+        StrayProbe::no_stray_wiped_unseen_by_disconnect,
+        StrayProbe::double_stray_never_emits_snapshot,
+        StrayProbe::disconnect_during_drain_never_snapshots,
+    ];
+}
+
+// Negative-control mutants for StrayProbe.
+model drain_without_barrier {
+    ..observing_stray;
+    next = StrayProbe::without_barrier;
+    invariants = [StrayProbe::single_stray_never_missed];
+    expect = invariant(StrayProbe::single_stray_never_missed);
+}
+
+model two_ping_rounds_misses_final_step {
+    ..observing_stray;
+    next = StrayProbe::with_two_pings;
+    invariants = [StrayProbe::no_final_step_miss];
+    expect = invariant(StrayProbe::no_final_step_miss);
+}
+
+model two_ping_rounds_wiped_before_disconnect {
+    ..observing_stray;
+    next = StrayProbe::with_two_pings;
+    invariants = [StrayProbe::no_stray_wiped_unseen_by_disconnect];
+    expect = invariant(StrayProbe::no_stray_wiped_unseen_by_disconnect);
+}
+
+model engine_check_alone_misses_hands_queue {
+    ..observing_stray;
+    next = StrayProbe::with_engine_only;
+    invariants = [StrayProbe::single_stray_never_missed];
+    expect = invariant(StrayProbe::single_stray_never_missed);
+}
+
+model flush_without_wire_ping_misses_in_flight {
+    ..observing_stray;
+    next = StrayProbe::without_wire_ping;
+    invariants = [StrayProbe::single_stray_never_missed];
+    expect = invariant(StrayProbe::single_stray_never_missed);
+}
+
+model backpressure_breaks_flush_barrier {
+    ..observing_stray;
+    next = StrayProbe::ignoring_backpressure;
+    invariants = [StrayProbe::single_stray_never_missed];
+    expect = invariant(StrayProbe::single_stray_never_missed);
+}
+
+model double_stray_overwrite_emits_snapshot {
+    ..observing_stray;
+    next = StrayProbe::overwriting_double_stray;
+    invariants = [StrayProbe::double_stray_never_emits_snapshot];
+    expect = invariant(StrayProbe::double_stray_never_emits_snapshot);
+}
+
+model disconnect_during_drain_fabricates_snapshot {
+    ..observing_stray;
+    next = StrayProbe::draining_on_disconnect;
+    invariants = [StrayProbe::disconnect_during_drain_never_snapshots];
+    expect = invariant(StrayProbe::disconnect_during_drain_never_snapshots);
+}
+
+// Reachability witnesses proving observing_stray is nonvacuous across all paths.
+model causal_barrier_catches_final_step_engine_stray {
+    ..observing_stray;
+    invariants = [StrayProbe::no_final_step_engine_stray_caught];
+    expect = invariant(StrayProbe::no_final_step_engine_stray_caught);
+}
+
+model causal_barrier_catches_hands_queued_stray {
+    ..observing_stray;
+    invariants = [StrayProbe::no_hands_queued_stray_caught];
+    expect = invariant(StrayProbe::no_hands_queued_stray_caught);
+}
+
+model causal_barrier_catches_stray_before_disconnect {
+    ..observing_stray;
+    invariants = [StrayProbe::no_pre_disconnect_stray_caught];
+    expect = invariant(StrayProbe::no_pre_disconnect_stray_caught);
+}
+
+model causal_barrier_survives_backpressure {
+    ..observing_stray;
+    invariants = [StrayProbe::no_backpressured_stray_caught];
+    expect = invariant(StrayProbe::no_backpressured_stray_caught);
+}
+
+model simultaneous_double_stray_fails_cleanly {
+    ..observing_stray;
+    invariants = [StrayProbe::no_simultaneous_double_stray_errors];
+    expect = invariant(StrayProbe::no_simultaneous_double_stray_errors);
+}
+
+model colliding_stray_fails_cleanly {
+    ..observing_stray;
+    invariants = [StrayProbe::no_colliding_stray_errors];
+    expect = invariant(StrayProbe::no_colliding_stray_errors);
+}
+
+model mid_drain_disconnect_fails_cleanly {
+    ..observing_stray;
+    invariants = [StrayProbe::no_mid_drain_disconnect_errors];
+    expect = invariant(StrayProbe::no_mid_drain_disconnect_errors);
+}
+
+// Per-send and per-connection scoping of the worker answer map in settle.mjs.
+type AnswerMode =
+    | ScopedAnswers
+    | KeepAcrossResend
+    | KeepAcrossReconnect
+
+struct AnswerScope {
+    has_cached: Bool,
+    cache_generation: 0..=2,
+    cache_send: 0..=2,
+    generation: 1..=2,
+    send_count: 1..=2,
+    sent_second: Bool,
+    worker_replied: Bool,
+    observed_generation: 0..=2,
+    observed_send: 0..=2,
+    done: Bool,
+}
+
+impl AnswerScope {
+    // Begins right after the first toWorker(q) completed on generation 1, send 1.
+    action init() -> AnswerScope {
+        Self {
+            has_cached: true,
+            cache_generation: 1,
+            cache_send: 1,
+            generation: 1,
+            send_count: 1,
+            sent_second: false,
+            worker_replied: false,
+            observed_generation: 0,
+            observed_send: 0,
+            done: false,
+        }
+    }
+
+    // Same request ID resent on the same connection (e.g. duplicate decide).
+    action resend_same_request(self, mode: AnswerMode) -> AnswerScope {
+        require !self.sent_second && !self.done;
+        let cleared = mode != KeepAcrossResend;
+        Self {
+            ..self,
+            has_cached: if cleared { false } else { self.has_cached },
+            cache_generation: if cleared { 0 } else { self.cache_generation },
+            cache_send: if cleared { 0 } else { self.cache_send },
+            send_count: 2,
+            sent_second: true,
+        }
+    }
+
+    // Connection breaks and reconnects; same request ID appears on generation 2.
+    action reconnect_and_send(self, mode: AnswerMode) -> AnswerScope {
+        require !self.sent_second && !self.done;
+        let cleared = mode != KeepAcrossReconnect;
+        Self {
+            ..self,
+            has_cached: if cleared { false } else { self.has_cached },
+            cache_generation: if cleared { 0 } else { self.cache_generation },
+            cache_send: if cleared { 0 } else { self.cache_send },
+            generation: 2,
+            send_count: 2,
+            sent_second: true,
+        }
+    }
+
+    action worker_replies_fresh(self) -> AnswerScope {
+        require self.sent_second && !self.worker_replied && !self.done;
+        Self {
+            ..self,
+            has_cached: true,
+            cache_generation: self.generation,
+            cache_send: self.send_count,
+            worker_replied: true,
+        }
+    }
+
+    action to_worker_consumes(self) -> AnswerScope {
+        require self.sent_second && self.has_cached && !self.done;
+        Self {
+            ..self,
+            has_cached: false,
+            observed_generation: self.cache_generation,
+            observed_send: self.cache_send,
+            done: true,
+        }
+    }
+
+    action events(self, mode: AnswerMode) -> AnswerScope {
+        require !self.done;
+        any {
+            self.resend_same_request(mode),
+            self.reconnect_and_send(mode),
+            self.worker_replies_fresh(),
+            self.to_worker_consumes(),
+        }
+    }
+
+    action next(self) -> AnswerScope { self.events(ScopedAnswers) }
+    action stale_on_resend(self) -> AnswerScope { self.events(KeepAcrossResend) }
+    action stale_on_reconnect(self) -> AnswerScope { self.events(KeepAcrossReconnect) }
+
+    fn answer_is_for_this_send(self) -> Bool {
+        !self.done
+        || (self.observed_generation == self.generation
+            && self.observed_send == self.send_count
+            && self.worker_replied)
+    }
+
+    fn no_fresh_answer_on_resend(self) -> Bool {
+        !(self.done && self.generation == 1 && self.observed_send == 2 && self.worker_replied)
+    }
+
+    fn no_fresh_answer_after_reconnect(self) -> Bool {
+        !(self.done && self.generation == 2 && self.observed_send == 2 && self.worker_replied)
+    }
+}
+
+model scoping_worker_answers {
+    ..stray_decision;
+    init = AnswerScope::init;
+    next = AnswerScope::next;
+    invariants = [AnswerScope::answer_is_for_this_send];
+}
+
+model stale_answer_survives_resend {
+    ..scoping_worker_answers;
+    next = AnswerScope::stale_on_resend;
+    expect = invariant(AnswerScope::answer_is_for_this_send);
+}
+
+model stale_answer_survives_disconnect {
+    ..scoping_worker_answers;
+    next = AnswerScope::stale_on_reconnect;
+    expect = invariant(AnswerScope::answer_is_for_this_send);
+}
+
+model fresh_answer_on_resend {
+    ..scoping_worker_answers;
+    invariants = [AnswerScope::no_fresh_answer_on_resend];
+    expect = invariant(AnswerScope::no_fresh_answer_on_resend);
+}
+
+model fresh_answer_after_reconnect {
+    ..scoping_worker_answers;
+    invariants = [AnswerScope::no_fresh_answer_after_reconnect];
+    expect = invariant(AnswerScope::no_fresh_answer_after_reconnect);
 }
 
 // ─── The shipped code ────────────────────────────────────────────────────────
