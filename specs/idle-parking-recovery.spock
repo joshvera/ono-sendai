@@ -1,0 +1,538 @@
+// RFD 0014 §§1, 2, 5, 7 and 8. Recovery between transitions. Each walk starts with a real account
+// advanced to the indicated point. Requests, host replies and events are separate steps. Reconnect
+// writes and reads the whole account (including pending commands) before the host says hello.
+
+type Fault =
+    | Sound
+    | NamedOnly
+    | OneHop
+    | ForgetRoot
+    | SessionOnly
+    | KeepSplit
+    | QuestionOpens
+    | KeepQuestion
+    | LoadQuestion
+    | KeepClear
+    | TurnOnly
+
+const FAULT: Fault;
+
+// Three workers, in order, on one conversation. First has two names. Middle has ended too.
+// Current can still own the conversation without a process. An erased Middle leaves no row to walk.
+
+type Name =
+    | First
+    | Alias
+    | Middle
+
+type Phase =
+    | Closing
+    | Parked
+    | Opening
+    | Attached
+    | Ended
+
+struct Family {
+    phase: Phase,
+    middle: Bool,
+    live: 0..=2,
+    // What a client saw on its last request.
+    refused: Bool,
+    opened: Bool,
+    replayed: Bool,
+}
+
+impl Family {
+    action init() -> Family {
+        Family { phase: Closing, middle: true, live: 1, refused: false, opened: false, replayed: false }
+    }
+
+    fn sees_owner(self, name: Name) -> Bool {
+        self.phase != Ended && (name == Middle || self.middle || FAULT != ForgetRoot)
+    }
+
+    fn more(self, opened: Bool) -> Family {
+        Self { ..self, opened, refused: false, replayed: false, live: if opened { self.live + 1 } else { self.live } }
+    }
+
+    action create_from(self, name: Name) -> Family {
+        require name != Middle || self.middle;
+        let refused = FAULT != NamedOnly && self.sees_owner(name);
+        Self { ..self.more(!refused), refused }
+    }
+
+    action wake_first(self) -> Family {
+        self.more(!(FAULT != OneHop && self.sees_owner(First)))
+    }
+
+    action restore_first(self) -> Family {
+        let held = self.sees_owner(First);
+        Self { ..self.more(!held), refused: held && self.phase != Attached }
+    }
+
+    // A repeat of the create of Current answers with Current even if Middle has since been erased.
+    action repeat_create(self) -> Family {
+        Self { ..self.more(false), replayed: true }
+    }
+
+    action erase_middle(self) -> Family {
+        require self.middle;
+        Self { ..self.more(false), middle: false }
+    }
+
+    action close(self) -> Family {
+        require self.phase == Closing || self.phase == Attached;
+        let done = self.phase == Attached;
+        Self { ..self.more(false), phase: if done { Ended } else { Parked }, live: if done { 0 } else { 1 } }
+    }
+
+    action resume(self) -> Family {
+        require self.phase == Parked;
+        Self { ..self.more(false), phase: Opening }
+    }
+
+    action answer(self, ok: Bool) -> Family {
+        require self.phase == Opening;
+        Self { ..self.more(false), phase: if ok { Attached } else { Parked } }
+    }
+
+    action reconnect(self) -> Family {
+        self.more(false)
+    }
+
+    action next(self) -> Family {
+        // A new worker after the final end is the boundary of this family.
+        require !self.opened;
+        any {
+            any n: Name { self.create_from(n) },
+            self.wake_first(),
+            self.restore_first(),
+            self.repeat_create(),
+            self.erase_middle(),
+            self.close(),
+            self.resume(),
+            any ok: Bool { self.answer(ok) },
+            self.reconnect(),
+        }
+    }
+
+    fn one_owner(self) -> Bool {
+        self.live <= 1 && (!self.opened || self.phase == Ended)
+    }
+}
+
+model a_conversation {
+    const FAULT = Sound;
+    init = Family::init;
+    next = Family::next;
+    invariants = [Family::one_owner];
+    deadlock = false;
+}
+
+model create_checks_only_the_named_worker {
+    ..a_conversation;
+    const FAULT = NamedOnly;
+    expect = invariant(Family::one_owner);
+}
+
+model wake_sees_only_one_generation {
+    ..a_conversation;
+    const FAULT = OneHop;
+    expect = invariant(Family::one_owner);
+}
+
+model erasing_the_middle_hides_the_owner {
+    ..a_conversation;
+    const FAULT = ForgetRoot;
+    expect = invariant(Family::one_owner);
+}
+
+// P's worker was opened beside a neighbor that has since ended. It was parked. A supervisor
+// from Q has ended and Q's role has inherited the subscription. Unlike P, Q can filter failures.
+// These stops are deliberately separate: a refusal, an open followed by an early end, and an
+// end after ready do different things to the placement and the mail.
+
+type Stage =
+    | Asleep
+    | Pending
+    | Question
+    | Accepted
+    | Awake
+    | Refused
+    | TooSoon
+    | Over
+
+type Place =
+    | Beside
+    | Grove
+    | Lake
+
+struct Return {
+    stage: Stage,
+    project: Place,
+    sent: Place,
+    stored: Place,
+    standing: Bool,
+    clear_failed: Bool,
+    interested: Bool,
+    holder: Bool,
+    own: Bool,
+    other: Bool,
+    reading: Bool,
+}
+
+impl Return {
+    action init() -> Return {
+        Return {
+            stage: Asleep, project: Grove, sent: Beside, stored: Beside, standing: false, clear_failed: false,
+            interested: true, holder: false, own: false, other: false, reading: false,
+        }
+    }
+
+    action change_group(self) -> Return {
+        require self.project == Grove;
+        Self { ..self, project: Lake }
+    }
+
+    action only_completions(self) -> Return {
+        require self.stage == Asleep && self.interested;
+        Self { ..self, interested: false }
+    }
+
+    action give_the_role(self) -> Return {
+        require !self.holder;
+        Self { ..self, holder: true, reading: self.other }
+    }
+
+    action open(self) -> Return {
+        require self.stage == Asleep;
+        Self { ..self, stage: Pending, sent: self.project, clear_failed: false }
+    }
+
+    fn installed(self, stage: Stage) -> Return {
+        Self { ..self, stage, stored: if FAULT != KeepSplit { self.sent } else { self.stored } }
+    }
+
+    action ok(self) -> Return {
+        require self.stage == Pending;
+        self.installed(Accepted)
+    }
+
+    // An unanswered open can ask for permission first. It can still be refused, even after a reconnect.
+    action question(self) -> Return {
+        require self.stage == Pending;
+        Self { ..self, stage: Question, standing: true, stored: if FAULT == QuestionOpens { self.sent } else { self.stored } }
+    }
+
+    action allow(self) -> Return {
+        require self.stage == Question;
+        Self { ..self, stage: Pending, standing: false }
+    }
+
+    // An event can be the first evidence that the tab opened.
+    action ready(self) -> Return {
+        require self.stage == Pending || self.stage == Accepted;
+        self.installed(Awake)
+    }
+
+    fn failed(self, stage: Stage) -> Return {
+        let other = self.interested && FAULT != SessionOnly;
+        Self {
+            ..self, stage, clear_failed: false, own: true, other, reading: other && self.holder,
+            standing: self.standing && stage == Refused && FAULT == KeepQuestion,
+        }
+    }
+
+    action refusal(self) -> Return {
+        require self.stage == Pending || self.stage == Question;
+        self.failed(Refused)
+    }
+
+    // A stored failure can still have the old question queued beside it.
+    action load_old_failure(self) -> Return {
+        require self.stage == Question;
+        Self { ..self.failed(Refused), standing: FAULT == LoadQuestion }
+    }
+
+    action end(self) -> Return {
+        require self.has_tab();
+        if self.stage == Awake {
+            Self { ..self, stage: Over, clear_failed: false }
+        } else {
+            self.installed(TooSoon).failed(TooSoon)
+        }
+    }
+
+    fn has_tab(self) -> Bool {
+        self.stage == Pending || self.stage == Question || self.stage == Accepted || self.stage == Awake
+    }
+
+    action clear_failure(self) -> Return {
+        Self { ..self, clear_failed: FAULT == KeepClear || self.has_tab() }
+    }
+
+    // While pending the same command must be repeated, even if the project has changed.
+    action reconnect(self) -> Return {
+        self
+    }
+
+    action next(self) -> Return {
+        any {
+            self.change_group(),
+            self.only_completions(),
+            self.give_the_role(),
+            self.open(),
+            self.question(),
+            self.allow(),
+            self.ok(),
+            self.ready(),
+            self.refusal(),
+            self.load_old_failure(),
+            self.end(),
+            self.clear_failure(),
+            self.reconnect(),
+        }
+    }
+
+    fn failure_goes_to_each_role(self) -> Bool {
+        let failed = self.stage == Refused || self.stage == TooSoon;
+        self.own == failed && self.other == (failed && self.interested) && self.reading == (self.other && self.holder)
+    }
+
+    fn the_place_of_the_last_tab(self) -> Bool {
+        let opened = self.stage == Accepted || self.stage == Awake || self.stage == TooSoon || self.stage == Over;
+        self.stored == (if opened { self.sent } else { Beside })
+    }
+
+    fn no_clear_of_a_gone_tab(self) -> Bool {
+        !self.clear_failed || self.has_tab()
+    }
+
+    fn only_a_live_question_is_told(self) -> Bool {
+        self.standing == (self.stage == Question)
+    }
+}
+
+model a_return {
+    const FAULT = Sound;
+    init = Return::init;
+    next = Return::next;
+    invariants = [
+        Return::failure_goes_to_each_role, Return::the_place_of_the_last_tab,
+        Return::no_clear_of_a_gone_tab, Return::only_a_live_question_is_told,
+    ];
+    deadlock = false;
+}
+
+model the_other_role_hears_nothing {
+    ..a_return;
+    const FAULT = SessionOnly;
+    expect = invariant(Return::failure_goes_to_each_role);
+}
+
+model a_split_outlives_its_tab {
+    ..a_return;
+    const FAULT = KeepSplit;
+    expect = invariant(Return::the_place_of_the_last_tab);
+}
+
+model a_late_clear_brings_the_composer_back {
+    ..a_return;
+    const FAULT = KeepClear;
+    expect = invariant(Return::no_clear_of_a_gone_tab);
+}
+
+model a_question_confirms_an_open {
+    ..a_return;
+    const FAULT = QuestionOpens;
+    expect = invariant(Return::the_place_of_the_last_tab);
+}
+
+model a_question_outlives_a_refused_open {
+    ..a_return;
+    const FAULT = KeepQuestion;
+    expect = invariant(Return::only_a_live_question_is_told);
+}
+
+model an_old_question_survives_reload {
+    ..a_return;
+    const FAULT = LoadQuestion;
+    expect = invariant(Return::only_a_live_question_is_told);
+}
+
+// A read result with its report. Sequence 1 represents the end. Today's worker can
+// vouch for each event it applies after that. The old worker advances the event number
+// even for a block and its release, which leave the last turn and the report alone.
+// "interrupted" is history. It is not available to otp when deciding whether to close.
+
+struct Result {
+    sequence: 1..=6,
+    through: 0..=6,
+    interrupted: Bool,
+    checked: Bool,
+    closing: Bool,
+}
+
+impl Result {
+    action init() -> Result {
+        Result { sequence: 1, through: 1, interrupted: false, checked: false, closing: false }
+    }
+
+    fn trusted(self) -> Bool {
+        FAULT == TurnOnly || self.through == self.sequence
+    }
+
+    // The upgrade cannot infer which events were missed. Zero means no proof.
+    fn loaded(self) -> Result {
+        Self { ..self, through: if self.trusted() { self.through } else { 0 } }
+    }
+
+    action rollback(self) -> Result {
+        require !self.checked && !self.interrupted && self.sequence <= 3;
+        Self { ..self, interrupted: true, sequence: self.sequence + 3 }.loaded()
+    }
+
+    action ready_again(self) -> Result {
+        require !self.checked && self.sequence < 6;
+        Self { ..self, sequence: self.sequence + 1, through: if self.trusted() { self.sequence + 1 } else { 0 } }
+    }
+
+    action load(self) -> Result {
+        require !self.checked;
+        self.loaded()
+    }
+
+    action enable_and_wait(self) -> Result {
+        require !self.checked;
+        Self { ..self, checked: true, closing: self.trusted() }
+    }
+
+    action next(self) -> Result {
+        any { self.rollback(), self.ready_again(), self.load(), self.enable_and_wait() }
+    }
+
+    fn a_complete_history_is_required(self) -> Bool {
+        !self.checked || self.closing == !self.interrupted
+    }
+}
+
+model a_stored_result {
+    const FAULT = Sound;
+    init = Result::init;
+    next = Result::next;
+    invariants = [Result::a_complete_history_is_required];
+    deadlock = false;
+}
+
+model last_turn_alone_is_enough {
+    ..a_stored_result;
+    const FAULT = TurnOnly;
+    expect = invariant(Result::a_complete_history_is_required);
+}
+
+
+test family_walks {
+    model = a_conversation;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/parking-driver.mjs";
+    args = ["family"];
+    seeds = 192;
+    steps = 24;
+    coverage = strict;
+    expect = ok;
+}
+
+test return_walks {
+    ..family_walks;
+    model = a_return;
+    args = ["return"];
+}
+
+test result_walks {
+    ..family_walks;
+    model = a_stored_result;
+    args = ["result"];
+    seeds = 64;
+    steps = 8;
+}
+
+test shipped_create_checks_only_the_named_worker {
+    ..family_walks;
+    model = create_checks_only_the_named_worker;
+    args = ["family", "create_checks_only_the_named_worker"];
+    coverage = partial;
+    expect = invariant(Family::one_owner);
+}
+
+test shipped_wake_sees_only_one_generation {
+    ..family_walks;
+    model = wake_sees_only_one_generation;
+    args = ["family", "wake_sees_only_one_generation"];
+    coverage = partial;
+    expect = invariant(Family::one_owner);
+}
+
+test shipped_erasing_the_middle_hides_the_owner {
+    ..family_walks;
+    model = erasing_the_middle_hides_the_owner;
+    args = ["family", "erasing_the_middle_hides_the_owner"];
+    coverage = partial;
+    expect = invariant(Family::one_owner);
+}
+
+test shipped_the_other_role_hears_nothing {
+    ..return_walks;
+    model = the_other_role_hears_nothing;
+    args = ["return", "the_other_role_hears_nothing"];
+    coverage = partial;
+    expect = invariant(Return::failure_goes_to_each_role);
+}
+
+test shipped_a_split_outlives_its_tab {
+    ..return_walks;
+    model = a_split_outlives_its_tab;
+    args = ["return", "a_split_outlives_its_tab"];
+    coverage = partial;
+    expect = invariant(Return::the_place_of_the_last_tab);
+}
+
+test shipped_a_late_clear_brings_the_composer_back {
+    ..return_walks;
+    model = a_late_clear_brings_the_composer_back;
+    args = ["return", "a_late_clear_brings_the_composer_back"];
+    coverage = partial;
+    expect = invariant(Return::no_clear_of_a_gone_tab);
+}
+
+test shipped_a_question_confirms_an_open {
+    ..return_walks;
+    model = a_question_confirms_an_open;
+    args = ["return", "a_question_confirms_an_open"];
+    coverage = partial;
+    expect = invariant(Return::the_place_of_the_last_tab);
+}
+
+test shipped_a_question_outlives_a_refused_open {
+    ..return_walks;
+    model = a_question_outlives_a_refused_open;
+    args = ["return", "a_question_outlives_a_refused_open"];
+    coverage = partial;
+    expect = invariant(Return::only_a_live_question_is_told);
+}
+
+test shipped_an_old_question_survives_reload {
+    ..return_walks;
+    model = an_old_question_survives_reload;
+    args = ["return", "an_old_question_survives_reload"];
+    coverage = partial;
+    expect = invariant(Return::only_a_live_question_is_told);
+}
+
+test shipped_last_turn_alone_is_enough {
+    ..result_walks;
+    model = last_turn_alone_is_enough;
+    args = ["result", "last_turn_alone_is_enough"];
+    coverage = partial;
+    expect = invariant(Result::a_complete_history_is_required);
+}

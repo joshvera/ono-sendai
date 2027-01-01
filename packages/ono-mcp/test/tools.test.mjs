@@ -286,6 +286,7 @@ test("each submission status maps to an Axo state, and unconfirmed says so", asy
     [{ status: "delivered", key, turn: "t", outcome: "interrupted" }, "failed", "interrupted"],
     [{ status: "delivered", key, turn: "t", outcome: "errored" }, "failed", "errored"],
     [{ status: "busy", state: "held" }, "failed", "busy"], [{ status: "unconfirmed", key }, "running", "unconfirmed"],
+    [{ status: "failed", reason: "could not reopen the worker: no such folder" }, "failed", "not_reopened"],
   ];
   for (const [fields, state, error] of cases) {
     const otp = account();
@@ -299,6 +300,9 @@ test("each submission status maps to an Axo state, and unconfirmed says so", asy
       assert.equal(submission.error?.code, error);
       if (state === "failed" && fields.status === "delivered") {
         assert.equal(submission.error.message, "the prompt was taken; do not resend blindly");
+      }
+      if (fields.reason) {
+        assert.equal(submission.error.message, "could not reopen the worker: no such folder. Nothing was typed, so it is safe to send again.");
       }
     }
     assert.deepEqual(await refused(otp, "agents_submission", { agentId: "mac:w1", submissionId: "linux:m" }), ["unknownSubmission", "never"]);

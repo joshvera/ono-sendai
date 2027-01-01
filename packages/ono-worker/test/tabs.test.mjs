@@ -300,7 +300,7 @@ test("ono adopt of an older tab finds nobody, also if it has the worker's ID", a
   assert.equal((await cloud.view()).sessions.length, 2);
 });
 
-test("agents_create goes on from a worker that has ended, whichever of its tabs is named", async t => {
+test("agents_create accepts each tab of an ended worker only while the conversation is free", async t => {
   const all = await team(t);
   const { worker: cloud, onod, project, crew: [worker] } = all;
   const tab = await goesOn(all, worker, "second", "third");
@@ -310,9 +310,19 @@ test("agents_create goes on from a worker that has ended, whichever of its tabs 
     idempotencyKey: `again-${host}-${name}`, harness: "claude-code", workspace: "file://mac/w", projectId: project.id, sessionId: `${host}:${name}`,
   });
   for (const name of [worker.session, "second", "third"]) {
-    await cloud.tool("agents_create", args("mac", name));
-    assert.equal(onod.heard.findLast(({ type }) => type === "host_command").resumedFrom, "third");
+    const request = args("mac", name);
+    const { agent, created } = await cloud.tool("agents_create", request);
+    assert.equal(created, true);
+    const open = onod.heard.findLast(({ type }) => type === "host_command");
+    assert.equal(open.resumedFrom, "third");
+    const replay = await cloud.tool("agents_create", request);
+    assert.deepEqual([replay.created, replay.agent.id], [false, agent.id]);
+    assert.equal((await cloud.tool("agents_wake", { agentId: worker.agentId })).agent.id, agent.id);
+    const other = args("mac", name === "third" ? "second" : "third");
+    assert.equal(await cloud.refused("agents_create", { ...other, idempotencyKey: "competing-" + name }), "unsupported");
     assert.equal(await cloud.refused("agents_create", args("linux", name)), "unknownAgent");
+    onod.tabs.get(open.session).end("normal", false);
+    await acknowledged(onod);
   }
   assert.equal(await cloud.refused("agents_create", args("mac", "nobody")), "unknownAgent");
   assert.equal(await cloud.refused("agents_get", { agentId: "mac:second" }), "unknownAgent", "an agent has one ID");

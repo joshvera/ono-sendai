@@ -6,7 +6,7 @@
 import type { Session, State, WaitsBehind } from "./contract";
 import type { Item } from "#otp/compose";
 import { recipient, without, type Draft, type Queued, type Sent } from "#otp/draft";
-import { isInTurn, sessionStatus } from "#otp/queries";
+import { isInTurn, tabStatus } from "#otp/queries";
 import { aboutOf, address, turnName, waiting as words } from "#otp/signals";
 
 type Letter = Pick<Queued, "message" | "target" | "createdAt"> & { requestId: string };
@@ -147,7 +147,7 @@ export function withPrompts(
 
 function turnOf(worker: Session): string {
   const turn = worker.activeTurn === null ? "a question" : turnName(worker.activeTurn, worker.id);
-  return sessionStatus(worker) === "input_required" ? `${turn}, which waits for a person` : turn;
+  return tabStatus(worker) === "input_required" ? `${turn}, which waits for a person` : turn;
 }
 
 function sentence(prompts: readonly Letter[], now: number, where: string): string {

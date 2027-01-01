@@ -364,7 +364,7 @@ export function hint(draft: Draft): void {
   for (const [key, note] of notes) {
     const id = holderOf(draft.next, note.project, note.role);
     if (!id || !draft.online(id) || !draft.knows(id, "inbox")) continue;
-    if (!draft.next.sessions.get(id)?.ready || draft.next.inFlight.some(p => p.key.session === id)) continue;
+    if (draft.next.sessions.get(id)?.compute || !draft.next.sessions.get(id)?.ready || draft.next.inFlight.some(p => p.key.session === id)) continue;
     notes.delete(key);
     if (sent.has(id)) continue;
     sent.add(id);

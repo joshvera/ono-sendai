@@ -1,0 +1,643 @@
+// RFD 0014: what the rest of ono-otp decides by while a worker's tab closes, is gone or opens. specs/idle-parking.spock says when a tab
+// may be closed and what a park and a resume come to, and specs/idle-parking-clock.spock when ono-otp asks for it.
+//
+// Three other parts of ono-otp look at such a worker: the clock of its open turn (RFD 0005), why a prompt to it is stuck (RFD 0007), and
+// the wake that tells the project's role of a failed resume (RFD 0004). They look only when something comes in. So a step here is one input
+// to `transition` with all that follows from it in the same step, and what has to hold holds after each one: what was forgotten is not made
+// good by the next input, which may be hours away.
+//
+// Everything here is what ono-otp has stored. The worker is on one host. Whoever has the role is on another one, which stays connected.
+// Time stands still, so nothing is overdue, and one park is on its way from the start.
+
+// ─── Rules, which the negative controls break one by one ─────────────────────
+
+// Until onod has carried a park out, the tab is there and can begin a turn. The turn's clock then starts as any other.
+const TIMES_A_TURN_DURING_A_PARK: Bool;
+// And a prompt waits behind that turn as behind any other.
+const SEES_A_TURN_DURING_A_PARK: Bool;
+// A prompt to a parked worker opens a tab, or fails, before ono-otp looks at what is stuck and before it sends anything.
+const REOPENS_BEFORE_IT_SENDS: Bool;
+// What onod said of the composer goes with the tab,
+const A_COMPOSER_GOES_WITH_ITS_TAB: Bool;
+// and what it says of one that is gone counts for nothing.
+const A_LATE_REPORT_COUNTS_FOR_NOTHING: Bool;
+
+type Mail;
+
+type Compute =
+    | Attached
+    | Parking
+    | Parked
+    | Resuming
+    | Over
+
+type Post =
+    | Unsent
+    | Queued
+    // onod has it for the tab, and has not answered.
+    | Out
+    | Taken
+    | Failed
+    // With the worker, as today.
+    | Dropped
+
+// Why nobody takes a prompt, as it is stored for the alert.
+type Cause =
+// It waits for its turn, which is no cause for an alert.
+    | Nothing
+    | Offline
+    | Composer
+
+// Whoever has the project's role.
+type Lead =
+    | Busy
+    | Ready
+    // It was sent a wake about failed resumes, and has not answered.
+    | Reading
+
+struct Worker {
+    compute: Compute,
+    // Its host is connected, and can restore the model and the effort that were asked for.
+    online: Bool,
+    able: Bool,
+    // The last turn is still finished, so an end of the tab is a park.
+    done: Bool,
+    ready: Bool,
+    turn: Bool,
+    asks: Bool,
+    // The clock of RFD 0005 runs.
+    timed: Bool,
+    // onod found text or a menu in the composer.
+    refused: Bool,
+    // Oldest first.
+    queue: Seq<Mail>,
+    mail: Map<Mail, Post>,
+    stuck: Map<Mail, Option<Cause>>,
+    lead: Lead,
+    // A failed resume that the role has not been sent.
+    news: Bool,
+}
+
+impl Worker {
+    action init() -> Worker {
+        Worker {
+            compute: Parking,
+            online: true,
+            able: true,
+            done: true,
+            ready: true,
+            turn: false,
+            asks: false,
+            timed: false,
+            refused: false,
+            queue: [],
+            mail: {m -> Unsent for m: Mail},
+            stuck: {m -> None for m: Mail},
+            lead: Busy,
+            news: false,
+        }
+    }
+
+    // ─── The end of every transition ───────────────────────────────────────
+
+    fn has_a_tab(self) -> Bool {
+        self.compute in {Attached, Parking, Resuming}
+    }
+
+    // That a turn is open is remembered by its clock.
+    fn is_seen_in_a_turn(self) -> Bool {
+        self.asks
+        || self.turn && self.timed && (SEES_A_TURN_DURING_A_PARK || self.compute != Parking)
+    }
+
+    fn cause(self) -> Cause {
+        if !self.online {
+            Offline
+        } else if self.is_seen_in_a_turn() || !self.refused {
+            Nothing
+        } else {
+            Composer
+        }
+    }
+
+    fn looks_at_what_is_stuck(self) -> Worker {
+        Self {
+            ..self,
+            stuck:
+                {
+                    m -> if self.mail[m] in {Queued, Out} {
+                        Some(self.cause())
+                    } else {
+                        None
+                    } for m: Mail
+                },
+        }
+    }
+
+    fn opens_a_tab(self) -> Worker {
+        Self {
+            ..self,
+            compute: Resuming,
+            done: false,
+            ready: false,
+            refused: false,
+        }
+    }
+
+    // All that waits fails, and the role is to hear of it.
+    fn cannot_resume(self) -> Worker {
+        Self {
+            ..self.loses_its_tab(Parked),
+            queue: [],
+            mail: {m -> if self.mail[m] == Queued { Failed } else { self.mail[m] } for m: Mail},
+            news: true,
+        }
+    }
+
+    fn loses_its_tab(self, compute: Compute) -> Worker {
+        Self {
+            ..self,
+            compute,
+            ready: false,
+            turn: false,
+            asks: false,
+            timed: false,
+            refused: self.refused && !A_COMPOSER_GOES_WITH_ITS_TAB,
+        }
+    }
+
+    fn resumes_for_mail(self) -> Worker {
+        if self.compute != Parked || !self.online || self.queue.len() == 0 {
+            self
+        } else if self.able {
+            self.opens_a_tab()
+        } else {
+            self.cannot_resume()
+        }
+    }
+
+    // The oldest prompt goes to a tab that is ready, and a failed resume to whoever has the role.
+    fn sends(self) -> Worker {
+        let told = Self {
+            ..self,
+            lead: if self.lead == Ready && self.news { Reading } else { self.lead },
+            news: self.news && self.lead != Ready,
+        };
+        if self.compute == Attached && self.online && self.ready && self.queue.len() > 0 {
+            Self {
+                ..told,
+                ready: false,
+                queue: self.queue.tail(),
+                mail: self.mail.update(self.queue.head(), Out),
+            }
+        } else {
+            told
+        }
+    }
+
+    fn settles(self) -> Worker {
+        if REOPENS_BEFORE_IT_SENDS {
+            self.resumes_for_mail().sends().looks_at_what_is_stuck()
+        } else {
+            self.sends().looks_at_what_is_stuck().resumes_for_mail()
+        }
+    }
+
+    // ─── What comes in ─────────────────────────────────────────────────────
+
+    fn is_out(self) -> Bool {
+        exists m: Mail {
+            self.mail[m] == Out
+        }
+    }
+
+    // An event of the tab. One that comes before the answer to a prompt is not here (specs/delivery.spock).
+    fn may_say_something(self) -> Bool {
+        self.online && self.has_a_tab() && !self.is_out()
+    }
+
+    // The turn has begun, or goes on after a question.
+    fn is_in_its_turn(self) -> Worker {
+        Self {
+            ..self,
+            timed: self.turn && (TIMES_A_TURN_DURING_A_PARK || self.compute != Parking),
+        }
+    }
+
+    // A resume is over with the first sign that the tab takes prompts.
+    fn comes_up(self) -> Compute {
+        if self.compute == Resuming { Attached } else { self.compute }
+    }
+
+    action somebody_sends(self, m: Mail) -> Worker {
+        require self.mail[m] == Unsent && self.compute != Over;
+        let sent = Self {
+            ..self,
+            queue: self.queue.push(m),
+            mail: self.mail.update(m, Queued),
+        };
+        sent.settles()
+    }
+
+    action the_park_is_refused(self) -> Worker {
+        require self.online && self.compute == Parking;
+        let attached = Self {
+            ..self,
+            compute: Attached,
+        };
+        attached.settles()
+    }
+
+    // The end of a tab in which something has happened since is an ordinary end.
+    action the_tab_closes(self) -> Worker {
+        require self.online && self.compute == Parking;
+        let gone = if self.done {
+            self.loses_its_tab(Parked)
+        } else {
+            Self {
+                ..self.loses_its_tab(Over),
+                refused: false,
+                queue: [],
+                mail:
+                    {m -> if self.mail[m] == Queued { Dropped } else { self.mail[m] } for m: Mail},
+            }
+        };
+        gone.settles()
+    }
+
+    // onod says that there will be no tab.
+    action the_open_fails(self) -> Worker {
+        require self.online && self.compute == Resuming;
+        self.cannot_resume().settles()
+    }
+
+    // The tab opened, and ended before it was ready.
+    action the_new_tab_ends(self) -> Worker {
+        require self.online && self.compute == Resuming;
+        self.cannot_resume().settles()
+    }
+
+    // From a person, too.
+    action a_turn_begins(self) -> Worker {
+        require self.may_say_something() && !self.turn && !self.asks;
+        let begun = Self {
+            ..self,
+            compute: self.comes_up(),
+            done: false,
+            ready: false,
+            turn: true,
+        };
+        begun.is_in_its_turn().settles()
+    }
+
+    // In a turn, or before a new tab is ready.
+    action it_asks_a_person(self) -> Worker {
+        require self.may_say_something() && !self.asks;
+        require self.turn || self.compute == Resuming;
+        let asking = Self {
+            ..self,
+            ready: false,
+            asks: true,
+            timed: false,
+        };
+        asking.settles()
+    }
+
+    action a_person_answers(self) -> Worker {
+        require self.may_say_something() && self.asks;
+        let answered = Self {
+            ..self,
+            asks: false,
+        };
+        answered.is_in_its_turn().settles()
+    }
+
+    // Not as a turn that counts as finished.
+    action a_turn_ends(self) -> Worker {
+        require self.may_say_something() && self.turn && !self.asks;
+        let ended = Self {
+            ..self,
+            turn: false,
+            timed: false,
+        };
+        ended.settles()
+    }
+
+    action it_is_ready(self) -> Worker {
+        require self.may_say_something() && !self.turn && !self.asks && !self.ready;
+        let ready = Self {
+            ..self,
+            compute: self.comes_up(),
+            ready: true,
+        };
+        ready.settles()
+    }
+
+    // Also late, of a tab that has gone.
+    action onod_looks_at_the_composer(self, refused: Bool) -> Worker {
+        require self.online && self.compute != Over && self.refused != refused;
+        let counts = self.compute != Parked || !A_LATE_REPORT_COUNTS_FOR_NOTHING;
+        let seen = Self {
+            ..self,
+            refused: if counts { refused } else { self.refused },
+        };
+        seen.settles()
+    }
+
+    action it_takes_the_prompt(self, m: Mail) -> Worker {
+        require self.online && self.mail[m] == Out;
+        let taken = Self {
+            ..self,
+            mail: self.mail.update(m, Taken),
+        };
+        taken.settles()
+    }
+
+    action the_host_goes(self) -> Worker {
+        require self.online;
+        let away = Self {
+            ..self,
+            online: false,
+            able: false,
+        };
+        away.settles()
+    }
+
+    // Perhaps with an older onod.
+    action the_host_comes(self, able: Bool) -> Worker {
+        require !self.online;
+        let back = Self {
+            ..self,
+            online: true,
+            able,
+        };
+        back.settles()
+    }
+
+    action the_lead_is_ready(self) -> Worker {
+        require self.lead == Busy;
+        let ready = Self {
+            ..self,
+            lead: Ready,
+        };
+        ready.settles()
+    }
+
+    action the_lead_has_read_it(self) -> Worker {
+        require self.lead == Reading;
+        let read = Self {
+            ..self,
+            lead: Busy,
+        };
+        read.settles()
+    }
+
+    action next(self) -> Worker {
+        any {
+            self.the_park_is_refused(),
+            self.the_tab_closes(),
+            self.the_open_fails(),
+            self.the_new_tab_ends(),
+            self.a_turn_begins(),
+            self.it_asks_a_person(),
+            self.a_person_answers(),
+            self.a_turn_ends(),
+            self.it_is_ready(),
+            self.the_host_goes(),
+            self.the_lead_is_ready(),
+            self.the_lead_has_read_it(),
+            any yes: Bool { self.onod_looks_at_the_composer(yes), self.the_host_comes(yes), },
+            any m: Mail { self.somebody_sends(m), self.it_takes_the_prompt(m), },
+        }
+    }
+
+    // ─── What must hold ────────────────────────────────────────────────────
+
+    // Or nobody hears if it hangs, whatever comes of the park. While it asks somebody, that is reported.
+    fn an_open_turn_is_timed(self) -> Bool {
+        self.timed == (self.turn && !self.asks)
+    }
+
+    fn a_prompt_behind_a_turn_is_not_stuck(self) -> Bool {
+        self.online
+        && (self.turn || self.asks)
+        ==> all m: Mail {
+            self.stuck[m] in {None, Some(Nothing)}
+        }
+    }
+
+    fn a_ready_lead_hears_of_a_failure(self) -> Bool {
+        !(self.news && self.lead == Ready)
+    }
+
+    fn only_what_waits_is_stuck(self) -> Bool {
+        all m: Mail {
+            (self.stuck[m] != None) == (self.mail[m] in {Queued, Out})
+        }
+    }
+
+    fn a_cause_is_so(self) -> Bool {
+        all m: Mail {
+            (self.stuck[m] == Some(Offline) ==> !self.online)
+            && (self.stuck[m] == Some(Composer) ==> self.refused && self.has_a_tab())
+        }
+    }
+
+    fn no_composer_without_a_tab(self) -> Bool {
+        self.refused ==> self.has_a_tab()
+    }
+
+    // The next input is not needed for that.
+    fn no_prompt_waits_for_a_tab_that_nobody_opens(self) -> Bool {
+        self.compute == Parked && self.online ==> self.queue.len() == 0
+    }
+
+    // ─── How far it gets ───────────────────────────────────────────────────
+
+    fn no_prompt_is_taken_after_a_failure(self) -> Bool {
+        !(
+            exists m: Mail {
+                self.mail[m] == Failed
+            }
+            && exists m: Mail {
+                self.mail[m] == Taken
+            }
+        )
+    }
+
+    fn no_failure_waits_while_another_is_read(self) -> Bool {
+        !(self.news && self.lead == Reading)
+    }
+
+    fn no_turn_outlasts_a_park(self) -> Bool {
+        !(self.compute == Attached && self.turn && self.queue.len() > 0 && self.lead == Ready)
+    }
+}
+
+// ─── Models ──────────────────────────────────────────────────────────────────
+
+model upkeep {
+    type Mail = {m1, m2};
+    const TIMES_A_TURN_DURING_A_PARK = true;
+    const SEES_A_TURN_DURING_A_PARK = true;
+    const REOPENS_BEFORE_IT_SENDS = true;
+    const A_COMPOSER_GOES_WITH_ITS_TAB = true;
+    const A_LATE_REPORT_COUNTS_FOR_NOTHING = true;
+    init = Worker::init;
+    next = Worker::next;
+    invariants = [
+        Worker::an_open_turn_is_timed,
+        Worker::a_prompt_behind_a_turn_is_not_stuck,
+        Worker::a_ready_lead_hears_of_a_failure,
+        Worker::only_what_waits_is_stuck,
+        Worker::a_cause_is_so,
+        Worker::no_composer_without_a_tab,
+        Worker::no_prompt_waits_for_a_tab_that_nobody_opens,
+    ];
+    deadlock = false;
+}
+
+model a_turn_during_a_park_has_no_clock {
+    ..upkeep;
+    const TIMES_A_TURN_DURING_A_PARK = false;
+    invariants = [Worker::an_open_turn_is_timed];
+    expect = invariant(Worker::an_open_turn_is_timed);
+}
+
+model a_park_hides_a_turn {
+    ..upkeep;
+    const SEES_A_TURN_DURING_A_PARK = false;
+    invariants = [Worker::a_prompt_behind_a_turn_is_not_stuck];
+    expect = invariant(Worker::a_prompt_behind_a_turn_is_not_stuck);
+}
+
+model a_failed_resume_waits_for_the_next_input {
+    ..upkeep;
+    const REOPENS_BEFORE_IT_SENDS = false;
+    invariants = [Worker::a_ready_lead_hears_of_a_failure];
+    expect = invariant(Worker::a_ready_lead_hears_of_a_failure);
+}
+
+model a_failed_prompt_is_still_stuck {
+    ..upkeep;
+    const REOPENS_BEFORE_IT_SENDS = false;
+    invariants = [Worker::only_what_waits_is_stuck];
+    expect = invariant(Worker::only_what_waits_is_stuck);
+}
+
+model a_closed_tab_leaves_its_composer {
+    ..upkeep;
+    const A_COMPOSER_GOES_WITH_ITS_TAB = false;
+    invariants = [Worker::no_composer_without_a_tab];
+    expect = invariant(Worker::no_composer_without_a_tab);
+}
+
+model a_late_report_shuts_a_tab_that_is_gone {
+    ..upkeep;
+    const A_LATE_REPORT_COUNTS_FOR_NOTHING = false;
+    invariants = [Worker::no_composer_without_a_tab];
+    expect = invariant(Worker::no_composer_without_a_tab);
+}
+
+// Two rules broken together: the new tab is looked at with what was said of the old one.
+model a_new_tab_is_stuck_at_the_old_composer {
+    ..upkeep;
+    const REOPENS_BEFORE_IT_SENDS = false;
+    const A_COMPOSER_GOES_WITH_ITS_TAB = false;
+    invariants = [Worker::a_cause_is_so];
+    expect = invariant(Worker::a_cause_is_so);
+}
+
+// ─── Witnesses ───────────────────────────────────────────────────────────────
+
+model a_prompt_is_taken_after_a_failure {
+    ..upkeep;
+    invariants = [Worker::no_prompt_is_taken_after_a_failure];
+    expect = invariant(Worker::no_prompt_is_taken_after_a_failure);
+}
+
+model a_failure_waits_while_another_is_read {
+    ..upkeep;
+    invariants = [Worker::no_failure_waits_while_another_is_read];
+    expect = invariant(Worker::no_failure_waits_while_another_is_read);
+}
+
+model a_turn_outlasts_a_park {
+    ..upkeep;
+    invariants = [Worker::no_turn_outlasts_a_park];
+    expect = invariant(Worker::no_turn_outlasts_a_park);
+}
+
+// ─── Drives ──────────────────────────────────────────────────────────────────
+
+test upkeep_drive {
+    model = upkeep;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/parking-driver.mjs";
+    args = ["upkeep"];
+    seeds = 512;
+    steps = 40;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+// Each of these breaks one rule in the shipped code as it loads (packages/ono-otp/drive/parking-mutations.mjs), and is held against the model
+// with the same rule broken. So the code has to follow that model until just what the rule is for fails.
+
+test shipped_a_turn_during_a_park_has_no_clock {
+    ..upkeep_drive;
+    model = a_turn_during_a_park_has_no_clock;
+    args = ["upkeep", "a_turn_during_a_park_has_no_clock"];
+    coverage = partial;
+    expect = invariant(Worker::an_open_turn_is_timed);
+}
+
+test shipped_a_park_hides_a_turn {
+    ..upkeep_drive;
+    model = a_park_hides_a_turn;
+    args = ["upkeep", "a_park_hides_a_turn"];
+    coverage = partial;
+    expect = invariant(Worker::a_prompt_behind_a_turn_is_not_stuck);
+}
+
+test shipped_a_failed_resume_waits_for_the_next_input {
+    ..upkeep_drive;
+    model = a_failed_resume_waits_for_the_next_input;
+    args = ["upkeep", "a_failed_resume_waits_for_the_next_input"];
+    coverage = partial;
+    expect = invariant(Worker::a_ready_lead_hears_of_a_failure);
+}
+
+test shipped_a_failed_prompt_is_still_stuck {
+    ..upkeep_drive;
+    model = a_failed_prompt_is_still_stuck;
+    args = ["upkeep", "a_failed_prompt_is_still_stuck"];
+    coverage = partial;
+    expect = invariant(Worker::only_what_waits_is_stuck);
+}
+
+test shipped_a_closed_tab_leaves_its_composer {
+    ..upkeep_drive;
+    model = a_closed_tab_leaves_its_composer;
+    args = ["upkeep", "a_closed_tab_leaves_its_composer"];
+    coverage = partial;
+    expect = invariant(Worker::no_composer_without_a_tab);
+}
+
+test shipped_a_late_report_shuts_a_tab_that_is_gone {
+    ..upkeep_drive;
+    model = a_late_report_shuts_a_tab_that_is_gone;
+    args = ["upkeep", "a_late_report_shuts_a_tab_that_is_gone"];
+    coverage = partial;
+    expect = invariant(Worker::no_composer_without_a_tab);
+}
+
+test shipped_a_new_tab_is_stuck_at_the_old_composer {
+    ..upkeep_drive;
+    model = a_new_tab_is_stuck_at_the_old_composer;
+    args = ["upkeep", "a_new_tab_is_stuck_at_the_old_composer"];
+    coverage = partial;
+    expect = invariant(Worker::a_cause_is_so);
+}
