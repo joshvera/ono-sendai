@@ -2,28 +2,9 @@
 // effect-scoped waits for agents_delete/agents_configure, replay waits for agents_adopt/agents_wake/agents_create,
 // tab matching, and Option A 30 s bounded-wait semantics.
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 import { breaking } from "./support/breaking.mjs";
 import { acknowledged, bundled, eventually, team, tokenOf, Worker } from "./support/worker.mjs";
-
-const listWorkerTmp = () => new Set(readdirSync(tmpdir()).filter(name => name.startsWith("ono-worker-")));
-
-/** Cleans up any leaked ono-worker-* dir if Worker.start throws partway through boot before t.after runs. */
-async function startClean(fn) {
-  const before = listWorkerTmp();
-  try {
-    return await fn();
-  } catch (error) {
-    for (const name of listWorkerTmp()) {
-      if (!before.has(name)) await rm(join(tmpdir(), name), { recursive: true, force: true }).catch(() => {});
-    }
-    throw error;
-  }
-}
 
 const raceTimeout = (promise, ms) => Promise.race([
   promise.then(value => ({ settled: true, value })),
@@ -35,7 +16,7 @@ const isOffered = (cloud, session) => eventually(async () =>
   (await offered(cloud)).find(({ id }) => id.endsWith(`:${session}`)), `${session} on the list`);
 
 test("ended agents_delete (archive) answers immediately while an earlier live delete is pending and ignores its failure", async t => {
-  const { worker: cloud, onod, project, boss, crew: [member] } = await startClean(() => team(t, 1));
+  const { worker: cloud, onod, project, boss, crew: [member] } = await team(t, 1);
   await cloud.tool("projects_update", { projectId: project.id, workerRoles: { build: "Build" } });
   await cloud.asViewer("projects_role", { projectId: project.id, role: "build", session: member.agentId });
   onod.answers = false;
@@ -77,7 +58,7 @@ test("ended agents_delete (archive) answers immediately while an earlier live de
 });
 
 test("ended agents_delete (erase) answers immediately while an earlier live delete is pending and ignores its failure", async t => {
-  const { worker: cloud, onod, project, boss, crew: [member] } = await startClean(() => team(t, 1));
+  const { worker: cloud, onod, project, boss, crew: [member] } = await team(t, 1);
   await cloud.tool("projects_update", { projectId: project.id, workerRoles: { build: "Build" } });
   await cloud.asViewer("projects_role", { projectId: project.id, role: "build", session: member.agentId });
   onod.answers = false;
@@ -110,7 +91,7 @@ test("ended agents_delete (erase) answers immediately while an earlier live dele
 });
 
 test("overlapping live deletes isolate by emitted request and live erase after ended does not trigger adoption error", async t => {
-  const { worker: cloud, onod, project, crew: [m1, m2] } = await startClean(() => team(t, 2));
+  const { worker: cloud, onod, project, crew: [m1, m2] } = await team(t, 2);
   await cloud.tool("projects_update", { projectId: project.id, workerRoles: { build: "Build" } });
   await cloud.asViewer("projects_role", { projectId: project.id, role: "build", session: m1.agentId });
   onod.answers = false;
@@ -148,7 +129,7 @@ test("overlapping live deletes isolate by emitted request and live erase after e
 });
 
 test("agents_adopt, agents_wake, and agents_create replays join in-flight waits for both ok and failed", async t => {
-  const { worker: cloud, onod, project, crew: [endedWorker] } = await startClean(() => team(t, 1));
+  const { worker: cloud, onod, project, crew: [endedWorker] } = await team(t, 1);
   endedWorker.end("normal", false);
   await acknowledged(onod);
   const guest = onod.start("s1", "Guest");
@@ -229,7 +210,7 @@ test("agents_adopt, agents_wake, and agents_create replays join in-flight waits 
 });
 
 test("overlapping live agents_configure calls isolate by emitted request", async t => {
-  const { worker: cloud, onod, crew: [member] } = await startClean(() => team(t, 1));
+  const { worker: cloud, onod, crew: [member] } = await team(t, 1);
   onod.answers = false;
 
   const cfg1 = cloud.rpc("tools/call", { name: "agents_configure", arguments: { agentId: member.agentId, thinkingLevel: "low" } });
@@ -262,7 +243,7 @@ test("Option A bounded wait keeps pending commands on timeout and late delete fa
   const shortWait = await bundled("../../src/index.ts", [
     breaking("short HOST_WAIT_MS", ["ono-worker/src/otp.ts", "const HOST_WAIT_MS = 30_000;", "const HOST_WAIT_MS = 120;"]),
   ]);
-  const { worker: cloud, onod, project, boss, crew: [m1, m2] } = await startClean(() => team(t, 2, { script: shortWait }));
+  const { worker: cloud, onod, project, boss, crew: [m1, m2] } = await team(t, 2, { script: shortWait });
   await cloud.tool("projects_update", { projectId: project.id, workerRoles: { build: "Build", qa: "QA" } });
   await cloud.asViewer("projects_role", { projectId: project.id, role: "build", session: m1.agentId });
   await cloud.asViewer("projects_role", { projectId: project.id, role: "qa", session: m2.agentId });

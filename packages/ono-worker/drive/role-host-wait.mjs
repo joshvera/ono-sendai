@@ -2,10 +2,7 @@
 // Runs real AccountOtp, Account, Machine, Store, ono-otp, and ono-mcp in workerd with SQLite storage and
 // deterministic HOST_WAIT_MS timeout stepping. Never copies outcomes from the model.
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { addTab } from "ono-otp/tabs";
 import { empty } from "ono-otp/transition";
@@ -216,8 +213,6 @@ if (fault && !FAULTS[fault]) throw new Error(`unknown fault: ${fault}`);
 const edits = [...TIMER_HOOKS, ...(fault ? FAULTS[fault] : [])];
 const script = await bundled("../../src/index.ts", [patchSources(fault ?? suite, edits)]);
 
-// Guarantee partial-boot cleanup without editing test/support/worker.mjs.
-const listWorkerTmp = () => new Set(readdirSync(tmpdir()).filter(name => name.startsWith("ono-worker-")));
 const cleanups = [];
 async function closeAll() {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup().catch(() => {});
@@ -228,16 +223,8 @@ process.on("SIGTERM", async () => { await closeAll(); process.exit(143); });
 let cloud = null;
 async function ensureWorker() {
   if (cloud) return cloud;
-  const before = listWorkerTmp();
-  try {
-    cloud = await Worker.start({ after: cb => cleanups.push(cb) }, { access: ACCESS, script });
-    return cloud;
-  } catch (error) {
-    for (const name of listWorkerTmp()) {
-      if (!before.has(name)) await rm(join(tmpdir(), name), { recursive: true, force: true }).catch(() => {});
-    }
-    throw error;
-  }
+  cloud = await Worker.start({ after: cb => cleanups.push(cb) }, { access: ACCESS, script });
+  return cloud;
 }
 
 async function resetTimers(account) {
