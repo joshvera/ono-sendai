@@ -16,6 +16,7 @@ const make = model === "supervision" || model === "once" ? (await import("./supe
   : model.startsWith("inbox_") ? await import("./inbox.mjs").then(({ inbox }) => () => inbox(model))
   : model === "telling" || model === "room" ? await import(`./${model}.mjs`).then(found => found[model])
   : model === "one_copy" ? (await import("./copies.mjs")).oneCopy
+  : model === "role_deletes" ? (await import("./role-deletes.mjs")).roleDeletes
   : model === "role_instructions" ? await import("./role-instructions.mjs").then(({ roleInstructions }) => () => roleInstructions({ texts: 2 }))
   : model === "custom_worker_roles" ? await import("./custom-worker-roles.mjs").then(({ customWorkerRoles }) => customWorkerRoles)
   : model.startsWith("from_above") ? await import("./from-above.mjs").then(({ fromAbove }) => () => fromAbove(model === "from_above_repeat"))

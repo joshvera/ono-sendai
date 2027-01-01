@@ -67,6 +67,7 @@ export const drives = [
   "specs/report-status.spock",
   "specs/report-tool.spock",
   "specs/rex-answers.spock",
+  "specs/role-change-otp.spock",
   "specs/role-instructions.spock",
   "specs/role-timer.spock",
   "specs/run-watch.spock",

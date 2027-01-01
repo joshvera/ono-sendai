@@ -16,7 +16,7 @@ export const mutations = {
   anybody_can_promote: ["projects", "checkChange(draft, projectId, ORCHESTRATOR, id)", "undefined"],
   anybody_can_bind: ["projects", "checkChange(draft, projectId, role, targetId)", "undefined"],
   anybody_can_move: ["projects", "checkRemoval(draft, source, id)", "undefined"],
-  first_failure_restores_roles: ["host", 'if (other.command.name === "agents_delete" && workerOfCommand(other) === worker) return undefined;', ""],
+  first_failure_restores_roles: ["host", 'if (other.command.name === "agents_delete" && workerOfCommand(other) === worker) {\n            settleDeletes(draft, worker);\n            return undefined;\n          }', ""],
   anybody_can_delete: ["agents", "checkRemoval(draft, project, agentId)", "undefined"],
   anybody_can_archive: ["projects", "checkRemoval(draft, old)", "undefined"],
   // mailbox.spock
@@ -386,10 +386,100 @@ Object.assign(mutations, {
   trouble_waits_with_young_completions: ["wakes", "const isYoung = (unit: Unit, now: number) =>", "const isYoung = (unit: Unit, now: number) => (unit.report !== undefined && unit.report.state !== \"done\" && unit.mail.createdAt + GATHER > now) ||"],
 });
 
+Object.assign(mutations, {
+  // specs/role-change-otp.spock (part 1: deletes)
+  shipped: [
+    [
+      "host",
+      '        // A successful archive also keeps the session suspended until its end, and archived until no other delete is open.\n        if (target.ended && command.args.mode === "erase") {\n          erase(draft, worker);\n        } else {\n          draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(request, { ...pending, confirmed: true });\n        }\n        settleDeletes(draft, worker);',
+      '        // A successful archive also keeps the session suspended until its end.\n        if (!target.ended) {\n          draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(request, { ...pending, confirmed: true });\n        } else if (command.args.mode === "erase") erase(draft, worker);',
+    ],
+    [
+      "host",
+      "  if (!deletes.some(({ confirmed }) => !confirmed) || deletes.some(({ confirmed }) => confirmed)) return;",
+      "  return;",
+    ],
+    [
+      "host",
+      'export function eraseEnded(draft: Draft, session: string): void {\n  const erases = deletesOf(draft, session).some(({ confirmed, command }) => confirmed && command.args.mode === "erase");\n  if (erases) erase(draft, session);\n  settleDeletes(draft, session);\n}',
+      'export function eraseEnded(draft: Draft, session: string): void {\n  for (const pending of draft.next.pendingHostCommands.values()) {\n    if (workerOfCommand(pending) !== session || pending.command.name !== "agents_delete") continue;\n    if (pending.confirmed) {\n      draft.next.pendingHostCommands = without(draft.next.pendingHostCommands, pending.request);\n      if (pending.command.args.mode === "erase") erase(draft, session);\n    }\n  }\n}',
+    ],
+    [
+      "agents",
+      '  if (session.ended) {\n    if (mode === "erase") {\n      erase(draft, agentId);\n      settleDeletes(draft, agentId);\n    } else archiveEnded(draft, session, request);\n    return undefined;\n  }',
+      '  if (session.ended) {\n    if (mode === "erase") erase(draft, agentId);\n    else draft.session(agentId, { archived: true });\n    return undefined;\n  }',
+    ],
+  ],
+  forgets_at_end: [
+    "host",
+    "  if (erases) erase(draft, session);\n  settleDeletes(draft, session);",
+    "  if (erases) erase(draft, session);\n  for (const pending of deletesOf(draft, session)) if (pending.confirmed) draft.next.pendingHostCommands = without(draft.next.pendingHostCommands, pending.request);",
+  ],
+  forgets_after_end: [
+    "host",
+    "        } else {\n          draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(request, { ...pending, confirmed: true });\n        }",
+    "        } else if (!target.ended) {\n          draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(request, { ...pending, confirmed: true });\n        }",
+  ],
+  forgets_by_hand: [
+    "host",
+    "  if (!deletes.some(({ confirmed }) => !confirmed) || deletes.some(({ confirmed }) => confirmed)) return;",
+    "  return;",
+  ],
+  second_answer_counts: [
+    "host",
+    "if (!pending || pending.confirmed || pending.session !== session) return undefined;",
+    'if (!pending || (pending.confirmed && result.type === "ok") || pending.session !== session) return undefined;',
+  ],
+  first_failure_restores: [
+    "host",
+    'if (other.command.name === "agents_delete" && workerOfCommand(other) === worker) {',
+    'if (other.command.name === "agents_delete" && workerOfCommand(other) === worker && other.confirmed) {',
+  ],
+  never_restores: [
+    "host",
+    "        draft.session(worker, { archived: false });",
+    "        void worker;",
+  ],
+  never_restores_ended: [
+    "host",
+    "        draft.session(worker, { archived: false });",
+    "        if (!draft.next.sessions.get(worker)?.ended) draft.session(worker, { archived: false });",
+  ],
+  erases_unconfirmed: [
+    "host",
+    'confirmed && command.args.mode === "erase"',
+    'command.args.mode === "erase"',
+  ],
+  archive_erases: [
+    "host",
+    'confirmed && command.args.mode === "erase"',
+    "confirmed",
+  ],
+  loses_erase: [
+    "host",
+    'if (target.ended && command.args.mode === "erase") {',
+    'if (false && target.ended && command.args.mode === "erase") {',
+  ],
+  archive_strips_last: [
+    "host",
+    "  draft.session(session.id, { archived: true });",
+    '  draft.session(session.id, { archived: true });\n  const p = draft.next.projects.get(session.assignment.projectId ?? "");\n  if (p) setProject(draft, stripped(p, session.id));',
+  ],
+  certain_lingers: [
+    "host",
+    "    if (pending.confirmed) draft.next.pendingHostCommands = without(draft.next.pendingHostCommands, pending.request);",
+    "    void pending;",
+  ],
+});
+
 export function breakRule(name) {
   const mutation = mutations[name];
   if (!mutation) throw new Error(`unknown mutation ${name}`);
-  patch(name, mutation);
+  if (Array.isArray(mutation[0])) {
+    for (const entry of mutation) patch(name, entry);
+  } else {
+    patch(name, mutation);
+  }
 }
 
 /** The spec's wakes have room for one worker or two, and a mailbox of eight would take too many steps to fill. */

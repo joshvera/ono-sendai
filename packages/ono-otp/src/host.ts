@@ -1,5 +1,5 @@
 import type {
-  ActiveHold, AttemptState, Clear, DeliveryResult, FoundAgent, Host, HostCommand, HostReport, Input, OwnFeature, Settle, State, Stop, Unresolved,
+  ActiveHold, AttemptState, Clear, Command, DeliveryResult, FoundAgent, Host, HostCommand, HostReport, Input, OwnFeature, Session, Settle, State, Stop, Unresolved,
 } from "./contract";
 import { notFound, sameKey, without, type Draft, type Refusal } from "#otp/draft";
 import { givenBack, rolesStoredFor, stripped } from "#otp/holders";
@@ -11,7 +11,7 @@ import { end, setProject, tell } from "#otp/roles";
 import { settleDoubt } from "#otp/runs";
 import * as silence from "#otp/silence";
 import * as stuck from "#otp/stuck";
-import { dropTab, workerOfCommand } from "#otp/tabs";
+import { dropTab, tabOf, workerOfCommand } from "#otp/tabs";
 import * as waiting from "#otp/waiting";
 
 // ─── Answers to deliveries ───────────────────────────────────────────────────
@@ -313,18 +313,27 @@ function hostResult(draft: Draft, input: Extract<HostReport, { type: "host_resul
         // Several calls can be closing the same session. Only the last failure can
         // restore its roles or make it eligible for a role that a pending erase would wipe.
         for (const other of draft.next.pendingHostCommands.values()) {
-          if (other.command.name === "agents_delete" && workerOfCommand(other) === worker) return undefined;
+          if (other.command.name === "agents_delete" && workerOfCommand(other) === worker) {
+            settleDeletes(draft, worker);
+            return undefined;
+          }
         }
         draft.session(worker, { archived: false });
         tell(draft, worker);
         silence.renew(draft, worker);
       } else {
         const target = draft.next.sessions.get(worker);
-        if (!target) return undefined;
-        // A successful archive also keeps the session suspended until its end.
-        if (!target.ended) {
+        if (!target) {
+          settleDeletes(draft, worker);
+          return undefined;
+        }
+        // A successful archive also keeps the session suspended until its end, and archived until no other delete is open.
+        if (target.ended && command.args.mode === "erase") {
+          erase(draft, worker);
+        } else {
           draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(request, { ...pending, confirmed: true });
-        } else if (command.args.mode === "erase") erase(draft, worker);
+        }
+        settleDeletes(draft, worker);
       }
       return undefined;
     case "agents_configure":
@@ -360,15 +369,50 @@ export function erase(draft: Draft, session: string): void {
   draft.next.pendingConfirmations = draft.next.pendingConfirmations.filter(key => key.session !== session);
 }
 
+type PendingCommand = State["pendingHostCommands"] extends ReadonlyMap<string, infer V> ? V : never;
+type PendingDelete = PendingCommand & { command: Extract<Command, { name: "agents_delete" }> };
+
+function deletesOf(draft: Draft, session: string): PendingDelete[] {
+  return [...draft.next.pendingHostCommands.values()].filter(
+    (pending): pending is PendingDelete =>
+      pending.command.name === "agents_delete" && workerOfCommand(pending) === session,
+  );
+}
+
+/** Forget confirmed deletes once the session has ended and no unanswered delete can still fail. */
+export function settleDeletes(draft: Draft, session: string): void {
+  const target = draft.next.sessions.get(session);
+  if (target && !target.ended) return;
+  const deletes = deletesOf(draft, session);
+  if (deletes.some(({ confirmed }) => !confirmed)) return;
+  for (const pending of deletes) {
+    if (pending.confirmed) draft.next.pendingHostCommands = without(draft.next.pendingHostCommands, pending.request);
+  }
+}
+
+/** Remember a manual archive of an ended session only while an unanswered delete could still undo it. */
+export function archiveEnded(draft: Draft, session: Session, request: Extract<Command, { name: "agents_delete" }>): void {
+  draft.session(session.id, { archived: true });
+  const deletes = deletesOf(draft, session.id);
+  if (!deletes.some(({ confirmed }) => !confirmed) || deletes.some(({ confirmed }) => confirmed)) return;
+  const tab = tabOf(session);
+  const id = draft.id("request");
+  draft.next.pendingHostCommands = new Map(draft.next.pendingHostCommands).set(id, {
+    type: "host_command",
+    request: id,
+    host: session.host,
+    session: tab,
+    ...(session.id !== tab && { worker: session.id }),
+    command: request,
+    confirmed: true,
+  });
+}
+
 /** Consume successful deletes once the final signals have been stored. */
 export function eraseEnded(draft: Draft, session: string): void {
-  for (const pending of draft.next.pendingHostCommands.values()) {
-    if (workerOfCommand(pending) !== session || pending.command.name !== "agents_delete") continue;
-    if (pending.confirmed) {
-      draft.next.pendingHostCommands = without(draft.next.pendingHostCommands, pending.request);
-      if (pending.command.args.mode === "erase") erase(draft, session);
-    }
-  }
+  const erases = deletesOf(draft, session).some(({ confirmed, command }) => confirmed && command.args.mode === "erase");
+  if (erases) erase(draft, session);
+  settleDeletes(draft, session);
 }
 
 // ─── Connections and time ────────────────────────────────────────────────────
