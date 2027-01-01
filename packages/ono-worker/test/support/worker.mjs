@@ -75,21 +75,27 @@ export class Worker {
   asked = [];
 
   /** speed: how many seconds pass for the worker in each real one. See fast.mjs. */
-  static async start(t, { cfAccess = CF_ACCESS, speed = null, access = ACCESS, script = shipped } = {}) {
+  static async start(
+    t,
+    { cfAccess = CF_ACCESS, speed = null, access = ACCESS, script = shipped, createMiniflare = options => new Miniflare(options) } = {},
+  ) {
     const worker = new Worker();
     worker.#cfAccess = cfAccess;
     worker.#access = access;
     worker.#script = script;
+    worker.#createMiniflare = createMiniflare;
     if (speed !== null) {
       worker.#script = await bundled("./fast.mjs");
       worker.#clock = JSON.stringify({ start: Date.now(), speed });
     }
     worker.directory = await mkdtemp(join(tmpdir(), "ono-worker-"));
-    await worker.#boot();
-    t.after(async () => {
-      await worker.#flare.dispose();
-      await rm(worker.directory, { recursive: true, force: true });
-    });
+    t.after(() => worker.#cleanup());
+    try {
+      await worker.#boot();
+    } catch (error) {
+      await worker.#cleanup({ quiet: true });
+      throw error;
+    }
     return worker;
   }
 
@@ -97,11 +103,35 @@ export class Worker {
   #cfAccess;
   #access = ACCESS;
   #script = shipped;
+  #createMiniflare = options => new Miniflare(options);
   #clock = null;
   #calls = 0;
 
+  async #cleanup({ quiet = false } = {}) {
+    const flare = this.#flare;
+    this.#flare = undefined;
+    const directory = this.directory;
+    this.directory = undefined;
+    let failure;
+    if (flare) {
+      try {
+        await flare.dispose();
+      } catch (error) {
+        failure = error;
+      }
+    }
+    if (directory) {
+      try {
+        await rm(directory, { recursive: true, force: true });
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    if (!quiet && failure !== undefined) throw failure;
+  }
+
   async #boot() {
-    this.#flare = new Miniflare({
+    this.#flare = this.#createMiniflare({
       resourcePersistencePath: this.directory,
       unsafeInspectDurableObjects: true,
       workers: [{ config: {
@@ -129,8 +159,23 @@ export class Worker {
 
   /** The process is gone, with every connection. Only what is on disk comes back. */
   async restart() {
-    await this.#flare.dispose();
-    await this.#boot();
+    const old = this.#flare;
+    this.#flare = undefined;
+    if (old) await old.dispose();
+    try {
+      await this.#boot();
+    } catch (error) {
+      const failed = this.#flare;
+      this.#flare = undefined;
+      if (failed) {
+        try {
+          await failed.dispose();
+        } catch {
+          // Preserve the original boot error; registered teardown removes this.directory.
+        }
+      }
+      throw error;
+    }
   }
 
   /** The object leaves memory. Its connections stay open. */
