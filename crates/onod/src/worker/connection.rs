@@ -205,6 +205,7 @@ fn dial(link: &Link) -> io::Result<TcpStream> {
 /// What the threads of one connection share.
 struct Connection {
     shared: Arc<Shared>,
+    epoch: u64,
     open: AtomicBool,
     outgoing: Mutex<Outgoing>,
     /// By session, the commands that wait for the one that is being carried out.
@@ -237,6 +238,9 @@ impl Connection {
             if let Some(answer) = answer {
                 outgoing.add(engine.log(), answer.into());
             }
+            if !outgoing.is_empty() {
+                self.shared.mark_outgoing_dirty();
+            }
             Ok(())
         })
     }
@@ -248,7 +252,11 @@ impl Connection {
         if !is_hello && self.outgoing().awaits_hello() {
             change(&self.shared, |engine| {
                 engine.worker_is_older();
-                self.outgoing().not_greeted(engine);
+                let mut outgoing = self.outgoing();
+                outgoing.not_greeted(engine);
+                if !outgoing.is_empty() {
+                    self.shared.mark_outgoing_dirty();
+                }
                 Ok(())
             })?;
         }
@@ -273,6 +281,9 @@ impl Connection {
                 engine.worker_takes_inbox(&features);
                 engine.worker_takes_lookups(features.iter().any(|f| f == "lookups"));
                 self.outgoing().greeted(engine, &features);
+                if !self.outgoing().is_empty() {
+                    self.shared.mark_outgoing_dirty();
+                }
                 Ok(())
             }),
             WorkerMessage::AdoptResult { request, error } => change(&self.shared, |engine| {
@@ -382,6 +393,7 @@ impl Connection {
                 }
             },
         };
+        self.shared.note_inbox_enqueued();
         orders.send(heard).map_err(|_| End::Stopping)
     }
 
@@ -490,13 +502,16 @@ pub(super) fn serve(
             worker: link.worker.to_string(),
             host: link.host.to_string(),
         });
-        Ok(Outgoing::begin(engine, link))
+        let outgoing = Outgoing::begin(engine, link);
+        let epoch = shared.begin_connection(outgoing.is_empty());
+        Ok((epoch, outgoing))
     });
-    let Ok(outgoing) = begun else {
+    let Ok((epoch, outgoing)) = begun else {
         return End::Stopping;
     };
     let connection = Arc::new(Connection {
         shared: Arc::clone(shared),
+        epoch,
         open: AtomicBool::new(true),
         outgoing: Mutex::new(outgoing),
         waiting: Mutex::default(),
@@ -509,7 +524,9 @@ pub(super) fn serve(
             while let Ok(heard) = inbox.recv()
                 && connection.is_open()
             {
-                if connection.take(&state, heard).is_err() {
+                let result = connection.take(&state, heard);
+                connection.shared.note_inbox_handled();
+                if result.is_err() {
                     return;
                 }
             }
@@ -553,12 +570,16 @@ fn talk(
     let mut activity = Activity::default();
     loop {
         drain(woken);
+        let flush_seq = connection.shared.flush_wanted();
         let Ok(mut engine) = connection.shared.engine() else {
             return End::Stopping;
         };
         let at_work = {
             let mut outgoing = connection.outgoing();
             outgoing.add_news(&mut engine);
+            if !outgoing.is_empty() {
+                connection.shared.mark_outgoing_dirty();
+            }
             let is_due = outgoing.tells_activity() && activity.is_due(SystemClock.since_boot_ms());
             is_due.then(|| outgoing.at_work(engine.log()))
         };
@@ -569,7 +590,11 @@ fn talk(
             let Ok(_engine) = connection.shared.engine() else {
                 return End::Stopping;
             };
-            connection.outgoing().add_activity(news);
+            let mut outgoing = connection.outgoing();
+            outgoing.add_activity(news);
+            if !outgoing.is_empty() {
+                connection.shared.mark_outgoing_dirty();
+            }
         }
         if looked.elapsed() >= LOOK_AGAIN {
             looked = Instant::now();
@@ -591,6 +616,13 @@ fn talk(
             Ok(blocked) => blocked,
             Err(reason) => return End::Lost(reason),
         };
+        if !blocked && flush_seq != 0 {
+            connection
+                .shared
+                .note_flushed(connection.epoch, flush_seq, || {
+                    connection.outgoing().is_empty()
+                });
+        }
         match socket.hear(|text| connection.pass_on(text, orders)) {
             Ok(true) => pulse.heard(),
             Ok(false) => {}
@@ -674,6 +706,7 @@ pub fn drive_say_with(
     }
     let connection = Connection {
         shared: Arc::new(shared),
+        epoch: 0,
         open: AtomicBool::new(true),
         outgoing: Mutex::new(outgoing),
         waiting: Mutex::default(),
@@ -781,6 +814,7 @@ mod tests {
         let shared = Arc::new(shared);
         let connection = |open| Connection {
             shared: Arc::clone(&shared),
+            epoch: 0,
             open: AtomicBool::new(open),
             outgoing: Mutex::default(),
             waiting: Mutex::default(),
@@ -828,6 +862,7 @@ mod tests {
         let connection = || {
             Arc::new(Connection {
                 shared: Arc::clone(&shared),
+                epoch: 0,
                 open: AtomicBool::new(true),
                 outgoing: Mutex::default(),
                 waiting: Mutex::default(),

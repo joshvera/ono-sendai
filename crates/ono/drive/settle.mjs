@@ -166,7 +166,10 @@ async function begin() {
     switch (message.type) {
       case "started": place = message; return;
       case "connected": ({ features, generation } = message); isOpen = true; order("connected"); return;
-      case "drained": drained = message.mark; return;
+      case "drained": if (message.generation === generation) drained = message.mark; return;
+      case "drain_failed":
+        if (message.generation === generation) fails(new Error(`drain ${message.mark} failed (gen ${message.generation}): ${message.reason}`));
+        return;
       case "ready": isConnected = true; return;
       case "greeted": isGreeted = true; return;
       case "ticked": hasTicked = true; return;
@@ -224,7 +227,7 @@ async function begin() {
   const findStray = async () => {
     if (link === "Down") return;
     const mark = ++lastMark;
-    order("drain", { mark });
+    order("drain", { mark, generation });
     await shown("all that onod had to send", () => drained === mark);
     for (const call of calls.values()) questionFor(call);
     for (const question of questions.filter(({ asked, isClaimed }) => asked.type === "decide" && !isClaimed)) {
@@ -337,25 +340,37 @@ async function begin() {
   };
 
   // ─── The wire ───
+  const closeWire = () => {
+    const old = wire;
+    wire = null;
+    answers.clear();
+    try { old?.close(); } catch {}
+  };
   /** The tabs hear what is about them. The rest waits here until a step lets it through. */
   const plugIn = async () => {
+    answers.clear();
     const { status, socket } = await worker.socket("mac", tokenOf(account, "host", "mac"), features);
     if (status !== 101) throw new Error("the worker refused onod: " + status);
     socket.accept();
+    wire = socket;
     socket.addEventListener("message", ({ data }) => {
+      if (socket !== wire) return;
       const message = JSON.parse(data);
       if (message.type === "hello") hello = message;
       if (message.type === "unresolved_list" || message.type === "decide_result") answers.set(message.request, message);
     });
-    wire = socket;
     tabs.connected(socket);
     await eventually(() => hello !== null, "the worker's hello");
   };
   let wire = null;
   const tell = message => order("tell", { text: JSON.stringify(message) });
   const toWorker = async question => {
+    const { request } = question.asked;
+    answers.delete(request);
     wire.send(JSON.stringify(question.asked));
-    question.answer = await eventually(() => answers.get(question.asked.request), "the worker's answer");
+    const answer = await eventually(() => answers.get(request), "the worker's answer");
+    answers.delete(request);
+    question.answer = answer;
   };
   const greet = async () => {
     const known = version === "New" ? hello.features : hello.features.filter(feature => feature !== "settle");
@@ -629,6 +644,7 @@ async function begin() {
       questions = [];
       order("break");
       tabs.disconnect();
+      closeWire();
       // onod has noticed it by then.
       await eventually(() => !isConnected, "the connection to break", 10_000);
       await settlesDown("what those are told who had a question");
@@ -737,6 +753,7 @@ async function begin() {
       }
       run = null;
       tabs.disconnect();
+      closeWire();
       if (children.size) throw new Error(children.size + " ono settle still run");
     },
   };

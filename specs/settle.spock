@@ -2425,9 +2425,11 @@ type Gap =
     | ExitsEarly
     | LosesTheAnswer
     | IsNotCheckedAgain
+    | TwoUnaskedDecisions
+    | CollidingStray
 
 struct Gaps {
-    gaps: 0..=5,
+    gaps: 0..=7,
     last: Option<Gap>,
 }
 
@@ -2436,12 +2438,16 @@ impl Gaps {
         Gaps { gaps: 0, last: None }
     }
 
-    fn nth(n: 0..=5) -> Option<Gap> {
+    fn nth(n: 0..=7) -> Option<Gap> {
         if n == 0 { Some(NeverConnects) } else {
             if n == 1 { Some(OnlyStaleLooks) } else {
                 if n == 2 { Some(ExitsEarly) } else {
                     if n == 3 { Some(LosesTheAnswer) } else {
-                        if n == 4 { Some(IsNotCheckedAgain) } else { None }
+                        if n == 4 { Some(IsNotCheckedAgain) } else {
+                            if n == 5 { Some(TwoUnaskedDecisions) } else {
+                                if n == 6 { Some(CollidingStray) } else { None }
+                            }
+                        }
                     }
                 }
             }
@@ -2462,7 +2468,7 @@ impl Gaps {
     }
 
     fn not_all_have_failed(self) -> Bool {
-        self.gaps < 5
+        self.gaps < 7
     }
 }
 
@@ -3610,7 +3616,7 @@ test missing_evidence_drive {
     entry = "crates/ono/drive/settle-gaps.mjs";
     args = [];
     seeds = 1;
-    steps = 5;
+    steps = 7;
     coverage = strict;
     disabled_every = 0;
 }
@@ -3640,12 +3646,66 @@ test given_up_drive {
 }
 
 // By chance, no seed of given_up_drive comes to worker_hears_a_stray.
+// State omits 8 ghost invariant fields from snapshots, so coverage stays partial
+// (all 6/6 actions are verified in drive output).
 test stray_decision_drive {
     ..given_up_drive;
     model = stray_decision;
     seeds = 1;
     steps = 6;
     disabled_every = 0;
+}
+
+// Reconnect, hello_comes (no waited-on decide), then immediate connection_breaks.
+test stray_before_disconnect_drive {
+    ..run_drive;
+    model = stray_before_disconnect;
+    args = ["driven_run"];
+    seeds = 1;
+    steps = 4;
+    disabled_every = 0;
+}
+
+test an_independent_stray_is_posed_in_engine_matches_before {
+    ..stray_before_disconnect_drive;
+    args = ["driven_run", "an_independent_stray_is_posed_in_engine"];
+    steps = 2;
+    coverage = partial;
+}
+
+test an_independent_stray_is_posed_in_engine {
+    ..an_independent_stray_is_posed_in_engine_matches_before;
+    steps = 3;
+    shrink = false;
+    expect = diverges;
+}
+
+test an_independent_stray_is_posed_in_engine_before_disconnect {
+    ..an_independent_stray_is_posed_in_engine_matches_before;
+    steps = 4;
+    shrink = false;
+    expect = diverges;
+}
+
+test an_independent_stray_is_queued_by_hands_matches_before {
+    ..stray_before_disconnect_drive;
+    args = ["driven_run", "an_independent_stray_is_queued_by_hands"];
+    steps = 2;
+    coverage = partial;
+}
+
+test an_independent_stray_is_queued_by_hands {
+    ..an_independent_stray_is_queued_by_hands_matches_before;
+    steps = 3;
+    shrink = false;
+    expect = diverges;
+}
+
+test an_independent_stray_is_queued_by_hands_before_disconnect {
+    ..an_independent_stray_is_queued_by_hands_matches_before;
+    steps = 4;
+    shrink = false;
+    expect = diverges;
 }
 
 test no_password_drive {

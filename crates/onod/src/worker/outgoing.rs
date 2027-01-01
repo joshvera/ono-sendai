@@ -337,6 +337,10 @@ impl Outgoing {
         self.queue.pop_front()
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
     /// The worker did not store an event. Returns what onod's own log should say.
     pub(super) fn refused(
         &mut self,

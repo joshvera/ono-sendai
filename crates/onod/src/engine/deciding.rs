@@ -169,6 +169,14 @@ impl Engine {
             .collect()
     }
 
+    /// Whether any posed question has not yet been drained to the worker connection.
+    pub(crate) fn has_unsent_questions(&self) -> bool {
+        self.questions
+            .posed
+            .values()
+            .any(|posed| !posed.is_sent && posed.told.is_none())
+    }
+
     pub(crate) fn tell(&mut self, request: &str, told: Result<Told, String>) {
         if let Some(posed) = self.questions.posed.get_mut(request) {
             posed.told.get_or_insert(told);
@@ -230,6 +238,33 @@ mod tests {
         engine.worker_gone();
         assert_eq!(engine.drain_questions(), []);
         assert!(matches!(engine.told(&request), Some(Err(_))));
+        drop(engine);
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn has_unsent_questions_tracks_posed_drained_and_ended_questions() {
+        let state = std::env::temp_dir().join(format!("onod-unsent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir(&state).unwrap();
+        let mut engine = Engine::open(settings(&state, &state.join("no-rex.sock"))).unwrap();
+        engine.worker_begins();
+        engine.worker_takes_decisions(true);
+        assert!(!engine.has_unsent_questions());
+        let session = "s".to_owned();
+        let _ = engine
+            .pose(Question::Prompts {
+                session: session.clone(),
+            })
+            .unwrap()
+            .unwrap();
+        assert!(engine.has_unsent_questions());
+        assert_eq!(engine.drain_questions().len(), 1);
+        assert!(!engine.has_unsent_questions());
+        let _ = engine.pose(Question::Prompts { session }).unwrap().unwrap();
+        assert!(engine.has_unsent_questions());
+        engine.worker_gone();
+        assert!(!engine.has_unsent_questions());
         drop(engine);
         std::fs::remove_dir_all(state).unwrap();
     }

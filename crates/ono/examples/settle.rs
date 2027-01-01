@@ -77,6 +77,9 @@ type Failure = Box<dyn std::error::Error>;
 const TOKEN: &str = "token-of-the-drive-0123456789-0123456789";
 /// How long onod may take to notice what has happened to its connection.
 const NOTICES: Duration = Duration::from_secs(10);
+/// Shared single-deadline budget for Stage 1 (PreDrain) + Stage 2 (wait_worker_flushed),
+/// strictly shorter than settle.mjs's 5 s WATCHDOG so real flush timeouts surface cleanly.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(4);
 
 fn main() -> Result<ExitCode, Failure> {
     let words: Vec<String> = std::env::args().skip(1).collect();
@@ -168,6 +171,7 @@ enum Order {
     /// Asks for "drained", once all that onod had to send by now has been said here.
     Drain {
         mark: u32,
+        generation: u32,
     },
     /// What an agent can send to onod's socket.
     Ask {
@@ -239,7 +243,7 @@ fn daemon() -> Result<ExitCode, Failure> {
                 say(&json!({"run": runs, "type": "greeted"}));
             }
             Order::Tell { text } => rig.gate.tell(text),
-            Order::Drain { mark } => rig.gate.orders(ToOnod::Drain { mark }),
+            Order::Drain { mark, generation } => rig.drain(runs, generation, mark),
             Order::Ask {
                 call,
                 settle,
@@ -420,6 +424,68 @@ impl Rig {
         });
         Ok(())
     }
+
+    /// 3-stage generation-scoped causal drain sharing one `DRAIN_TIMEOUT` deadline across
+    /// Stage 1 (PreDrain wire ping) and Stage 2 (hands inbox quiescence + talk() flush).
+    fn drain(&self, run: u32, generation: u32, mark: u32) {
+        let fail = |reason: String| {
+            say(&json!({
+                "run": run,
+                "type": "drain_failed",
+                "generation": generation,
+                "mark": mark,
+                "reason": reason,
+            }));
+        };
+        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        if self.gate.current_generation() != Some(generation) {
+            fail("connection generation changed or closed before drain".into());
+            return;
+        }
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if !self
+            .gate
+            .orders_for(generation, ToOnod::PreDrain { mark, ack: ack_tx })
+        {
+            fail("connection closed before pre-drain ping".into());
+            return;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        match ack_rx.recv_timeout(left) {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => {
+                fail(reason);
+                return;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                fail("pre-drain ping timed out".into());
+                return;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                fail("connection closed during pre-drain ping".into());
+                return;
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            fail("drain deadline expired before worker flush".into());
+            return;
+        }
+        match self.daemon.desk().wait_worker_flushed(left) {
+            Ok(true) => {}
+            Ok(false) => {
+                fail("worker disconnected or reconnected during flush".into());
+                return;
+            }
+            Err(error) => {
+                fail(format!("worker flush failed: {error}"));
+                return;
+            }
+        }
+        if !self.gate.orders_for(generation, ToOnod::PostDrain { mark }) {
+            fail("connection closed before post-drain wire ping".into());
+        }
+    }
 }
 
 /// Which request it is that onod looks at. Nobody infers that from who waits at the time.
@@ -483,13 +549,17 @@ struct Line {
 /// What goes out on the connection to onod.
 enum ToOnod {
     Text(String),
-    Drain { mark: u32 },
+    PreDrain {
+        mark: u32,
+        ack: Sender<Result<(), String>>,
+    },
+    PostDrain {
+        mark: u32,
+    },
 }
 
-/// onod takes the questions that it has, sends them, reads, and begins again. So whatever it took together with a question that was seen
-/// here is sent before it answers one ping. A question that came up alone, after onod last took them, needs another turn, and so the
-/// second ping. Should onod read both in one turn, such a question is seen at the next step.
-const ROUNDS: u8 = 2;
+const PRE_DRAIN_TAG: u8 = 0;
+const POST_DRAIN_TAG: u8 = 1;
 
 impl Gate {
     fn with<T>(&self, f: impl FnOnce(&mut Line) -> T) -> T {
@@ -509,6 +579,16 @@ impl Gate {
             let _ = stream.shutdown(Shutdown::Both);
         }
     }
+    fn clear_if(&self, generation: u32) {
+        self.with(|line| {
+            if line.generation == generation {
+                line.current = None;
+            }
+        });
+    }
+    fn current_generation(&self) -> Option<u32> {
+        self.with(|line| line.current.as_ref().map(|_| line.generation))
+    }
     fn tell(&self, text: String) {
         self.orders(ToOnod::Text(text));
     }
@@ -518,6 +598,16 @@ impl Gate {
                 let _ = orders.send(order);
             }
         });
+    }
+    fn orders_for(&self, generation: u32, order: ToOnod) -> bool {
+        self.with(|line| {
+            if line.generation != generation {
+                return false;
+            }
+            line.current
+                .as_ref()
+                .is_some_and(|(_, orders)| orders.send(order).is_ok())
+        })
     }
     fn pass(&self) {
         let mut line = self
@@ -564,7 +654,7 @@ impl Gate {
         say(
             &json!({"run": self.run, "type": "connected", "generation": generation, "features": features}),
         );
-        let _ = carry(socket, self.run, generation, &told);
+        let _ = carry(socket, self.run, generation, &told, self);
     }
 }
 
@@ -573,49 +663,104 @@ fn carry(
     run: u32,
     generation: u32,
     told: &Receiver<ToOnod>,
+    gate: &Gate,
 ) -> Result<(), Error> {
     // Not as text: to onod, any text that is no hello comes from an older worker.
-    let ping = |mark: u32, round: u8| {
+    let ping = |tag: u8, mark: u32| {
         let [a, b, c, d] = mark.to_be_bytes();
-        Message::Ping(vec![a, b, c, d, round].into())
+        Message::Ping(vec![tag, a, b, c, d].into())
     };
-    socket
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_millis(1)))?;
-    loop {
-        while let Ok(order) = told.try_recv() {
-            socket.send(match order {
-                ToOnod::Text(text) => Message::text(text),
-                ToOnod::Drain { mark } => ping(mark, 1),
-            })?;
-        }
-        match socket.read() {
-            Ok(Message::Text(text)) if text.as_str() == "ping" => {
-                socket.send(Message::text("pong"))?;
-            }
-            Ok(Message::Text(text)) => {
-                let message: Value = serde_json::from_str(text.as_str()).unwrap_or_default();
-                say(
-                    &json!({"run": run, "type": "said", "generation": generation, "message": message}),
-                );
-            }
-            Ok(Message::Pong(answer)) => {
-                if let &[a, b, c, d, round] = &answer[..] {
-                    let mark = u32::from_be_bytes([a, b, c, d]);
-                    if round < ROUNDS {
-                        socket.send(ping(mark, round + 1))?;
-                    } else {
-                        say(&json!({"run": run, "type": "drained", "mark": mark}));
+    let mut pending_pre: BTreeMap<u32, Sender<Result<(), String>>> = BTreeMap::new();
+    let mut pending_post: Vec<u32> = Vec::new();
+
+    let result = (|| -> Result<(), Error> {
+        socket
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(1)))?;
+        loop {
+            while let Ok(order) = told.try_recv() {
+                match order {
+                    ToOnod::Text(text) => socket.send(Message::text(text))?,
+                    ToOnod::PreDrain { mark, ack } => {
+                        pending_pre.insert(mark, ack);
+                        socket.send(ping(PRE_DRAIN_TAG, mark))?;
+                    }
+                    ToOnod::PostDrain { mark } => {
+                        pending_post.push(mark);
+                        socket.send(ping(POST_DRAIN_TAG, mark))?;
                     }
                 }
             }
-            Ok(_) => {}
-            Err(Error::Io(e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            Err(error) => return Err(error),
+            match socket.read() {
+                Ok(Message::Text(text)) if text.as_str() == "ping" => {
+                    socket.send(Message::text("pong"))?;
+                }
+                Ok(Message::Text(text)) => {
+                    let message: Value = serde_json::from_str(text.as_str()).unwrap_or_default();
+                    say(
+                        &json!({"run": run, "type": "said", "generation": generation, "message": message}),
+                    );
+                }
+                Ok(Message::Pong(answer)) => {
+                    if let &[tag, a, b, c, d] = &answer[..] {
+                        let mark = u32::from_be_bytes([a, b, c, d]);
+                        match tag {
+                            PRE_DRAIN_TAG => {
+                                if let Some(ack) = pending_pre.remove(&mark) {
+                                    let _ = ack.send(Ok(()));
+                                }
+                            }
+                            POST_DRAIN_TAG => {
+                                if let Some(pos) = pending_post.iter().position(|&m| m == mark) {
+                                    pending_post.remove(pos);
+                                }
+                                say(&json!({
+                                    "run": run,
+                                    "type": "drained",
+                                    "generation": generation,
+                                    "mark": mark,
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    })();
+
+    // Clear `line.current` if it still belongs to this connection, then drain any unread orders
+    // so pending PreDrain/PostDrain requests fail immediately instead of hitting the 5 s watchdog.
+    gate.clear_if(generation);
+    while let Ok(order) = told.try_recv() {
+        match order {
+            ToOnod::Text(_) => {}
+            ToOnod::PreDrain { mark, ack } => {
+                pending_pre.insert(mark, ack);
+            }
+            ToOnod::PostDrain { mark } => {
+                pending_post.push(mark);
+            }
         }
     }
+    for (_, ack) in pending_pre {
+        let _ = ack.send(Err("connection closed before pre-drain pong".into()));
+    }
+    for mark in pending_post {
+        say(&json!({
+            "run": run,
+            "type": "drain_failed",
+            "generation": generation,
+            "mark": mark,
+            "reason": "connection closed before pong",
+        }));
+    }
+    result
 }

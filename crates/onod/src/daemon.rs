@@ -20,7 +20,11 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc::Sender},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::Sender,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -84,6 +88,29 @@ pub(crate) struct Shared {
     socket: PathBuf,
     /// Which call may run the adapter of a project.
     turns: Turns,
+    /// Per-daemon monotonic worker connection generation (drive flush barrier).
+    connection_epoch: AtomicU64,
+    /// Inbound worker messages pushed into `hands` on the current connection.
+    inbox_enqueued: AtomicU64,
+    /// Inbound worker messages finished by `hands` on the current connection.
+    inbox_handled: AtomicU64,
+    /// Active `Desk::wait_worker_flushed` callers awaiting `hands` inbox quiescence.
+    inbox_waiters: AtomicU64,
+    /// Flush sequence requested by `Desk::wait_worker_flushed`; stays 0 in production.
+    flush_wanted: AtomicU64,
+    /// Connection epoch of the last completed `talk()` flush.
+    flushed_epoch: AtomicU64,
+    /// Highest `flush_wanted` sequence flushed on `flushed_epoch`.
+    flush_done: AtomicU64,
+    /// True only when `Connection::outgoing` is empty and the last `say()` did not block.
+    outgoing_clean: AtomicBool,
+}
+
+pub(crate) struct InboxWaitGuard<'a>(&'a Shared);
+impl Drop for InboxWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.inbox_waiters.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Shared {
@@ -101,8 +128,121 @@ impl Shared {
             stopping: Condvar::new(),
             socket,
             turns: Turns::default(),
+            connection_epoch: AtomicU64::new(0),
+            inbox_enqueued: AtomicU64::new(0),
+            inbox_handled: AtomicU64::new(0),
+            inbox_waiters: AtomicU64::new(0),
+            flush_wanted: AtomicU64::new(0),
+            flushed_epoch: AtomicU64::new(0),
+            flush_done: AtomicU64::new(0),
+            outgoing_clean: AtomicBool::new(true),
         };
         Ok((shared, woken))
+    }
+
+    /// Starts a new worker connection generation under the `engine` lock, strictly after
+    /// any previous connection's `hands` thread has joined.
+    pub(crate) fn begin_connection(&self, outgoing_empty: bool) -> u64 {
+        self.inbox_enqueued.store(0, Ordering::SeqCst);
+        self.inbox_handled.store(0, Ordering::SeqCst);
+        self.outgoing_clean.store(outgoing_empty, Ordering::SeqCst);
+        self.connection_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(crate) fn connection_epoch(&self) -> u64 {
+        self.connection_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn mark_outgoing_dirty(&self) {
+        self.outgoing_clean.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn outgoing_clean(&self) -> bool {
+        self.outgoing_clean.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn note_inbox_enqueued(&self) {
+        self.inbox_enqueued.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn inbox_enqueued(&self) -> u64 {
+        self.inbox_enqueued.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn inbox_handled(&self) -> u64 {
+        self.inbox_handled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn enter_inbox_wait(&self) -> InboxWaitGuard<'_> {
+        self.inbox_waiters.fetch_add(1, Ordering::SeqCst);
+        InboxWaitGuard(self)
+    }
+
+    pub(crate) fn note_inbox_handled(&self) {
+        self.inbox_handled.fetch_add(1, Ordering::SeqCst);
+        if self.inbox_waiters.load(Ordering::SeqCst) != 0
+            && let Ok(_engine) = self.engine()
+        {
+            self.changed.notify_all();
+        }
+    }
+
+    pub(crate) fn request_flush(&self) -> u64 {
+        let target = self.flush_wanted.fetch_add(1, Ordering::SeqCst) + 1;
+        self.announce();
+        target
+    }
+
+    pub(crate) fn flush_wanted(&self) -> u64 {
+        self.flush_wanted.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn flushed_epoch(&self) -> u64 {
+        self.flushed_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn flush_done(&self) -> u64 {
+        self.flush_done.load(Ordering::SeqCst)
+    }
+
+    /// Records a completed non-blocked `talk()` flush on `epoch`, preserving the global
+    /// `engine -> outgoing` lock order and avoiding idle lock/notify churn when unchanged.
+    pub(crate) fn note_flushed(
+        &self,
+        epoch: u64,
+        seq: u64,
+        is_outgoing_empty: impl FnOnce() -> bool,
+    ) -> bool {
+        if self.flushed_epoch.load(Ordering::SeqCst) == epoch
+            && self.flush_done.load(Ordering::SeqCst) >= seq
+            && self.outgoing_clean.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let Ok(_engine) = self.engine() else {
+            return false;
+        };
+        if self.connection_epoch.load(Ordering::SeqCst) != epoch || !is_outgoing_empty() {
+            return false;
+        }
+        let prev_epoch = self.flushed_epoch.load(Ordering::SeqCst);
+        let prev_done = self.flush_done.load(Ordering::SeqCst);
+        let was_clean = self.outgoing_clean.load(Ordering::SeqCst);
+        let next_done = if prev_epoch != epoch {
+            self.flushed_epoch.store(epoch, Ordering::SeqCst);
+            self.flush_done.store(seq, Ordering::SeqCst);
+            seq
+        } else {
+            let max = prev_done.max(seq);
+            self.flush_done.store(max, Ordering::SeqCst);
+            max
+        };
+        self.outgoing_clean.store(true, Ordering::SeqCst);
+        let changed = prev_epoch != epoch || next_done != prev_done || !was_clean;
+        if changed {
+            self.changed.notify_all();
+        }
+        changed
     }
 
     /// A step that panicked may have left half a decision in memory, never on

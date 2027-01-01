@@ -545,53 +545,104 @@ the same OS process, always resets mutant state cleanly):
    `node tools/spock/check.mjs specs/settle.spock`, and
    `node tools/spock/check.mjs --drives-only specs/settle.spock`).
 
-## Checker provenance, Spock pin status, and remaining gaps
+- **Stage 2 (`#[doc(hidden)] Desk::wait_worker_flushed` in `crates/onod/src/daemon/looks.rs`):**
+  - Implementation obligations from `REVIEW-hello-r4.md` satisfied:
+    1. **Single shared deadline (Obligation 1):** `Order::Drain { mark, generation }`
+       computes one `deadline = Instant::now() + DRAIN_TIMEOUT` (4 s < 5 s
+       `WATCHDOG`) and passes `deadline.saturating_duration_since(Instant::now())`
+       to both Stage 1 (`PreDrain`) and Stage 2 (`wait_worker_flushed`), failing
+       immediately with `drain_failed` if the shared budget expires.
+    2. **`carry()` exit draining & `clear_if` (Obligation 2):** On `carry()`
+       exit, `gate.clear_if(generation)` clears `line.current` if it still
+       belongs to this connection, then drains all remaining unread orders from
+       `told` so every pending `PreDrain` / `PostDrain` fails immediately with
+       `drain_failed` instead of waiting 5 s for `WATCHDOG`.
+    3. **No idle `notify_all()` churn & all `Connection` constructors (Obligation 3):**
+       `Shared` adds `inbox_waiters: AtomicU64` (scoped by an RAII
+       `InboxWaitGuard` active only during `WaitingInbox`), so `hands`'s
+       `note_inbox_handled()` skips `engine` lock and `notify_all()` whenever no
+       waiter is in `WaitingInbox`. `note_flushed()` checks `(flushed_epoch ==
+       epoch && flush_done >= seq && outgoing_clean)` with `Ordering::SeqCst`
+       before acquiring `engine` lock (skipping idle lock/notify churn while
+       preserving Dekker ordering), and only notifies when state actually
+       changed. All four `Connection` constructors (`serve()`, `drive_say_with`,
+       and the two unit tests) initialize `epoch`.
+    4. **Wording & scope clarifications (Obligation 4):**
+       - The literal `"Build"`, `"Builder"`, and `"First"` values in the
+         `stray_before_disconnect` mutants do not match generated runtime IDs;
+         they pass through `settle.mjs`'s `nameIn`/`attemptOf` `?? id` fallback
+         (and `0 > undefined === false -> 0` in `seenOf`) to produce valid Spock
+         `State` variants for `expect = diverges` on step 3.
+       - `StrayProbe` models `reconnect_during_flush` (in `WaitingFlush`), not
+         `reconnect_during_inbox` (in `WaitingInbox`); the real
+         `Desk::wait_worker_flushed` checks `!engine.has_connection() ||
+         connection_epoch() != start_epoch` in both `WaitingInbox` and
+         `WaitingFlush`.
+       - `outgoing_clean` uses `Ordering::SeqCst` so the lock-free fast-path
+         skip in `note_flushed()` is sound alongside the `engine`-mutex writes.
+       - In the round 4 design checkpoint (`r4-spock-changed.log`),
+         `check_changed_models.mjs` ran `--model` on the 33 changed/added models
+         only (the 80 unchanged models were last checked in
+         `r3-historical/output.txt`).
+  - Note on `coverage = partial` for `State` drives: Spock `v0.18.0`'s
+    `coverage = strict` rejects any `State` drive because `settle.mjs` omits 8
+    ghost invariant fields (`knows`, `not_a_persons`, `another_attempt`,
+    `unseen_turn`, `without_a_password`, `said_what_is_false`,
+    `older_was_asked`, `called_old_too_soon`) from `snapshot()`. Therefore
+    `stray_decision_drive` and `stray_before_disconnect_drive` keep
+    `coverage = partial` (with full action coverage `6/6` and `3/3` verified in
+    drive output), while `missing_evidence_drive` (`Gaps`, `fields 2/2`, 7 gaps)
+    enforces `coverage = strict`.
 
-### Spock pin status (distinguishing historical vs current vs cached fallback)
+## Implementation verification evidence (round 4 implementation)
 
-- **Current round-4 shared Spock pin:** `d8f93dbcfcf3dcff96a6b479c523f48b2adba506`
-  — **not cached** on this host (`~/.cache/spock`, `~/.cache/spock-source`,
-  `~/.cache/axo/spock`).
-- **Historical shared Spock pins (none cached locally):**
+### Spock pin status
+
+- **Current implementation shared Spock pin:**
+  `ae81bd8a1de8d52e6fc404f1616b90f50d9c02f7` — **not cached** locally
+  (`~/.cache/spock`, `~/.cache/spock-source`, `~/.cache/axo/spock`).
+- **Prior shared Spock pins (none cached locally):**
+  - Round 4 design review (`REVIEW-hello-r4.md`): `5543bca875a767dec2c00694877514006f4ae878`
+  - Round 4 design (`d3276954`): `d8f93dbcfcf3dcff96a6b479c523f48b2adba506`
   - Round 3 review (`REVIEW-hello-r3.md`): `8df087bf6788620f894f81dffd2b223fb3f2302f`
   - Round 3 design (`8b0e9a32`): `069d9ac2ebdcb153ac82be79cf437dd95615f6bf`
   - Round 2 review (`REVIEW-hello-r2.md`): `e09c3a49540addcb1b1a6a4e5882bcca963cb928`
-- **Cached fallback executed (no network, no Spock builds):** CI's
+- **Cached fallback executed (offline only, no Spock builds):** CI's
   checksum-pinned Spock `v0.18.0` (`spock 0.18.0`) at
   `/Users/vera/.cache/axo/spock/v0.18.0/darwin-arm64/spock`, SHA-256
   `7aaa4dc04544bcb17d54abf99d56afa216df696837de91ac653f748840ef9b13`.
 
-### Evidence bundle (`~/.gemini/antigravity-cli/brain/7c1eec95-4c1c-48c7-b90d-7b354f2ddcbb/scratch/evidence/`)
+### Verification results (`CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0`, Mac `heavy`, offline)
 
-- `r3-historical/run_red_probes.mjs` (`16ffc26cf839650a3a833397870fa3d7dfe526b0235579287be2e5571fdfc1c1`)
-- `r3-historical/task-77.log` (`f0af67f65537b71b1467ebeca44a1ebd63ca6b2a104b67588ef858597766c786`)
-- `r3-historical/output.txt` (`2c9260e77d689a82b15bb84afc5527bec8d90d1cf7057420c23a4121aa14392b`)
-- `r4-spock-changed.log` (full provenance + all 33 changed/added models checked
-  on `specs/settle.spock` SHA-256 `e54c0fa6869478e857d1f035d02b1cc458af7b1f814dee1178eda6dfbf909011`)
-- `SHA256SUMS` (manifest covering all historical r3 and new r4 evidence files)
+1. **Focused Rust, JS, and discovery checks (`r4-impl-focused.log`):**
+   - `cargo fmt --check`: exit 0.
+   - `cargo clippy --offline --locked -p onod --lib -- -D warnings`: exit 0.
+   - `cargo clippy --offline --locked -p ono --example settle -- -D warnings`: exit 0.
+   - `cargo test --offline --locked -p onod --lib -- daemon::looks::tests`: **3 passed, 0 failed**.
+   - `cargo test --offline --locked -p onod --lib -- engine::deciding::tests`: **5 passed, 0 failed**.
+   - `cargo test --offline --locked -p onod --lib -- worker::connection::tests`: **3 passed, 0 failed**.
+   - `cargo test --offline --locked -p onod --lib -- worker::outgoing::tests`: **1 passed, 0 failed**.
+   - `cargo test --offline --locked -p ono --bin ono -- settle::prompt::tests`: **8 passed, 0 failed**.
+   - `node --test tools/spock/discover.test.mjs`: **4 passed, 0 failed** (re-verified on final `specs/settle.spock`).
+   - `node --test tools/test-group.test.mjs`: **9 passed, 0 failed**.
+   - `pnpm typecheck`: exit 0.
+2. **GREEN replay of instrumented red schedules (`r4-green-replay.log`):**
+   - `probe_1a_green_engine_unsent`: `GREEN_CAUGHT_ON_FINAL_STEP` (`decideIdx: 7 < drainedIdx: 8`, `drainedGeneration: 1`).
+   - `probe_1b_green_outgoing_queued`: `GREEN_CAUGHT_FROM_OUTGOING_QUEUE` (`decideIdx: 5 < drainedIdx: 8`, `drainedGeneration: 1`).
+   - `probe_2_green_caught_before_disconnect`: `GREEN_CAUGHT_BEFORE_DISCONNECT_WIPE`.
+   - `probe_4_green_async_inbox_tell`: `GREEN_CAUGHT_ASYNC_INBOX_STRAY` (`decideIdx: 7 < drainedIdx: 8`).
+   - `probe_5_green_fast_drain_failed`: `GREEN_FAST_DRAIN_FAILED` (`elapsedMs: 0 ms`).
+3. **Affected Spock models (`r4-impl-spock-models.log`):**
+   - **36 expectations matched: 6 models checked in full, 30 expected counterexamples** (includes updated `driven_without_evidence` 8 states / depth 8, `every_gap_is_driven` 8 states / depth 8, `stray_decision`, `stray_before_disconnect`, `colliding_stray_schedule`, `StrayProbe` 4,770 states / depth 21, and `AnswerScope`).
+4. **Full real `specs/settle.spock` drives with `workerd` (`r4-impl-settle-drives.log`):**
+   - `node tools/spock/check.mjs --drives-only specs/settle.spock`: **66 passed, 0 failed in 610.01 s** (exit 0).
+   - Includes `missing_evidence_drive` (all 7 gaps including `TwoUnaskedDecisions` and `CollidingStray`, `coverage = strict`, `actions 1/1, fields 2/2`), `stray_decision_drive` (`actions 6/6`), `stray_before_disconnect_drive` (`actions 3/3`), and all 6 new independent-stray `_matches_before` (`steps = 2`), final-step (`steps = 3`), and pre-disconnect (`steps = 4`) drives.
 
-### Remaining gaps at this design checkpoint
+### Outstanding gates before landing on `main`
 
-1. **No implementation, mutant, or real-drive replay yet:** Stopped at design
-   for independent cross-model review; `crates/onod/`, `crates/ono/`,
-   `crates/onod/drive/mutant.mjs`, `crates/ono/drive/settle.mjs`,
-   `crates/ono/drive/settle-gaps.mjs`, and all 59 `specs/settle.spock` `test`
-   blocks remain at `566bb4a0`.
-2. **Shared Spock pin `d8f93dbcfcf3dcff96a6b479c523f48b2adba506` untested:** Not
-   cached locally; only cached fallback `v0.18.0` was executed (no network or
-   Spock builds permitted).
-3. **Only the 33 changed/added models were re-checked in round 4:** The 80
-   unchanged models from `566bb4a0` were last checked in full in `r3-historical/output.txt`
-   (and `specs/settle.spock` parsed and checked cleanly in full during the r4
-   run).
-4. **Historical r3 log provenance omissions:** `r3-historical/task-77.log` and
-   `r3-historical/output.txt` did not embed `HEAD`, `git status`, timestamps,
-   or `SPOCK_BIN` at capture time (preserved verbatim without re-running
-   duplicate probes).
-5. **No `workerd`, Linux, or Boat execution:** Probes ran on macOS without
-   `workerd`, and round 4 Spock checks ran on macOS (`darwin-arm64`) via
-   `heavy`. Full real-drive execution with `workerd` and Linux/CI validation
-   belong to the post-review implementation phase.
-6. **Out-of-scope async boundary (`HostCommand`):** `WorkerMessage::HostCommand`
-   spawns per-session Rex threads outside `hands`; `settle` never sends
-   `HostCommand` and `HostCommand` never poses `Question::Decide`.
+1. **Independent implementation review** on this commit.
+2. **Full workspace build/clippy/test & `pnpm test`** (intentionally deferred on this Mac under 79 GiB disk pressure; focused checks and full `settle` drives ran here).
+3. **77 unchanged pre-r3 models in `specs/settle.spock`** (not re-run in this round; last checked in `r3-historical/output.txt`).
+4. **Shared Spock pin `ae81bd8a1de8d52e6fc404f1616b90f50d9c02f7` uncached/untested** (fallback `v0.18.0` used offline).
+5. **Linux / Boat / CI execution** of `specs/settle.spock` and workspace gates (all runs here were on macOS `darwin-arm64`).
+6. **Out-of-scope async boundary (`HostCommand`):** `WorkerMessage::HostCommand` spawns per-session Rex threads outside `hands`; `settle` never sends `HostCommand` and `HostCommand` never poses `Question::Decide`.

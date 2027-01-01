@@ -10,14 +10,22 @@ const SETUP = 600_000;
 
 const SILENT = [["connection_breaks"], ["connects", "Older"]];
 const CLI = ["ono_settle", "Builder", "Read", false];
+const ASK_APPROVAL = [CLI, ["worker_lists"], ["run_hears_the_list"], ["person_gives_the_password"]];
 const WAITS = /^no evidence of .* in 5000 ms/;
-// The last step is the one without evidence.
+const DOUBLE_STRAY = /^nobody waits for these decisions:/;
+// The last step is the one without evidence (or with two unclaimed decisions).
 const gaps = {
   NeverConnects: { words: ["driven_with_an_older_worker", "--gap=connect"], steps: [...SILENT, CLI], says: WAITS },
   OnlyStaleLooks: { words: ["driven_with_an_older_worker", "--gap=connect", "--beside", "--stale"], steps: [...SILENT, CLI], says: WAITS },
   ExitsEarly: { words: ["driven_with_an_older_worker", "--gap=exit"], steps: [...SILENT, CLI], says: /^ono said something else/ },
   LosesTheAnswer: { words: ["agent_deadline", "--gap=answer"], steps: [...SILENT, ["agent_asks_onod", "Build", "Builder", "First", "Read"]], says: WAITS },
   IsNotCheckedAgain: { words: ["driven_with_an_older_worker", "--gap=recheck"], steps: [...SILENT, CLI, ["hello_is_late"]], says: WAITS },
+  TwoUnaskedDecisions: { words: ["driven_given_up", "two_decisions_go_out_unasked"], steps: ASK_APPROVAL, says: DOUBLE_STRAY },
+  CollidingStray: {
+    words: ["driven_given_up", "a_stray_collides_with_given_up"],
+    steps: [...ASK_APPROVAL, ["run_is_stopped"], CLI, ["worker_lists"], ["run_hears_the_list"]],
+    says: DOUBLE_STRAY,
+  },
 };
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
