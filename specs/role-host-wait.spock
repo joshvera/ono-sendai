@@ -1,0 +1,829 @@
+// M2 of REVIEW-role-worker.md: the `#hostAnswer` wait contract in `packages/ono-worker/src/otp.ts`.
+//
+// `AccountOtp.#hostAnswer` waits for the `host_result` of a command that `ono-otp` sent to `onod`.
+// Two distinct call patterns exist among its callers, and mixing them causes real bugs:
+//
+// 1. Delete (`agents_delete`, both `archive` and `erase`):
+//    - On a live session, each call emits its own `host_command` in `applied.value.effects`.
+//      The caller waits ONLY for that emitted request (matched by `request` AND `pending.session`, the tab).
+//    - On an ended session, `ono-otp` completes locally (`archiveEnded` or `erase` + `settleDeletes`) and
+//      emits NO `host_command`. The caller MUST return immediately, even while earlier live deletes remain
+//      unconfirmed in `pendingHostCommands`.
+//    - Shipped code at 18b85324 uses `pendingHostCommands.findLast(...)`, so ended `archive` AND ended
+//      `erase` hang waiting for an earlier live delete and report its failure as their own (`shipped_find_last`).
+//
+// 2. Idempotent replays (`agents_adopt`, `agents_wake`, and similarly `agents_create`):
+//    - A first call emits a `host_command` and waits for it.
+//    - An idempotent replay while that command is still unconfirmed emits NO `host_command`, yet MUST
+//      join the wait for the in-flight pending command so the caller observes `ok` (settled state), `failed`,
+//      or an older `onod` without `adopt` (`failUnanswerable`). That preserves `packages/ono-worker/test/tabs.test.mjs`
+//      (multi-tab `agents_wake` replay) and Probes M2-1/M2-2/M2-3.
+//    - Naively switching ALL `#hostAnswer` callers to effects-only breaks those replays (`replay_effects_only`).
+//
+// 3. `HOST_WAIT_MS` (30 s) timeout:
+//    - Existing contract (`packages/ono-worker/README.md:226-227`, `otp.ts:1-2`): giving up waiting never
+//      removes the command from `pendingHostCommands`; the command stays in force.
+//    - Returning `unavailable` (`retry: "safe"` in MCP, `Refused(ByWorker)` in `role_change`) on timeout is
+//      WRONG (`delete_timeout_as_failure`, `replay_timeout_as_failure`): the host command is still pending.
+//    - For `agents_adopt` / `agents_wake` / `agents_create`, timeout returns the session with visible
+//      `status: "starting"` (`StillStarting`), accurately reporting that it is still pending.
+//    - For live `agents_delete`, shipped `otp.ts` returns `ok(undefined)` (`Confirmed`), indistinguishable
+//      from a confirmed close/erase even though a late `failed` will unarchive the session and restore roles
+//      (`shipped_delete_timeout_is_confirmed`). Model `delete_wait` requires an explicit `StillPending`
+//      outcome on delete timeout; `delete_wait_shipped_timeout` records the current README contract without
+//      requiring `Confirmed` to imply host confirmation after timeout.
+//
+// Every verdict compares each caller's outcome against ground truth (`real` / `phase`), never a fault flag.
+// Real code: packages/ono-worker/src/otp.ts, packages/ono-otp/src/{host,agents,adoption,tabs}.ts.
+// Drive plan: docs/research/2027-01-01-role-host-wait.md.
+
+type DeleteFault =
+    | DelSound
+    // Shipped at 18b85324: ended archive AND ended erase use pendingHostCommands.findLast(...).
+    | ShippedFindLast
+    | EndedArchiveWaits
+    | EndedEraseWaits
+    // Live delete returns Confirmed immediately without waiting.
+    | DeleteAnswersEarly
+    // Host failure reported as Confirmed.
+    | DelFailureIsSuccess
+    // Second live delete waits for the first unconfirmed delete instead of its own emitted effect.
+    | WaitsForFirstDelete
+    // #hostAnswer ignores input.session (wrong tab name accepted).
+    | DelIgnoresTab
+    // RFD 0014 Note 1: #hostAnswer compares input.session to worker ID (Tab1) instead of pending.session (Tab2).
+    | DelChecksWorkerNotTab
+    // L2 hazard: checks pendingHostCommands.has(req) before matching host_result (breaks live erase ok after Over).
+    | ChecksPresenceBeforeResult
+
+type DeleteTimeoutMode =
+    // Strict: live delete timeout returns explicit StillPending (uncertain/in-force), never Confirmed or HostFailed.
+    | StrictPending
+    // Shipped at 18b85324: live delete timeout returns ok(undefined) (Confirmed) while still pending.
+    | ShippedConfirmed
+    // Broken fix: live delete timeout returns unavailable / HostFailed while still pending.
+    | BrokenFailure
+
+type ReplayFault =
+    | RepSound
+    // Naive effects-only fix: replay while pending does not wait and returns StillStarting immediately.
+    | ReplayEffectsOnly
+    | RepFailureIsSuccess
+    | RepIgnoresTab
+    // RFD 0014 Note 1: compares input.session to worker ID (Tab1) instead of pending.session (Tab2).
+    | RepChecksWorkerNotTab
+    // Omits pendingHostCommands.has(req) check when failUnanswerable drops pending adoption on older onod.
+    | IgnoresVanish
+    // Broken fix: open/adopt timeout returns unavailable / HostFailed while still pending.
+    | RepTimeoutAsFailure
+
+const DEL_FAULT: DeleteFault;
+const DEL_TIMEOUT: DeleteTimeoutMode;
+const ALLOW_END_BEFORE_ANSWER: Bool;
+
+const REP_FAULT: ReplayFault;
+const REP_OPS: Set<ReplayOp>;
+
+type Tab = | Tab1 | Tab2
+type Mode = | Archiving | Erasing
+
+// ─── Part 1: Delete wait (`agents_delete`, archive & erase) ──────────────────
+
+type DelReq = 0..2;
+type DelCaller = 0..3;
+
+type SessionLife = | Running | Over | Erased
+type StoredDel = | NotStored | Unanswered(Mode) | Certain(Mode)
+type RealDel = | Unasked | Pending(Mode) | Done(Mode) | Failed
+
+type CallerKind = | NoCall | LiveDel(Mode, DelReq) | EndedDel(Mode)
+type DelOutcome = | DelNone | Waiting | Confirmed | StillPending | HostFailed
+
+struct Waiter {
+    kind: CallerKind,
+    waiting_for: Option<DelReq>,
+    outcome: DelOutcome,
+    timed_out: Bool,
+}
+
+struct DeleteWait {
+    // Current tab of the worker (Tab1 or Tab2; Tab2 models a resumed/multi-tab worker where worker != tab).
+    tab: Tab,
+    life: SessionLife,
+    archived: Bool,
+    // `pendingHostCommands` entries for `agents_delete` on this worker, plus their sent tab.
+    stored: Map<DelReq, StoredDel>,
+    stored_tab: Map<DelReq, Tab>,
+    // Confirmed marker written by `archiveEnded` when an unconfirmed live delete exists.
+    mark: Bool,
+    // Ground truth: what the host actually did for each request. No rule reads this.
+    real: Map<DelReq, RealDel>,
+    // Callers (slot 0 and slot 1) that invoke live or ended archive/erase.
+    callers: Map<DelCaller, Waiter>,
+    // History flags for witnesses only.
+    saw_timeout_then_restore: Bool,
+    saw_ended_before_erase_ok: Bool,
+}
+
+fn empty_waiter() -> Waiter {
+    Waiter { kind: NoCall, waiting_for: None, outcome: DelNone, timed_out: false }
+}
+
+impl DeleteWait {
+    action init() -> DeleteWait {
+        let tab = one_of({Tab1, Tab2});
+        DeleteWait {
+            tab,
+            life: Running,
+            archived: false,
+            stored: { r -> NotStored for r: DelReq },
+            stored_tab: { r -> tab for r: DelReq },
+            mark: false,
+            real: { r -> Unasked for r: DelReq },
+            callers: { c -> empty_waiter() for c: DelCaller },
+            saw_timeout_then_restore: false,
+            saw_ended_before_erase_ok: false,
+        }
+    }
+
+    fn has_unanswered(self) -> Bool {
+        exists r: DelReq { self.stored[r] == Unanswered(Archiving) || self.stored[r] == Unanswered(Erasing) }
+    }
+
+    fn has_certain(self) -> Bool {
+        self.mark || exists r: DelReq { self.stored[r] == Certain(Archiving) || self.stored[r] == Certain(Erasing) }
+    }
+
+    fn first_unanswered(self) -> Option<DelReq> {
+        if self.stored[0] == Unanswered(Archiving) || self.stored[0] == Unanswered(Erasing) {
+            Some(0)
+        } else if self.stored[1] == Unanswered(Archiving) || self.stored[1] == Unanswered(Erasing) {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    fn last_unanswered(self) -> Option<DelReq> {
+        if self.stored[1] == Unanswered(Archiving) || self.stored[1] == Unanswered(Erasing) {
+            Some(1)
+        } else if self.stored[0] == Unanswered(Archiving) || self.stored[0] == Unanswered(Erasing) {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    fn without_certain(self) -> DeleteWait {
+        Self {
+            ..self,
+            mark: false,
+            stored: { r ->
+                if self.stored[r] == Certain(Archiving) || self.stored[r] == Certain(Erasing) {
+                    NotStored
+                } else {
+                    self.stored[r]
+                }
+                for r: DelReq
+            },
+        }
+    }
+
+    // host.ts: settleDeletes
+    fn settled(self) -> DeleteWait {
+        if self.life == Running || self.has_unanswered() { self } else { self.without_certain() }
+    }
+
+    // agents_delete(mode) on a live session: always emits its own fresh host_command `r`.
+    action call_live(self, c: DelCaller, r: DelReq, mode: Mode) -> DeleteWait {
+        require self.life == Running;
+        require self.callers[c].kind == NoCall;
+        require self.real[r] == Unasked;
+        require all q: DelReq { q < r ==> self.real[q] != Unasked };
+        require all d: DelCaller { d < c ==> self.callers[d].kind != NoCall };
+        let next = Self {
+            ..self,
+            archived: true,
+            stored: self.stored.update(r, Unanswered(mode)),
+            stored_tab: self.stored_tab.update(r, self.tab),
+            real: self.real.update(r, Pending(mode)),
+        };
+        let picked = match DEL_FAULT {
+            DeleteAnswersEarly => None,
+            WaitsForFirstDelete => next.first_unanswered(),
+            _ => Some(r),
+        };
+        let waiter = match picked {
+            None => Waiter { kind: LiveDel(mode, r), waiting_for: None, outcome: Confirmed, timed_out: false },
+            Some(w) => Waiter { kind: LiveDel(mode, r), waiting_for: Some(w), outcome: Waiting, timed_out: false },
+        };
+        Self { ..next, callers: next.callers.update(c, waiter) }
+    }
+
+    // agents_delete(mode) on an ended session: emits NO host_command (`archiveEnded` or `erase` + `settleDeletes`).
+    action call_ended(self, c: DelCaller, mode: Mode) -> DeleteWait {
+        require self.life == Over;
+        require self.callers[c].kind == NoCall;
+        require all d: DelCaller { d < c ==> self.callers[d].kind != NoCall };
+        let after_otp = match mode {
+            Erasing => (Self { ..self, life: Erased, archived: false }).settled(),
+            Archiving => Self {
+                ..self,
+                archived: true,
+                mark: self.mark || (self.has_unanswered() && !self.has_certain()),
+            },
+        };
+        let wrongly_waits = match (DEL_FAULT, mode) {
+            (ShippedFindLast, _) => true,
+            (EndedArchiveWaits, Archiving) => true,
+            (EndedEraseWaits, Erasing) => true,
+            _ => false,
+        };
+        let picked = if wrongly_waits { after_otp.last_unanswered() } else { None };
+        let waiter = match picked {
+            None => Waiter { kind: EndedDel(mode), waiting_for: None, outcome: Confirmed, timed_out: false },
+            Some(w) => Waiter { kind: EndedDel(mode), waiting_for: Some(w), outcome: Waiting, timed_out: false },
+        };
+        Self { ..after_otp, callers: after_otp.callers.update(c, waiter) }
+    }
+
+    // The tab's `ended` event arrives (`eraseEnded`).
+    action session_ends(self) -> DeleteWait {
+        require ALLOW_END_BEFORE_ANSWER && self.life == Running;
+        let erases = exists r: DelReq { self.stored[r] == Certain(Erasing) };
+        if erases {
+            (Self { ..self, life: Erased, archived: false }).settled()
+        } else {
+            (Self { ..self, life: Over }).settled()
+        }
+    }
+
+    fn notify_waiter(self, w: Waiter, r: DelReq, tab: Tab, ok: Bool) -> Waiter {
+        match w.waiting_for {
+            None => w,
+            Some(req) => {
+                let listener_tab_ok = match DEL_FAULT {
+                    DelIgnoresTab => true,
+                    DelChecksWorkerNotTab => tab == Tab1,
+                    _ => tab == self.stored_tab[req],
+                };
+                let matched_result = req == r && listener_tab_ok;
+                let gone = self.stored[req] == NotStored;
+                if DEL_FAULT == ChecksPresenceBeforeResult && gone {
+                    Waiter { ..w, waiting_for: None, outcome: HostFailed }
+                } else if matched_result {
+                    let out = if ok || DEL_FAULT == DelFailureIsSuccess { Confirmed } else { HostFailed };
+                    Waiter { ..w, waiting_for: None, outcome: out }
+                } else if gone {
+                    // Entry vanished without matching host_result (the L2 adoption-vanish fallback).
+                    Waiter { ..w, waiting_for: None, outcome: HostFailed }
+                } else {
+                    w
+                }
+            },
+        }
+    }
+
+    // A `host_result` message arrives from onod for `r`, naming `tab`.
+    action host_answers(self, r: DelReq, tab: Tab, ok: Bool) -> DeleteWait {
+        require self.real[r] != Unasked;
+        let tab_matches_otp = tab == self.stored_tab[r];
+        let otp_acts = tab_matches_otp && (self.stored[r] == Unanswered(Archiving) || self.stored[r] == Unanswered(Erasing));
+        let ended_before_erase = otp_acts && ok && self.life == Over && self.stored[r] == Unanswered(Erasing);
+
+        // 1. Update ground truth (only on the first genuine answer for `r`).
+        let real = if !tab_matches_otp {
+            self.real
+        } else {
+            match self.real[r] {
+                Pending(mode) => self.real.update(r, if ok { Done(mode) } else { Failed }),
+                _ => self.real,
+            }
+        };
+
+        // 2. Apply ono-otp `hostResult`.
+        let after_otp = if !otp_acts {
+            Self { ..self, real }
+        } else if !ok {
+            let left = Self { ..self, stored: self.stored.update(r, NotStored), real };
+            let keeps = left.has_certain() || left.has_unanswered();
+            if left.life == Erased || keeps {
+                left.settled()
+            } else {
+                (Self { ..left, archived: false }).settled()
+            }
+        } else {
+            match self.stored[r] {
+                Unanswered(mode) => {
+                    let left = Self { ..self, stored: self.stored.update(r, NotStored), real };
+                    if left.life == Erased {
+                        left.settled()
+                    } else if left.life == Over && mode == Erasing {
+                        (Self { ..left, life: Erased, archived: false }).settled()
+                    } else {
+                        (Self { ..left, stored: left.stored.update(r, Certain(mode)) }).settled()
+                    }
+                },
+                _ => Self { ..self, real },
+            }
+        };
+
+        // 3. Notify `#hostAnswer` listeners on the post-transition state (as Machine#apply does).
+        let callers = { c -> after_otp.notify_waiter(after_otp.callers[c], r, tab, ok) for c: DelCaller };
+
+        let restored_after_timeout = self.archived && !after_otp.archived
+            && exists c: DelCaller { self.callers[c].timed_out };
+        Self {
+            ..after_otp,
+            callers,
+            saw_timeout_then_restore: self.saw_timeout_then_restore || restored_after_timeout,
+            saw_ended_before_erase_ok: self.saw_ended_before_erase_ok || ended_before_erase,
+        }
+    }
+
+    // `HOST_WAIT_MS` (30 s) elapses for a waiting caller. The pending host command stays in force.
+    action host_timeout(self, c: DelCaller) -> DeleteWait {
+        let w = self.callers[c];
+        require w.outcome == Waiting;
+        let out = match DEL_TIMEOUT {
+            StrictPending => StillPending,
+            ShippedConfirmed => Confirmed,
+            BrokenFailure => HostFailed,
+        };
+        Self {
+            ..self,
+            callers: self.callers.update(c, Waiter { ..w, waiting_for: None, outcome: out, timed_out: true }),
+        }
+    }
+
+    action next(self) -> DeleteWait {
+        any {
+            any c: DelCaller { any r: DelReq { any mode in {Archiving, Erasing} { self.call_live(c, r, mode) } } },
+            any c: DelCaller { any mode in {Archiving, Erasing} { self.call_ended(c, mode) } },
+            self.session_ends(),
+            any r: DelReq { any tab: Tab { any ok: Bool { self.host_answers(r, tab, ok) } } },
+            any c: DelCaller { self.host_timeout(c) },
+        }
+    }
+
+    // ─── Ground-truth invariants for DeleteWait ──────────────────────────────
+
+    // An ended archive or erase emits no host command: it finishes at once and never waits or fails on another delete.
+    fn ended_delete_never_waits(self) -> Bool {
+        all c: DelCaller {
+            let w = self.callers[c];
+            match w.kind {
+                EndedDel(_) => w.outcome == Confirmed && w.waiting_for == None,
+                _ => true,
+            }
+        }
+    }
+
+    // A live delete reported as Confirmed must have been confirmed by the host for its OWN request.
+    fn confirmed_live_delete_was_confirmed(self) -> Bool {
+        all c: DelCaller {
+            let w = self.callers[c];
+            match w.kind {
+                LiveDel(m, r) => w.outcome == Confirmed ==> self.real[r] == Done(m),
+                _ => true,
+            }
+        }
+    }
+
+    // A caller receives HostFailed ONLY if it sent a live delete whose OWN request failed on the host.
+    fn failed_means_own_request_failed(self) -> Bool {
+        all c: DelCaller {
+            let w = self.callers[c];
+            w.outcome == HostFailed ==> match w.kind {
+                LiveDel(_, r) => self.real[r] == Failed,
+                _ => false,
+            }
+        }
+    }
+
+    // Once a caller's own live request has been answered by the host, the caller cannot stay stuck Waiting.
+    fn no_stuck_waiter_after_host_answer(self) -> Bool {
+        all c: DelCaller {
+            let w = self.callers[c];
+            match w.kind {
+                LiveDel(m, r) => (self.real[r] == Done(m) || self.real[r] == Failed) ==> w.outcome != Waiting,
+                _ => true,
+            }
+        }
+    }
+
+    // Giving up waiting on timeout never drops the pending command from `ono-otp`.
+    fn timeout_keeps_command_in_force(self) -> Bool {
+        all c: DelCaller {
+            let w = self.callers[c];
+            match w.kind {
+                LiveDel(m, r) => (w.timed_out && self.real[r] == Pending(m)) ==> self.stored[r] == Unanswered(m),
+                _ => true,
+            }
+        }
+    }
+
+    // Under the shipped README contract, a live delete may return Confirmed only if host confirmed OR it timed out.
+    fn confirmed_or_timed_out(self) -> Bool {
+        all c: DelCaller {
+            let w = self.callers[c];
+            match w.kind {
+                LiveDel(m, r) => w.outcome == Confirmed ==> (self.real[r] == Done(m) || w.timed_out),
+                _ => true,
+            }
+        }
+    }
+
+    // Cross-check: an ended session with a confirmed erase is always Erased, and Erased is final.
+    fn confirmed_erase_erases(self) -> Bool {
+        (self.life == Over) ==> all r: DelReq { self.real[r] != Done(Erasing) }
+    }
+
+    fn erased_is_final(self, next: DeleteWait) -> Bool {
+        self.life == Erased ==> next.life == Erased
+    }
+
+    // ─── DeleteWait witnesses (each must be broken) ──────────────────────────
+
+    fn never_confirms_live_archive(self) -> Bool {
+        all c: DelCaller { !(self.callers[c].kind == LiveDel(Archiving, 0) && self.callers[c].outcome == Confirmed) }
+    }
+
+    fn never_confirms_live_erase(self) -> Bool {
+        all c: DelCaller { !(self.callers[c].kind == LiveDel(Erasing, 0) && self.callers[c].outcome == Confirmed) }
+    }
+
+    fn never_fails_live_delete(self) -> Bool {
+        all c: DelCaller { self.callers[c].outcome != HostFailed }
+    }
+
+    fn never_answers_ended_archive_while_live_pending(self) -> Bool {
+        !(exists c: DelCaller {
+            self.callers[c].kind == EndedDel(Archiving) && self.callers[c].outcome == Confirmed
+                && (self.real[0] == Pending(Archiving) || self.real[0] == Pending(Erasing))
+        })
+    }
+
+    fn never_answers_ended_erase_while_live_pending(self) -> Bool {
+        !(exists c: DelCaller {
+            self.callers[c].kind == EndedDel(Erasing) && self.callers[c].outcome == Confirmed
+                && (self.real[0] == Pending(Archiving) || self.real[0] == Pending(Erasing))
+        })
+    }
+
+    fn never_answers_ended_erase_with_two_live_pending(self) -> Bool {
+        !(exists c: DelCaller {
+            self.callers[c].kind == EndedDel(Erasing) && self.callers[c].outcome == Confirmed
+                && (self.real[0] == Pending(Archiving) || self.real[0] == Pending(Erasing))
+                && (self.real[1] == Pending(Archiving) || self.real[1] == Pending(Erasing))
+        })
+    }
+
+    fn never_isolates_overlapping_live_deletes(self) -> Bool {
+        !(self.callers[0].kind == LiveDel(Archiving, 0) && self.callers[0].outcome == HostFailed
+            && self.callers[1].kind == LiveDel(Erasing, 1) && self.callers[1].outcome == Confirmed)
+    }
+
+    fn never_confirms_live_erase_after_ended(self) -> Bool {
+        !(self.saw_ended_before_erase_ok && self.life == Erased && self.callers[0].outcome == Confirmed)
+    }
+
+    fn never_times_out_and_later_restores(self) -> Bool {
+        !self.saw_timeout_then_restore
+    }
+
+    fn never_deletes_on_second_tab(self) -> Bool {
+        !(self.tab == Tab2 && self.callers[0].outcome == Confirmed && self.real[0] == Done(Archiving))
+    }
+}
+
+// ─── Part 2: Replay wait (`agents_adopt` and `agents_wake`) ──────────────────
+
+// Adopt: by-hand agent on Tab1; can fail via host OR via older onod without `adopt`.
+// WakeNew: waking an ended session opens a new session on Tab1.
+// WakeTab: waking a multi-tab worker whose Tab2 is already being opened (`tabs.test.mjs:233-262`).
+type ReplayOp = | Adopt | WakeNew | WakeTab
+type OpPhase = | Idle | Pending | Done | FailedByHost | FailedOldOnod
+type RepOutcome = | RepNone | RepWaiting | Ready | StillStarting | RepFailed
+
+struct RepCaller {
+    called: Bool,
+    called_while_pending: Bool,
+    waiting: Bool,
+    outcome: RepOutcome,
+    timed_out: Bool,
+}
+
+struct ReplayWait {
+    op: ReplayOp,
+    cmd_tab: Tab,
+    phase: OpPhase,
+    in_pending: Bool,
+    first: RepCaller,
+    replay: RepCaller,
+}
+
+fn no_rep_caller() -> RepCaller {
+    RepCaller { called: false, called_while_pending: false, waiting: false, outcome: RepNone, timed_out: false }
+}
+
+impl ReplayWait {
+    action init() -> ReplayWait {
+        let op = one_of(REP_OPS);
+        if op == WakeTab {
+            // Worker already has an unconfirmed `agents_wake` opening Tab2 (tabs.test.mjs:233-262).
+            ReplayWait {
+                op,
+                cmd_tab: Tab2,
+                phase: Pending,
+                in_pending: true,
+                first: RepCaller { called: true, called_while_pending: false, waiting: true, outcome: RepWaiting, timed_out: false },
+                replay: no_rep_caller(),
+            }
+        } else {
+            ReplayWait {
+                op,
+                cmd_tab: Tab1,
+                phase: Idle,
+                in_pending: false,
+                first: no_rep_caller(),
+                replay: no_rep_caller(),
+            }
+        }
+    }
+
+    // First call emits a `host_command` and waits for it.
+    action call_first(self) -> ReplayWait {
+        require self.phase == Idle && !self.first.called;
+        Self {
+            ..self,
+            phase: Pending,
+            in_pending: true,
+            first: RepCaller { called: true, called_while_pending: false, waiting: true, outcome: RepWaiting, timed_out: false },
+        }
+    }
+
+    // Idempotent replay: emits NO `host_command`. While Pending, must join the wait for the in-flight command.
+    action call_replay(self) -> ReplayWait {
+        require !self.replay.called && (self.phase == Pending || self.phase == Done);
+        if self.phase == Done {
+            Self {
+                ..self,
+                replay: RepCaller { called: true, called_while_pending: false, waiting: false, outcome: Ready, timed_out: false },
+            }
+        } else if REP_FAULT == ReplayEffectsOnly {
+            // Naive effects-only bug: sees no emitted host_command, returns immediately with status "starting".
+            Self {
+                ..self,
+                replay: RepCaller { called: true, called_while_pending: true, waiting: false, outcome: StillStarting, timed_out: false },
+            }
+        } else {
+            Self {
+                ..self,
+                replay: RepCaller { called: true, called_while_pending: true, waiting: true, outcome: RepWaiting, timed_out: false },
+            }
+        }
+    }
+
+    fn settle_caller(self, c: RepCaller, tab: Tab, ok: Bool, still_in_pending: Bool) -> RepCaller {
+        if !c.waiting {
+            c
+        } else {
+            let listener_tab_ok = match REP_FAULT {
+                RepIgnoresTab => true,
+                RepChecksWorkerNotTab => tab == Tab1,
+                _ => tab == self.cmd_tab,
+            };
+            if listener_tab_ok {
+                let out = if ok || REP_FAULT == RepFailureIsSuccess { Ready } else { RepFailed };
+                RepCaller { ..c, waiting: false, outcome: out }
+            } else if !still_in_pending && REP_FAULT != IgnoresVanish {
+                RepCaller { ..c, waiting: false, outcome: RepFailed }
+            } else {
+                c
+            }
+        }
+    }
+
+    action host_answers(self, tab: Tab, ok: Bool) -> ReplayWait {
+        require self.phase == Pending;
+        let otp_acts = tab == self.cmd_tab;
+        let next_phase = if !otp_acts { self.phase } else if ok { Done } else { FailedByHost };
+        let next_pending = if otp_acts { false } else { self.in_pending };
+        Self {
+            ..self,
+            phase: next_phase,
+            in_pending: next_pending,
+            first: self.settle_caller(self.first, tab, ok, next_pending),
+            replay: self.settle_caller(self.replay, tab, ok, next_pending),
+        }
+    }
+
+    fn wake_on_vanish(self, c: RepCaller) -> RepCaller {
+        if c.waiting && REP_FAULT != IgnoresVanish {
+            RepCaller { ..c, waiting: false, outcome: RepFailed }
+        } else {
+            c
+        }
+    }
+
+    // Older onod without `adopt` connects: `failUnanswerable` drops the pending adoption without a host_result.
+    action old_onod_connects(self) -> ReplayWait {
+        require self.op == Adopt && self.phase == Pending;
+        Self {
+            ..self,
+            phase: FailedOldOnod,
+            in_pending: false,
+            first: self.wake_on_vanish(self.first),
+            replay: self.wake_on_vanish(self.replay),
+        }
+    }
+
+    // `HOST_WAIT_MS` elapses for a waiting caller. The command stays in `pendingHostCommands`.
+    action timeout_first(self) -> ReplayWait {
+        require self.first.waiting;
+        let out = if REP_FAULT == RepTimeoutAsFailure { RepFailed } else { StillStarting };
+        Self { ..self, first: RepCaller { ..self.first, waiting: false, outcome: out, timed_out: true } }
+    }
+
+    action timeout_replay(self) -> ReplayWait {
+        require self.replay.waiting;
+        let out = if REP_FAULT == RepTimeoutAsFailure { RepFailed } else { StillStarting };
+        Self { ..self, replay: RepCaller { ..self.replay, waiting: false, outcome: out, timed_out: true } }
+    }
+
+    action next(self) -> ReplayWait {
+        any {
+            self.call_first(),
+            self.call_replay(),
+            any tab: Tab { any ok: Bool { self.host_answers(tab, ok) } },
+            self.old_onod_connects(),
+            self.timeout_first(),
+            self.timeout_replay(),
+        }
+    }
+
+    // ─── Ground-truth invariants for ReplayWait ──────────────────────────────
+
+    fn ready_means_confirmed(self) -> Bool {
+        (self.first.outcome == Ready ==> self.phase == Done)
+            && (self.replay.outcome == Ready ==> self.phase == Done)
+    }
+
+    fn failed_means_actually_failed(self) -> Bool {
+        let failed = self.phase == FailedByHost || self.phase == FailedOldOnod;
+        (self.first.outcome == RepFailed ==> failed)
+            && (self.replay.outcome == RepFailed ==> failed)
+    }
+
+    // A caller receives StillStarting ONLY when HOST_WAIT_MS actually elapsed, never by skipping the wait on replay.
+    fn still_starting_only_after_timeout(self) -> Bool {
+        (self.first.outcome == StillStarting ==> self.first.timed_out)
+            && (self.replay.outcome == StillStarting ==> self.replay.timed_out)
+    }
+
+    // Once the host answered or an older onod failed the adoption, no caller may remain stuck Waiting.
+    fn no_stuck_waiter_after_resolution(self) -> Bool {
+        let settled = self.phase == Done || self.phase == FailedByHost || self.phase == FailedOldOnod;
+        settled ==> (!self.first.waiting && !self.replay.waiting)
+    }
+
+    // Giving up waiting on timeout never drops the pending command from `ono-otp`.
+    fn timeout_preserves_pending(self) -> Bool {
+        ((self.first.timed_out || self.replay.timed_out) && self.phase == Pending) ==> self.in_pending
+    }
+
+    // ─── ReplayWait witnesses (each must be broken) ──────────────────────────
+
+    fn never_replay_ready_after_pending(self) -> Bool {
+        !(self.replay.called_while_pending && self.replay.outcome == Ready && self.first.outcome == Ready)
+    }
+
+    fn never_replay_fails_with_first(self) -> Bool {
+        !(self.replay.called_while_pending && self.replay.outcome == RepFailed && self.first.outcome == RepFailed && self.phase == FailedByHost)
+    }
+
+    fn never_replay_fails_on_old_onod(self) -> Bool {
+        !(self.op == Adopt && self.replay.called_while_pending && self.replay.outcome == RepFailed && self.phase == FailedOldOnod)
+    }
+
+    fn never_replay_after_done(self) -> Bool {
+        !(self.replay.called && !self.replay.called_while_pending && self.replay.outcome == Ready)
+    }
+
+    fn never_timeout_as_starting_then_done(self) -> Bool {
+        !(self.first.outcome == StillStarting && self.phase == Done)
+    }
+}
+
+// ─── Safe models ─────────────────────────────────────────────────────────────
+
+// Strict delete wait contract: effect-scoped waits, explicit StillPending on timeout.
+model delete_wait {
+    const DEL_FAULT = DelSound;
+    const DEL_TIMEOUT = StrictPending;
+    const ALLOW_END_BEFORE_ANSWER = true;
+    const REP_FAULT = RepSound;
+    const REP_OPS = {Adopt};
+    init = DeleteWait::init;
+    next = DeleteWait::next;
+    invariants = [
+        DeleteWait::ended_delete_never_waits,
+        DeleteWait::confirmed_live_delete_was_confirmed,
+        DeleteWait::failed_means_own_request_failed,
+        DeleteWait::no_stuck_waiter_after_host_answer,
+        DeleteWait::timeout_keeps_command_in_force,
+        DeleteWait::confirmed_erase_erases,
+    ];
+    step_properties = [DeleteWait::erased_is_final];
+    deadlock = false;
+}
+
+// Existing README timeout contract (confirmed OR timed out) with effect-scoped delete fix applied.
+model delete_wait_readme_timeout {
+    ..delete_wait;
+    const DEL_TIMEOUT = ShippedConfirmed;
+    invariants = [
+        DeleteWait::ended_delete_never_waits,
+        DeleteWait::confirmed_or_timed_out,
+        DeleteWait::failed_means_own_request_failed,
+        DeleteWait::no_stuck_waiter_after_host_answer,
+        DeleteWait::timeout_keeps_command_in_force,
+        DeleteWait::confirmed_erase_erases,
+    ];
+}
+
+// Idempotent replay wait contract for Adopt, WakeNew, and WakeTab (multi-tab).
+model replay_wait {
+    const DEL_FAULT = DelSound;
+    const DEL_TIMEOUT = StrictPending;
+    const ALLOW_END_BEFORE_ANSWER = false;
+    const REP_FAULT = RepSound;
+    const REP_OPS = {Adopt, WakeNew, WakeTab};
+    init = ReplayWait::init;
+    next = ReplayWait::next;
+    invariants = [
+        ReplayWait::ready_means_confirmed,
+        ReplayWait::failed_means_actually_failed,
+        ReplayWait::still_starting_only_after_timeout,
+        ReplayWait::no_stuck_waiter_after_resolution,
+        ReplayWait::timeout_preserves_pending,
+    ];
+    deadlock = false;
+}
+
+// ─── Witnesses: DeleteWait ───────────────────────────────────────────────────
+
+model can_confirm_live_archive { ..delete_wait; invariants = [DeleteWait::never_confirms_live_archive]; expect = invariant(DeleteWait::never_confirms_live_archive); }
+model can_confirm_live_erase { ..delete_wait; invariants = [DeleteWait::never_confirms_live_erase]; expect = invariant(DeleteWait::never_confirms_live_erase); }
+model can_fail_live_delete { ..delete_wait; invariants = [DeleteWait::never_fails_live_delete]; expect = invariant(DeleteWait::never_fails_live_delete); }
+model can_answer_ended_archive_while_live_pending { ..delete_wait; invariants = [DeleteWait::never_answers_ended_archive_while_live_pending]; expect = invariant(DeleteWait::never_answers_ended_archive_while_live_pending); }
+model can_answer_ended_erase_while_live_pending { ..delete_wait; invariants = [DeleteWait::never_answers_ended_erase_while_live_pending]; expect = invariant(DeleteWait::never_answers_ended_erase_while_live_pending); }
+model can_answer_ended_erase_with_two_live_pending { ..delete_wait; invariants = [DeleteWait::never_answers_ended_erase_with_two_live_pending]; expect = invariant(DeleteWait::never_answers_ended_erase_with_two_live_pending); }
+model can_isolate_overlapping_live_deletes { ..delete_wait; invariants = [DeleteWait::never_isolates_overlapping_live_deletes]; expect = invariant(DeleteWait::never_isolates_overlapping_live_deletes); }
+model can_confirm_live_erase_after_ended { ..delete_wait; invariants = [DeleteWait::never_confirms_live_erase_after_ended]; expect = invariant(DeleteWait::never_confirms_live_erase_after_ended); }
+model can_timeout_live_delete_and_later_restore { ..delete_wait; invariants = [DeleteWait::never_times_out_and_later_restores]; expect = invariant(DeleteWait::never_times_out_and_later_restores); }
+model can_delete_on_second_tab { ..delete_wait; invariants = [DeleteWait::never_deletes_on_second_tab]; expect = invariant(DeleteWait::never_deletes_on_second_tab); }
+
+// ─── Witnesses: ReplayWait ───────────────────────────────────────────────────
+
+model can_replay_adopt_and_succeed { ..replay_wait; const REP_OPS = {Adopt}; invariants = [ReplayWait::never_replay_ready_after_pending]; expect = invariant(ReplayWait::never_replay_ready_after_pending); }
+model can_replay_adopt_and_fail { ..replay_wait; const REP_OPS = {Adopt}; invariants = [ReplayWait::never_replay_fails_with_first]; expect = invariant(ReplayWait::never_replay_fails_with_first); }
+model can_replay_adopt_fail_on_old_onod { ..replay_wait; const REP_OPS = {Adopt}; invariants = [ReplayWait::never_replay_fails_on_old_onod]; expect = invariant(ReplayWait::never_replay_fails_on_old_onod); }
+model can_replay_wake_new_and_succeed { ..replay_wait; const REP_OPS = {WakeNew}; invariants = [ReplayWait::never_replay_ready_after_pending]; expect = invariant(ReplayWait::never_replay_ready_after_pending); }
+model can_replay_wake_new_and_fail { ..replay_wait; const REP_OPS = {WakeNew}; invariants = [ReplayWait::never_replay_fails_with_first]; expect = invariant(ReplayWait::never_replay_fails_with_first); }
+model can_replay_wake_tab_and_succeed { ..replay_wait; const REP_OPS = {WakeTab}; invariants = [ReplayWait::never_replay_ready_after_pending]; expect = invariant(ReplayWait::never_replay_ready_after_pending); }
+model can_replay_wake_tab_and_fail { ..replay_wait; const REP_OPS = {WakeTab}; invariants = [ReplayWait::never_replay_fails_with_first]; expect = invariant(ReplayWait::never_replay_fails_with_first); }
+model can_replay_after_done { ..replay_wait; invariants = [ReplayWait::never_replay_after_done]; expect = invariant(ReplayWait::never_replay_after_done); }
+model can_timeout_open_as_starting_then_done { ..replay_wait; invariants = [ReplayWait::never_timeout_as_starting_then_done]; expect = invariant(ReplayWait::never_timeout_as_starting_then_done); }
+
+// ─── Negative controls (mutants): DeleteWait ─────────────────────────────────
+
+// Shipped at 18b85324: ended archive AND erase wait for earlier unconfirmed delete.
+model shipped_find_last { ..delete_wait; const DEL_FAULT = ShippedFindLast; expect = invariant(DeleteWait::ended_delete_never_waits); }
+model shipped_ended_archive_waits { ..delete_wait; const DEL_FAULT = EndedArchiveWaits; expect = invariant(DeleteWait::ended_delete_never_waits); }
+model shipped_ended_erase_waits { ..delete_wait; const DEL_FAULT = EndedEraseWaits; expect = invariant(DeleteWait::ended_delete_never_waits); }
+// Shipped at 18b85324: timeout on live delete returns Confirmed while still pending (caught by strict contract).
+model shipped_delete_timeout_is_confirmed { ..delete_wait; const DEL_TIMEOUT = ShippedConfirmed; expect = invariant(DeleteWait::confirmed_live_delete_was_confirmed); }
+// Bad naive fix: returning unavailable/HostFailed on timeout while command is still in force.
+model delete_timeout_as_failure { ..delete_wait; const DEL_TIMEOUT = BrokenFailure; expect = invariant(DeleteWait::failed_means_own_request_failed); }
+model delete_answers_early { ..delete_wait; const DEL_FAULT = DeleteAnswersEarly; expect = invariant(DeleteWait::confirmed_live_delete_was_confirmed); }
+model delete_failure_is_success { ..delete_wait; const DEL_FAULT = DelFailureIsSuccess; expect = invariant(DeleteWait::confirmed_live_delete_was_confirmed); }
+model delete_waits_for_first { ..delete_wait; const DEL_FAULT = WaitsForFirstDelete; expect = invariant(DeleteWait::failed_means_own_request_failed); }
+model delete_ignores_tab_on_failed { ..delete_wait; const DEL_FAULT = DelIgnoresTab; invariants = [DeleteWait::failed_means_own_request_failed]; expect = invariant(DeleteWait::failed_means_own_request_failed); }
+model delete_ignores_tab_on_ok { ..delete_wait; const DEL_FAULT = DelIgnoresTab; invariants = [DeleteWait::confirmed_live_delete_was_confirmed]; expect = invariant(DeleteWait::confirmed_live_delete_was_confirmed); }
+model delete_checks_worker_not_tab { ..delete_wait; const DEL_FAULT = DelChecksWorkerNotTab; expect = invariant(DeleteWait::failed_means_own_request_failed); }
+model delete_checks_presence_before_result { ..delete_wait; const DEL_FAULT = ChecksPresenceBeforeResult; expect = invariant(DeleteWait::failed_means_own_request_failed); }
+
+// ─── Negative controls (mutants): ReplayWait ─────────────────────────────────
+
+// Naive effects-only change breaks idempotent replay of Adopt, WakeNew, and WakeTab.
+model replay_effects_only { ..replay_wait; const REP_FAULT = ReplayEffectsOnly; expect = invariant(ReplayWait::still_starting_only_after_timeout); }
+model adopt_replay_effects_only { ..replay_wait; const REP_OPS = {Adopt}; const REP_FAULT = ReplayEffectsOnly; expect = invariant(ReplayWait::still_starting_only_after_timeout); }
+model wake_replay_effects_only { ..replay_wait; const REP_OPS = {WakeNew, WakeTab}; const REP_FAULT = ReplayEffectsOnly; expect = invariant(ReplayWait::still_starting_only_after_timeout); }
+model replay_failure_is_success { ..replay_wait; const REP_FAULT = RepFailureIsSuccess; expect = invariant(ReplayWait::ready_means_confirmed); }
+model replay_ignores_tab_on_failed { ..replay_wait; const REP_FAULT = RepIgnoresTab; invariants = [ReplayWait::failed_means_actually_failed]; expect = invariant(ReplayWait::failed_means_actually_failed); }
+model replay_ignores_tab_on_ok { ..replay_wait; const REP_FAULT = RepIgnoresTab; invariants = [ReplayWait::ready_means_confirmed]; expect = invariant(ReplayWait::ready_means_confirmed); }
+model replay_checks_worker_not_tab { ..replay_wait; const REP_FAULT = RepChecksWorkerNotTab; expect = invariant(ReplayWait::failed_means_actually_failed); }
+model replay_ignores_vanish { ..replay_wait; const REP_FAULT = IgnoresVanish; expect = invariant(ReplayWait::no_stuck_waiter_after_resolution); }
+model replay_timeout_as_failure { ..replay_wait; const REP_FAULT = RepTimeoutAsFailure; expect = invariant(ReplayWait::failed_means_actually_failed); }
