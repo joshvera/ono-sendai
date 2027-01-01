@@ -1264,6 +1264,142 @@ impl State {
         any { self.hello_is_late(), }
     }
 
+    // The same, but the first silent connection breaks too. What onod saw on it says nothing about the second.
+    action driven_to_a_second_silence(self) -> State {
+        any {
+            self.breaks_before_a_call(),
+            self.breaks_during_a_call(),
+            self.connects(Older),
+            self.calls_once_for_each_silence(),
+        }
+    }
+
+    action breaks_before_a_call(self) -> State {
+        require self.link == Up(New);
+        any { self.connection_breaks(), }
+    }
+
+    action breaks_during_a_call(self) -> State {
+        require self.losses == 1 && self.place_of_run() == Some(Waits);
+        any { self.connection_breaks(), }
+    }
+
+    action calls_once_for_each_silence(self) -> State {
+        require self.link == Greeting(Older);
+        any {
+            self.ono_settle(Builder, Read, false),
+            self.with_a_waiter_on_the_second(),
+        }
+    }
+
+    action with_a_waiter_on_the_second(self) -> State {
+        require self.losses == 2 && self.place_of_run() == Some(Waits);
+        any { self.hello_is_late(), }
+    }
+
+    // One "ono settle" lists its prompt on one connection, and asks for the decision on the next, which is silent.
+    action driven_to_a_late_password(self) -> State {
+        any {
+            self.reads_what_to_approve(),
+            self.breaks_at_the_password(),
+            self.connects(Older),
+            self.approves_during_the_silence(),
+            self.with_a_waiter(),
+        }
+    }
+
+    action reads_what_to_approve(self) -> State {
+        require self.link == Up(New) && self.file == None;
+        any {
+            self.ono_settle(Builder, Read, false),
+            self.worker_lists(),
+            self.run_hears_the_list(),
+        }
+    }
+
+    action breaks_at_the_password(self) -> State {
+        require self.run.stage == AtPassword;
+        any { self.connection_breaks(), }
+    }
+
+    action approves_during_the_silence(self) -> State {
+        require self.link == Greeting(Older);
+        any { self.person_gives_the_password(), }
+    }
+
+    // A person approves a decision, and the connection breaks with it. An agent asks for the same on the next one, which is silent.
+    action driven_to_the_deadline_of_an_agent(self) -> State {
+        any {
+            self.approves_on_the_first_connection(),
+            self.agent_asks_during_the_silence(),
+            self.with_a_waiting_agent(),
+        }
+    }
+
+    // And "ono settle" waits beside it.
+    action driven_to_the_deadline_of_both(self) -> State {
+        any {
+            self.approves_on_the_first_connection(),
+            self.run_asks_during_the_silence(),
+            self.agent_asks_beside_the_run(),
+            self.with_a_waiting_agent(),
+        }
+    }
+
+    action approves_on_the_first_connection(self) -> State {
+        any {
+            self.reads_what_to_approve(),
+            self.approves_at_once(),
+            self.breaks_with_the_decision(),
+            self.connects(Older),
+        }
+    }
+
+    action approves_at_once(self) -> State {
+        require self.link == Up(New);
+        any { self.person_gives_the_password(), }
+    }
+
+    action breaks_with_the_decision(self) -> State {
+        require self.run.question != None;
+        any { self.connection_breaks(), }
+    }
+
+    action run_asks_during_the_silence(self) -> State {
+        require self.link == Greeting(Older);
+        any { self.ono_settle(Builder, Read, false), }
+    }
+
+    action agent_asks_beside_the_run(self) -> State {
+        require self.place_of_run() == Some(Waits);
+        any { self.agent_asks_during_the_silence(), }
+    }
+
+    action agent_asks_during_the_silence(self) -> State {
+        require self.link == Greeting(Older) && self.agent.said == None;
+        any { self.agent_asks_onod(Build, Builder, First, Read), }
+    }
+
+    action with_a_waiting_agent(self) -> State {
+        require self.place_of_agent() == Some(Waits);
+        any { self.hello_is_late(), }
+    }
+
+    // Nobody has approved it, so the agent is told that at once, before the deadline.
+    action driven_without_an_approval(self) -> State {
+        any {
+            self.breaks_before_a_call(),
+            self.connects(Older),
+            self.agent_asks_during_the_silence(),
+            self.with_a_refused_agent(),
+        }
+    }
+
+    action with_a_refused_agent(self) -> State {
+        require self.agent.said == Some(NotApproved);
+        any { self.hello_is_late(), }
+    }
+
     action driven_by_a_new_worker(self) -> State {
         require self.link == Up(New);
         any {
@@ -1389,6 +1525,18 @@ impl State {
     // An approval can be older than what "ono settle" shows now.
     fn no_turn_comes_after_the_approval(self, next: State) -> Bool {
         !(self.carried == None && next.carried == Some(0) && self.turn)
+    }
+
+    fn no_agent_waits_in_vain(self, next: State) -> Bool {
+        !(self.place_of_agent() == Some(Waits) && next.agent.said == Some(TooOld))
+    }
+
+    fn no_run_waits_in_vain(self, next: State) -> Bool {
+        !(self.place_of_run() == Some(Waits) && next.run.said == Some(TooOld))
+    }
+
+    fn no_unapproved_agent_is_refused(self, next: State) -> Bool {
+        !(self.link == Greeting(Older) && self.file == None && next.agent.said == Some(NotApproved))
     }
 
     fn no_stray_settles(self, next: State) -> Bool {
@@ -1525,6 +1673,33 @@ model driven_with_an_older_worker {
 model hello_deadline {
     ..driven_with_an_older_worker;
     next = State::driven_at_the_deadline;
+}
+
+model silent_twice {
+    ..hello_deadline;
+    const LOSSES = 2;
+    next = State::driven_to_a_second_silence;
+}
+
+model late_password {
+    ..hello_deadline;
+    next = State::driven_to_a_late_password;
+}
+
+model agent_deadline {
+    ..hello_deadline;
+    const HAS_AGENT = true;
+    next = State::driven_to_the_deadline_of_an_agent;
+}
+
+model agent_deadline_beside_a_run {
+    ..agent_deadline;
+    next = State::driven_to_the_deadline_of_both;
+}
+
+model agent_without_an_approval {
+    ..agent_deadline;
+    next = State::driven_without_an_approval;
 }
 
 model driven_beside_an_agent {
@@ -1744,6 +1919,43 @@ model a_question_arrives_after_all {
     invariants = [];
     step_properties = [State::no_stray_settles];
     expect = step_property(State::no_stray_settles);
+}
+
+// Each of the directed models above gets to its end. There is one way through each, so the trace has all of its actions.
+
+model a_second_silence_ends {
+    ..silent_twice;
+    invariants = [];
+    step_properties = [State::no_run_waits_in_vain];
+    expect = step_property(State::no_run_waits_in_vain);
+}
+
+model a_late_password_waits_in_vain {
+    ..late_password;
+    invariants = [];
+    step_properties = [State::no_run_waits_in_vain];
+    expect = step_property(State::no_run_waits_in_vain);
+}
+
+model an_approved_agent_waits_in_vain {
+    ..agent_deadline;
+    invariants = [];
+    step_properties = [State::no_agent_waits_in_vain];
+    expect = step_property(State::no_agent_waits_in_vain);
+}
+
+model an_approved_agent_waits_beside_a_run {
+    ..agent_deadline_beside_a_run;
+    invariants = [];
+    step_properties = [State::no_agent_waits_in_vain];
+    expect = step_property(State::no_agent_waits_in_vain);
+}
+
+model an_unapproved_agent_does_not_wait {
+    ..agent_without_an_approval;
+    invariants = [];
+    step_properties = [State::no_unapproved_agent_is_refused];
+    expect = step_property(State::no_unapproved_agent_is_refused);
 }
 
 // Observation contract for both Greeting actions. The ordinary drive still
@@ -2123,6 +2335,68 @@ model a_missing_recheck_times_out {
     expect = invariant(HelloProbe::no_missing_recheck);
 }
 
+// The drive when evidence never comes. It has to fail within its bound, without a state and with nothing left running. Each step is one
+// such drive, in this order. OnlyStaleLooks: everything that arrives has one part wrong.
+type Gap =
+    | NeverConnects
+    | OnlyStaleLooks
+    | ExitsEarly
+    | LosesTheAnswer
+    | IsNotCheckedAgain
+
+struct Gaps {
+    gaps: 0..=5,
+    last: Option<Gap>,
+}
+
+impl Gaps {
+    action init() -> Gaps {
+        Gaps { gaps: 0, last: None }
+    }
+
+    fn nth(n: 0..=5) -> Option<Gap> {
+        if n == 0 { Some(NeverConnects) } else {
+            if n == 1 { Some(OnlyStaleLooks) } else {
+                if n == 2 { Some(ExitsEarly) } else {
+                    if n == 3 { Some(LosesTheAnswer) } else {
+                        if n == 4 { Some(IsNotCheckedAgain) } else { None }
+                    }
+                }
+            }
+        }
+    }
+
+    action drive_fails(self, gap: Gap) -> Gaps {
+        require Gaps::nth(self.gaps) == Some(gap);
+        Gaps { gaps: self.gaps + 1, last: Some(gap) }
+    }
+
+    action next(self) -> Gaps {
+        any {
+            any gap: Gap {
+                self.drive_fails(gap)
+            },
+        }
+    }
+
+    fn not_all_have_failed(self) -> Bool {
+        self.gaps < 5
+    }
+}
+
+model driven_without_evidence {
+    ..settle;
+    init = Gaps::init;
+    next = Gaps::next;
+    invariants = [];
+}
+
+model every_gap_is_driven {
+    ..driven_without_evidence;
+    invariants = [Gaps::not_all_have_failed];
+    expect = invariant(Gaps::not_all_have_failed);
+}
+
 // ─── The shipped code ────────────────────────────────────────────────────────
 
 test run_drive {
@@ -2171,18 +2445,174 @@ test hello_deadline_drive {
     steps = 4;
 }
 
-test hello_takes_one_millisecond {
+// The conditions are explained in settle.mjs. They change when something is seen, and by whom, but not what.
+test delayed_deadline_drive {
+    ..hello_deadline_drive;
+    args = ["driven_with_an_older_worker", "--delayed"];
+}
+
+test disturbed_deadline_drive {
+    ..hello_deadline_drive;
+    args = ["driven_with_an_older_worker", "--delayed", "--beside", "--stale", "--held"];
+}
+
+test silent_twice_drive {
+    ..hello_deadline_drive;
+    model = silent_twice;
+    args = ["silent_twice", "--delayed", "--beside", "--stale", "--held"];
+    steps = 7;
+}
+
+test late_password_drive {
+    ..hello_deadline_drive;
+    model = late_password;
+    args = ["late_password", "--delayed", "--beside", "--stale", "--held"];
+    steps = 7;
+}
+
+test agent_deadline_drive {
+    ..hello_deadline_drive;
+    model = agent_deadline;
+    args = ["agent_deadline"];
+    steps = 8;
+}
+
+test disturbed_agent_drive {
+    ..agent_deadline_drive;
+    args = ["agent_deadline", "--delayed", "--beside", "--stale", "--held"];
+}
+
+test agent_beside_a_run_drive {
+    ..agent_deadline_drive;
+    model = agent_deadline_beside_a_run;
+    args = ["agent_deadline", "--delayed", "--beside", "--stale", "--held"];
+    steps = 9;
+}
+
+test unapproved_agent_drive {
+    ..agent_deadline_drive;
+    model = agent_without_an_approval;
+    args = ["agent_deadline", "--delayed", "--beside", "--stale", "--held"];
+    steps = 4;
+}
+
+// Where a deadline shows itself. Each way through has one order, so a fault that matches one step less, as in
+// "_matches_before", and then diverges, diverges at that step: at ono_settle if it is too short, and at hello_is_late if it is too long.
+test hello_takes_one_millisecond_matches_before {
     ..hello_deadline_drive;
     args = ["driven_with_an_older_worker", "hello_takes_one_millisecond"];
+    steps = 2;
+}
+
+test hello_takes_one_millisecond {
+    ..hello_takes_one_millisecond_matches_before;
+    steps = 3;
     shrink = false;
     expect = diverges;
 }
 
-test hello_gets_an_extra_millisecond {
+test hello_gets_an_extra_millisecond_matches_before {
     ..hello_deadline_drive;
     args = ["driven_with_an_older_worker", "hello_gets_an_extra_millisecond"];
+    steps = 3;
+}
+
+test hello_gets_an_extra_millisecond {
+    ..hello_gets_an_extra_millisecond_matches_before;
+    steps = 4;
     shrink = false;
     expect = diverges;
+}
+
+test one_millisecond_is_seen_late_matches_before {
+    ..hello_deadline_drive;
+    args = ["driven_with_an_older_worker", "hello_takes_one_millisecond", "--delayed", "--beside", "--stale", "--held"];
+    steps = 2;
+}
+
+test one_millisecond_is_seen_late {
+    ..one_millisecond_is_seen_late_matches_before;
+    steps = 3;
+    shrink = false;
+    expect = diverges;
+}
+
+test an_extra_millisecond_is_seen_late_matches_before {
+    ..hello_deadline_drive;
+    args = ["driven_with_an_older_worker", "hello_gets_an_extra_millisecond", "--delayed", "--beside", "--stale", "--held"];
+    steps = 3;
+}
+
+test an_extra_millisecond_is_seen_late {
+    ..an_extra_millisecond_is_seen_late_matches_before;
+    steps = 4;
+    shrink = false;
+    expect = diverges;
+}
+
+// At agent_asks_onod, at hello_is_late, and again at agent_asks_onod.
+test agent_gets_one_millisecond_matches_before {
+    ..agent_deadline_drive;
+    args = ["agent_deadline", "hello_takes_one_millisecond", "--delayed", "--beside", "--stale", "--held"];
+    steps = 6;
+}
+
+test agent_gets_one_millisecond {
+    ..agent_gets_one_millisecond_matches_before;
+    steps = 7;
+    shrink = false;
+    expect = diverges;
+}
+
+test agent_gets_an_extra_millisecond_matches_before {
+    ..agent_deadline_drive;
+    args = ["agent_deadline", "hello_gets_an_extra_millisecond", "--delayed", "--beside", "--stale", "--held"];
+    steps = 7;
+}
+
+test agent_gets_an_extra_millisecond {
+    ..agent_gets_an_extra_millisecond_matches_before;
+    steps = 8;
+    shrink = false;
+    expect = diverges;
+}
+
+test agent_does_not_wait_matches_before {
+    ..agent_deadline_drive;
+    args = ["agent_deadline", "onod_does_not_wait_for_the_hello", "--delayed", "--beside", "--stale", "--held"];
+    steps = 6;
+}
+
+test agent_does_not_wait {
+    ..agent_does_not_wait_matches_before;
+    steps = 7;
+    shrink = false;
+    expect = diverges;
+}
+
+// At ono_settle.
+test run_beside_an_agent_does_not_wait_matches_before {
+    ..agent_beside_a_run_drive;
+    args = ["agent_deadline", "onod_does_not_wait_for_the_hello", "--delayed", "--beside", "--stale", "--held"];
+    steps = 6;
+}
+
+test run_beside_an_agent_does_not_wait {
+    ..run_beside_an_agent_does_not_wait_matches_before;
+    steps = 7;
+    shrink = false;
+    expect = diverges;
+}
+
+test missing_evidence_drive {
+    ..run_drive;
+    model = driven_without_evidence;
+    entry = "crates/ono/drive/settle-gaps.mjs";
+    args = [];
+    seeds = 1;
+    steps = 5;
+    coverage = strict;
+    disabled_every = 0;
 }
 
 test agent_drive {

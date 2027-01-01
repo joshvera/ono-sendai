@@ -4,6 +4,9 @@
 //! "settle daemon" runs onod and does what it reads, a line each. "settle ono" is one "ono settle".
 //! An administrator is played: whoever answers PASSWORD with "yes" on stdin. The command then runs as this
 //! user, who owns the directory that stands for /etc/ono-sendai.
+//!
+//! Each call, of one "ono settle" or of one agent, has a listener of its own. So what onod says of a request is
+//! known to be about that call, and about the connection to the worker that was there when the request came.
 #[allow(dead_code)]
 #[path = "../src/admin.rs"]
 mod admin;
@@ -23,7 +26,10 @@ mod prompt;
 use config::State;
 use ono_harnesses::event::Settle;
 use onod::{
-    daemon::{Daemon, WorkerClock},
+    daemon::{
+        Daemon, WorkerClock,
+        looks::{Desk, Look},
+    },
     decision::{Decisions, Restarts},
     engine::Settings,
     handoff::adapter::ProjectAdapters,
@@ -33,21 +39,23 @@ use onod::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs::{self, DirBuilder, Permissions},
     io::{self, BufRead, Write},
     net::{Shutdown, TcpListener, TcpStream},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, PermissionsExt},
-        net::UnixStream,
+        net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     process::{Command, ExitCode},
     sync::{
         Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tungstenite::{
     Error, Message,
@@ -67,6 +75,8 @@ fn alone() -> std::sync::MutexGuard<'static, ()> {
 type Failure = Box<dyn std::error::Error>;
 
 const TOKEN: &str = "token-of-the-drive-0123456789-0123456789";
+/// How long onod may take to notice what has happened to its connection.
+const NOTICES: Duration = Duration::from_secs(10);
 
 fn main() -> Result<ExitCode, Failure> {
     let words: Vec<String> = std::env::args().skip(1).collect();
@@ -132,15 +142,36 @@ enum Order {
     /// The next connection of onod goes through.
     Accept,
     Connected,
-    Late,
+    /// The last millisecond for the worker's hello. If it is `held`, onod cannot look again before `Release`.
+    Late {
+        #[serde(default)]
+        held: bool,
+    },
+    Release,
     Break,
-    /// From the worker.
+    /// Listens for one more call.
+    Call {
+        call: u32,
+    },
+    /// Whoever made that call is gone.
+    Retire {
+        call: u32,
+    },
+    /// The worker's hello.
+    Greet {
+        text: String,
+    },
+    /// Anything else from the worker.
     Tell {
         text: String,
     },
     /// What an agent can send to onod's socket.
     Ask {
+        call: u32,
         settle: Settle,
+        /// Nobody hears what onod says to it.
+        #[serde(default)]
+        is_lost: bool,
     },
 }
 
@@ -152,7 +183,8 @@ fn say(line: &Value) {
 fn daemon() -> Result<ExitCode, Failure> {
     let mut rig = None;
     let mut runs = 0;
-    for line in io::stdin().lock().lines() {
+    let mut lines = io::stdin().lock().lines();
+    while let Some(line) = lines.next() {
         let order = serde_json::from_str(&line?)?;
         if matches!(order, Order::Reset) {
             // The old one ends first.
@@ -161,32 +193,66 @@ fn daemon() -> Result<ExitCode, Failure> {
             rig = Some(Rig::start(runs)?);
             continue;
         }
-        let rig = rig.as_ref().ok_or("there is no onod")?;
+        let rig = rig.as_mut().ok_or("there is no onod")?;
         match order {
             Order::Reset => {}
             Order::Accept => rig.gate.open(),
             Order::Connected => {
                 // The server can finish the handshake before onod has begun
                 // waiting for hello. Only then can the drive advance its clock.
-                while !rig.daemon.with(|engine| {
-                    Ok(matches!(
-                        engine.status().worker,
-                        onod::worker::WorkerStatus::Connected { .. }
-                    ))
-                })? {
-                    thread::sleep(Duration::from_millis(1));
-                }
+                rig.notices(is_connected)?;
                 // Leave one millisecond for a request waiting on the greeting.
-                rig.clock.advance_ms(1_999);
+                rig.daemon.with(|_| {
+                    rig.clock.advance_ms(1_999);
+                    Ok(())
+                })?;
                 say(&json!({"run": runs, "type": "ready"}));
             }
-            Order::Late => rig.clock.advance_ms(1),
-            Order::Break => rig.gate.break_off(),
+            // With the engine's lock held. Those who wait are woken after it, and look again.
+            Order::Late { held } => {
+                let next = rig.daemon.with(|_| {
+                    rig.clock.advance_ms(1);
+                    say(&json!({"run": runs, "type": "ticked"}));
+                    Ok(if held { lines.next() } else { None })
+                })?;
+                if let Some(line) = next
+                    && !matches!(serde_json::from_str(&line?)?, Order::Release)
+                {
+                    return Err("onod is held, so it can only be released".into());
+                }
+            }
+            Order::Release => return Err("nothing is held".into()),
+            Order::Break => {
+                rig.gate.break_off();
+                rig.notices(|daemon| Ok(!is_connected(daemon)?))?;
+                say(&json!({"run": runs, "type": "disconnected"}));
+            }
+            Order::Call { call } => rig.listen(call)?,
+            Order::Retire { call } => drop(rig.calls.remove(&call)),
+            Order::Greet { text } => {
+                rig.gate.tell(text);
+                rig.notices(Daemon::is_greeted)?;
+                say(&json!({"run": runs, "type": "greeted"}));
+            }
             Order::Tell { text } => rig.gate.tell(text),
-            Order::Ask { settle } => rig.ask(settle),
+            Order::Ask {
+                call,
+                settle,
+                is_lost,
+            } => rig.ask(call, settle, is_lost)?,
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn is_connected(daemon: &Daemon) -> io::Result<bool> {
+    daemon.with(|engine| {
+        let worker = engine.status().worker;
+        Ok(matches!(
+            worker,
+            onod::worker::WorkerStatus::Connected { .. }
+        ))
+    })
 }
 
 struct Rig {
@@ -194,8 +260,21 @@ struct Rig {
     daemon: Daemon,
     clock: WorkerClock,
     gate: Arc<Gate>,
-    state: PathBuf,
-    _directory: Directory,
+    calls: BTreeMap<u32, Call>,
+    directory: Directory,
+}
+
+/// Where one call arrives, with each of its connections.
+struct Call {
+    socket: PathBuf,
+    is_over: Arc<AtomicBool>,
+}
+impl Drop for Call {
+    fn drop(&mut self) {
+        self.is_over.store(true, Ordering::SeqCst);
+        // Wakes the thread that waits for connections.
+        let _ = UnixStream::connect(&self.socket);
+    }
 }
 
 /// A socket's path must be short, so not in the usual temporary directory.
@@ -277,20 +356,101 @@ impl Rig {
             daemon,
             clock,
             gate,
-            state,
-            _directory: directory,
+            calls: BTreeMap::new(),
+            directory,
         })
     }
 
-    fn ask(&self, settle: Settle) {
-        let socket = ipc::socket(&self.state);
-        let run = self.gate.run;
-        thread::spawn(move || {
-            // An onod that has ended answers nobody.
-            if let Ok(Some(response)) = ask(&socket, settle) {
-                say(&json!({"run": run, "type": "answered", "response": response}));
+    /// Returns once onod has noticed it.
+    fn notices(&self, what: impl Fn(&Daemon) -> io::Result<bool>) -> Result<(), Failure> {
+        let until = Instant::now() + NOTICES;
+        while !what(&self.daemon)? {
+            if Instant::now() >= until {
+                return Err("onod did not notice what happened to its connection".into());
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    fn listen(&mut self, call: u32) -> Result<(), Failure> {
+        let state = self.directory.0.join(format!("call-{call}"));
+        fs::create_dir(&state)?;
+        let socket = ipc::socket(&state);
+        let listener = UnixListener::bind(&socket)?;
+        let is_over = Arc::new(AtomicBool::new(false));
+        thread::spawn({
+            let (desk, gate) = (self.daemon.desk(), Arc::clone(&self.gate));
+            let is_over = Arc::clone(&is_over);
+            move || {
+                for (connection, stream) in (1_u32..).zip(listener.incoming().flatten()) {
+                    if is_over.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let token = CallToken {
+                        run: gate.run,
+                        call,
+                        connection,
+                        generation: gate.with(|line| line.generation),
+                    };
+                    let desk = desk.clone();
+                    thread::spawn(move || token.serve(&desk, &stream));
+                }
             }
         });
+        self.calls.insert(call, Call { socket, is_over });
+        say(&json!({"run": self.gate.run, "type": "listening", "call": call, "state": state}));
+        Ok(())
+    }
+
+    fn ask(&self, call: u32, settle: Settle, is_lost: bool) -> Result<(), Failure> {
+        let socket = self.calls.get(&call).ok_or("no such call")?.socket.clone();
+        let run = self.gate.run;
+        thread::spawn(move || {
+            // None if onod hung up. One that has ended does.
+            let response = ask(&socket, settle).ok().flatten();
+            if !is_lost {
+                say(&json!({"run": run, "type": "answered", "call": call, "response": response}));
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Which request it is that onod looks at. Nobody infers that from who waits at the time.
+#[derive(Clone, Copy)]
+struct CallToken {
+    run: u32,
+    call: u32,
+    /// "ono settle" opens one for each of its requests.
+    connection: u32,
+    /// Of the connection to the worker, when this one was accepted.
+    generation: u32,
+}
+impl CallToken {
+    fn serve(self, desk: &Desk, stream: &UnixStream) {
+        let Self {
+            run,
+            call,
+            connection,
+            generation,
+        } = self;
+        let (looks, seen) = mpsc::channel::<Look>();
+        thread::scope(|scope| {
+            // The engine's lock is held during a look, so somebody else writes it down.
+            scope.spawn(move || {
+                for look in seen {
+                    say(
+                        &json!({"run": run, "type": "looked", "call": call, "connection": connection,
+                        "generation": generation, "look": look}),
+                    );
+                }
+            });
+            // If it fails, the caller is hung up on, and says so.
+            let _ = desk.serve(stream, &looks);
+            drop(looks);
+        });
+        say(&json!({"run": run, "type": "served", "call": call, "connection": connection}));
     }
 }
 
@@ -310,6 +470,8 @@ struct Gate {
 #[derive(Default)]
 struct Line {
     is_open: bool,
+    /// How many connections there have been.
+    generation: u32,
     current: Option<(TcpStream, Sender<String>)>,
 }
 
@@ -375,10 +537,15 @@ impl Gate {
             return;
         };
         let (orders, told) = mpsc::channel();
-        self.with(|line| line.current = Some((copy, orders)));
-        say(&json!({"run": self.run, "type": "connected", "features": features}));
+        let generation = self.with(|line| {
+            line.current = Some((copy, orders));
+            line.generation += 1;
+            line.generation
+        });
+        say(
+            &json!({"run": self.run, "type": "connected", "generation": generation, "features": features}),
+        );
         let _ = carry(socket, self.run, &told);
-        say(&json!({"run": self.run, "type": "disconnected"}));
     }
 }
 
