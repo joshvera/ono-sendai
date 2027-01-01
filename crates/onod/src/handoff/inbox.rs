@@ -238,7 +238,6 @@ pub fn read(
 ) -> Result<Value, String> {
     match answer {
         Some(InboxAnswer::Refused { reason }) => Err(reason),
-        Some(InboxAnswer::Written { .. }) => Err("Unexpected write receipt on a read".into()),
         Some(InboxAnswer::Snapshot { tasks }) => {
             let available = store.as_ref().ok().copied();
             let tasks: Vec<_> = tasks
@@ -251,6 +250,7 @@ pub fn read(
             }
             Ok(view)
         }
+        Some(_) => Err("Unexpected reply on an inbox read".into()),
         None => local(store?, project, read),
     }
 }

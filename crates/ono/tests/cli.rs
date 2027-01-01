@@ -289,6 +289,30 @@ fn rejected_daemon_command_leaves_config_unchanged() {
 }
 
 #[test]
+fn hooks_say_how_to_recover_when_saving_the_config_fails() {
+    let env = TempEnv::new();
+    let lock = fs::File::create(env.state.join("config.json.lock")).unwrap();
+    for args in [
+        &["hooks", "install", "--harness", "claude", "--default"][..],
+        &["hooks", "remove", "--harness", "claude"],
+    ] {
+        lock.lock().unwrap();
+        let failed = env.run(args);
+        lock.unlock().unwrap();
+        assert!(!failed.status.success());
+        let error = String::from_utf8(failed.stderr).unwrap();
+        assert!(error.contains("run the same command again"), "{error}");
+        let recovered = env.run(args);
+        assert!(recovered.status.success(), "{recovered:?}");
+        let config = onod::config::Config::load(&env.state).unwrap();
+        assert_eq!(
+            config.harnesses.contains_key("claude"),
+            args[1] == "install"
+        );
+    }
+}
+
+#[test]
 fn hooks_install_default_and_remove_round_trip() {
     let env = TempEnv::new();
 
@@ -492,6 +516,23 @@ fn doctor_flags_a_harness_with_hooks_and_no_ono_mcp_server() {
     for (file, text) in &files {
         assert_eq!(&fs::read_to_string(env.home.join(file)).unwrap(), text);
     }
+
+    let codex = env.home.join(".codex/config.toml");
+    let elsewhere = r#"mcp_servers.ono = { url = "https://old.test/mcp", env = { EXAMPLE = "https://ono.test/mcp" } }"#;
+    fs::write(&codex, elsewhere).unwrap();
+    let output = doctor(&env);
+    assert!(
+        output.contains("FAIL codex: the MCP server `ono` in"),
+        "{output}"
+    );
+    let here = r#"mcp_servers = { ono = { args = ["a\"b", "https://ono.test/mcp"] } }"#;
+    fs::write(&codex, here).unwrap();
+    let output = doctor(&env);
+    assert!(
+        output.contains("ok   codex: has ono's MCP server"),
+        "{output}"
+    );
+    assert_eq!(fs::read_to_string(codex).unwrap(), here);
 }
 
 #[test]

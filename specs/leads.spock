@@ -1,0 +1,2801 @@
+// RFD 0020, step 1: leads, and who hears of whom. Design: docs/rfds/RFD0020-leads-and-spawned-roles.md, sections 2 to 4, 7 and 8.
+//
+// `Hears`:     who belongs to a lead, who hears of whom, and one signal on its way to its reader.
+// `Vacancies`: the orchestrator is told once that a lead is vacant.
+// `Silences`:  one silence of one agent, whatever becomes of its roles meanwhile.
+// `Applies`:   `projects_team_set` goes by the digest of what its plan was made from.
+//
+// Prompts and timers are in `leads-prompts.spock`. What an older `ono-worker` does to a team, and the upgrade after it, is in
+// `leads-rollback.spock`.
+//
+// A model whose name says what goes wrong leaves one rule out, or reads the RFD's text in another way, and has to fail.
+//
+// How far it goes. `Hears` has two leads, three sessions, one signal at a time and one supervision by name. Beside that two smaller models have four
+// sessions, one with the signal and one with two supervisions by name, and two have three leads, where nobody moves and nothing is archived.
+// `Vacancies` has two leads, or three that wait half as long. `Silences` has one agent, three sessions, two leads and one session that asked by
+// name. `Applies` has three changes. A supervisor of an agent in here that is in another project is not modeled here: when it ends, that project's
+// orchestrator hears of the agent, or nobody does. `leads-rollback.spock` has that.
+//
+// In `Silences` whoever asked by name counts as told if its report was one with that of its role, and the role went to somebody else before it was
+// read. That is so today. If such a session gets a lead with a first team, that lead counts as told as well, and no property complains of it.
+//
+// Not modeled here: spawned roles and `max` (step 3), how long texts are (`role_texts` in `custom-worker-roles.spock`), a session that is
+// being deleted (`role_holder` there), what a supervision is limited to (`on`, `once`), and how a wake is typed (`wake-batching.spock`).
+
+type Session;
+type Lead;
+
+// ─── Who hears of whom ────────────────────────────────────────────────────────
+
+const ORCHESTRATOR_FOLLOWS_ITS_LEAD: Bool;
+const TROUBLE_OF_LEADS_FOLLOWS_THE_TEAM: Bool;
+const TROUBLE_GOES_BY_WHAT_IS_STORED: Bool;
+const VACANT_LEADS_MAIL_WAITS: Bool;
+const NAMED_LEAD_MEANS_ITS_ROLE: Bool;
+const A_LEAD_BELONGS_TO_NOBODY: Bool;
+const A_LEADS_DEFAULT_SUPERVISION_GOES: Bool;
+const THE_FIRST_ORCHESTRATORS_GOES_TOO: Bool;
+const A_LEAD_IS_NOT_SUPERVISED_WHEN_A_SUPERVISOR_ENDS: Bool;
+const FORMER_LEAD_IS_SUPERVISED: Bool;
+const ONE_LEAD_FOR_EACH_SESSION: Bool;
+const A_RESTART_GIVES_NO_SECOND_LEAD: Bool;
+const A_RESTART_GIVES_THE_ORCHESTRATORS_LEAD_FIRST: Bool;
+// If the texts of that one do not fit, the session gets no other lead for it.
+const WHAT_DOES_NOT_FIT_IS_NOT_REPLACED: Bool;
+const A_WAKE_KEEPS_THE_LEAD: Bool;
+const OWN_MAIL_IS_DROPPED: Bool;
+const READERS_REMEMBER: Bool;
+const BOTH_ORCHESTRATORS_ARE_TOLD: Bool;
+const A_NEW_LEAD_LEAVES_THE_AGENTS_OF_OTHERS: Bool;
+const TWO_LEADS_OF_ONE_AGENT_ARE_REFUSED: Bool;
+const A_LEAD_WITH_MAIL_IS_NOT_REMOVED: Bool;
+const REMOVAL_SUPERVISES_FORMER_LEADS: Bool;
+const REMOVAL_FORGETS_WHO_BELONGED: Bool;
+const REMOVAL_KEEPS_THE_LAST_ORCHESTRATOR: Bool;
+const THE_FIRST_TEAM_KEEPS_THE_LAST_ORCHESTRATOR: Bool;
+const A_LEAD_THAT_BECOMES_PLAIN_KEEPS_ITS_LAST_HOLDER: Bool;
+const UNSUPERVISE_ENDS_WHAT_WAS_ASKED_FOR: Bool;
+const THE_SAME_LEAD_TURNS_THE_SUPERVISION_ON: Bool;
+// Also for `Vacancies`.
+const THE_ORCHESTRATOR_IS_NOT_REPLACED_BY_NOBODY: Bool;
+// Bounds.
+const NAMED_AT_ONCE: Int;
+// `agents_unsupervise` for a role.
+const CAN_LEAVE_A_ROLE_OUT: Bool;
+const HAS_SIGNALS: Bool;
+const CAN_MOVE: Bool;
+const CAN_ARCHIVE: Bool;
+const CAN_REMOVE_THE_TEAM: Bool;
+
+type Status =
+    | Unused
+    | Runs
+    // It has moved to another project, or to none.
+    | RunsElsewhere
+    | Ended
+    | EndedElsewhere
+
+type Target =
+    // `{ orchestratorOf }`
+    | Orchestrator
+    // `{ leadOf, lead }`
+    | LeadOf(Lead)
+    // `{ session }`
+    | Only(Session)
+
+struct Team {
+    leads: Set<Lead>,
+    orchestrator: Lead,
+}
+
+struct Told {
+    is_orchestrator: Bool,
+    roles: Set<Lead>,
+}
+
+// What the calls said, in the words of section 4. Only to judge by. It says nothing of whoever holds a lead.
+type Meant =
+    | ToItsLead(Lead)
+    | ToTheOrchestrator
+    | ToNobody
+
+// Who a target means: a session, or whoever gets that role next.
+type Hearer =
+    | Now(Session)
+    | Next(Target)
+
+struct Signal {
+    about: Session,
+    waits: Set<Target>,
+    // Who has read it, and for which roles.
+    readers: Set<Session>,
+    roles: Set<Target>,
+}
+
+struct Hears {
+    archived: Bool,
+    team: Option<Team>,
+    // `Project.orchestrator`, which counts only without a team.
+    orchestrator: Option<Session>,
+    last_orchestrator: Option<Session>,
+    // `roleBindings` and `lastHolders`, of leads and of plain custom roles.
+    holder: Map<Lead, Option<Session>>,
+    last: Map<Lead, Option<Session>>,
+    status: Map<Session, Status>,
+    // `Session.belongs`, also of one that has ended.
+    lead: Map<Session, Option<Lead>>,
+    // The one that it resumes, as long as that is the last holder of something.
+    resumes: Map<Session, Option<Session>>,
+    // Worker and target.
+    supervisions: Set<(Session, Target)>,
+    told: Map<Session, Told>,
+    signal: Option<Signal>,
+    // History.
+    meant: Map<Session, Meant>,
+    // Worker, and who asked for it by name and is still to hear of it.
+    asked: Set<(Session, Session)>,
+    lost: Bool,
+    session_heard_twice: Bool,
+    role_heard_twice: Bool,
+    role_was_lost_in_a_restart: Bool,
+}
+
+fn is_a_role(t: Target) -> Bool {
+    match t {
+        Orchestrator => true,
+        LeadOf(_) => true,
+        Only(_) => false,
+    }
+}
+
+impl Hears {
+    action init() -> Hears {
+        Hears {
+            archived: false,
+            team: None,
+            orchestrator: None,
+            last_orchestrator: None,
+            holder: {l -> None for l: Lead},
+            last: {l -> None for l: Lead},
+            status: {s -> Unused for s: Session},
+            lead: {s -> None for s: Session},
+            resumes: {s -> None for s: Session},
+            supervisions: {},
+            told: {s -> Told { is_orchestrator: false, roles: {} } for s: Session},
+            signal: None,
+            meant: {s -> ToNobody for s: Session},
+            asked: {},
+            lost: false,
+            session_heard_twice: false,
+            role_heard_twice: false,
+            role_was_lost_in_a_restart: false,
+        }
+    }
+
+    // What follows from the state.
+
+    fn leads(self) -> Set<Lead> {
+        match self.team {
+            Some(t) => t.leads,
+            None => ({}),
+        }
+    }
+
+    fn is_the_orchestrators(self, l: Lead) -> Bool {
+        match self.team {
+            Some(t) => t.orchestrator == l,
+            None => false,
+        }
+    }
+
+    fn is_running(self, s: Session) -> Bool {
+        self.status[s] == Runs || self.status[s] == RunsElsewhere
+    }
+
+    // Who was given the orchestrator's role, also while the project is archived.
+    fn stored_orchestrator(self) -> Option<Session> {
+        match self.team {
+            Some(t) => if ORCHESTRATOR_FOLLOWS_ITS_LEAD { self.holder[t.orchestrator] } else { self.orchestrator },
+            None => self.orchestrator,
+        }
+    }
+
+    // As section 3 defines it, whatever the rules above do.
+    fn right_orchestrator(self) -> Option<Session> {
+        match self.team {
+            Some(t) => self.holder[t.orchestrator],
+            None => self.orchestrator,
+        }
+    }
+
+    fn leads_of(self, s: Session) -> Set<Lead> {
+        {l for l in self.leads() if self.holder[l] == Some(s)}
+    }
+
+    // Who gets what waits for this target, if anybody can now.
+    fn reader(self, t: Target) -> Option<Session> {
+        match t {
+            Orchestrator => if self.archived { None } else { self.stored_orchestrator() },
+            LeadOf(l) => if self.archived || !(l in self.leads()) { None } else { self.holder[l] },
+            Only(s) => if self.is_running(s) { Some(s) } else { None },
+        }
+    }
+
+    // `store` in `roles.ts`, with what section 3 says of leads. Nobody is told of itself.
+    fn targets(self, w: Session, is_trouble: Bool) -> Set<Target> {
+        let is_lead = self.leads_of(w) != {};
+        let stored = {t for (o, t) in self.supervisions if o == w
+            && !(!TROUBLE_OF_LEADS_FOLLOWS_THE_TEAM && is_lead && !is_trouble && is_a_role(t))};
+        let is_other_lead = exists l in self.leads_of(w) { !self.is_the_orchestrators(l) };
+        let counts = TROUBLE_GOES_BY_WHAT_IS_STORED || !self.archived;
+        let derived = if TROUBLE_OF_LEADS_FOLLOWS_THE_TEAM && is_trouble && is_other_lead && counts {
+            {Orchestrator}
+        } else {
+            {}
+        };
+        {t for t in stored | derived if !(is_a_role(t) && self.stored_reader(t) == Some(w))}
+    }
+
+    fn stored_reader(self, t: Target) -> Option<Session> {
+        match t {
+            Orchestrator => self.stored_orchestrator(),
+            LeadOf(l) => self.holder[l],
+            Only(s) => Some(s),
+        }
+    }
+
+    // Whom its signals go to after its supervisor has ended.
+    fn home(self, w: Session) -> Target {
+        match self.lead[w] {
+            Some(l) => if l in self.leads() { LeadOf(l) } else { Orchestrator },
+            None => Orchestrator,
+        }
+    }
+
+    fn right_told(self, s: Session) -> Told {
+        let has = self.status[s] == Runs && !self.archived;
+        Told {
+            is_orchestrator: has && self.right_orchestrator() == Some(s),
+            roles: {l for l: Lead if has && self.holder[l] == Some(s)},
+        }
+    }
+
+    // What steps do.
+
+    fn tell(self, whom: Set<Session>) -> Hears {
+        let has = !self.archived;
+        Hears {
+            ..self,
+            told: {s -> if !(s in whom) { self.told[s] } else {
+                Told {
+                    is_orchestrator: has && self.status[s] == Runs && self.stored_orchestrator() == Some(s),
+                    roles: {l for l: Lead if has && self.status[s] == Runs && self.holder[l] == Some(s)},
+                }
+            } for s: Session},
+        }
+    }
+
+    fn sessions(self, o: Option<Session>) -> Set<Session> {
+        {s for s: Session if o == Some(s)}
+    }
+
+    // The supervisions for a role go. One that somebody asked for by name stays.
+    fn begins_to_lead(self, s: Session) -> Hears {
+        let goes = {t for (w, t) in self.supervisions if w == s && match t {
+            Orchestrator => A_LEADS_DEFAULT_SUPERVISION_GOES,
+            LeadOf(_) => A_LEAD_BELONGS_TO_NOBODY,
+            Only(_) => false,
+        }};
+        let stored = if TROUBLE_OF_LEADS_FOLLOWS_THE_TEAM { {} } else {
+            {(s, Orchestrator) for l in self.leads_of(s) if !self.is_the_orchestrators(l)}
+        };
+        Hears {
+            ..self,
+            lead: if A_LEAD_BELONGS_TO_NOBODY { self.lead.update(s, None) } else { self.lead },
+            supervisions: {(w, t) for (w, t) in self.supervisions if !(w == s && t in goes)} | stored,
+            meant: self.meant.update(s, ToTheOrchestrator),
+        }
+    }
+
+    // It is a worker that belongs to no lead.
+    fn stop_leading(self, former: Set<Session>) -> Hears {
+        let are_free = {s for s in former if self.leads_of(s) == {}};
+        Hears {
+            ..self,
+            supervisions: if FORMER_LEAD_IS_SUPERVISED { self.supervisions | {(s, Orchestrator) for s in are_free} } else { self.supervisions },
+            meant: {s -> if s in are_free { ToTheOrchestrator } else { self.meant[s] } for s: Session},
+        }
+    }
+
+    // A lead, or the orchestrator's role by its lead.
+    fn with_lead(self, l: Lead, s: Session) -> Hears {
+        let old = self.sessions(self.holder[l]) - {s};
+        Hears {
+            ..self,
+            holder: self.holder.update(l, Some(s)),
+            last: self.last.update(l, None),
+            orchestrator: if !ORCHESTRATOR_FOLLOWS_ITS_LEAD && self.is_the_orchestrators(l) { Some(s) } else { self.orchestrator },
+        }.begins_to_lead(s).stop_leading(old).tell(old | {s})
+    }
+
+    // At the end of every step: what follows from who reads what now, and whether the signal is still on its way.
+    fn done(self, before: Hears, read_by: Option<Session>) -> Hears {
+        let lasts = {s for s: Session if self.last_orchestrator == Some(s) || exists l: Lead { self.last[l] == Some(s) }};
+        let seen = match self.signal {
+            None => ({}),
+            Some(it) => it.readers | {it.about} | {s for s: Session if Only(s) in it.waits},
+        };
+        let resumes = {s -> match self.resumes[s] {
+            None => None,
+            Some(o) => if o in lasts && self.is_running(s) { Some(o) } else { None },
+        } for s: Session};
+        // To wake one that was nothing special is to create one.
+        let forgets = {s for s: Session if !(s in seen) && !(s in lasts)
+            && (self.status[s] == EndedElsewhere || self.status[s] == Ended && self.lead[s] == None)};
+        let tidy = Hears {
+            ..self,
+            resumes,
+            status: {s -> if s in forgets { Unused } else { self.status[s] } for s: Session},
+            lead: {s -> if s in forgets { None } else { self.lead[s] } for s: Session},
+            meant: {s -> if self.is_running(s) { self.meant[s] } else { ToNobody } for s: Session},
+        };
+        match tidy.signal {
+            None => tidy,
+            Some(it) => tidy.goes_on(it, before, read_by),
+        }
+    }
+
+    fn goes_on(self, it: Signal, before: Hears, read_by: Option<Session>) -> Hears {
+        let is_own = {t for t in it.waits if is_a_role(t) && self.reader(t) == Some(it.about)};
+        let is_known = {t for t in it.waits if exists s in it.readers { self.reader(t) == Some(s) }};
+        let left = it.waits
+            - (if OWN_MAIL_IS_DROPPED { is_own } else { {} })
+            - (if READERS_REMEMBER { is_known } else { {} });
+        let was = match before.signal {
+            None => ({}),
+            Some(old) => old.waits,
+        };
+        let is_lost = exists t in was - left {
+            !before.is_settled(t, it, read_by) && !self.is_settled(t, it, None) && !self.has_another_reader(t, it, left)
+        };
+        Hears {
+            ..self,
+            signal: if left == {} { None } else { Some(Signal { ..it, waits: left }) },
+            lost: self.lost || is_lost,
+        }
+    }
+
+    // It has just been read, by its reader or by one who has the role now, or it is about its reader.
+    fn is_settled(self, t: Target, it: Signal, read_by: Option<Session>) -> Bool {
+        let now = self.reader(t);
+        now != None && (now == read_by || now == Some(it.about) || exists s in it.readers { now == Some(s) })
+    }
+
+    // This target is gone, and somebody else gets what waited for it: the lead of the one that it is about, or the orchestrator.
+    fn has_another_reader(self, t: Target, it: Signal, left: Set<Target>) -> Bool {
+        let home = self.home(it.about);
+        let is_gone = match t {
+            Orchestrator => false,
+            LeadOf(l) => !(l in self.leads()),
+            Only(s) => !self.is_running(s),
+        };
+        let to = match t {
+            Orchestrator => Orchestrator,
+            LeadOf(_) => Orchestrator,
+            Only(_) => home,
+        };
+        let is_foreign = match t {
+            Only(s) => self.status[s] == EndedElsewhere || self.status[s] == Unused,
+            Orchestrator => false,
+            LeadOf(_) => false,
+        };
+        is_gone && (to in left || to in it.roles || self.is_settled(to, it, None) || is_foreign)
+    }
+
+    // ─── Steps ───────────────────────────────────────────────────────────────
+
+    // `agents_create`. `None` names nothing, and `Some(None)` nobody.
+    fn opened(self, s: Session, lead: Option<Lead>, target: Option<Target>, meant: Meant) -> Hears {
+        Hears {
+            ..self,
+            status: self.status.update(s, Runs),
+            lead: self.lead.update(s, lead),
+            supervisions: self.supervisions | {(s, t) for t in match target {
+                Some(it) => ({it}),
+                None => ({}),
+            }},
+            meant: self.meant.update(s, meant),
+        }.tell({s})
+    }
+
+    action create(self, s: Session) -> Hears {
+        require self.status[s] == Unused && !self.archived;
+        self.opened(s, None, Some(Orchestrator), ToTheOrchestrator).done(self, None)
+    }
+
+    action create_for_nobody(self, s: Session) -> Hears {
+        require self.status[s] == Unused && !self.archived;
+        self.opened(s, None, None, ToNobody).done(self, None)
+    }
+
+    action create_with_lead(self, s: Session, l: Lead) -> Hears {
+        require self.status[s] == Unused && !self.archived && l in self.leads();
+        self.opened(s, Some(l), Some(LeadOf(l)), ToItsLead(l)).done(self, None)
+    }
+
+    action create_with_supervisor(self, s: Session, by: Session) -> Hears {
+        require self.status[s] == Unused && !self.archived && self.is_running(by);
+        let leads = self.leads_of(by);
+        if leads != {} {
+            let l = one_of(leads);
+            let target = if NAMED_LEAD_MEANS_ITS_ROLE { LeadOf(l) } else { Only(by) };
+            self.opened(s, Some(l), Some(target), ToItsLead(l)).done(self, None)
+        } else {
+            require self.has_room_for_a_name();
+            self.opened(s, None, Some(Only(by)), ToNobody).with_a_request(s, by).done(self, None)
+        }
+    }
+
+    fn with_a_request(self, w: Session, by: Session) -> Hears {
+        Hears { ..self, asked: self.asked | {(w, by)} }
+    }
+
+    fn has_room_for_a_name(self) -> Bool {
+        {(w, t) for (w, t) in self.supervisions if !is_a_role(t)}.len() < NAMED_AT_ONCE
+    }
+
+    // `agents_update` with `lead`. It replaces the supervision for a role.
+    action belongs_to(self, s: Session, l: Lead) -> Hears {
+        require self.status[s] == Runs && l in self.leads() && self.leads_of(s) == {};
+        // With the lead that it has, this turns the supervision on again that `agents_unsupervise` has ended.
+        require self.lead[s] != Some(l) || !((s, LeadOf(l)) in self.supervisions);
+        let changes = self.lead[s] != Some(l) || THE_SAME_LEAD_TURNS_THE_SUPERVISION_ON;
+        Hears {
+            ..self,
+            lead: self.lead.update(s, Some(l)),
+            supervisions: if changes {
+                {(w, t) for (w, t) in self.supervisions if !(w == s && is_a_role(t))} | {(s, LeadOf(l))}
+            } else {
+                self.supervisions
+            },
+            meant: self.meant.update(s, ToItsLead(l)),
+        }.done(self, None)
+    }
+
+    // `agents_supervise`.
+    action is_watched_by(self, s: Session, by: Session) -> Hears {
+        require s != by && self.is_running(s) && self.is_running(by) && !((s, Only(by)) in self.supervisions);
+        require self.has_room_for_a_name();
+        Hears { ..self, supervisions: self.supervisions | {(s, Only(by))} }.with_a_request(s, by).done(self, None)
+    }
+
+    action is_not_watched_by(self, s: Session, by: Session) -> Hears {
+        require (s, Only(by)) in self.supervisions;
+        Hears {
+            ..self,
+            supervisions: if UNSUPERVISE_ENDS_WHAT_WAS_ASKED_FOR { self.supervisions - {(s, Only(by))} } else { self.supervisions },
+            asked: self.asked - {(s, by)},
+        }.done(self, None)
+    }
+
+    // The same for its lead or the orchestrator. It goes on belonging to its lead. The trouble of whoever holds a lead cannot be turned off.
+    action is_not_watched_for_a_role(self, s: Session) -> Hears {
+        require CAN_LEAVE_A_ROLE_OUT && self.is_running(s) && exists (w, t) in self.supervisions { w == s && is_a_role(t) };
+        Hears {
+            ..self,
+            supervisions: {(w, t) for (w, t) in self.supervisions if !(w == s && is_a_role(t))},
+            meant: if self.leads_of(s) == {} { self.meant.update(s, ToNobody) } else { self.meant },
+        }.done(self, None)
+    }
+
+    // `projects_role`, or `projects_orchestrate` for the orchestrator's lead.
+    action give_lead(self, l: Lead, s: Session) -> Hears {
+        require !self.archived && l in self.leads() && self.status[s] == Runs && self.holder[l] != Some(s);
+        require !ONE_LEAD_FOR_EACH_SESSION || self.leads_of(s) == {};
+        self.with_lead(l, s).done(self, None)
+    }
+
+    action take_lead_away(self, l: Lead) -> Hears {
+        require !self.archived && l in self.leads() && !self.is_the_orchestrators(l);
+        require self.holder[l] != None || self.last[l] != None;
+        let old = self.sessions(self.holder[l]);
+        Hears {
+            ..self,
+            holder: self.holder.update(l, None),
+            last: self.last.update(l, None),
+        }.stop_leading(old).tell(old).done(self, None)
+    }
+
+    // A custom role that is no lead, with a team or without. It changes nothing about reports.
+    action give_plain_role(self, l: Lead, s: Session) -> Hears {
+        require !self.archived && !(l in self.leads()) && self.status[s] == Runs && self.holder[l] != Some(s);
+        Hears {
+            ..self,
+            holder: self.holder.update(l, Some(s)),
+            last: self.last.update(l, None),
+        }.tell(self.sessions(self.holder[l]) | {s}).done(self, None)
+    }
+
+    action take_plain_role_away(self, l: Lead) -> Hears {
+        require !self.archived && !(l in self.leads()) && (self.holder[l] != None || self.last[l] != None);
+        Hears {
+            ..self,
+            holder: self.holder.update(l, None),
+            last: self.last.update(l, None),
+        }.tell(self.sessions(self.holder[l])).done(self, None)
+    }
+
+    // `promote` in `roles.ts`, without a team. The supervision of the new one stays, and is not heard of.
+    fn promoted(self, s: Session) -> Hears {
+        let old = self.sessions(self.orchestrator) - {s};
+        Hears {
+            ..self,
+            orchestrator: Some(s),
+            last_orchestrator: None,
+            supervisions: self.supervisions | {(o, Orchestrator) for o in old},
+            meant: {o -> if o in old || o == s { ToTheOrchestrator } else { self.meant[o] } for o: Session},
+        }.tell(old | {s})
+    }
+
+    action promote(self, s: Session) -> Hears {
+        require !self.archived && self.team == None && self.status[s] == Runs && self.orchestrator != Some(s);
+        self.promoted(s).done(self, None)
+    }
+
+    // Final. Its roles are vacant, and what it supervised goes to the lead of each worker, or else to the orchestrator.
+    action ends(self, s: Session) -> Hears {
+        require self.is_running(s);
+        let is_here = self.status[s] == Runs;
+        let had = {w for (w, t) in self.supervisions if t == Only(s)};
+        let is_lead = {w for w in had if self.leads_of(w) != {}};
+        let moves = if A_LEAD_IS_NOT_SUPERVISED_WHEN_A_SUPERVISOR_ENDS { had - is_lead } else { had };
+        // One that has moved away has another orchestrator, who is not in here.
+        let to = {(w, self.home(w)) for w in moves if is_here || self.home(w) != Orchestrator};
+        let gone = Hears {
+            ..self,
+            status: self.status.update(s, if is_here { Ended } else { EndedElsewhere }),
+            orchestrator: if self.orchestrator == Some(s) { None } else { self.orchestrator },
+            last_orchestrator: if self.team == None && self.orchestrator == Some(s) { Some(s) } else { self.last_orchestrator },
+            holder: {l -> if self.holder[l] == Some(s) { None } else { self.holder[l] } for l: Lead},
+            last: {l -> if self.holder[l] == Some(s) { Some(s) } else { self.last[l] } for l: Lead},
+            supervisions: {(w, t) for (w, t) in self.supervisions | to if w != s && t != Only(s)},
+            told: self.told.update(s, Told { is_orchestrator: false, roles: {} }),
+            meant: {w -> if w in had && is_here && self.meant[w] == ToNobody { self.meant_after_that(w) } else { self.meant[w] } for w: Session},
+            asked: {(w, by) for (w, by) in self.asked if w != s && by != s},
+        };
+        let moved = match self.signal {
+            None => gone,
+            Some(it) => Hears { ..gone, signal: Some(Signal { ..it, waits: {self.rehomed(t, s, it.about) for t in it.waits if is_here
+                || t != Only(s) || self.home(it.about) != Orchestrator} }) },
+        };
+        let vacated = if VACANT_LEADS_MAIL_WAITS { moved } else { moved.goes_to_the_orchestrator(self.leads_of(s)) };
+        vacated.done(self, None)
+    }
+
+    fn meant_after_that(self, w: Session) -> Meant {
+        match self.home(w) {
+            LeadOf(l) => ToItsLead(l),
+            Orchestrator => ToTheOrchestrator,
+            Only(_) => ToNobody,
+        }
+    }
+
+    fn rehomed(self, t: Target, ended: Session, about: Session) -> Target {
+        if t == Only(ended) { self.home(about) } else { t }
+    }
+
+    // Only without the rule that they wait.
+    fn goes_to_the_orchestrator(self, leads: Set<Lead>) -> Hears {
+        let is_theirs = {LeadOf(l) for l in leads};
+        Hears {
+            ..self,
+            supervisions: {(w, if t in is_theirs { Orchestrator } else { t }) for (w, t) in self.supervisions},
+        }
+    }
+
+    // `wake` in `agents.ts`.
+    fn woken(self, old: Session, s: Session) -> Hears {
+        let lead = if A_WAKE_KEEPS_THE_LEAD { self.lead[old] } else { None };
+        let kept = match lead {
+            Some(l) => if l in self.leads() { Some(l) } else { None },
+            None => None,
+        };
+        let meant = match self.lead[old] {
+            Some(l) => if l in self.leads() { ToItsLead(l) } else { ToTheOrchestrator },
+            None => ToTheOrchestrator,
+        };
+        let target = match kept {
+            Some(l) => LeadOf(l),
+            None => Orchestrator,
+        };
+        let now = self.opened(s, kept, Some(target), meant);
+        Hears { ..now, resumes: now.resumes.update(s, Some(old)) }
+    }
+
+    fn has_a_successor(self, old: Session) -> Bool {
+        exists s: Session { self.resumes[s] == Some(old) }
+    }
+
+    action wake(self, old: Session, s: Session) -> Hears {
+        require self.status[old] == Ended && self.status[s] == Unused && !self.has_a_successor(old);
+        self.woken(old, s).done(self, None)
+    }
+
+    // `restart.ts`: the roles of which the old one is still the last holder.
+    fn restored(self, old: Session, s: Session, back: Option<Lead>) -> Hears {
+        let mine = {l for l: Lead if self.last[l] == Some(old)};
+        let leads = mine & self.leads();
+        let plain = Hears {
+            ..self,
+            holder: {l -> if l in mine - leads { Some(s) } else { self.holder[l] } for l: Lead},
+            last: {l -> if l in mine - leads { None } else { self.last[l] } for l: Lead},
+        }.tell({s});
+        let led = match back {
+            None => plain,
+            Some(l) => plain.with_lead(l, s),
+        };
+        if self.team == None && self.last_orchestrator == Some(old) { led.promoted(s) } else { led }
+    }
+
+    // Of several leads one, since a session has one at most.
+    fn can_come_back(self, old: Session, s: Session) -> Set<Option<Lead>> {
+        let leads = {l for l in self.leads() if self.last[l] == Some(old)};
+        let first = {l for l in leads if self.is_the_orchestrators(l)};
+        if leads == {} || self.leads_of(s) != {} && A_RESTART_GIVES_NO_SECOND_LEAD {
+            {None}
+        } else {
+            {Some(l) for l in if first != {} && A_RESTART_GIVES_THE_ORCHESTRATORS_LEAD_FIRST { first } else { leads }}
+        }
+    }
+
+    action restart(self, old: Session, s: Session) -> Hears {
+        require self.status[old] == Ended && !self.archived;
+        require self.last_orchestrator == Some(old) || exists l: Lead { self.last[l] == Some(old) };
+        require self.resumes[s] == Some(old) && self.status[s] == Runs || self.status[s] == Unused && !self.has_a_successor(old);
+        let open = if self.status[s] == Unused { self.woken(old, s) } else { self };
+        let lead = one_of(self.can_come_back(old, s));
+        let was_orchestrators = {l for l in self.leads() if self.is_the_orchestrators(l) && self.last[l] == Some(old)};
+        // What the orchestrator is told can be too long. Then the old one stays the last holder. Two roles would be two texts, one of them too long.
+        let fits = one_of(if was_orchestrators != {} { {true, false} } else { {true} });
+        let others = {l for l in self.leads() if self.last[l] == Some(old) && !self.is_the_orchestrators(l) && self.leads_of(s) == {}};
+        let instead = one_of(if WHAT_DOES_NOT_FIT_IS_NOT_REPLACED || others == {} { {None} } else { {Some(l) for l in others} });
+        let restored = open.restored(old, s, if fits || !ORCHESTRATOR_FOLLOWS_ITS_LEAD { lead } else { instead });
+        let back = if fits { restored } else { Hears { ..restored, orchestrator: open.orchestrator }.tell({s}) };
+        let is_orchestrator = back.told[s].is_orchestrator;
+        let has_its_lead = exists l in was_orchestrators { l in back.told[s].roles };
+        // Section 2: "None" is none at all, also if it was the last holder of another lead.
+        let has_none = !is_orchestrator && !has_its_lead && back.leads_of(s) == {};
+        let is_split = was_orchestrators != {} && self.leads_of(s) == {} && !(if fits { is_orchestrator && has_its_lead } else { has_none });
+        Hears { ..back, role_was_lost_in_a_restart: self.role_was_lost_in_a_restart || is_split }.done(self, None)
+    }
+
+    // `refile` in `projects.ts`.
+    action moves_out(self, s: Session) -> Hears {
+        require CAN_MOVE && (self.status[s] == Runs || self.status[s] == Ended);
+        Hears {
+            ..self,
+            status: self.status.update(s, if self.status[s] == Runs { RunsElsewhere } else { EndedElsewhere }),
+            orchestrator: if self.orchestrator == Some(s) { None } else { self.orchestrator },
+            last_orchestrator: if self.last_orchestrator == Some(s) { None } else { self.last_orchestrator },
+            holder: {l -> if self.holder[l] == Some(s) { None } else { self.holder[l] } for l: Lead},
+            last: {l -> if self.last[l] == Some(s) { None } else { self.last[l] } for l: Lead},
+            lead: self.lead.update(s, None),
+            supervisions: {(w, t) for (w, t) in self.supervisions if !(w == s && is_a_role(t))},
+            meant: self.meant.update(s, ToNobody),
+        }.tell({s}).done(self, None)
+    }
+
+    action moves_in(self, s: Session) -> Hears {
+        require CAN_MOVE && self.status[s] == RunsElsewhere && !self.archived;
+        let targets = {t for (w, t) in self.supervisions if w == s};
+        let is_asked_for = targets != {} && all t in targets { !is_a_role(t) };
+        Hears {
+            ..self,
+            status: self.status.update(s, Runs),
+            supervisions: if is_asked_for { self.supervisions } else { self.supervisions | {(s, Orchestrator)} },
+            meant: self.meant.update(s, if is_asked_for { ToNobody } else { ToTheOrchestrator }),
+        }.tell({s}).done(self, None)
+    }
+
+    action is_archived(self) -> Hears {
+        require CAN_ARCHIVE && !self.archived;
+        Hears { ..self, archived: true }.tell({s for s: Session}).done(self, None)
+    }
+
+    action is_back(self) -> Hears {
+        require self.archived;
+        Hears { ..self, archived: false }.tell({s for s: Session}).done(self, None)
+    }
+
+    // ─── The team ────────────────────────────────────────────────────────────
+
+    // Who holds each lead right after the team is set.
+    fn holders_in(self, orchestrator: Lead) -> Map<Lead, Option<Session>> {
+        if self.team == None && self.orchestrator != None {
+            self.holder.update(orchestrator, self.orchestrator)
+        } else {
+            self.holder
+        }
+    }
+
+    // New leads whose holder supervises this agent by name.
+    fn asked_by_new_leads(self, w: Session, new: Set<Lead>, holders: Map<Lead, Option<Session>>) -> Set<Lead> {
+        {l for l in new if match holders[l] {
+            Some(h) => (w, Only(h)) in self.supervisions,
+            None => false,
+        }}
+    }
+
+    fn is_refused(self, leads: Set<Lead>, orchestrator: Lead) -> Bool {
+        let was = self.leads();
+        let holders = self.holders_in(orchestrator);
+        let have = {h for h: Session if exists l in leads { holders[l] == Some(h) }};
+        let two_sessions = self.team == None && self.orchestrator != None && self.holder[orchestrator] != None
+            && self.holder[orchestrator] != self.orchestrator;
+        let two_leads = exists h in have { {l for l in leads if holders[l] == Some(h)}.len() > 1 };
+        let asked_by_two = exists w: Session {
+            !(w in have) && self.asked_by_new_leads(w, leads - was, holders).len() > 1
+        };
+        let is_needed = exists l in was - leads {
+            self.holder[l] != None
+                || exists w: Session { self.is_running(w) && self.lead[w] == Some(l) }
+                || A_LEAD_WITH_MAIL_IS_NOT_REMOVED && self.waits_for(LeadOf(l))
+        };
+        let loses_its_orchestrator = match self.team {
+            Some(t) => t.orchestrator != orchestrator && self.holder[t.orchestrator] != None && holders[orchestrator] == None,
+            None => false,
+        };
+        two_sessions || two_leads || TWO_LEADS_OF_ONE_AGENT_ARE_REFUSED && asked_by_two || is_needed
+            || THE_ORCHESTRATOR_IS_NOT_REPLACED_BY_NOBODY && loses_its_orchestrator
+    }
+
+    fn waits_for(self, t: Target) -> Bool {
+        match self.signal {
+            Some(it) => t in it.waits,
+            None => false,
+        }
+    }
+
+    // `projects_team_set`: the first team, a new lead, a lead less, or another orchestrator.
+    action set_team(self, leads: Set<Lead>, orchestrator: Lead) -> Hears {
+        require !self.archived && orchestrator in leads && self.team != Some(Team { leads, orchestrator });
+        require !self.is_refused(leads, orchestrator);
+        let new = leads - self.leads();
+        let is_first = self.team == None;
+        let holders = self.holders_in(orchestrator);
+        let is_vacant = holders[orchestrator] == None;
+        let have = {h for h: Session if exists l in leads { holders[l] == Some(h) }};
+        let can_join = {w for w: Session if !(w in have) && self.status[w] == Runs};
+        let joins = {w -> if w in can_join && !(A_NEW_LEAD_LEAVES_THE_AGENTS_OF_OTHERS && self.lead[w] != None) {
+            self.asked_by_new_leads(w, new, holders)
+        } else {
+            ({})
+        } for w: Session};
+        // The same by the text alone, for the history.
+        let is_to_join = {w -> if w in can_join && self.lead[w] == None { self.asked_by_new_leads(w, new, holders) } else { ({}) } for w: Session};
+        let becomes = {h for h: Session if exists l in new { holders[l] == Some(h) }};
+        // At most one, or it is refused.
+        let lead_of = {w -> if joins[w] == {} { self.lead[w] } else { Some(choose l in joins[w] { true }) } for w: Session};
+        let drops = {(w, t) for (w, t) in self.supervisions if joins[w] != {} && match t {
+            Orchestrator => true,
+            LeadOf(_) => true,
+            Only(by) => exists l in joins[w] { holders[l] == Some(by) },
+        }};
+        let first_orchestrators = {(h, Orchestrator) for h in self.sessions(holders[orchestrator])};
+        let set = Hears {
+            ..self,
+            team: Some(Team { leads, orchestrator }),
+            holder: holders,
+            last: {l -> if holders[l] != None {
+                None
+            } else {
+                if is_first && l == orchestrator && self.last_orchestrator != None && THE_FIRST_TEAM_KEEPS_THE_LAST_ORCHESTRATOR {
+                    self.last_orchestrator
+                } else if l in self.leads() - leads && !A_LEAD_THAT_BECOMES_PLAIN_KEEPS_ITS_LAST_HOLDER {
+                    None
+                } else {
+                    self.last[l]
+                }
+            } for l: Lead},
+            orchestrator: if ORCHESTRATOR_FOLLOWS_ITS_LEAD { None } else { holders[orchestrator] },
+            last_orchestrator: None,
+            lead: {w -> if w in becomes { None } else { lead_of[w] } for w: Session},
+            supervisions: (self.supervisions - drops)
+                | {(w, LeadOf(l)) for w: Session, l: Lead if lead_of[w] == Some(l) && joins[w] != {}},
+            meant: {w -> if is_to_join[w] == {} { self.meant[w] } else { ToItsLead(choose l in is_to_join[w] { true }) } for w: Session},
+            // Whoever asked for it hears of it as its lead now.
+            asked: {(w, by) for (w, by) in self.asked if !(exists l in is_to_join[w] { holders[l] == Some(by) })},
+        };
+        // The holders of new leads stop being supervised for a role. What each of the others is told changes too.
+        let led = {(w, t) for (w, t) in set.supervisions if w in becomes && match t {
+            Orchestrator => A_LEADS_DEFAULT_SUPERVISION_GOES
+                && (THE_FIRST_ORCHESTRATORS_GOES_TOO || !((w, t) in first_orchestrators)),
+            LeadOf(_) => A_LEAD_BELONGS_TO_NOBODY,
+            Only(_) => false,
+        }};
+        let stored = if TROUBLE_OF_LEADS_FOLLOWS_THE_TEAM { {} } else {
+            {(h, Orchestrator) for h in becomes if holders[orchestrator] != Some(h)}
+        };
+        let whom = if BOTH_ORCHESTRATORS_ARE_TOLD { {s for s: Session} } else { self.sessions(holders[orchestrator]) };
+        Hears {
+            ..set,
+            supervisions: (set.supervisions - led) | stored,
+            meant: {w -> if w in becomes { ToTheOrchestrator } else { set.meant[w] } for w: Session},
+        }.tell(whom).done(self, None)
+    }
+
+    // `projects_team_set` with `team: null` (section 8). Also in an archived project, or nobody could roll back.
+    action remove_team(self) -> Hears {
+        require CAN_REMOVE_THE_TEAM;
+        require let Some(t) = self.team;
+        let orchestrator = self.holder[t.orchestrator];
+        let former = {s for s: Session if self.leads_of(s) != {} && orchestrator != Some(s)};
+        let plain = {(w, to_the_orchestrator(t)) for (w, t) in self.supervisions};
+        Hears {
+            ..self,
+            team: None,
+            orchestrator,
+            last_orchestrator: if orchestrator == None && REMOVAL_KEEPS_THE_LAST_ORCHESTRATOR { self.last[t.orchestrator] } else { None },
+            lead: if REMOVAL_FORGETS_WHO_BELONGED { {s -> None for s: Session} } else { self.lead },
+            supervisions: plain | (if REMOVAL_SUPERVISES_FORMER_LEADS { {(s, Orchestrator) for s in former} } else { {} }),
+            signal: match self.signal {
+                None => None,
+                Some(it) => Some(Signal { ..it, waits: {to_the_orchestrator(w) for w in it.waits} }),
+            },
+            meant: {s -> match self.meant[s] {
+                ToItsLead(_) => ToTheOrchestrator,
+                ToTheOrchestrator => ToTheOrchestrator,
+                ToNobody => ToNobody,
+            } for s: Session},
+        }.tell({s for s: Session}).done(self, None)
+    }
+
+    // ─── The signal ──────────────────────────────────────────────────────────
+
+    // For each reader once, for the role if there is a choice.
+    action says(self, w: Session, is_trouble: Bool) -> Hears {
+        require HAS_SIGNALS && self.signal == None && self.is_running(w);
+        let targets = self.targets(w, is_trouble);
+        let roles = {t for t in targets if is_a_role(t)};
+        let names = {t for t in targets if !is_a_role(t) && !exists r in roles { self.reader(r) != None && self.reader(r) == self.reader(t) }};
+        require targets != {};
+        Hears { ..self, signal: Some(Signal { about: w, waits: roles | names, readers: {}, roles: {} }) }.done(self, None)
+    }
+
+    // A wake with all that waits for this session.
+    action reads(self, s: Session) -> Hears {
+        require let Some(it) = self.signal;
+        let mine = {t for t in it.waits if self.reader(t) == Some(s)};
+        require mine != {};
+        Hears {
+            ..self,
+            signal: Some(Signal { ..it, waits: it.waits - mine, readers: it.readers | {s}, roles: it.roles | {t for t in mine if is_a_role(t)} }),
+            session_heard_twice: self.session_heard_twice || s in it.readers,
+            role_heard_twice: self.role_heard_twice || exists t in mine { t in it.roles },
+        }.done(self, Some(s))
+    }
+
+    action next(self) -> Hears {
+        any {
+            self.is_archived(),
+            self.is_back(),
+            self.remove_team(),
+            any orchestrator: Lead, leads in {l for l: Lead}.subsets() {
+                self.set_team(leads, orchestrator)
+            },
+            any l: Lead {
+                self.take_lead_away(l),
+                self.take_plain_role_away(l),
+            },
+            any s: Session {
+                self.create(s),
+                self.create_for_nobody(s),
+                self.promote(s),
+                self.ends(s),
+                self.moves_out(s),
+                self.moves_in(s),
+                self.reads(s),
+                self.is_not_watched_for_a_role(s),
+                any l: Lead {
+                    self.create_with_lead(s, l),
+                    self.belongs_to(s, l),
+                    self.give_lead(l, s),
+                    self.give_plain_role(l, s),
+                },
+                any o: Session {
+                    self.create_with_supervisor(s, o),
+                    self.is_watched_by(s, o),
+                    self.is_not_watched_by(s, o),
+                    self.wake(o, s),
+                    self.restart(o, s),
+                },
+                any is_trouble: Bool {
+                    self.says(s, is_trouble)
+                },
+            },
+        }
+    }
+
+    // ─── What has to hold ────────────────────────────────────────────────────
+
+    fn hearer(self, t: Target) -> Hearer {
+        match t {
+            Only(s) => Now(s),
+            Orchestrator => match self.right_orchestrator() {
+                Some(s) => Now(s),
+                None => Next(Orchestrator),
+            },
+            LeadOf(l) => match self.holder[l] {
+                Some(s) => Now(s),
+                None => Next(LeadOf(l)),
+            },
+        }
+    }
+
+    // Sections 3 and 4, from what was said and from who holds a lead.
+    fn right_hearers(self, w: Session, is_trouble: Bool) -> Set<Hearer> {
+        let leads = self.leads_of(w);
+        let targets = if leads != {} {
+            if is_trouble { ({Orchestrator}) } else { ({}) }
+        } else {
+            match self.meant[w] {
+                ToItsLead(l) => ({LeadOf(l)}),
+                ToTheOrchestrator => ({Orchestrator}),
+                ToNobody => ({}),
+            }
+        };
+        {self.hearer(t) for t in targets} - {Now(w)}
+    }
+
+    // (a), (b), who hears of a lead, and who asked for an agent by name.
+    fn everybody_hears_whom_they_should(self) -> Bool {
+        all w: Session, is_trouble: Bool {
+            self.is_running(w) ==>
+                {self.hearer(t) for t in self.targets(w, is_trouble)} == self.right_hearers(w, is_trouble) | {Now(by) for (o, by) in self.asked if o == w}
+        }
+    }
+
+    // (c)
+    fn no_signal_is_lost(self) -> Bool {
+        !self.lost && match self.signal {
+            None => true,
+            Some(it) => all t in it.waits {
+                match t {
+                    Orchestrator => true,
+                    LeadOf(l) => l in self.leads(),
+                    Only(s) => self.is_running(s),
+                }
+            },
+        }
+    }
+
+    fn no_session_hears_twice(self) -> Bool {
+        !self.session_heard_twice
+    }
+
+    fn no_role_hears_twice(self) -> Bool {
+        !self.role_heard_twice
+    }
+
+    // (d)
+    fn everybody_is_told_what_they_are(self) -> Bool {
+        all s: Session { self.told[s] == self.right_told(s) }
+    }
+
+    // Both if they fit, and otherwise none.
+    fn a_restart_gives_back_both_or_none(self) -> Bool {
+        !self.role_was_lost_in_a_restart
+    }
+
+    // (e)
+    fn nobody_hears_of_itself(self) -> Bool {
+        match self.signal {
+            None => true,
+            Some(it) => all t in it.waits { self.reader(t) != Some(it.about) },
+        }
+    }
+
+    // (k)
+    fn without_a_team_nothing_is_a_leads(self) -> Bool {
+        self.team == None ==> (
+            all s: Session { self.lead[s] == None }
+                && all (w, t) in self.supervisions { to_the_orchestrator(t) == t }
+                && match self.signal {
+                    None => true,
+                    Some(it) => all t in it.waits { to_the_orchestrator(t) == t },
+                }
+        )
+    }
+
+    // (m)
+    fn a_lead_has_one_role_and_belongs_to_nobody(self) -> Bool {
+        all s: Session {
+            self.leads_of(s).len() <= 1 && (self.leads_of(s) != {} ==> self.lead[s] == None)
+        }
+    }
+
+    fn a_role_is_held_by_a_member(self) -> Bool {
+        all l: Lead {
+            (match self.holder[l] {
+                None => true,
+                Some(s) => self.status[s] == Runs && self.last[l] == None,
+            }) && match self.last[l] {
+                None => true,
+                Some(s) => self.status[s] == Ended,
+            }
+        }
+    }
+
+    // (i), and that nobody loses a role by any change of the team.
+    fn setting_a_team_moves_no_holder(self, next: Hears) -> Bool {
+        self.team != next.team ==>
+            next.right_orchestrator() == (match next.team {
+                Some(t) => if self.team == None && self.orchestrator != None { self.orchestrator } else { self.holder[t.orchestrator] },
+                None => self.right_orchestrator(),
+            })
+            && all l: Lead { self.holder[l] != None ==> next.holder[l] == self.holder[l] }
+    }
+
+    // Section 7: only the first team gives a vacant role another last holder, and only its orchestrator's lead.
+    fn setting_a_team_keeps_who_was_the_last_holder(self, next: Hears) -> Bool {
+        self.team != next.team ==>
+            all l: Lead {
+                next.holder[l] == None ==> next.last[l] == (match next.team {
+                    None => self.last[l],
+                    Some(t) => if self.team == None && t.orchestrator == l && self.last_orchestrator != None { self.last_orchestrator } else { self.last[l] },
+                })
+            }
+    }
+
+    // Section 3.
+    fn no_change_of_the_team_costs_the_project_its_orchestrator(self, next: Hears) -> Bool {
+        self.team != next.team && self.right_orchestrator() != None ==> next.right_orchestrator() != None
+    }
+
+    fn setting_a_team_silences_nobody(self, next: Hears) -> Bool {
+        self.team != next.team ==>
+            all w: Session {
+                self.is_running(w) && self.targets(w, true) != {} && next.right_orchestrator() != Some(w)
+                    ==> next.targets(w, true) != {}
+            }
+    }
+
+    // Who asked for an agent by name goes on hearing of it, as a lead or as before.
+    fn setting_a_team_leaves_everybody_what_they_asked_for(self, next: Hears) -> Bool {
+        self.team != next.team ==> all (w, by) in self.asked { Now(by) in {next.hearer(n) for n in next.targets(w, true)} }
+    }
+
+    fn setting_a_team_takes_no_agent_from_a_lead(self, next: Hears) -> Bool {
+        self.team != next.team ==>
+            all w: Session {
+                match self.lead[w] {
+                    None => true,
+                    Some(l) => self.is_running(w) && l in next.leads() && next.leads_of(w) == {} ==> next.lead[w] == Some(l),
+                }
+            }
+    }
+
+    // A restart that is under way when the team is removed still gives the orchestrator's role back.
+    fn a_removal_keeps_who_was_the_orchestrator(self, next: Hears) -> Bool {
+        match self.team {
+            None => true,
+            Some(t) => next.team == None && self.holder[t.orchestrator] == None ==> next.last_orchestrator == self.last[t.orchestrator],
+        }
+    }
+
+    // ─── Reachable ───────────────────────────────────────────────────────────
+
+    // A signal of a vacant lead's agent waits, and the lead and the orchestrator are two.
+    fn no_vacant_lead_has_mail(self) -> Bool {
+        !(self.right_orchestrator() != None && exists l in self.leads() {
+            self.holder[l] == None && self.last[l] != None && self.waits_for(LeadOf(l))
+        })
+    }
+
+    fn no_two_teams_with_an_agent_each(self) -> Bool {
+        !(all l: Lead { l in self.leads() && self.holder[l] != None && exists w: Session { self.is_running(w) && self.lead[w] == Some(l) } })
+    }
+
+    fn no_trouble_of_a_lead_waits_in_an_archived_project(self) -> Bool {
+        !(self.archived && match self.signal {
+            None => false,
+            Some(it) => self.leads_of(it.about) != {} && it.waits == {Orchestrator},
+        })
+    }
+
+    fn no_other_orchestrator_is_named(self, next: Hears) -> Bool {
+        match self.team {
+            None => true,
+            Some(t) => match next.team {
+                None => true,
+                Some(n) => !(t.leads == n.leads && t.orchestrator != n.orchestrator && next.signal != None
+                    && all l: Lead { l in t.leads && self.holder[l] != None }),
+            },
+        }
+    }
+
+    fn no_first_team_takes_an_agent_over(self, next: Hears) -> Bool {
+        !(self.team == None && next.team != None && self.orchestrator != None && exists w: Session { self.lead[w] != next.lead[w] })
+    }
+
+    fn no_successor_has_another_lead(self, next: Hears) -> Bool {
+        !exists s: Session, o: Session {
+            self.resumes[s] == Some(o) && self.leads_of(s) != {} && exists l in self.leads() { self.last[l] == Some(o) }
+        }
+    }
+
+    fn no_lead_becomes_plain_and_has_a_last_holder(self, next: Hears) -> Bool {
+        !(next.team != None && exists l in self.leads() { !(l in next.leads()) && self.last[l] != None })
+    }
+
+    // Nobody ends and the team stays, so it is `agents_update` with the lead that the agent has.
+    fn no_supervision_for_a_lead_is_turned_on_again(self, next: Hears) -> Bool {
+        !(self.team == next.team && self.status == next.status && exists s: Session, l: Lead {
+            self.lead[s] == Some(l) && next.lead[s] == Some(l) && !((s, LeadOf(l)) in self.supervisions) && (s, LeadOf(l)) in next.supervisions
+        })
+    }
+
+    fn no_first_team_with_a_last_orchestrator(self, next: Hears) -> Bool {
+        !(self.team == None && next.team != None && self.last_orchestrator != None)
+    }
+
+    fn no_removal_with_two_leads_and_mail(self, next: Hears) -> Bool {
+        !(self.team != None && next.team == None && next.signal != None && all l: Lead { l in self.leads() && self.holder[l] != None })
+    }
+}
+
+fn to_the_orchestrator(t: Target) -> Target {
+    match t {
+        Orchestrator => Orchestrator,
+        LeadOf(_) => Orchestrator,
+        Only(s) => Only(s),
+    }
+}
+
+model who_hears {
+    type Session = {s1, s2, s3};
+    type Lead = {eng, research};
+    const ORCHESTRATOR_FOLLOWS_ITS_LEAD = true;
+    const TROUBLE_OF_LEADS_FOLLOWS_THE_TEAM = true;
+    const TROUBLE_GOES_BY_WHAT_IS_STORED = true;
+    const VACANT_LEADS_MAIL_WAITS = true;
+    const NAMED_LEAD_MEANS_ITS_ROLE = true;
+    const A_LEAD_BELONGS_TO_NOBODY = true;
+    const A_LEADS_DEFAULT_SUPERVISION_GOES = true;
+    const THE_FIRST_ORCHESTRATORS_GOES_TOO = true;
+    const A_LEAD_IS_NOT_SUPERVISED_WHEN_A_SUPERVISOR_ENDS = true;
+    const FORMER_LEAD_IS_SUPERVISED = true;
+    const ONE_LEAD_FOR_EACH_SESSION = true;
+    const A_RESTART_GIVES_NO_SECOND_LEAD = true;
+    const A_RESTART_GIVES_THE_ORCHESTRATORS_LEAD_FIRST = true;
+    const WHAT_DOES_NOT_FIT_IS_NOT_REPLACED = true;
+    const A_WAKE_KEEPS_THE_LEAD = true;
+    const OWN_MAIL_IS_DROPPED = true;
+    const READERS_REMEMBER = true;
+    const BOTH_ORCHESTRATORS_ARE_TOLD = true;
+    const A_NEW_LEAD_LEAVES_THE_AGENTS_OF_OTHERS = true;
+    const TWO_LEADS_OF_ONE_AGENT_ARE_REFUSED = true;
+    const A_LEAD_WITH_MAIL_IS_NOT_REMOVED = true;
+    const REMOVAL_SUPERVISES_FORMER_LEADS = true;
+    const REMOVAL_FORGETS_WHO_BELONGED = true;
+    const REMOVAL_KEEPS_THE_LAST_ORCHESTRATOR = true;
+    const THE_FIRST_TEAM_KEEPS_THE_LAST_ORCHESTRATOR = true;
+    const A_LEAD_THAT_BECOMES_PLAIN_KEEPS_ITS_LAST_HOLDER = true;
+    const UNSUPERVISE_ENDS_WHAT_WAS_ASKED_FOR = true;
+    const THE_SAME_LEAD_TURNS_THE_SUPERVISION_ON = true;
+    const THE_ORCHESTRATOR_IS_NOT_REPLACED_BY_NOBODY = true;
+    const NAMED_AT_ONCE = 1;
+    const CAN_LEAVE_A_ROLE_OUT = false;
+    const HAS_SIGNALS = true;
+    const CAN_MOVE = true;
+    const CAN_ARCHIVE = true;
+    const CAN_REMOVE_THE_TEAM = true;
+    // Of `Vacancies`.
+    const LIMIT = 2;
+    const A_VACANCY_IS_TOLD_ONCE = true;
+    const FILLING_TAKES_THE_REPORT_BACK = true;
+    const FILLING_BEGINS_ANEW = true;
+    const NEVER_HELD_IS_NOT_VACANT = true;
+    const THE_CLOCK_STARTS_AGAIN_AFTER_AN_ARCHIVE = true;
+    const A_ROLE_THAT_SOMEBODY_HAD_IS_VACANT_FROM_THE_FIRST_TEAM_ON = true;
+    const REMOVAL_TAKES_THE_REPORT_BACK = true;
+    // Of `Silences`.
+    const TOLD_IS_KEPT = ForEachRole;
+    const THE_ORCHESTRATOR_AND_ITS_LEAD_ARE_ONE = true;
+    const A_DROPPED_REPORT_IS_UNTOLD = true;
+    const REMOVAL_BRINGS_NO_KNOWN_SILENCE = true;
+    const A_WAITING_REPORT_COUNTS_FOR_WHO_GETS_IT = true;
+    const ANOTHER_ORCHESTRATOR_GETS_NO_KNOWN_SILENCE = true;
+    const WHAT_ITS_HOLDER_READ_BY_NAME_COUNTS = true;
+    const HAS_AN_ASKER = false;
+    // Of `Applies`.
+    const APPLY_COMPARES_THE_DIGEST = true;
+    const THE_DIGEST_HAS_THE_PLAIN_ROLES = true;
+    const THE_DIGEST_HAS_THE_ORCHESTRATOR = true;
+    const APPLY_IS_ONE_STEP = true;
+    const APPLY_REFUSES_BY_WHAT_IS_HELD_NOW = true;
+    const CHANGES = 3;
+    init = Hears::init;
+    next = Hears::next;
+    symmetry = [Session, Lead];
+    invariants = [
+        Hears::everybody_hears_whom_they_should,
+        Hears::no_signal_is_lost,
+        Hears::no_session_hears_twice,
+        Hears::everybody_is_told_what_they_are,
+        Hears::a_restart_gives_back_both_or_none,
+        Hears::nobody_hears_of_itself,
+        Hears::without_a_team_nothing_is_a_leads,
+        Hears::a_lead_has_one_role_and_belongs_to_nobody,
+        Hears::a_role_is_held_by_a_member,
+    ];
+    step_properties = [
+        Hears::setting_a_team_moves_no_holder,
+        Hears::setting_a_team_keeps_who_was_the_last_holder,
+        Hears::no_change_of_the_team_costs_the_project_its_orchestrator,
+        Hears::setting_a_team_silences_nobody,
+        Hears::setting_a_team_leaves_everybody_what_they_asked_for,
+        Hears::setting_a_team_takes_no_agent_from_a_lead,
+        Hears::a_removal_keeps_who_was_the_orchestrator,
+    ];
+    deadlock = false;
+}
+
+// Rules left out.
+
+model the_orchestrator_is_stored_apart {
+    ..who_hears;
+    const ORCHESTRATOR_FOLLOWS_ITS_LEAD = false;
+    invariants = [Hears::a_restart_gives_back_both_or_none];
+    step_properties = [];
+    expect = invariant(Hears::a_restart_gives_back_both_or_none);
+}
+
+model trouble_of_leads_is_a_stored_supervision {
+    ..who_hears;
+    const TROUBLE_OF_LEADS_FOLLOWS_THE_TEAM = false;
+    invariants = [Hears::everybody_hears_whom_they_should];
+    step_properties = [];
+    expect = invariant(Hears::everybody_hears_whom_they_should);
+}
+
+// While the project is archived `holderOf` says that nobody holds a lead.
+model a_suspended_lead_is_no_lead {
+    ..who_hears;
+    const TROUBLE_GOES_BY_WHAT_IS_STORED = false;
+    invariants = [Hears::everybody_hears_whom_they_should];
+    step_properties = [];
+    expect = invariant(Hears::everybody_hears_whom_they_should);
+}
+
+model reports_of_a_vacant_lead_go_to_the_orchestrator {
+    ..who_hears;
+    const VACANT_LEADS_MAIL_WAITS = false;
+    invariants = [Hears::everybody_hears_whom_they_should];
+    step_properties = [];
+    expect = invariant(Hears::everybody_hears_whom_they_should);
+}
+
+model a_named_lead_is_stored_as_a_session {
+    ..who_hears;
+    const NAMED_LEAD_MEANS_ITS_ROLE = false;
+    invariants = [Hears::everybody_hears_whom_they_should];
+    step_properties = [];
+    expect = invariant(Hears::everybody_hears_whom_they_should);
+}
+
+model a_lead_still_belongs_to_another {
+    ..who_hears;
+    const A_LEAD_BELONGS_TO_NOBODY = false;
+    invariants = [Hears::a_lead_has_one_role_and_belongs_to_nobody];
+    step_properties = [];
+    expect = invariant(Hears::a_lead_has_one_role_and_belongs_to_nobody);
+}
+
+// Section 2 names only the supervision for the former lead.
+model a_new_lead_keeps_its_default_supervision {
+    ..who_hears;
+    const A_LEADS_DEFAULT_SUPERVISION_GOES = false;
+    invariants = [Hears::everybody_hears_whom_they_should];
+    step_properties = [];
+    expect = invariant(Hears::everybody_hears_whom_they_should);
+}
+
+// It shows once another lead is named.
+model the_first_orchestrator_keeps_its_default_supervision {
+    ..who_hears;
+    const THE_FIRST_ORCHESTRATORS_GOES_TOO = false;
+    invariants = [Hears::everybody_hears_whom_they_should];
+    step_properties = [];
+    expect = invariant(Hears::everybody_hears_whom_they_should);
+}
+
+model a_lead_gets_a_supervision_when_its_supervisor_ends {
+    ..who_hears;
+    const A_LEAD_IS_NOT_SUPERVISED_WHEN_A_SUPERVISOR_ENDS = false;
+    invariants = [Hears::everybody_hears_whom_they_should];
+    step_properties = [];
+    expect = invariant(Hears::everybody_hears_whom_they_should);
+}
+
+model a_former_lead_is_not_supervised {
+    ..who_hears;
+    const FORMER_LEAD_IS_SUPERVISED = false;
+    invariants = [Hears::everybody_hears_whom_they_should];
+    step_properties = [];
+    expect = invariant(Hears::everybody_hears_whom_they_should);
+}
+
+model a_session_gets_two_leads {
+    ..who_hears;
+    const ONE_LEAD_FOR_EACH_SESSION = false;
+    invariants = [Hears::a_lead_has_one_role_and_belongs_to_nobody];
+    step_properties = [];
+    expect = invariant(Hears::a_lead_has_one_role_and_belongs_to_nobody);
+}
+
+model a_restart_gives_a_second_lead {
+    ..who_hears;
+    const A_RESTART_GIVES_NO_SECOND_LEAD = false;
+    invariants = [Hears::a_lead_has_one_role_and_belongs_to_nobody];
+    step_properties = [];
+    expect = invariant(Hears::a_lead_has_one_role_and_belongs_to_nobody);
+}
+
+// One session can be the last holder of two leads.
+model a_restart_gives_back_another_lead_than_the_orchestrators {
+    ..who_hears;
+    const A_RESTART_GIVES_THE_ORCHESTRATORS_LEAD_FIRST = false;
+    invariants = [Hears::a_restart_gives_back_both_or_none];
+    step_properties = [];
+    expect = invariant(Hears::a_restart_gives_back_both_or_none);
+}
+
+// It was the last holder of two leads, and the texts of the orchestrator's do not fit.
+model a_restart_gives_another_lead_for_one_that_does_not_fit {
+    ..who_hears;
+    const WHAT_DOES_NOT_FIT_IS_NOT_REPLACED = false;
+    invariants = [Hears::a_restart_gives_back_both_or_none];
+    step_properties = [];
+    expect = invariant(Hears::a_restart_gives_back_both_or_none);
+}
+
+model a_wake_forgets_the_lead {
+    ..who_hears;
+    const A_WAKE_KEEPS_THE_LEAD = false;
+    invariants = [Hears::everybody_hears_whom_they_should];
+    step_properties = [];
+    expect = invariant(Hears::everybody_hears_whom_they_should);
+}
+
+model a_new_holder_hears_of_itself {
+    ..who_hears;
+    const OWN_MAIL_IS_DROPPED = false;
+    invariants = [Hears::nobody_hears_of_itself];
+    step_properties = [];
+    expect = invariant(Hears::nobody_hears_of_itself);
+}
+
+model a_new_holder_hears_again {
+    ..who_hears;
+    const READERS_REMEMBER = false;
+    invariants = [Hears::no_session_hears_twice];
+    step_properties = [];
+    expect = invariant(Hears::no_session_hears_twice);
+}
+
+model only_the_new_orchestrator_is_told {
+    ..who_hears;
+    const BOTH_ORCHESTRATORS_ARE_TOLD = false;
+    invariants = [Hears::everybody_is_told_what_they_are];
+    step_properties = [];
+    expect = invariant(Hears::everybody_is_told_what_they_are);
+}
+
+model a_new_lead_takes_an_agent_from_another {
+    ..who_hears;
+    const A_NEW_LEAD_LEAVES_THE_AGENTS_OF_OTHERS = false;
+    invariants = [];
+    step_properties = [Hears::setting_a_team_takes_no_agent_from_a_lead];
+    expect = step_property(Hears::setting_a_team_takes_no_agent_from_a_lead);
+}
+
+model an_agent_of_two_leads_goes_to_one {
+    ..who_hears;
+    const TWO_LEADS_OF_ONE_AGENT_ARE_REFUSED = false;
+    const NAMED_AT_ONCE = 2;
+    invariants = [];
+    step_properties = [Hears::setting_a_team_leaves_everybody_what_they_asked_for];
+    expect = step_property(Hears::setting_a_team_leaves_everybody_what_they_asked_for);
+}
+
+// The refusals of section 7 do not name what waits for a vacant lead.
+model a_lead_is_removed_with_its_mail {
+    ..who_hears;
+    const A_LEAD_WITH_MAIL_IS_NOT_REMOVED = false;
+    invariants = [Hears::no_signal_is_lost];
+    step_properties = [];
+    expect = invariant(Hears::no_signal_is_lost);
+}
+
+model a_removal_leaves_former_leads_alone {
+    ..who_hears;
+    const REMOVAL_SUPERVISES_FORMER_LEADS = false;
+    invariants = [Hears::everybody_hears_whom_they_should];
+    step_properties = [];
+    expect = invariant(Hears::everybody_hears_whom_they_should);
+}
+
+model a_removal_leaves_agents_with_a_lead {
+    ..who_hears;
+    const REMOVAL_FORGETS_WHO_BELONGED = false;
+    invariants = [Hears::without_a_team_nothing_is_a_leads];
+    step_properties = [];
+    expect = invariant(Hears::without_a_team_nothing_is_a_leads);
+}
+
+model a_removal_forgets_the_last_orchestrator {
+    ..who_hears;
+    const REMOVAL_KEEPS_THE_LAST_ORCHESTRATOR = false;
+    invariants = [];
+    step_properties = [Hears::a_removal_keeps_who_was_the_orchestrator];
+    expect = step_property(Hears::a_removal_keeps_who_was_the_orchestrator);
+}
+
+model the_first_team_forgets_the_last_orchestrator {
+    ..who_hears;
+    const THE_FIRST_TEAM_KEEPS_THE_LAST_ORCHESTRATOR = false;
+    invariants = [];
+    step_properties = [Hears::setting_a_team_keeps_who_was_the_last_holder];
+    expect = step_property(Hears::setting_a_team_keeps_who_was_the_last_holder);
+}
+
+model a_lead_that_becomes_plain_loses_its_last_holder {
+    ..who_hears;
+    const A_LEAD_THAT_BECOMES_PLAIN_KEEPS_ITS_LAST_HOLDER = false;
+    invariants = [];
+    step_properties = [Hears::setting_a_team_keeps_who_was_the_last_holder];
+    expect = step_property(Hears::setting_a_team_keeps_who_was_the_last_holder);
+}
+
+model a_change_costs_the_project_its_orchestrator {
+    ..who_hears;
+    const THE_ORCHESTRATOR_IS_NOT_REPLACED_BY_NOBODY = false;
+    invariants = [];
+    step_properties = [Hears::no_change_of_the_team_costs_the_project_its_orchestrator];
+    expect = step_property(Hears::no_change_of_the_team_costs_the_project_its_orchestrator);
+}
+
+// As if `agents_update` with the lead that the agent has were no change.
+model the_same_lead_turns_no_supervision_on {
+    ..who_hears_when_roles_are_left_out;
+    const THE_SAME_LEAD_TURNS_THE_SUPERVISION_ON = false;
+    invariants = [Hears::everybody_hears_whom_they_should];
+    step_properties = [];
+    expect = invariant(Hears::everybody_hears_whom_they_should);
+}
+
+model a_supervision_for_a_lead_is_turned_on_again {
+    ..who_hears_when_roles_are_left_out;
+    invariants = [];
+    step_properties = [Hears::no_supervision_for_a_lead_is_turned_on_again];
+    expect = step_property(Hears::no_supervision_for_a_lead_is_turned_on_again);
+}
+
+model an_unsupervise_changes_nothing {
+    ..who_hears;
+    const UNSUPERVISE_ENDS_WHAT_WAS_ASKED_FOR = false;
+    invariants = [Hears::everybody_hears_whom_they_should];
+    step_properties = [];
+    expect = invariant(Hears::everybody_hears_whom_they_should);
+}
+
+// As today, with every rule: what waited for a session by name goes to a role that has read it, and that role has a new holder.
+model a_role_hears_twice_after_a_supervisor_ends {
+    ..who_hears;
+    invariants = [Hears::no_role_hears_twice];
+    step_properties = [];
+    expect = invariant(Hears::no_role_hears_twice);
+}
+
+// Reachable.
+
+model a_vacant_lead_has_mail {
+    ..who_hears;
+    invariants = [Hears::no_vacant_lead_has_mail];
+    step_properties = [];
+    expect = invariant(Hears::no_vacant_lead_has_mail);
+}
+
+model trouble_of_a_lead_waits_in_an_archived_project {
+    ..who_hears;
+    invariants = [Hears::no_trouble_of_a_lead_waits_in_an_archived_project];
+    step_properties = [];
+    expect = invariant(Hears::no_trouble_of_a_lead_waits_in_an_archived_project);
+}
+
+model two_teams_have_an_agent_each {
+    ..who_hears;
+    type Session = {s1, s2, s3, s4};
+    invariants = [Hears::no_two_teams_with_an_agent_each];
+    step_properties = [];
+    expect = invariant(Hears::no_two_teams_with_an_agent_each);
+}
+
+model another_orchestrator_is_named_while_a_signal_waits {
+    ..who_hears;
+    invariants = [];
+    step_properties = [Hears::no_other_orchestrator_is_named];
+    expect = step_property(Hears::no_other_orchestrator_is_named);
+}
+
+model a_first_team_takes_an_agent_over {
+    ..who_hears;
+    invariants = [];
+    step_properties = [Hears::no_first_team_takes_an_agent_over];
+    expect = step_property(Hears::no_first_team_takes_an_agent_over);
+}
+
+model a_successor_has_another_lead {
+    ..who_hears;
+    invariants = [];
+    step_properties = [Hears::no_successor_has_another_lead];
+    expect = step_property(Hears::no_successor_has_another_lead);
+}
+
+model a_team_is_removed_with_two_leads_and_mail {
+    ..who_hears;
+    invariants = [];
+    step_properties = [Hears::no_removal_with_two_leads_and_mail];
+    expect = step_property(Hears::no_removal_with_two_leads_and_mail);
+}
+
+model a_vacant_lead_becomes_plain {
+    ..who_hears;
+    invariants = [];
+    step_properties = [Hears::no_lead_becomes_plain_and_has_a_last_holder];
+    expect = step_property(Hears::no_lead_becomes_plain_and_has_a_last_holder);
+}
+
+model a_first_team_finds_a_last_orchestrator {
+    ..who_hears;
+    invariants = [];
+    step_properties = [Hears::no_first_team_with_a_last_orchestrator];
+    expect = step_property(Hears::no_first_team_with_a_last_orchestrator);
+}
+
+// More sessions, without the signal.
+model who_hears_with_four_sessions {
+    ..who_hears;
+    type Session = {s1, s2, s3, s4};
+    const NAMED_AT_ONCE = 2;
+    const HAS_SIGNALS = false;
+}
+
+// Nobody asks for an agent by name here. The models with three sessions have that.
+model a_signal_among_four_sessions {
+    ..who_hears;
+    type Session = {s1, s2, s3, s4};
+    const NAMED_AT_ONCE = 0;
+}
+
+model who_hears_with_two_asked_for {
+    ..who_hears;
+    const NAMED_AT_ONCE = 2;
+    const CAN_MOVE = false;
+}
+
+// With two leads each is the orchestrator's or becomes it. Here one is left over when another is named, added or removed.
+model who_hears_with_three_leads {
+    ..who_hears;
+    type Lead = {eng, research, ops};
+    const NAMED_AT_ONCE = 0;
+    const CAN_MOVE = false;
+    const CAN_ARCHIVE = false;
+}
+
+model who_hears_with_three_leads_and_an_agent {
+    ..who_hears_with_three_leads;
+    type Session = {s1, s2, s3, s4};
+    const HAS_SIGNALS = false;
+}
+
+model who_hears_when_roles_are_left_out {
+    ..who_hears;
+    const CAN_LEAVE_A_ROLE_OUT = true;
+    const CAN_MOVE = false;
+}
+
+// ─── A lead that is vacant ────────────────────────────────────────────────────
+
+// Section 4, "A lead that is vacant". Time goes in ticks, and `LIMIT` of them are the five minutes.
+const LIMIT: Int;
+const A_VACANCY_IS_TOLD_ONCE: Bool;
+const FILLING_TAKES_THE_REPORT_BACK: Bool;
+const FILLING_BEGINS_ANEW: Bool;
+const NEVER_HELD_IS_NOT_VACANT: Bool;
+const THE_CLOCK_STARTS_AGAIN_AFTER_AN_ARCHIVE: Bool;
+// Section 7, point 2, and section 8.
+const A_ROLE_THAT_SOMEBODY_HAD_IS_VACANT_FROM_THE_FIRST_TEAM_ON: Bool;
+const REMOVAL_TAKES_THE_REPORT_BACK: Bool;
+
+type Phase =
+    // Or, without a team, not held. Nobody counts since when.
+    | NeverHeld
+    | Held
+    | Vacant
+
+struct Post {
+    phase: Phase,
+    // `lastHolders`: its session has ended, and nobody has decided about the role since.
+    has_last: Bool,
+    // `vacantSince`, as how long ago that is.
+    since: 0..=LIMIT,
+    // `toldVacant`
+    told: Bool,
+    // The report waits for the orchestrator.
+    waits: Bool,
+    // Only to judge by: how long it was vacant while the project was not archived, and how often this vacancy was read of.
+    lasted: 0..=LIMIT,
+    reads: 0..=2,
+}
+
+struct Vacancies {
+    has_team: Bool,
+    posts: Map<Lead, Post>,
+    orchestrator: Lead,
+    archived: Bool,
+    lost_its_orchestrator: Bool,
+}
+
+impl Vacancies {
+    action init() -> Vacancies {
+        any orchestrator: Lead, has_team: Bool {
+            Vacancies {
+                has_team,
+                posts: {l -> Post { phase: NeverHeld, has_last: false, since: 0, told: false, waits: false, lasted: 0, reads: 0 } for l: Lead},
+                orchestrator,
+                archived: false,
+                lost_its_orchestrator: false,
+            }
+        }
+    }
+
+    fn with(self, l: Lead, post: Post) -> Vacancies {
+        Vacancies { ..self, posts: self.posts.update(l, post) }
+    }
+
+    action is_given(self, l: Lead) -> Vacancies {
+        require !self.archived;
+        let was = self.posts[l];
+        self.with(l, Post {
+            phase: Held,
+            has_last: false,
+            since: 0,
+            told: was.told && !FILLING_BEGINS_ANEW,
+            waits: was.waits && !FILLING_TAKES_THE_REPORT_BACK,
+            lasted: 0,
+            reads: 0,
+        })
+    }
+
+    // Its session ends, or it moves or the role is taken away. The first two also in an archived project.
+    action is_vacated(self, l: Lead, has_last: Bool) -> Vacancies {
+        require self.posts[l].phase == Held;
+        self.with(l, Post { ..self.posts[l], phase: if self.has_team { Vacant } else { NeverHeld }, has_last })
+    }
+
+    action time_passes(self) -> Vacancies {
+        Vacancies {
+            ..self,
+            posts: {l -> {
+                let it = self.posts[l];
+                let runs = it.phase == Vacant || it.phase == NeverHeld && !NEVER_HELD_IS_NOT_VACANT;
+                Post {
+                    ..it,
+                    since: if runs && it.since < LIMIT { it.since + 1 } else { it.since },
+                    lasted: if it.phase == Vacant && !self.archived && it.lasted < LIMIT { it.lasted + 1 } else { it.lasted },
+                }
+            } for l: Lead},
+        }
+    }
+
+    fn is_due(self, l: Lead) -> Bool {
+        let it = self.posts[l];
+        self.has_team && !self.archived && l != self.orchestrator && it.phase != Held && it.since == LIMIT && (!it.told || !A_VACANCY_IS_TOLD_ONCE) && !it.waits
+    }
+
+    // Also if nobody is the orchestrator just now.
+    action the_alarm_comes(self) -> Vacancies {
+        require exists l: Lead { self.is_due(l) };
+        Vacancies {
+            ..self,
+            posts: {l -> if self.is_due(l) { Post { ..self.posts[l], told: true, waits: true } } else { self.posts[l] } for l: Lead},
+        }
+    }
+
+    action the_orchestrator_reads(self) -> Vacancies {
+        require self.has_team && !self.archived && self.posts[self.orchestrator].phase == Held && exists l: Lead { self.posts[l].waits };
+        Vacancies {
+            ..self,
+            posts: {l -> {
+                let it = self.posts[l];
+                if it.waits { Post { ..it, waits: false, reads: if it.reads < 2 { it.reads + 1 } else { 2 } } } else { it }
+            } for l: Lead},
+        }
+    }
+
+    // A report of the lead that is named waits on. Nobody reads it: once somebody has that lead it goes, and if yet another is named before that, it
+    // is right again.
+    action another_is_named(self, l: Lead) -> Vacancies {
+        require self.has_team && !self.archived && l != self.orchestrator;
+        let loses = self.posts[l].phase != Held && self.posts[self.orchestrator].phase == Held;
+        require !loses || !THE_ORCHESTRATOR_IS_NOT_REPLACED_BY_NOBODY;
+        Vacancies { ..self, orchestrator: l, lost_its_orchestrator: self.lost_its_orchestrator || loses }
+    }
+
+    // The present orchestrator, if there is one, gets the lead that is named.
+    action the_team_is_set(self, orchestrator: Lead, has_an_orchestrator: Bool) -> Vacancies {
+        require !self.has_team && !self.archived;
+        Vacancies {
+            ..self,
+            has_team: true,
+            orchestrator,
+            posts: {l -> {
+                let it = self.posts[l];
+                let is_held = it.phase == Held || has_an_orchestrator && l == orchestrator;
+                let counts = it.has_last && A_ROLE_THAT_SOMEBODY_HAD_IS_VACANT_FROM_THE_FIRST_TEAM_ON;
+                Post {
+                    phase: if is_held { Held } else if counts { Vacant } else { NeverHeld },
+                    has_last: it.has_last && !is_held,
+                    since: 0,
+                    told: false,
+                    waits: false,
+                    lasted: 0,
+                    reads: 0,
+                }
+            } for l: Lead},
+        }
+    }
+
+    // Also in an archived project.
+    action the_team_is_removed(self) -> Vacancies {
+        require self.has_team;
+        Vacancies {
+            ..self,
+            has_team: false,
+            posts: {l -> {
+                let it = self.posts[l];
+                Post {
+                    phase: if it.phase == Held { Held } else { NeverHeld },
+                    has_last: it.has_last,
+                    since: 0,
+                    told: false,
+                    waits: it.waits && !REMOVAL_TAKES_THE_REPORT_BACK,
+                    lasted: 0,
+                    reads: 0,
+                }
+            } for l: Lead},
+        }
+    }
+
+    // For the fairness alone.
+    action time_passes_here(self) -> Vacancies {
+        require !self.archived;
+        self.time_passes()
+    }
+
+    action is_back(self) -> Vacancies {
+        require self.archived;
+        self.is_archived_or_back()
+    }
+
+    action the_orchestrators_is_given(self, l: Lead) -> Vacancies {
+        require l == self.orchestrator && self.posts[l].phase != Held;
+        self.is_given(l)
+    }
+
+    // The clock is a time that is stored. When the project is back, the time is now, unless the vacancy was told already.
+    action is_archived_or_back(self) -> Vacancies {
+        Vacancies {
+            ..self,
+            archived: !self.archived,
+            posts: {l -> {
+                let it = self.posts[l];
+                let is_untold = self.archived && !it.told;
+                Post {
+                    ..it,
+                    since: if is_untold && THE_CLOCK_STARTS_AGAIN_AFTER_AN_ARCHIVE { 0 } else { it.since },
+                    lasted: if is_untold { 0 } else { it.lasted },
+                }
+            } for l: Lead},
+        }
+    }
+
+    action next(self) -> Vacancies {
+        any {
+            self.time_passes(),
+            self.the_alarm_comes(),
+            self.the_orchestrator_reads(),
+            self.is_archived_or_back(),
+            self.the_team_is_removed(),
+            any l: Lead {
+                self.is_given(l),
+                self.another_is_named(l),
+                any is_so: Bool {
+                    self.is_vacated(l, is_so),
+                    self.the_team_is_set(l, is_so),
+                },
+            },
+        }
+    }
+
+    // (j)
+    fn each_vacancy_is_told_at_most_once(self) -> Bool {
+        all l: Lead { self.posts[l].reads <= 1 }
+    }
+
+    fn only_a_vacancy_that_lasts_is_told(self) -> Bool {
+        all l: Lead {
+            self.posts[l].waits ==> self.posts[l].phase == Vacant && self.posts[l].lasted == LIMIT
+        }
+    }
+
+    fn nobody_is_taken_for_told(self) -> Bool {
+        all l: Lead { self.posts[l].told ==> self.posts[l].waits || self.posts[l].reads > 0 }
+    }
+
+    // Section 7, point 2. Then the clock runs, whoever had the role before there was a team.
+    fn a_role_that_somebody_had_is_vacant(self) -> Bool {
+        self.has_team ==> all l: Lead { self.posts[l].has_last ==> self.posts[l].phase == Vacant }
+    }
+
+    // (k)
+    fn without_a_team_nobody_hears_of_a_vacancy(self) -> Bool {
+        !self.has_team ==> all l: Lead { !self.posts[l].waits }
+    }
+
+    fn the_project_keeps_its_orchestrator(self) -> Bool {
+        !self.lost_its_orchestrator
+    }
+
+    // If the project and the roles are left alone for long enough. An archive starts the clock again.
+    fn a_vacancy_that_lasts_is_told() -> Temporal {
+        all l: Lead {
+            leads_to(
+                fn(v: Vacancies) { v.posts[l].phase == Vacant && !v.archived },
+                fn(v: Vacancies) { v.posts[l].reads > 0 || v.posts[l].phase != Vacant || v.orchestrator == l || v.archived }
+            )
+        }
+    }
+
+    // Reachable.
+    fn no_report_waits_for_the_next_orchestrator(self) -> Bool {
+        !(self.posts[self.orchestrator].phase == Vacant && exists l: Lead { l != self.orchestrator && self.posts[l].waits })
+    }
+
+    fn no_former_orchestrators_lead_is_reported(self, next: Vacancies) -> Bool {
+        !(self.orchestrator != next.orchestrator && self.posts[self.orchestrator].phase == Vacant && self.posts[self.orchestrator].since == LIMIT
+            && next.posts[next.orchestrator].phase == Held)
+    }
+}
+
+model vacancies {
+    ..who_hears;
+    init = Vacancies::init;
+    next = Vacancies::next;
+    symmetry = [Lead];
+    invariants = [
+        Vacancies::each_vacancy_is_told_at_most_once,
+        Vacancies::only_a_vacancy_that_lasts_is_told,
+        Vacancies::nobody_is_taken_for_told,
+        Vacancies::a_role_that_somebody_had_is_vacant,
+        Vacancies::without_a_team_nobody_hears_of_a_vacancy,
+        Vacancies::the_project_keeps_its_orchestrator,
+    ];
+    step_properties = [];
+}
+
+// Two that are not the orchestrator's, each with a clock and a report of its own.
+model vacancies_of_three_leads {
+    ..vacancies;
+    type Lead = {eng, research, ops};
+    const LIMIT = 1;
+}
+
+model vacancies_that_last {
+    ..vacancies;
+    symmetry = [];
+    properties = [Vacancies::a_vacancy_that_lasts_is_told];
+    fairness = [
+        strongly_fair(fn(v: Vacancies) { v.the_alarm_comes() }),
+        strongly_fair(fn(v: Vacancies) { v.the_orchestrator_reads() }),
+        // Time passes in a project that is there.
+        strongly_fair(fn(v: Vacancies) { v.time_passes_here() }),
+        weakly_fair(fn(v: Vacancies) { v.is_back() }),
+        all l: Lead { strongly_fair(fn(v: Vacancies) { v.the_orchestrators_is_given(l) }) },
+    ];
+}
+
+model a_vacancy_is_told_with_each_alarm {
+    ..vacancies;
+    const A_VACANCY_IS_TOLD_ONCE = false;
+    invariants = [Vacancies::each_vacancy_is_told_at_most_once];
+    expect = invariant(Vacancies::each_vacancy_is_told_at_most_once);
+}
+
+model a_filled_lead_is_still_reported {
+    ..vacancies;
+    const FILLING_TAKES_THE_REPORT_BACK = false;
+    invariants = [Vacancies::only_a_vacancy_that_lasts_is_told];
+    expect = invariant(Vacancies::only_a_vacancy_that_lasts_is_told);
+}
+
+model the_next_vacancy_counts_as_told {
+    ..vacancies;
+    const FILLING_BEGINS_ANEW = false;
+    invariants = [Vacancies::nobody_is_taken_for_told];
+    expect = invariant(Vacancies::nobody_is_taken_for_told);
+}
+
+model a_lead_nobody_has_held_is_reported {
+    ..vacancies;
+    const NEVER_HELD_IS_NOT_VACANT = false;
+    invariants = [Vacancies::only_a_vacancy_that_lasts_is_told];
+    expect = invariant(Vacancies::only_a_vacancy_that_lasts_is_told);
+}
+
+model the_clock_runs_on_in_an_archived_project {
+    ..vacancies;
+    const THE_CLOCK_STARTS_AGAIN_AFTER_AN_ARCHIVE = false;
+    invariants = [Vacancies::only_a_vacancy_that_lasts_is_told];
+    expect = invariant(Vacancies::only_a_vacancy_that_lasts_is_told);
+}
+
+model a_vacant_lead_is_named_as_orchestrator {
+    ..vacancies;
+    const THE_ORCHESTRATOR_IS_NOT_REPLACED_BY_NOBODY = false;
+    invariants = [Vacancies::the_project_keeps_its_orchestrator];
+    expect = invariant(Vacancies::the_project_keeps_its_orchestrator);
+}
+
+model a_first_team_does_not_count_a_vacant_role {
+    ..vacancies;
+    const A_ROLE_THAT_SOMEBODY_HAD_IS_VACANT_FROM_THE_FIRST_TEAM_ON = false;
+    invariants = [Vacancies::a_role_that_somebody_had_is_vacant];
+    expect = invariant(Vacancies::a_role_that_somebody_had_is_vacant);
+}
+
+model a_removal_leaves_the_report_of_a_vacancy {
+    ..vacancies;
+    const REMOVAL_TAKES_THE_REPORT_BACK = false;
+    invariants = [Vacancies::without_a_team_nobody_hears_of_a_vacancy];
+    expect = invariant(Vacancies::without_a_team_nobody_hears_of_a_vacancy);
+}
+
+model a_report_waits_for_the_next_orchestrator {
+    ..vacancies;
+    invariants = [Vacancies::no_report_waits_for_the_next_orchestrator];
+    expect = invariant(Vacancies::no_report_waits_for_the_next_orchestrator);
+}
+
+model the_former_orchestrators_lead_has_long_been_vacant {
+    ..vacancies;
+    invariants = [];
+    step_properties = [Vacancies::no_former_orchestrators_lead_is_reported];
+    expect = step_property(Vacancies::no_former_orchestrators_lead_is_reported);
+}
+
+// ─── A silence ────────────────────────────────────────────────────────────────
+
+// One agent is silent all the time, and roles change meanwhile, its own as well, as when somebody else takes over from a lead that hangs.
+//
+// Today `toldSilence` is on a supervision. `ForEachRole` keeps with the silence itself which roles were told, as section 3 says. What a session
+// was told that asked by name stays on its supervision, as today. If one message is for the role and for the session that has it, and the role is
+// handed over before that is read, whoever asked by name counts as told. That is so today as well.
+const TOLD_IS_KEPT: Keeps;
+// Section 3: for what was told, the orchestrator and the lead that the project names are one role.
+const THE_ORCHESTRATOR_AND_ITS_LEAD_ARE_ONE: Bool;
+const A_DROPPED_REPORT_IS_UNTOLD: Bool;
+const REMOVAL_BRINGS_NO_KNOWN_SILENCE: Bool;
+// If another lead is named: what waits for the orchestrator was read by nobody, so it counts for the new one and not for the former. And it goes
+// if the new one knows of the silence already.
+const A_WAITING_REPORT_COUNTS_FOR_WHO_GETS_IT: Bool;
+const ANOTHER_ORCHESTRATOR_GETS_NO_KNOWN_SILENCE: Bool;
+// Section 3. Whoever reads of the silence by name may hold a role, and that counts as told from then on.
+const WHAT_ITS_HOLDER_READ_BY_NAME_COUNTS: Bool;
+// Bound: a session has asked for the agent by name.
+const HAS_AN_ASKER: Bool;
+
+type Keeps =
+    | WithTheSupervisionOrTheLead
+    | ForEachRole
+
+type Reader =
+    | TheOrchestrator
+    | TheLead(Lead)
+    | Asker(Session)
+
+struct Silences {
+    // Without a team `holder` has plain custom roles, whose holders are workers like any other, and `orchestrator` counts.
+    has_team: Bool,
+    archived: Bool,
+    orchestrators_lead: Lead,
+    orchestrator: Option<Session>,
+    holder: Map<Lead, Option<Session>>,
+    silent: Session,
+    // To which lead it belongs, and who has asked for it by name.
+    lead: Option<Lead>,
+    asker: Option<Session>,
+    // `ForEachRole`, with the orchestrator under its lead's name while there is a team.
+    told: Set<Reader>,
+    // The other way: on its supervision for a role, and with each lead.
+    on_its_supervision: Bool,
+    on_the_lead: Map<Lead, Bool>,
+    waits: Set<Reader>,
+    // `past`: who has read of it while it still waits for somebody. It is told of the same event once.
+    remember: Set<Session>,
+    // Only to judge by: the roles whose holder has read of it, the sessions that have and that have the same role as then, or none as then, and
+    // whether one of these has read of it again.
+    heard: Set<Reader>,
+    knows: Set<Session>,
+    a_role_heard_twice: Bool,
+    a_session_heard_twice: Bool,
+}
+
+impl Silences {
+    fn at_first(silent: Session, has_team: Bool, orchestrators_lead: Lead, asker: Option<Session>) -> Silences {
+        Silences {
+            has_team,
+            archived: false,
+            orchestrators_lead,
+            orchestrator: None,
+            holder: {l -> None for l: Lead},
+            silent,
+            lead: None,
+            asker,
+            told: {},
+            on_its_supervision: false,
+            on_the_lead: {l -> false for l: Lead},
+            waits: {},
+            remember: {},
+            heard: {},
+            knows: {},
+            a_role_heard_twice: false,
+            a_session_heard_twice: false,
+        }
+    }
+
+    action init() -> Silences {
+        any silent: Session, has_team: Bool, l: Lead {
+            let asker = one_of(if HAS_AN_ASKER { {Some(s) for s: Session if s != silent} } else { {None} });
+            Silences::at_first(silent, has_team, l, asker)
+        }
+    }
+
+    action init_as_a_lead() -> Silences {
+        any silent: Session, l: Lead, o: Lead {
+            require l != o;
+            let first = Silences::at_first(silent, true, o, None);
+            Silences { ..first, holder: first.holder.update(l, Some(silent)) }
+        }
+    }
+
+    fn orchestrator_now(self) -> Option<Session> {
+        if self.has_team { self.holder[self.orchestrators_lead] } else { self.orchestrator }
+    }
+
+    // Who has it, also while the project is archived.
+    fn who(self, r: Reader) -> Option<Session> {
+        match r {
+            TheOrchestrator => self.orchestrator_now(),
+            TheLead(l) => if self.has_team { self.holder[l] } else { None },
+            Asker(s) => Some(s),
+        }
+    }
+
+    fn holds_a_lead(self, s: Session) -> Bool {
+        self.has_team && exists l: Lead { self.holder[l] == Some(s) }
+    }
+
+    fn is_a_role(self, r: Reader) -> Bool {
+        match r {
+            TheOrchestrator => true,
+            TheLead(_) => true,
+            Asker(_) => false,
+        }
+    }
+
+    // Sections 3 and 4: the role that hears of it.
+    fn reader(self) -> Option<Reader> {
+        if self.orchestrator_now() == Some(self.silent) {
+            None
+        } else if !self.has_team || self.holds_a_lead(self.silent) {
+            Some(TheOrchestrator)
+        } else {
+            match self.lead {
+                Some(l) => Some(TheLead(l)),
+                None => Some(TheOrchestrator),
+            }
+        }
+    }
+
+    // One name for one role.
+    fn role(self, r: Reader) -> Reader {
+        if r == TheOrchestrator && self.has_team { TheLead(self.orchestrators_lead) } else { r }
+    }
+
+    // Under which name it is stored what that role was told.
+    fn mark(self, r: Reader) -> Reader {
+        if THE_ORCHESTRATOR_AND_ITS_LEAD_ARE_ONE { self.role(r) } else { r }
+    }
+
+    fn counts_as_told(self, r: Reader) -> Bool {
+        match TOLD_IS_KEPT {
+            ForEachRole => self.mark(r) in self.told,
+            WithTheSupervisionOrTheLead => match self.lead_held() {
+                Some(l) => self.on_the_lead[l],
+                None => self.on_its_supervision,
+            },
+        }
+    }
+
+    fn lead_held(self) -> Option<Lead> {
+        let held = {l for l: Lead if self.has_team && self.holder[l] == Some(self.silent)};
+        if held == {} { None } else { Some(choose l in held { true }) }
+    }
+
+    // `store` in `roles.ts`: each reader once, for the role if there is a choice, and all that were due count as told.
+    action the_alarm_comes(self) -> Silences {
+        let role = {r for r: Reader if self.is_a_role(r) && self.reader() == Some(r) && !self.counts_as_told(r)};
+        let asker = {Asker(s) for s: Session if self.asker == Some(s) && !(Asker(s) in self.told)};
+        require role != {} || asker != {};
+        let marked = Silences {
+            ..self,
+            // In an archived project nobody is a role's reader, so both wait.
+            waits: self.waits | role | {a for a in asker if self.archived || !(exists r in role { self.who(r) == self.who(a) })},
+            told: self.told | asker | (if TOLD_IS_KEPT == ForEachRole { {self.mark(r) for r in role} } else { {} }),
+        };
+        (if role == {} || TOLD_IS_KEPT == ForEachRole {
+            marked
+        } else {
+            match self.lead_held() {
+                Some(l) => Silences { ..marked, on_the_lead: self.on_the_lead.update(l, true) },
+                None => Silences { ..marked, on_its_supervision: true },
+            }
+        }).done(self)
+    }
+
+    // One wake with all that waits for this session.
+    action is_read(self, s: Session) -> Silences {
+        let mine = {r for r in self.waits if self.who(r) == Some(s) && !(self.archived && self.is_a_role(r))};
+        require mine != {};
+        let roles = {self.role(r) for r in mine if self.is_a_role(r)};
+        let own = {r for r: Reader if self.role_of(s) == Some(r)};
+        Silences {
+            ..self,
+            waits: self.waits - mine,
+            told: self.told | (if WHAT_ITS_HOLDER_READ_BY_NAME_COUNTS && TOLD_IS_KEPT == ForEachRole { {self.mark(r) for r in own} } else { {} }),
+            remember: self.remember | {s},
+            heard: self.heard | roles | own,
+            knows: self.knows | {s},
+            a_role_heard_twice: self.a_role_heard_twice || exists r in roles { r in self.heard },
+            a_session_heard_twice: self.a_session_heard_twice || s in self.knows,
+        }.done(self)
+    }
+
+    // ─── At the end of every step ────────────────────────────────────────────
+
+    fn done(self, before: Silences) -> Silences {
+        let next = self.without_own_reports();
+        // Whoever has read of it has read this too, by whichever target it comes.
+        let known = {r for r in next.waits if match next.who(r) {
+            Some(s) => s in next.remember && !(next.archived && next.is_a_role(r)),
+            None => false,
+        }};
+        let waits = next.waits - known;
+        Silences {
+            ..next,
+            waits,
+            remember: if waits == {} { {} } else { next.remember },
+            heard: next.heard | {next.role(r) for r in known if next.is_a_role(r)},
+            knows: {s for s in next.knows if before.has_the_same_role(s, next)},
+        }
+    }
+
+    // It has this mail now, and is not to hear of itself.
+    fn without_own_reports(self) -> Silences {
+        let gone = {r for r in self.waits if self.is_a_role(r) && self.who(r) == Some(self.silent)};
+        Silences {
+            ..self,
+            waits: self.waits - gone,
+            told: if A_DROPPED_REPORT_IS_UNTOLD { self.told - {self.mark(r) for r in gone} } else { self.told },
+            on_the_lead: if gone == {} || !A_DROPPED_REPORT_IS_UNTOLD { self.on_the_lead } else { {l -> false for l: Lead} },
+        }
+    }
+
+    // The role that a session has. Without a team only the orchestrator hears of anything for a role.
+    fn role_of(self, s: Session) -> Option<Reader> {
+        if self.orchestrator_now() == Some(s) {
+            Some(self.role(TheOrchestrator))
+        } else {
+            let held = {l for l: Lead if self.has_team && self.holder[l] == Some(s)};
+            if held == {} { None } else { Some(TheLead(choose l in held { true })) }
+        }
+    }
+
+    // The orchestrator has the same role before and after a team is set or removed.
+    fn has_the_same_role(self, s: Session, next: Silences) -> Bool {
+        if self.has_team == next.has_team {
+            self.role_of(s) == next.role_of(s)
+        } else {
+            (self.orchestrator_now() == Some(s)) == (next.orchestrator_now() == Some(s)) && (self.role_of(s) == None) == (next.role_of(s) == None)
+        }
+    }
+
+    // ─── Roles ───────────────────────────────────────────────────────────────
+
+    // A lead. Whoever had it is supervised by default from now on.
+    action is_given(self, l: Lead, s: Session) -> Silences {
+        require self.has_team && !self.archived && !self.holds_a_lead(s);
+        let is_new = s == self.silent || self.holder[l] == Some(self.silent);
+        Silences {
+            ..self,
+            holder: self.holder.update(l, Some(s)),
+            lead: if s == self.silent { None } else { self.lead },
+            on_its_supervision: self.on_its_supervision && !is_new,
+            on_the_lead: if is_new { self.on_the_lead.update(l, false) } else { self.on_the_lead },
+        }.done(self)
+    }
+
+    action is_promoted(self, s: Session) -> Silences {
+        require !self.has_team && !self.archived && self.orchestrator != Some(s);
+        Silences { ..self, orchestrator: Some(s) }.done(self)
+    }
+
+    // A plain custom role changes nothing about reports, until it becomes a lead.
+    action is_given_a_plain_role(self, l: Lead, s: Session) -> Silences {
+        require !self.has_team && !self.archived && self.holder[l] != Some(s);
+        Silences { ..self, holder: self.holder.update(l, Some(s)) }.done(self)
+    }
+
+    action is_taken_away(self, l: Lead) -> Silences {
+        require !self.archived && self.holder[l] != None && !(self.has_team && l == self.orchestrators_lead);
+        Silences {
+            ..self,
+            holder: self.holder.update(l, None),
+            on_the_lead: self.on_the_lead.update(l, false),
+        }.done(self)
+    }
+
+    // Its silence is not what this is about, so the silent one stays. If the asker ends, its report and its supervision go to the role, which
+    // has been told or not whatever the asker was told.
+    action ends(self, s: Session) -> Silences {
+        require s != self.silent && (self.asker == Some(s) || self.orchestrator_now() == Some(s) || exists l: Lead { self.holder[l] == Some(s) });
+        let had = Asker(s) in self.waits;
+        let is_own = self.holds_a_lead(self.silent);
+        let home = match self.lead {
+            Some(l) => TheLead(l),
+            None => TheOrchestrator,
+        };
+        let gets = had && !is_own && self.orchestrator_now() != Some(self.silent);
+        Silences {
+            ..self,
+            orchestrator: if self.orchestrator == Some(s) { None } else { self.orchestrator },
+            holder: {l -> if self.holder[l] == Some(s) { None } else { self.holder[l] } for l: Lead},
+            asker: if self.asker == Some(s) { None } else { self.asker },
+            waits: (self.waits - {Asker(s)}) | (if gets { {home} } else { {} }),
+            told: (self.told - {Asker(s)}) | (if gets { {self.mark(home)} } else { {} }),
+            remember: self.remember - {s},
+            knows: self.knows - {s},
+        }.done(self)
+    }
+
+    // `agents_update` with `lead`.
+    action belongs_to(self, l: Lead) -> Silences {
+        require self.has_team && !self.holds_a_lead(self.silent) && self.lead != Some(l);
+        Silences { ..self, lead: Some(l), on_its_supervision: false }.done(self)
+    }
+
+    // ─── The team ────────────────────────────────────────────────────────────
+
+    action another_is_named(self, l: Lead) -> Silences {
+        require self.has_team && !self.archived && l != self.orchestrators_lead;
+        require self.holder[l] != None || self.holder[self.orchestrators_lead] == None;
+        let named = Silences { ..self, orchestrators_lead: l };
+        let is_there = TheOrchestrator in self.waits && THE_ORCHESTRATOR_AND_ITS_LEAD_ARE_ONE;
+        let without = if is_there && A_WAITING_REPORT_COUNTS_FOR_WHO_GETS_IT { self.told - {self.mark(TheOrchestrator)} } else { self.told };
+        let is_known = is_there && ANOTHER_ORCHESTRATOR_GETS_NO_KNOWN_SILENCE && named.mark(TheOrchestrator) in without;
+        Silences {
+            ..named,
+            waits: if is_known { self.waits - {TheOrchestrator} } else { self.waits },
+            told: if is_there && A_WAITING_REPORT_COUNTS_FOR_WHO_GETS_IT { without | {named.mark(TheOrchestrator)} } else { self.told },
+        }.done(self)
+    }
+
+    // What the orchestrator was told is its lead's now. An agent that its new lead had asked for by name belongs to that lead, and what was said
+    // to one is said to the other.
+    action the_team_is_set(self, l: Lead) -> Silences {
+        require !self.has_team && !self.archived;
+        let holder = if self.orchestrator == None { self.holder } else { self.holder.update(l, self.orchestrator) };
+        require self.orchestrator == None || self.holder[l] == None || self.holder[l] == self.orchestrator;
+        require all a: Lead, b: Lead { a != b && holder[a] != None ==> holder[a] != holder[b] };
+        let set = Silences { ..self, has_team: true, orchestrators_lead: l, orchestrator: None, holder };
+        let joins = {o for o: Lead if !set.holds_a_lead(self.silent) && holder[o] != None && holder[o] == self.asker};
+        let was_asker = {Asker(s) for s: Session if joins != {} && self.asker == Some(s)};
+        let told = {if self.is_a_role(r) { set.mark(TheOrchestrator) } else { r } for r in self.told - was_asker};
+        let marks = {TheLead(o) for o in joins if (was_asker & self.told) != {}};
+        Silences {
+            ..set,
+            lead: if joins == {} { None } else { Some(choose o in joins { true }) },
+            asker: if joins == {} { self.asker } else { None },
+            told: told | marks,
+            // Of a role that was told already nothing is to wait twice.
+            waits: (self.waits - was_asker) | {TheLead(o) for o in joins if (was_asker & self.waits) != {} && !(TheLead(o) in told)},
+            on_its_supervision: self.on_its_supervision && !set.holds_a_lead(self.silent),
+            // It counts as told by name, unless what it is to read still waits.
+            heard: {if self.is_a_role(r) { set.role(TheOrchestrator) } else { r } for r in self.heard}
+                | {TheLead(o) for o in joins if (was_asker & self.told) != {} && !(exists r in self.waits { self.who(r) == self.asker })},
+        }.done(self)
+    }
+
+    // What was for a lead is for the orchestrator.
+    action the_team_is_removed(self) -> Silences {
+        require self.has_team;
+        let orchestrators = self.mark(TheOrchestrator);
+        let is_known = REMOVAL_BRINGS_NO_KNOWN_SILENCE && orchestrators in self.told;
+        let waits = {TheOrchestrator for r in self.waits if self.is_a_role(r) && (self.mark(r) == orchestrators || !is_known)};
+        Silences {
+            ..self,
+            has_team: false,
+            orchestrator: self.holder[self.orchestrators_lead],
+            lead: None,
+            waits: waits | {r for r in self.waits if !self.is_a_role(r)},
+            told: {r for r in self.told if !self.is_a_role(r)} | waits | (if orchestrators in self.told { {TheOrchestrator} } else { {} }),
+            on_its_supervision: self.on_its_supervision && !self.holds_a_lead(self.silent),
+            on_the_lead: {l -> false for l: Lead},
+            heard: {TheOrchestrator for r in self.heard if r == self.role(TheOrchestrator)},
+        }.done(self)
+    }
+
+    action is_archived_or_back(self) -> Silences {
+        require CAN_ARCHIVE;
+        Silences { ..self, archived: !self.archived }.done(self)
+    }
+
+    action next(self) -> Silences {
+        any {
+            self.the_alarm_comes(),
+            self.the_team_is_removed(),
+            self.is_archived_or_back(),
+            any l: Lead {
+                self.is_taken_away(l),
+                self.belongs_to(l),
+                self.another_is_named(l),
+                self.the_team_is_set(l),
+            },
+            any s: Session {
+                self.is_read(s),
+                self.is_promoted(s),
+                self.ends(s),
+                any l: Lead {
+                    self.is_given(l, s),
+                    self.is_given_a_plain_role(l, s),
+                },
+            },
+        }
+    }
+
+    // Section 3: whoever has the role.
+    fn no_role_is_told_twice(self) -> Bool {
+        !self.a_role_heard_twice
+    }
+
+    // As long as it has one role, or none, and by whichever target.
+    fn no_session_is_told_twice(self) -> Bool {
+        !self.a_session_heard_twice
+    }
+
+    fn nobody_is_taken_for_told(self) -> Bool {
+        match self.reader() {
+            None => true,
+            Some(r) => self.counts_as_told(r) ==> self.role(r) in self.heard || exists w in self.waits { self.is_a_role(w) && self.role(w) == self.role(r) },
+        }
+    }
+
+    fn nobody_waits_to_hear_of_itself(self) -> Bool {
+        all r in self.waits { self.who(r) != Some(self.silent) }
+    }
+
+    // Reachable.
+    fn no_replaced_lead_was_reported(self, next: Silences) -> Bool {
+        !(self.has_team && next.has_team && self.role(TheOrchestrator) in self.heard && self.holds_a_lead(self.silent) && !next.holds_a_lead(self.silent))
+    }
+
+    fn no_two_leads_have_heard(self) -> Bool {
+        !(all l: Lead { TheLead(l) in self.heard })
+    }
+
+    fn no_lead_knows_what_it_was_told_before_the_team(self, next: Silences) -> Bool {
+        !(!self.has_team && next.has_team && self.heard != {} && next.orchestrator_now() != None)
+    }
+}
+
+model silences {
+    ..who_hears;
+    init = Silences::init;
+    next = Silences::next;
+    invariants = [
+        Silences::no_role_is_told_twice,
+        Silences::no_session_is_told_twice,
+        Silences::nobody_is_taken_for_told,
+        Silences::nobody_waits_to_hear_of_itself,
+    ];
+    step_properties = [];
+}
+
+// What waits for whoever asked by name goes to a role that can have been told, as today, if that session ends. The role can have another holder.
+model silences_that_somebody_asked_for {
+    ..silences;
+    const HAS_AN_ASKER = true;
+    invariants = [
+        Silences::no_session_is_told_twice,
+        Silences::nobody_is_taken_for_told,
+        Silences::nobody_waits_to_hear_of_itself,
+    ];
+}
+
+// Kept with the lead, while the default supervision that a former lead gets is a new one.
+model a_lead_that_hangs_is_reported_again_once_it_is_replaced {
+    ..silences;
+    init = Silences::init_as_a_lead;
+    const TOLD_IS_KEPT = WithTheSupervisionOrTheLead;
+    invariants = [Silences::no_role_is_told_twice];
+    expect = invariant(Silences::no_role_is_told_twice);
+}
+
+// A supervision that a removal turns into one for the orchestrator still says that its silence was told.
+model a_removal_takes_the_orchestrator_for_told {
+    ..silences;
+    const TOLD_IS_KEPT = WithTheSupervisionOrTheLead;
+    invariants = [Silences::nobody_is_taken_for_told];
+    expect = invariant(Silences::nobody_is_taken_for_told);
+}
+
+// An agent without a lead is given to the orchestrator's own.
+model the_orchestrator_hears_again_as_a_lead {
+    ..silences;
+    const THE_ORCHESTRATOR_AND_ITS_LEAD_ARE_ONE = false;
+    invariants = [Silences::no_session_is_told_twice];
+    expect = invariant(Silences::no_session_is_told_twice);
+}
+
+model a_silence_that_nobody_read_counts_as_told {
+    ..silences;
+    const A_DROPPED_REPORT_IS_UNTOLD = false;
+    invariants = [Silences::nobody_is_taken_for_told];
+    expect = invariant(Silences::nobody_is_taken_for_told);
+}
+
+model a_removal_brings_a_silence_that_the_orchestrator_knows {
+    ..silences;
+    const REMOVAL_BRINGS_NO_KNOWN_SILENCE = false;
+    invariants = [Silences::no_session_is_told_twice];
+    expect = invariant(Silences::no_session_is_told_twice);
+}
+
+// The report waits while another lead is named.
+model a_former_orchestrator_counts_as_told_of_what_it_never_read {
+    ..silences;
+    const A_WAITING_REPORT_COUNTS_FOR_WHO_GETS_IT = false;
+    invariants = [Silences::nobody_is_taken_for_told];
+    expect = invariant(Silences::nobody_is_taken_for_told);
+}
+
+model another_orchestrator_gets_a_silence_that_it_knows {
+    ..silences;
+    const ANOTHER_ORCHESTRATOR_GETS_NO_KNOWN_SILENCE = false;
+    invariants = [Silences::no_session_is_told_twice];
+    expect = invariant(Silences::no_session_is_told_twice);
+}
+
+// A lead has read of an agent for which it had asked by name, and then the agent is given to it.
+model whoever_asked_by_name_hears_again_as_its_lead {
+    ..silences_that_somebody_asked_for;
+    const WHAT_ITS_HOLDER_READ_BY_NAME_COUNTS = false;
+    invariants = [Silences::no_session_is_told_twice];
+    expect = invariant(Silences::no_session_is_told_twice);
+}
+
+model a_reported_lead_is_replaced {
+    ..silences;
+    invariants = [];
+    step_properties = [Silences::no_replaced_lead_was_reported];
+    expect = step_property(Silences::no_replaced_lead_was_reported);
+}
+
+// Also the lead that is named as orchestrator later.
+model two_leads_have_heard_of_a_silence {
+    ..silences;
+    invariants = [Silences::no_two_leads_have_heard];
+    expect = invariant(Silences::no_two_leads_have_heard);
+}
+
+model a_team_is_set_after_a_report {
+    ..silences;
+    invariants = [];
+    step_properties = [Silences::no_lead_knows_what_it_was_told_before_the_team];
+    expect = step_property(Silences::no_lead_knows_what_it_was_told_before_the_team);
+}
+
+// ─── A plan and what becomes of it ────────────────────────────────────────────
+
+// Section 7: `projects_team_set` carries the whole team and the digest of the one that the plan was made from. Two people plan, for another
+// orchestrator, a role that comes, goes or becomes a lead or a plain one, or another text. An agent changes texts with `projects_update` and
+// holders with `projects_role`. Each new text is another one. The three instruction texts are not in the file, so no plan speaks of them.
+const APPLY_COMPARES_THE_DIGEST: Bool;
+const THE_DIGEST_HAS_THE_PLAIN_ROLES: Bool;
+const THE_DIGEST_HAS_THE_ORCHESTRATOR: Bool;
+const APPLY_IS_ONE_STEP: Bool;
+const APPLY_REFUSES_BY_WHAT_IS_HELD_NOW: Bool;
+const CHANGES: Int;
+
+type Planner =
+    | One
+    | Other
+
+type Kind =
+    | IsNone
+    | IsPlain
+    | IsALead
+
+struct Shape {
+    orchestrator: Lead,
+    kinds: Map<Lead, Kind>,
+    texts: Map<Lead, 0..=CHANGES>,
+}
+
+struct Plan {
+    from: Shape,
+    to: Shape,
+    // Only without the rule that it is one step.
+    is_half_done: Bool,
+}
+
+struct Applies {
+    now: Shape,
+    changes: 0..=CHANGES,
+    held: Set<Lead>,
+    plans: Map<Planner, Option<Plan>>,
+    lost_a_change: Bool,
+    refused: Bool,
+}
+
+impl Applies {
+    action init() -> Applies {
+        any orchestrator: Lead {
+            Applies {
+                now: Shape {
+                    orchestrator,
+                    kinds: {l -> if l == orchestrator { IsALead } else { IsPlain } for l: Lead},
+                    texts: {l -> 0 for l: Lead},
+                },
+                changes: 0,
+                held: {},
+                plans: {p -> None for p: Planner},
+                lost_a_change: false,
+                refused: false,
+            }
+        }
+    }
+
+    action an_agent_changes_a_text(self, l: Lead) -> Applies {
+        require self.changes < CHANGES && self.now.kinds[l] != IsNone;
+        Applies { ..self, changes: self.changes + 1, now: Shape { ..self.now, texts: self.now.texts.update(l, self.changes + 1) } }
+    }
+
+    // Of a role that has a holder, or of the orchestrator's lead: a session can also end.
+    action a_role_is_given_or_vacated(self, l: Lead) -> Applies {
+        require self.now.kinds[l] != IsNone;
+        Applies { ..self, held: if l in self.held { self.held - {l} } else { self.held | {l} } }
+    }
+
+    // Whether a holder would lose a role by this, or the project its orchestrator.
+    fn takes_what_is_held(self, to: Shape) -> Bool {
+        (exists l in self.held { to.kinds[l] == IsNone || self.now.kinds[l] == IsALead && to.kinds[l] == IsPlain })
+            || to.orchestrator != self.now.orchestrator && self.now.orchestrator in self.held && !(to.orchestrator in self.held)
+    }
+
+    // A plan shows what would be refused, so nobody asks for that.
+    action plans_a_change(self, p: Planner, orchestrator: Lead, l: Lead, kind: Kind, is_new: Bool) -> Applies {
+        require self.changes < CHANGES;
+        let kinds = self.now.kinds.update(l, kind);
+        let text = if kind == IsNone { 0 } else if is_new { self.changes + 1 } else { self.now.texts[l] };
+        let to = Shape { orchestrator, kinds, texts: self.now.texts.update(l, text) };
+        require kinds[orchestrator] == IsALead && to != self.now && !self.takes_what_is_held(to);
+        Applies {
+            ..self,
+            changes: self.changes + 1,
+            plans: self.plans.update(p, Some(Plan { from: self.now, to, is_half_done: false })),
+            refused: false,
+        }
+    }
+
+    fn is_as_planned(self, from: Shape) -> Bool {
+        let now = self.now;
+        !APPLY_COMPARES_THE_DIGEST
+            || (now.orchestrator == from.orchestrator || !THE_DIGEST_HAS_THE_ORCHESTRATOR)
+                && all l: Lead {
+                    now.kinds[l] == from.kinds[l] && now.texts[l] == from.texts[l]
+                        || !THE_DIGEST_HAS_THE_PLAIN_ROLES && now.kinds[l] != IsALead && from.kinds[l] != IsALead
+                }
+    }
+
+    fn with_texts(self, to: Shape) -> Applies {
+        Applies { ..self, now: Shape { ..self.now, texts: to.texts } }
+    }
+
+    fn with_roles(self, to: Shape) -> Applies {
+        Applies {
+            ..self,
+            now: Shape { ..self.now, kinds: to.kinds, orchestrator: to.orchestrator },
+            held: {l for l in self.held if to.kinds[l] != IsNone},
+        }
+    }
+
+    action applies(self, p: Planner) -> Applies {
+        require let Some(plan) = self.plans[p];
+        require !plan.is_half_done;
+        if !self.is_as_planned(plan.from) || APPLY_REFUSES_BY_WHAT_IS_HELD_NOW && self.takes_what_is_held(plan.to) {
+            Applies { ..self, plans: self.plans.update(p, None), refused: true }
+        } else {
+            let judged = Applies {
+                ..self,
+                plans: self.plans.update(p, None),
+                lost_a_change: self.lost_a_change || self.now != plan.from,
+                refused: false,
+            };
+            if APPLY_IS_ONE_STEP {
+                judged.with_texts(plan.to).with_roles(plan.to)
+            } else {
+                Applies { ..judged.with_texts(plan.to), plans: self.plans.update(p, Some(Plan { ..plan, is_half_done: true })) }
+            }
+        }
+    }
+
+    action does_the_other_half(self, p: Planner) -> Applies {
+        require let Some(plan) = self.plans[p];
+        require plan.is_half_done;
+        Applies { ..self, plans: self.plans.update(p, None) }.with_roles(plan.to)
+    }
+
+    action next(self) -> Applies {
+        any {
+            any l: Lead {
+                self.an_agent_changes_a_text(l),
+                self.a_role_is_given_or_vacated(l),
+            },
+            any p: Planner {
+                self.applies(p),
+                self.does_the_other_half(p),
+                any orchestrator: Lead, l: Lead, kind: Kind, is_new: Bool {
+                    self.plans_a_change(p, orchestrator, l, kind, is_new)
+                },
+            },
+        }
+    }
+
+    // (h)
+    fn no_change_is_undone_unseen(self) -> Bool {
+        !self.lost_a_change
+    }
+
+    // Section 7, by the two teams and by who holds what, and not by what the code refuses.
+    fn nobody_loses_what_is_held(self, next: Applies) -> Bool {
+        let had = self.now;
+        let has = next.now;
+        had != has ==>
+            (all l in self.held {
+                match had.kinds[l] {
+                    IsALead => has.kinds[l] == IsALead,
+                    IsPlain => has.kinds[l] != IsNone,
+                    IsNone => true,
+                }
+            }) && (had.orchestrator in self.held ==> has.orchestrator in self.held)
+    }
+
+    // (h). The stored team changes by one new text, or into the whole of what somebody has planned. So nobody sees half a team.
+    fn all_of_a_plan_holds_or_none(self, next: Applies) -> Bool {
+        self.now != next.now ==>
+            (exists l: Lead { next.changes == self.changes + 1 && next.now == Shape { ..self.now, texts: self.now.texts.update(l, next.changes) } })
+                || exists p: Planner {
+                    match self.plans[p] {
+                        None => false,
+                        Some(plan) => next.now == plan.to && next.plans[p] == None,
+                    }
+                }
+    }
+
+    // Reachable.
+    fn no_plan_is_refused(self) -> Bool {
+        !self.refused
+    }
+
+    fn no_plan_changes_all_of_it(self, next: Applies) -> Bool {
+        !(self.now.orchestrator != next.now.orchestrator && self.now.kinds != next.now.kinds && self.now.texts != next.now.texts)
+    }
+
+    fn no_lead_becomes_plain(self, next: Applies) -> Bool {
+        !exists l: Lead { self.now.kinds[l] == IsALead && next.now.kinds[l] == IsPlain }
+    }
+}
+
+model applies {
+    ..who_hears;
+    init = Applies::init;
+    next = Applies::next;
+    symmetry = [Lead];
+    invariants = [Applies::no_change_is_undone_unseen];
+    step_properties = [Applies::all_of_a_plan_holds_or_none, Applies::nobody_loses_what_is_held];
+}
+
+model apply_ignores_the_digest {
+    ..applies;
+    const APPLY_COMPARES_THE_DIGEST = false;
+    invariants = [Applies::no_change_is_undone_unseen];
+    step_properties = [];
+    expect = invariant(Applies::no_change_is_undone_unseen);
+}
+
+model the_digest_leaves_plain_roles_out {
+    ..applies;
+    const THE_DIGEST_HAS_THE_PLAIN_ROLES = false;
+    invariants = [Applies::no_change_is_undone_unseen];
+    step_properties = [];
+    expect = invariant(Applies::no_change_is_undone_unseen);
+}
+
+model the_digest_leaves_the_orchestrator_out {
+    ..applies;
+    const THE_DIGEST_HAS_THE_ORCHESTRATOR = false;
+    invariants = [Applies::no_change_is_undone_unseen];
+    step_properties = [];
+    expect = invariant(Applies::no_change_is_undone_unseen);
+}
+
+model apply_is_two_steps {
+    ..applies;
+    const APPLY_IS_ONE_STEP = false;
+    invariants = [];
+    expect = step_property(Applies::all_of_a_plan_holds_or_none);
+}
+
+// The digest has no holders, so that nothing was refused in the plan says nothing of now.
+model apply_trusts_the_refusals_of_the_plan {
+    ..applies;
+    const APPLY_REFUSES_BY_WHAT_IS_HELD_NOW = false;
+    invariants = [];
+    step_properties = [Applies::nobody_loses_what_is_held];
+    expect = step_property(Applies::nobody_loses_what_is_held);
+}
+
+model a_plan_is_too_old {
+    ..applies;
+    invariants = [Applies::no_plan_is_refused];
+    step_properties = [];
+    expect = invariant(Applies::no_plan_is_refused);
+}
+
+model a_plan_changes_all_of_it {
+    ..applies;
+    invariants = [];
+    step_properties = [Applies::no_plan_changes_all_of_it];
+    expect = step_property(Applies::no_plan_changes_all_of_it);
+}
+
+model a_plan_makes_a_lead_plain {
+    ..applies;
+    invariants = [];
+    step_properties = [Applies::no_lead_becomes_plain];
+    expect = step_property(Applies::no_lead_becomes_plain);
+}

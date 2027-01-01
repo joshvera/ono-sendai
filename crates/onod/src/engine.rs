@@ -351,6 +351,7 @@ pub struct Engine {
     journal: File,
     boot: String,
     clock: SystemClock,
+    pub(crate) worker_clock: crate::daemon::WorkerClock,
     adapters: Adapters,
     link: Option<Link>,
     /// An attempt to connect, which a hung Rex can hold up for many seconds.
@@ -448,6 +449,7 @@ impl Engine {
             journal,
             boot: crate::clock::boot_id()?,
             clock: SystemClock,
+            worker_clock: crate::daemon::WorkerClock::default(),
             adapters: Adapters {
                 claude: Claude::default(),
                 codex: Codex::default(),
@@ -2247,6 +2249,7 @@ impl Engine {
     pub fn status(&self) -> DaemonStatus {
         DaemonStatus {
             inbox: true,
+            records: true,
             version: env!("CARGO_PKG_VERSION").into(),
             pid: std::process::id(),
             rex: self.settings.rex.clone(),
@@ -2564,12 +2567,10 @@ mod tests {
         for folder in [&trusted, &other] {
             std::fs::create_dir(folder).unwrap();
         }
-        let config = Config {
-            trusted_roots: vec![trusted.clone()],
-            ..Config::default()
-        };
+        let (mut config, revision) = Config::edit(&state).unwrap();
+        config.trusted_roots = vec![trusted.clone()];
         // onod reads it anew for each launch.
-        config.save(&state).unwrap();
+        revision.save(&config).unwrap();
         let mut open = |session: &str, folder: &Path| {
             let Action::Open(mut open) = sleeper(&state) else {
                 unreachable!();
@@ -3551,19 +3552,63 @@ mod tests {
             if let TabRead::NotFound { seq } = driver.program_status_records(&tab).unwrap() {
                 break seq;
             }
-            assert!(Instant::now() < deadline, "the agent never exited");
+            // Rex can keep a tab whose program failed soon after launch.
+            // Close it only once Rex has recorded the crash. The engine still
+            // has to learn the reason from the held events.
+            if let Some(kept) = link::list(&driver).unwrap().remove(tab.block())
+                && let Some((_, exit)) = kept.exit
+            {
+                assert_eq!(exit.exit_code, 7);
+                if let Err(e) = driver.close(&kept.tab) {
+                    assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+                }
+            }
+            assert!(Instant::now() < deadline, "the tab never closed");
         };
         let left =
             |(at, change): &(TabId, Change)| *at == tab && matches!(change, Change::BlockClosed);
-        let stalled = queue.stall(gone, left);
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(13) {
-            engine.step().unwrap();
-            assert_eq!(end(&engine), None, "after {:?}", start.elapsed());
-            thread::sleep(Duration::from_millis(10));
+        queue.stall(gone, left);
+        // Unrelated events can keep coming while the move and exit are held.
+        person(
+            &server,
+            "session.create",
+            serde_json::json!({"label":"after"}),
+        );
+        let later = driver.tabs().unwrap().seq;
+        assert!(later > gone);
+        queue.wait_through(later);
+        engine.step().unwrap();
+        assert!(
+            engine.link.as_ref().unwrap().taken() < gone,
+            "a later event overtook the exit"
+        );
+
+        // Exercise the actual searches past the ten-second grace period.
+        struct Later(u64);
+        impl Clock for Later {
+            fn awake_ms(&self) -> u64 {
+                self.0
+            }
+            fn unix_ms(&self) -> u64 {
+                SystemClock.unix_ms()
+            }
+        }
+        let start = engine.clock.awake_ms();
+        for second in 1..=13 {
+            let clock = Later(start + second * 1_000);
+            engine.pump().unwrap();
+            let mut rex = Everywhere {
+                link: engine.link.as_mut().unwrap(),
+                clock: &clock,
+            };
+            engine
+                .log
+                .search(&engine.boot, &BTreeSet::new(), &mut rex, &clock)
+                .unwrap();
+            assert_eq!(end(&engine), None, "after {second} seconds");
         }
         assert!(engine.log.session("s").unwrap().block_closed());
-        queue.go_on(stalled);
+        queue.go_on();
         until(&mut engine, "the end", |e| end(e).is_some());
         let crash = (EndReason::Crashed, false, Some(ExitEvidence::ExitCode(7)));
         assert_eq!(end(&engine), Some(crash));
@@ -3833,9 +3878,9 @@ mod tests {
                 Change::Hidden => !heard_all && *at == tab,
                 _ => false,
             };
-            let stalled = queue.stall(driver.tabs().unwrap().seq, last);
+            queue.stall(driver.tabs().unwrap().seq, last);
             assert_eq!(engine.complete(finished).unwrap(), None, "{what}");
-            queue.go_on(stalled);
+            queue.go_on();
             assert_eq!(tab_count(&engine), 1, "{what}");
             catch_up(&mut engine);
             until(&mut engine, "the tab", |e| {

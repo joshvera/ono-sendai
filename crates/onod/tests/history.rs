@@ -12,6 +12,7 @@ use onod::{
     delivery::{Conversation, Part, Sighting, Source},
     names::Names,
     process::ProcessIdentity,
+    worker::read_message,
 };
 use serde_json::{Value, json};
 use std::{
@@ -30,6 +31,7 @@ use tungstenite::{
 struct Agent {
     host: Host,
     conversation: Conversation,
+    entry: u64,
 }
 
 impl Agent {
@@ -38,6 +40,7 @@ impl Agent {
     }
     fn on(host: Host) -> Self {
         let mut agent = Self {
+            entry: 0,
             conversation: Conversation {
                 id: String::new(),
                 transcript: None,
@@ -49,9 +52,11 @@ impl Agent {
     }
     /// The conversation that its next hooks name.
     fn goes_to(&mut self, id: &str) {
+        self.entry = 0;
         let dir = &self.host.dir.0;
         let path = match self.host.s().harness() {
             Harness::Agy => dir.join(".gemini").join(id).join("transcript_full.jsonl"),
+            Harness::Codex => dir.join("sessions").join(format!("{id}.jsonl")),
             _ => dir.join("projects/work").join(format!("{id}.jsonl")),
         };
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -71,16 +76,28 @@ impl Agent {
         let mut file = options.append(true).create(true).open(self.path()).unwrap();
         writeln!(file, "{line}").unwrap();
     }
-    fn prompt(&self, native: &str, text: &str) {
-        self.write(&match self.host.s().harness() {
+    fn entry(&mut self, mut line: Value) {
+        match self.host.s().harness() {
+            Harness::Agy => line["step_index"] = json!(self.entry),
+            Harness::Claude => {
+                line["uuid"] = json!(self.entry.to_string());
+                line["parentUuid"] = json!(self.entry.checked_sub(1).map(|n| n.to_string()));
+            }
+            _ => {}
+        }
+        self.entry += 1;
+        self.write(&line);
+    }
+    fn prompt(&mut self, native: &str, text: &str) {
+        self.entry(match self.host.s().harness() {
             Harness::Agy => json!({ "type": "USER_INPUT",
                 "content": format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>") }),
             _ => json!({ "type": "user", "origin": { "kind": "human" }, "promptId": native,
                 "message": { "content": text } }),
         });
     }
-    fn say(&self, text: &str) {
-        self.write(&match self.host.s().harness() {
+    fn say(&mut self, text: &str) {
+        self.entry(match self.host.s().harness() {
             Harness::Agy => json!({ "type": "PLANNER_RESPONSE", "content": text }),
             _ => json!({ "type": "assistant", "message": { "stop_reason": "end_turn",
                 "content": [{ "type": "text", "text": text }] } }),
@@ -436,7 +453,7 @@ struct Reader(WebSocket<TcpStream>);
 impl Reader {
     fn hear(&mut self) -> HistoryReply {
         loop {
-            match self.0.read().unwrap() {
+            match read_message(|| self.0.read()).unwrap() {
                 Message::Text(text) if text.as_str() == "ping" => {
                     self.0.send(Message::text("pong")).unwrap();
                 }
@@ -463,11 +480,13 @@ impl Reader {
                 items,
                 cursor,
                 partial,
+                rewound,
                 ..
             } => Ok(Shown {
                 items,
                 cursor,
                 partial,
+                rewound,
             }),
             HistoryReply::Refuse { reason, .. } => Err(reason),
             HistoryReply::Hello { .. } => unreachable!(),
@@ -479,6 +498,7 @@ struct Shown {
     items: Vec<HistoryItem>,
     cursor: Option<String>,
     partial: bool,
+    rewound: bool,
 }
 impl Shown {
     fn texts(&self) -> Vec<&str> {
@@ -592,6 +612,55 @@ fn a_page_has_the_turns_of_the_session_and_nothing_from_before_it() {
         };
         assert_eq!(reader.read(nobody), Err(HistoryRefusal::Unsupported));
     }
+}
+
+#[test]
+fn a_rewound_session_marks_both_pages_and_still_serves_the_old_turn() {
+    let mut agent = Agent::new(Harness::Agy);
+    agent.turn("a", "first");
+    let old = agent.turn("b", "obsolete");
+    agent.entry = 2;
+    agent.turn("c", "latest");
+    let machine = Machine::exporting(agent, true, true);
+    let (_control, mut reader) = machine.reader();
+    let read = HistoryRead {
+        limit: 2,
+        ..whole()
+    };
+    let latest = reader.read(read.clone()).unwrap();
+    let first = reader.read(after(&read, &latest)).unwrap();
+    assert_eq!(latest.texts(), ["private prompt", "latest"]);
+    assert_eq!(first.texts(), ["private prompt", "first"]);
+    assert!(latest.rewound && first.rewound && !latest.partial && !first.partial);
+    assert!(first.cursor.is_none());
+    let by_turn = reader.read(of(&old)).unwrap();
+    assert_eq!(by_turn.texts(), ["private prompt", "obsolete"]);
+    assert!(!by_turn.rewound && !by_turn.partial);
+}
+
+#[test]
+fn codex_goes_on_in_a_new_file_at_an_earlier_ordinal() {
+    let mut agent = Agent::new(Harness::Codex);
+    agent.host.report(Status::Idle);
+    let meta = |ordinal| json!({"type":"session_meta","ordinal":ordinal,"payload":{"id":"c1"}});
+    let reply = |ordinal, word: &str| {
+        json!({"type":"event_msg","ordinal":ordinal,
+        "payload":{"type":"item_completed","thread_id":"c1","item":{"type":"AgentMessage",
+        "content":[{"type":"Text","text":word}]}}})
+    };
+    agent.write(&meta(0));
+    agent.hook(Moment::Start, None);
+    agent.write(&reply(1, "shared"));
+    agent.write(&reply(2, "old"));
+    agent.conversation.transcript = Some(agent.path().with_file_name("branch.jsonl"));
+    agent.write(&meta(2));
+    agent.hook(Moment::Start, None);
+    agent.write(&reply(3, "latest"));
+    let machine = Machine::exporting(agent, true, true);
+    let (_control, mut reader) = machine.reader();
+    let page = reader.read(whole()).unwrap();
+    assert_eq!(page.texts(), ["latest"]);
+    assert!(page.rewound && page.partial && page.cursor.is_none());
 }
 
 #[test]
@@ -810,7 +879,10 @@ fn only_those_may_read_whom_the_person_lets() {
         assert_eq!(reader.hear(), swapped);
         // A file that cannot be read allows nothing.
         fs::write(machine.state().join("config.json"), "{").unwrap();
-        assert!(matches!(reader.0.read(), Ok(Message::Close(_))));
+        assert!(matches!(
+            read_message(|| reader.0.read()),
+            Ok(Message::Close(_))
+        ));
     }
 }
 
@@ -842,7 +914,10 @@ fn a_config_that_says_nothing_of_transcripts_lets_both_read() {
     }
     // Without the file nobody knows whether the person had said no.
     fs::remove_file(config).unwrap();
-    assert!(matches!(reader.0.read(), Ok(Message::Close(_))));
+    assert!(matches!(
+        read_message(|| reader.0.read()),
+        Ok(Message::Close(_))
+    ));
 }
 
 /// So the worker can tell that from a machine that is away.
@@ -960,7 +1035,7 @@ fn the_first_connection_goes_on_whatever_happens_to_the_second() {
         };
         let answer = serde_json::to_value(answer).unwrap();
         loop {
-            let text = control.read().unwrap();
+            let text = read_message(|| control.read()).unwrap();
             let heard: Value = serde_json::from_str(text.to_text().unwrap()).unwrap();
             if heard == answer {
                 return;

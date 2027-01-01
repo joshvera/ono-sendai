@@ -4,6 +4,7 @@ import * as agents from "#otp/agents";
 import { schedule, wake } from "#otp/alarm";
 import { Draft, notFound, submissionKey, type Refusal } from "#otp/draft";
 import { ingest } from "#otp/events";
+import { publish } from "#otp/records";
 import { commit, hint } from "#otp/inbox";
 import * as host from "#otp/host";
 import { dispatch } from "#otp/mailbox";
@@ -18,7 +19,7 @@ import * as timers from "#otp/timers";
 import * as waiting from "#otp/waiting";
 
 export const empty: State = {
-  inbox: new Map(), inboxHints: new Map(),
+  recordHeads: new Map(), inbox: new Map(), inboxHints: new Map(),
   revision: 0, hosts: new Map(), found: new Map(), projects: new Map(), sessions: new Map(), supervisions: new Map(), timers: new Map(),
   unplaced: new Map(), origins: new Map(), records: new Map(), endedTurns: new Map(), seenEvents: new Set(), submissions: new Map(), creations: new Map(), mailbox: [], inFlight: [],
   unresolved: [], uncleared: [], stops: [], pendingHostCommands: new Map(), pendingSettles: [],
@@ -28,6 +29,7 @@ export const empty: State = {
 
 /** Pure: the caller persists the state, then carries out the effects in order. */
 export const transition: Transition = (state, input, context) => {
+  if (input.type === "record") return publish(state, input.call);
   if (input.type === "inbox") {
     const written = commit(state, input.call);
     if (!written.ok || written.value.state === state) return written;
@@ -63,7 +65,7 @@ export const transition: Transition = (state, input, context) => {
   return { ok: true, value: { state: draft.next, effects, ...(draft.response && { response: draft.response }) } };
 };
 
-function apply(draft: Draft, input: Exclude<Input, { type: "inbox" }>): Refusal {
+function apply(draft: Draft, input: Exclude<Input, { type: "inbox" | "record" }>): Refusal {
   switch (input.type) {
     case "command": return run(draft, input.command);
     case "connection": return host.connect(draft, input.host);

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Find the drive tests and specs, and group them into shards for CI.
 // Prints `drives` and `specs` as GitHub step outputs when run directly.
-import { globSync } from "node:fs";
+import { globSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -20,6 +20,7 @@ const slowSpecDrives = [
   "specs/handoff-line.spock",
   "specs/handoff-lookups.spock",
   "specs/handoff-reads.spock",
+  "specs/handoff-record-link.spock",
   "specs/handoff-recovery.spock",
   "specs/handoff-store.spock",
   "specs/handoff-unconfirmed-start.spock",
@@ -37,50 +38,71 @@ const slowSpecDrives = [
   "specs/wake-batching.spock",
   "specs/assignment-rewind.spock",
 ];
+// These files describe the design only. Some have a separate drive under crates/ or packages/.
+// A test added to any of them still runs.
+const designOnly = new Set([
+  "specs/agy-feedback-banner.spock",
+  "specs/agy-start.spock",
+  "specs/assignment.spock",
+  "specs/background.spock",
+  "specs/cancel.spock",
+  "specs/closing.spock",
+  "specs/composer.spock",
+  "specs/delivery.spock",
+  "specs/handoff-inbox.spock",
+  "specs/history.spock",
+  "specs/holds.spock",
+  "specs/idle-parking-clock.spock",
+  "specs/idle-parking.spock",
+  "specs/late-hook.spock",
+  "specs/leads-prompts.spock",
+  "specs/leads-rollback.spock",
+  "specs/leads.spock",
+  "specs/many-closed.spock",
+  "specs/memories-erasing.spock",
+  "specs/memories.spock",
+  "specs/open-places.spock",
+  "specs/ono-otp.spock",
+  "specs/open.spock",
+  "specs/orchestrator-autocompact.spock",
+  "specs/placement.spock",
+  "specs/recalld-roles.spock",
+  "specs/recalld.spock",
+  "specs/restart.spock",
+  "specs/resting.spock",
+  "specs/role-change-otp.spock",
+  "specs/role-change-protocol.spock",
+  "specs/role-change-worker.spock",
+  "specs/shared-daemon.spock",
+  "specs/slow-close.spock",
+  "specs/stop.spock",
+  "specs/subagents.spock",
+  "specs/ws-backpressure.spock",
+]);
+
+export const specs = find("specs/**/*.spock");
+function hasTest(file) {
+  return /^\s*test\s+\w+\s*\{/m.test(readFileSync(join(root, file), "utf8"));
+}
+
+const inline = specs.filter(hasTest);
 export const drives = [
   ...find("tools/spock/drive/*.spock"),
-  "specs/adoption-and-rename.spock",
-  "specs/assignment-block.spock",
-  "specs/custom-worker-roles.spock",
-  "specs/failure-causes.spock",
-  "specs/handoff-adapter.spock",
-  "specs/handoff-answers.spock",
-  "specs/handoff-callers.spock",
-  "specs/handoff-commits.spock",
-  "specs/handoff-entries.spock",
-  "specs/handoff-inbox-link.spock",
-  "specs/handoff-line.spock",
-  "specs/handoff-lookups.spock",
-  "specs/handoff-reads.spock",
-  "specs/handoff-recovery.spock",
-  "specs/handoff-store.spock",
-  "specs/handoff-unconfirmed-start.spock",
-  "specs/heavy-guard.spock",
-  "specs/heavy-queue.spock",
-  "specs/heavy-switch.spock",
-  "specs/host-watch.spock",
-  "specs/one-copy.spock",
-  "specs/pr-bundles.spock",
-  "specs/pr-rate-limit.spock",
-  "specs/pr-watch.spock",
-  "specs/queued-reason.spock",
-  "specs/report-status.spock",
-  "specs/report-tool.spock",
-  "specs/rex-answers.spock",
-  "specs/role-instructions.spock",
-  "specs/role-timer.spock",
-  "specs/run-watch.spock",
-  "specs/settle.spock",
-  "specs/stuck-prompt.spock",
-  "specs/supervision-v2.spock",
-  "specs/waiting-prompts.spock",
-  "specs/wake-batching.spock",
-  "specs/assignment-rewind.spock",
+  ...inline,
   ...rustDrives,
   ...find("packages/*/drive/*.spock"),
 ];
 
-export const specs = find("specs/**/*.spock");
+// Spock accepts a test run with zero tests.
+for (const file of specs) {
+  if (!inline.includes(file) && !designOnly.has(file)) {
+    throw new Error(`${file} needs a test block or an entry in designOnly`);
+  }
+}
+for (const file of drives) {
+  if (!inline.includes(file) && !hasTest(file)) throw new Error(`${file} has no test block`);
+}
+
 // Give the largest checks their own runners.
 const largeSpecs = [
   "specs/delivery.spock",
@@ -102,6 +124,9 @@ const aloneDrives = [
   "crates/onod/drive/park.spock",
   "crates/onod/drive/report-status.spock",
   "specs/handoff-callers.spock",
+  "specs/handoff-late-start.spock",
+  "specs/handoff-record-commit.spock",
+  "specs/handoff-record-calls.spock",
 ];
 
 const RUST_DRIVE_SHARDS = 3;

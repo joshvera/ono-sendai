@@ -110,6 +110,15 @@ pub(crate) fn claude_arguments(ono: &str) -> [(&'static str, String); 2] {
         SERVER: server(ono),
         "ono_handoff": {"command": ono, "args": ["mcp", "handoff"]},
     }});
+    // One direct child. A shell wrapper loses started_by and cannot vouch.
+    let vouch = json!({
+        "matcher": "^mcp__ono_handoff__(record|offer|accept|decline|result|close|challenge|answer|deliver)$",
+        "hooks": [{
+            "type": "command", "command": ono,
+            "args": ["hook", "--harness", "claude", "--event", "PreToolUse"],
+            "timeout": CHECK_SECONDS, "onFailure": "block",
+        }],
+    });
     let check = json!({
         "type": "command",
         "command": ono,
@@ -119,7 +128,7 @@ pub(crate) fn claude_arguments(ono: &str) -> [(&'static str, String); 2] {
     });
     let settings = json!({
         "permissions": {"allow": [CLAUDE_TOOL]},
-        "hooks": {"PreToolUse": [{"matcher": CLAUDE_TOOL, "hooks": [check]}]},
+        "hooks": {"PreToolUse": [{"matcher": CLAUDE_TOOL, "hooks": [check]}, vouch]},
     });
     [
         ("--mcp-config", servers.to_string()),

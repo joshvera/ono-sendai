@@ -32,7 +32,7 @@ export class Stub implements Otp {
   supervisions = new Map<string, Supervision>();
   submissions = new Map<string, Submission>();
   found: Adoptable[] = [];
-  history: HistoryPage = { items: [], cursor: null, partial: false };
+  history: HistoryPage = { items: [], cursor: null, partial: false, rewound: false };
   usage = new Map<string, number>();
   timers = new Map<string, State["timers"] extends ReadonlyMap<string, infer T> ? T : never>();
   readonly mailbox: State["mailbox"] = [];

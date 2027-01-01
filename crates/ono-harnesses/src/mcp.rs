@@ -103,87 +103,182 @@ fn json_servers(file: &Path, text: Option<&str>) -> Result<BTreeMap<String, Serv
         .collect())
 }
 
-/// The `mcp_servers` of Codex's `config.toml`, read line by line: there is no TOML
-/// reader here, and only addresses and `enabled` matter.
+/// Read the table paths relevant to Codex. Headers, dotted keys and inline
+/// tables all name the same fields. Never search an arbitrary value for a URL.
 fn toml_servers(text: &str) -> BTreeMap<String, Server> {
-    let mut servers = BTreeMap::<String, Server>::new();
+    let mut servers = BTreeMap::new();
     let mut table = Vec::new();
-    // What a list over several lines is the value of.
-    let mut assigned = Vec::new();
-    for line in text.trim_start_matches('\u{feff}').lines() {
-        let line = code(line).trim();
-        // A table, or one of a list of tables, which is nobody's server.
-        if line.starts_with('[') && line.ends_with(']') {
-            table = match dotted_key(&line[1..]) {
+    for item in items(text.trim_start_matches('\u{feff}'), '\n') {
+        if let Some(header) = item.strip_prefix('[') {
+            table = match dotted_key(header) {
                 Some((key, "]")) => key,
-                _ => Vec::new(),
+                // Including arrays of tables. Stay outside the root table.
+                _ => vec![String::new()],
             };
-            assigned.clear();
             if let [root, name, ..] = &table[..]
                 && root == "mcp_servers"
             {
                 servers.entry(name.clone()).or_default();
             }
-            continue;
-        }
-        let assignment = dotted_key(line)
-            .and_then(|(key, rest)| Some((key, rest.strip_prefix('=')?.trim_start())));
-        let is_first_line = assignment.is_some();
-        let value = match assignment {
-            Some((key, value)) => {
-                assigned = [table.clone(), key].concat();
-                value
-            }
-            None => line,
-        };
-        let [root, name, rest @ ..] = &assigned[..] else {
-            continue;
-        };
-        if root != "mcp_servers" {
-            continue;
-        }
-        let server = servers.entry(name.clone()).or_default();
-        let compact: String = value.chars().filter(|c| !c.is_whitespace()).collect();
-        match rest.first().map(String::as_str) {
-            // An inline table.
-            None if is_first_line => {
-                server.addresses.extend(quoted(value));
-                server.is_off |= compact.contains("enabled=false");
-            }
-            Some("url" | "args") => server.addresses.extend(quoted(value)),
-            Some("enabled") => server.is_off |= compact.starts_with("false"),
-            None | Some(_) => {}
+        } else {
+            assign(&mut servers, &table, item);
         }
     }
     servers
 }
 
-/// The line without its comment.
-fn code(line: &str) -> &str {
-    let mut open = None;
-    let mut escaped = false;
-    for (at, c) in line.char_indices() {
-        match open {
-            None if c == '#' => return &line[..at],
-            None if matches!(c, '"' | '\'') => open = Some(c),
-            Some(quote) if c == quote && !escaped => open = None,
-            _ => {}
-        }
-        escaped = open == Some('"') && c == '\\' && !escaped;
+fn assign(servers: &mut BTreeMap<String, Server>, table: &[String], item: &str) {
+    let Some((key, rest)) = dotted_key(item) else {
+        return;
+    };
+    let Some(value) = rest.strip_prefix('=').map(str::trim) else {
+        return;
+    };
+    let path = [table, &key].concat();
+    let Some((root, fields)) = path.split_first() else {
+        return;
+    };
+    if root != "mcp_servers" {
+        return;
     }
-    line
+    if fields.len() <= 1
+        && let Some(body) = inside(value, '{', '}')
+    {
+        for member in items(body, ',') {
+            assign(servers, &path, member);
+        }
+    }
+    let Some((name, property)) = fields.split_first() else {
+        return;
+    };
+    let server = servers.entry(name.clone()).or_default();
+    let [field] = property else { return };
+    match field.as_str() {
+        "url" => server.addresses.extend(string(value)),
+        "args" => {
+            if let Some(list) = inside(value, '[', ']') {
+                server.addresses.extend(items(list, ',').filter_map(string));
+            }
+        }
+        "enabled" => server.is_off = value == "false",
+        _ => {}
+    }
 }
 
-/// The strings on a line without a comment.
-fn quoted(text: &str) -> Vec<String> {
-    let mut strings = Vec::new();
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if matches!(c, '"' | '\'') {
-            strings.push(chars.by_ref().take_while(|next| *next != c).collect());
+fn inside(value: &str, left: char, right: char) -> Option<&str> {
+    value.strip_prefix(left)?.strip_suffix(right)
+}
+
+fn string(value: &str) -> Option<String> {
+    if let Some(literal) = multiline(value, "'''") {
+        return Some(literal.to_owned());
+    }
+    if let Some(basic) = multiline(value, "\"\"\"") {
+        return multiline_basic(basic);
+    }
+    if let Some(literal) = inside(value, '\'', '\'') {
+        return Some(literal.to_owned());
+    }
+    // As with quoted keys in dotted_key, decode basic strings including
+    // escaped quotes, backslashes and Unicode escapes.
+    serde_json::from_str(value).ok()
+}
+
+fn multiline<'a>(value: &'a str, delimiter: &str) -> Option<&'a str> {
+    let body = value.strip_prefix(delimiter)?.strip_suffix(delimiter)?;
+    // TOML drops just the newline immediately after the opening quotes.
+    Some(
+        body.strip_prefix("\r\n")
+            .or_else(|| body.strip_prefix('\n'))
+            .unwrap_or(body),
+    )
+}
+
+fn multiline_basic(mut body: &str) -> Option<String> {
+    let mut text = String::new();
+    while let Some((plain, escaped)) = body.split_once('\\') {
+        text.push_str(plain);
+        // Only an unescaped backslash at the end of the line folds whitespace.
+        let rest = escaped.trim_start_matches([' ', '\t']);
+        if rest.starts_with('\n') || rest.starts_with("\r\n") {
+            body = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+            continue;
+        }
+        let mut chars = escaped.chars();
+        let escape = chars.next()?;
+        body = chars.as_str();
+        text.push(match escape {
+            '"' | '\\' => escape,
+            'b' => '\u{8}',
+            't' => '\t',
+            'n' => '\n',
+            'f' => '\u{c}',
+            'r' => '\r',
+            'u' | 'U' => {
+                let (hex, tail) = body.split_at_checked(if escape == 'u' { 4 } else { 8 })?;
+                body = tail;
+                char::from_u32(u32::from_str_radix(hex, 16).ok()?)?
+            }
+            _ => return None,
+        });
+    }
+    text.push_str(body);
+    Some(text)
+}
+
+/// Top-level lines of a document, or comma-separated members of a table
+/// or array. Comments, quoted delimiters and nested values stay in their scope.
+fn items(text: &str, separator: char) -> impl Iterator<Item = &str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' | '\'' => {
+                let triple = if c == '"' { "\"\"" } else { "''" };
+                let multiline = chars.as_str().starts_with(triple);
+                if multiline {
+                    chars.nth(1);
+                }
+                while let Some((_, next)) = chars.next() {
+                    if next == '\\' && c == '"' {
+                        chars.next();
+                    } else if next == c {
+                        if !multiline {
+                            break;
+                        }
+                        if chars.as_str().starts_with(triple) {
+                            chars.nth(1);
+                            // A run of four or five quotes ends with the delimiter.
+                            for _ in 0..2 {
+                                if chars.as_str().starts_with(c) {
+                                    chars.next();
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = depth.saturating_sub(1),
+            '#' => {
+                chars.find(|(_, c)| *c == '\n');
+                if depth == 0 {
+                    parts.push(text[start..at].trim());
+                    start = text.len() - chars.as_str().len();
+                }
+            }
+            _ if c == separator && depth == 0 => {
+                parts.push(text[start..at].trim());
+                start = at + c.len_utf8();
+            }
+            _ => {}
         }
     }
-    strings
+    parts.push(text[start..].trim());
+    parts.into_iter().filter(|item| !item.is_empty())
 }
 
 #[cfg(test)]
@@ -244,6 +339,105 @@ mod tests {
                 found(Harness::Claude, "json", text, URL),
                 expected,
                 "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_only_counts_addresses_and_enabled_of_the_server_itself() {
+        use McpServer::*;
+        let cases = [
+            (
+                r#"mcp_servers.ono = { url = "https://old.test/mcp", env = { TARGET = "https://ono.test/mcp" } }"#,
+                Elsewhere,
+            ),
+            (
+                r#"mcp_servers = { other = { url = 'https://ono.test/mcp', enabled = false } }"#,
+                Disabled,
+            ),
+            (
+                r#"mcp_servers.ono = { args = ['enabled = false', 'https://ono.test/mcp'] }"#,
+                Present,
+            ),
+            (
+                r##"mcp_servers.ono.args = ["a\"#,b", "https://ono.test/mcp"]"##,
+                Present,
+            ),
+            (
+                r#"mcp_servers.ono.args = ["https://ono.test/mcp\"suffix"]"#,
+                Elsewhere,
+            ),
+            (
+                r#"mcp_servers.ono.url = "https://ono.test\u002fmcp""#,
+                Present,
+            ),
+            (
+                r#"description = """
+[mcp_servers.ono]
+url = "https://ono.test/mcp"
+"""
+[mcp_servers.other]
+args = [
+  "mcp-remote", # "https://ono.test/mcp"
+  "https://other.test/mcp"
+]"#,
+                Absent,
+            ),
+            (
+                r#"mcp_servers = { 'a.b' = { 'args' = ['a,b}', "https://ono.test/mcp"], "enabled" = false }, ono = { command = 'noop' } }"#,
+                Disabled,
+            ),
+        ];
+        let actual = cases.map(|(text, _)| found(Harness::Codex, "inline", Some(text), URL));
+        assert_eq!(actual, cases.map(|(_, expected)| expected));
+    }
+
+    #[test]
+    fn quotes_at_the_end_of_multiline_strings_do_not_hide_the_next_table() {
+        for instructions in [
+            r#""""Say "hi"""""#,
+            r#""""two quotes""""""#,
+            "'''it''''",
+            "'''two quotes'''''",
+        ] {
+            let text = format!("instructions = {instructions}\n[mcp_servers.ono]\nurl = '{URL}'");
+            assert_eq!(
+                found(Harness::Codex, "quotes", Some(&text), URL),
+                McpServer::Present,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_reads_multiline_addresses_in_urls_and_arguments() {
+        use McpServer::*;
+        for (field, expected) in [
+            ("url = '''https://ono.test/mcp'''", Present),
+            (r#"url = """https://ono.test/mcp""""#, Present),
+            (r#"url = """https://ono.test\U0000002fmcp""""#, Present),
+            ("args = ['''\r\nhttps://ono.test/mcp''']", Present),
+            (
+                r#"args = ["""
+https://ono.\
+   test\u002fmcp"""]
+enabled = false"#,
+                Disabled,
+            ),
+            ("url = '''https://ono.test/mcp''''", Elsewhere),
+            (r#"url = """https://ono.test/mcp""""""#, Elsewhere),
+            ("url = '''https://ono.test/mcp\n'''", Elsewhere),
+            (
+                r#"url = """https://ono.test/\\
+mcp""""#,
+                Elsewhere,
+            ),
+        ] {
+            let text = format!("[mcp_servers.ono]\n{field}");
+            assert_eq!(
+                found(Harness::Codex, "multiline", Some(&text), URL),
+                expected,
+                "{text}"
             );
         }
     }

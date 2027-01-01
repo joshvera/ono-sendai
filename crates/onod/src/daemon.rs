@@ -36,7 +36,40 @@ const UNKNOWN_TAB: Duration = Duration::from_millis(300);
 /// How long the worker may take to answer `ono settle`. Less than `ono` waits.
 const WORKER_ANSWERS: Duration = Duration::from_secs(10);
 
+/// The two clocks used for the worker's greeting and answers. Drives can advance
+/// these independently of process scheduling, without changing Rex or socket I/O.
+#[derive(Clone, Default)]
+pub struct WorkerClock(Option<(Instant, Arc<std::sync::atomic::AtomicU64>)>);
+
+impl WorkerClock {
+    pub fn paused() -> Self {
+        Self(Some((Instant::now(), Arc::default())))
+    }
+
+    pub fn advance_ms(&self, ms: u64) {
+        if let Some((_, elapsed)) = &self.0 {
+            elapsed.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn awake_ms(&self) -> u64 {
+        use crate::delivery::Clock;
+        match &self.0 {
+            Some((_, ms)) => ms.load(std::sync::atomic::Ordering::SeqCst),
+            None => crate::clock::SystemClock.awake_ms(),
+        }
+    }
+
+    fn now(&self) -> Instant {
+        match &self.0 {
+            Some((start, _)) => *start + Duration::from_millis(self.awake_ms()),
+            None => Instant::now(),
+        }
+    }
+}
+
 pub(crate) struct Shared {
+    worker_clock: WorkerClock,
     engine: Mutex<Engine>,
     /// Told after every step, for those who watch the log.
     changed: Condvar,
@@ -57,6 +90,7 @@ impl Shared {
         waker.set_nonblocking(true)?;
         woken.set_nonblocking(true)?;
         let shared = Self {
+            worker_clock: engine.worker_clock.clone(),
             engine: Mutex::new(engine),
             changed: Condvar::new(),
             waker,
@@ -120,11 +154,16 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn start(settings: Settings) -> io::Result<Self> {
+        Self::start_with_clock(settings, WorkerClock::default())
+    }
+
+    pub fn start_with_clock(settings: Settings, clock: WorkerClock) -> io::Result<Self> {
         let state = &settings.state;
         fs::create_dir_all(state)?;
         fs::set_permissions(state, Permissions::from_mode(0o700))?;
         let socket = ipc::socket(state);
-        let engine = Engine::open(settings.clone())?;
+        let mut engine = Engine::open(settings.clone())?;
+        engine.worker_clock = clock;
         // The log's lock says that no other daemon uses this directory.
         match fs::remove_file(&socket) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -354,7 +393,7 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
                         project: reader.project,
                         change,
                     };
-                    let until = Instant::now() + WORKER_ANSWERS;
+                    let until = shared.worker_clock.now() + WORKER_ANSWERS;
                     match ask_worker(shared, stream, question, Some(until))? {
                         Ok(Told::RoleChanged) => Response::Done,
                         Ok(_) => Response::Error {
@@ -368,9 +407,16 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
         }
         Request::Inbox { read } => inbox::read(shared, stream, &caller, read),
         Request::InboxWrite { sign, entry } => inbox::write(shared, stream, &caller, sign, *entry),
+        Request::Record { sign, proposal } => {
+            inbox::record(shared, stream, &caller, sign, *proposal)
+        }
         Request::HandoffStatus { task, wakes } => {
             let found = reading::read(shared, stream, &caller, |store, project, ono, adapter| {
-                handoff::status(store, project, &task, wakes, ono, adapter)
+                if ono.verifies {
+                    handoff::records::status(store, project, &task, wakes, ono, adapter)
+                } else {
+                    handoff::status(store, project, &task, wakes, ono, adapter)
+                }
             })?;
             let response = match found {
                 Ok(status) => Response::HandoffStatus {
@@ -384,7 +430,11 @@ fn serve(shared: &Arc<Shared>, stream: &UnixStream) -> io::Result<()> {
         }
         Request::HandoffPending { wakes } => {
             let found = reading::read(shared, stream, &caller, |store, project, ono, adapter| {
-                handoff::pending(store, project, wakes, ono, adapter)
+                if ono.verifies {
+                    handoff::records::pending(store, project, wakes, ono, adapter)
+                } else {
+                    handoff::pending(store, project, wakes, ono, adapter)
+                }
             })?;
             let response = match found {
                 Ok(pending) => Response::HandoffPending { pending },
@@ -581,7 +631,7 @@ fn ask_worker(
     question: Question,
     until: Option<Instant>,
 ) -> io::Result<Result<Told, String>> {
-    let has_time = || until.is_none_or(|until| Instant::now() < until);
+    let has_time = || until.is_none_or(|until| shared.worker_clock.now() < until);
     if !wait_for_hello(shared, || has_time() && (until.is_none() || !gone(stream)))? || !has_time()
     {
         return Ok(Err("the time for this call was over".into()));
@@ -600,8 +650,8 @@ fn ask_worker(
         Ok(request) => request,
         Err(message) => return Ok(Err(message)),
     };
-    let left = until.map(|until| until.saturating_duration_since(Instant::now()));
-    let limit = Some(left.map_or(WORKER_ANSWERS, |left| left.min(WORKER_ANSWERS)));
+    let deadline = shared.worker_clock.now() + WORKER_ANSWERS;
+    let limit = Some(until.map_or(deadline, |until| until.min(deadline)));
     if let Some(told) = wait_for(shared, stream, limit, |engine| engine.told(&request))? {
         return Ok(told);
     }
@@ -624,16 +674,15 @@ fn wait_for_hello(shared: &Shared, is_worth_it: impl Fn() -> bool) -> io::Result
 fn wait_for<T>(
     shared: &Shared,
     stream: &UnixStream,
-    limit: Option<Duration>,
+    limit: Option<Instant>,
     mut answer: impl FnMut(&mut Engine) -> Option<T>,
 ) -> io::Result<Option<T>> {
-    let began = Instant::now();
     stream.set_nonblocking(true)?;
     let answer = loop {
         if let Some(answer) = answer(&mut *shared.engine()?) {
             break Some(answer);
         }
-        if gone(stream) || limit.is_some_and(|limit| began.elapsed() >= limit) {
+        if gone(stream) || limit.is_some_and(|limit| shared.worker_clock.now() >= limit) {
             break None;
         }
         shared.wait_for_change(Duration::from_millis(200))?;

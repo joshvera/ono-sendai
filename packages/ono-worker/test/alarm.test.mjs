@@ -122,12 +122,16 @@ test("a prompt behind a person's draft is reported once, and goes in when the dr
 });
 
 test("a prompt to a worker that is in a turn is never reported as stuck", async t => {
-  const { worker: cloud, boss, crew: [worker], works, prompt } = await fast(t);
+  const { worker: cloud, boss, crew: [worker], works, prompt } = await team(t, 1, { speed: 0 });
   await works(worker);
   await prompt(worker, "next");
-  await minutes(15);
+  assert.equal((await cloud.advance(15 * 60_000)).status, 200);
   assert.equal((await cloud.stored("stuck")).length, 1);
   assert.deepEqual([await alerts(cloud), boss.texts], [[], []]);
+  // The same prompt does earn a waiting notice at twenty minutes.
+  assert.equal((await cloud.advance(5 * 60_000)).status, 200);
+  await got(boss, "waiting");
+  assert.deepEqual(await alerts(cloud), []);
 });
 
 test("prompts that wait behind a long turn are reported by the alarm alone, also if the process was dead when they were due", async t => {

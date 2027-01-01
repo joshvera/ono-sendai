@@ -358,9 +358,9 @@ fn an_upgrade_keeps_everything_and_a_copy_of_the_data_for_the_way_back() {
         viewer: false,
         mcp: false,
     });
-    let mut config = state.load().unwrap();
+    let (mut config, revision) = state.edit().unwrap();
     config.history = no;
-    state.save(&config).unwrap();
+    revision.save(&config).unwrap();
     computer.approves.set(false);
     init(place, &computer, computer.options()).unwrap();
     assert_eq!((computer.projects(&token), copies().len()), (1, 0));

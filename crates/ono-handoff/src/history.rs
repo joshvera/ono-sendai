@@ -12,12 +12,12 @@ struct Entry {
 }
 
 /// Every revision continues the one before it. Without any, nothing was published.
-pub(crate) struct History {
+pub struct History {
     task: Task,
     entries: Vec<Entry>,
 }
 
-pub(crate) enum Verdict {
+pub enum Verdict {
     /// It is there, now or since long ago.
     Published(Receipt),
     Refused(PublishError),
@@ -98,6 +98,30 @@ impl History {
         Ok((entry.record.clone(), entry.tip.clone()))
     }
 
+    /// The operation is part of the comparison with the account, although
+    /// it is deliberately absent from a wake.
+    pub fn tip(&self) -> Option<(&Tip, &OperationId)> {
+        self.entries
+            .last()
+            .map(|entry| (&entry.tip, &entry.operation))
+    }
+
+    pub fn whole(
+        &self,
+        wakes: &[Wake],
+        read_at: crate::names::Timestamp,
+    ) -> Result<crate::store::Whole, Trouble> {
+        let (record, tip) = self.latest(wakes)?;
+        Ok(crate::store::Whole {
+            latest: crate::store::Latest {
+                record,
+                tip,
+                read_at,
+            },
+            earlier: self.earlier(),
+        })
+    }
+
     /// Those before the latest one, from the first on.
     pub(crate) fn earlier(&self) -> Vec<Record> {
         let before = self
@@ -109,7 +133,13 @@ impl History {
 
     /// What becomes of a request by this history. The same before anything is written and after that: nobody knows here whether
     /// the request was tried before.
-    pub(crate) fn verdict(&self, request: &Request) -> Verdict {
+    pub fn verdict(&self, request: &Request) -> Verdict {
+        if request.task != self.task {
+            return Verdict::Refused(PublishError::Trouble(Trouble::Broken {
+                at: None,
+                why: Damage::Misplaced,
+            }));
+        }
         match self.judge(request) {
             Ok(verdict) => verdict,
             Err(refusal) => Verdict::Refused(refusal),

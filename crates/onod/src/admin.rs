@@ -81,30 +81,37 @@ pub fn only_of(owner: u32, directory: &Path) -> io::Result<()> {
 /// Of more links than this the system follows none either.
 const MOST_LINKS: usize = 32;
 
-/// Whether only root can change what this path leads to: the file, each directory on the way, and each link.
-pub fn is_of_the_system(path: &Path) -> io::Result<bool> {
-    if !path.is_absolute() {
-        return Ok(false);
-    }
-    let parts = |path: &Path| -> VecDeque<PathBuf> {
-        let parts = path.components();
-        parts.map(|part| part.as_os_str().into()).collect()
-    };
-    let mut left = parts(path);
-    let mut at = PathBuf::new();
-    let mut links = 0;
+fn parts(path: &Path) -> VecDeque<PathBuf> {
+    path.components()
+        .map(|part| part.as_os_str().into())
+        .collect()
+}
+
+/// Only names beyond the directories already checked need a lookup.
+fn next_check(at: &mut PathBuf, left: &mut VecDeque<PathBuf>) -> Option<PathBuf> {
     while let Some(part) = left.pop_front() {
         match part.components().next() {
             // A relative link target may begin with "./". It adds no level for ".." to leave.
             Some(Component::CurDir) => continue,
             Some(Component::ParentDir) => {
                 at.pop();
-                continue;
             }
-            _ => {}
+            // From the root again, if that is what the part is.
+            _ => return Some(at.join(part)),
         }
-        // From the root again, if that is what the part is.
-        let there = at.join(&part);
+    }
+    None
+}
+
+/// Whether only root can change what this path leads to: the file, each directory on the way, and each link.
+pub fn is_of_the_system(path: &Path) -> io::Result<bool> {
+    if !path.is_absolute() {
+        return Ok(false);
+    }
+    let mut left = parts(path);
+    let mut at = PathBuf::new();
+    let mut links = 0;
+    while let Some(there) = next_check(&mut at, &mut left) {
         let found = fs::symlink_metadata(&there)?;
         if found.is_symlink() {
             // Its own mode means nothing. Whoever could exchange it would need the directory, which was looked at already.
@@ -128,6 +135,17 @@ pub fn is_of_the_system(path: &Path) -> io::Result<bool> {
 mod tests {
     use super::*;
     use std::{env, os::unix::fs::symlink, process};
+
+    #[test]
+    fn a_relative_link_starting_with_dot_checks_the_target_in_the_parent() {
+        let link = env::temp_dir().join(format!("onod-relative-{}", process::id()));
+        symlink("./../tool", &link).unwrap();
+        let target = fs::read_link(&link);
+        fs::remove_file(&link).unwrap();
+        let mut at = PathBuf::from("/tools/bin");
+        let mut left = parts(&target.unwrap());
+        assert_eq!(next_check(&mut at, &mut left), Some("/tools/tool".into()));
+    }
 
     #[test]
     fn a_parent_after_a_dot_still_has_to_leave_a_directory() {

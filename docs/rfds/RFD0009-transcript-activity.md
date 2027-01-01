@@ -69,11 +69,11 @@ still busy after 180 minutes in turn 9a2e… (a long job or a loop)
 
 ## 3. What the orchestrator is told to do
 
-There is no second report, so an orchestrator that looks and leaves the job running has to come back by itself. The contract gets this instruction. Claude Code's limit leaves 17 characters, so other text makes room:
+There is no second report, so an orchestrator that leaves the job running has to arrange to check back. The instruction replaces the general advice about looking later in the same space, within Claude Code's limit.
 
-> "silent": a long job, a loop or a hang. Look once. "stuck": do not resend it. Tell the user, or cancel it if the host is offline. If you leave a silent job running, or to look later, use projects_timer_set. Its [Timer] note goes to whoever orchestrates by then.
+> "silent": long job, loop or hang. Look once. If you leave a silent job running, use projects_timer_set. Its [Timer] note follows the role.
 
-Everything that was in the old text is still there, except the words "no event for long in a turn", which the signal says itself.
+Whoever holds the role when the timer is delivered gets the note, even after a handover.
 
 ## 4. Versions and deploy order
 
@@ -94,6 +94,7 @@ Either can go first, and either can go back. A stored `written` means nothing to
 | `active_silence` | 2,046,974 | All of RFD 0005's rules for silence hold. A report is only about a worker that has written nothing for the limit, or has been without an event for the longest time |
 | `active_silence_is_reported` | 2,980,396 | Whoever should hear of a silence does, also if the agent writes all the time |
 | `late_activity_is_reported` | 2,052,983 | The same if it wrote before the connection broke and then hung |
+| `silent_follow_up` | 2,214 | After the first notice, further writes leave the silence reported and a timer set by the orchestrator survives handover |
 
 | Rule dropped | What breaks | In the shipped code too |
 |---|---|---|
@@ -103,6 +104,8 @@ Either can go first, and either can go back. A stored `written` means nothing to
 | Activity is no event | one turn is reported again and again | yes |
 
 "In the shipped code" means that the drive of `ono-otp` notices when the rule is taken out of it. Two more models show that the interesting cases happen: a busy worker is left alone, and one writes again after it was reported.
+
+In `silent_follow_up`, the first orchestrator reads the notice and can set a timer. A witness reaches a successor taking the timer after the three-hour cap, in the same half-hour tick as a fresh write. Counting that write as an event permits a second notice. Keeping the timer with the old holder loses it at handover. The model can check what happens when the orchestrator calls the tool, but cannot make an agent follow its instructions.
 
 **Not modeled:** the 2 minutes in which a write goes unnoticed; the `hello`; the text; a limit above 3 hours; a file that something else writes. Tests cover the text, the limits and the `hello`.
 

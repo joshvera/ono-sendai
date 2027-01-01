@@ -295,9 +295,9 @@ export function commit(state: State, call: Commit): Committed {
 }
 
 // Reads use the same snapshot for membership, order and outstanding work.
-type Reading = Exclude<InboxQuery, { kind: "commit" }>;
+type Reading = Extract<InboxQuery, { kind: "list" | "entry" | "task" }>;
 
-function visible(book: Task, role: string): boolean {
+export function visible(book: Task, role: string): boolean {
   if (book.status === "closed") {
     return book.home === role || [...book.entries.values()].some(e => e.role === role);
   }

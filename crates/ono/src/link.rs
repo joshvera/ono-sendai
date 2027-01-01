@@ -84,11 +84,11 @@ fn store(
             return Err("the approval cannot be used, so nothing was changed".into());
         }
     }
-    let mut config = state.load()?;
+    let (mut config, revision) = state.edit()?;
     config.path = std::env::var("PATH").ok();
     link.save(&state.0)
         .map_err(|e| format!("{}: {e}", state.0.display()))?;
-    state.save(&config)?;
+    revision.save(&config)?;
     let result = if no_sudo && !approvals.allow(&link) {
         format!(
             "Stored. onod uses the link once an administrator has run this:\n\nsudo -k {}",
@@ -201,9 +201,9 @@ mod tests {
             }
         );
         for (viewer, mcp) in [(false, false), (true, false), (false, true)] {
-            let mut before = state.load().unwrap();
+            let (mut before, revision) = state.edit().unwrap();
             before.history = Some(HistoryExport { viewer, mcp });
-            state.save(&before).unwrap();
+            revision.save(&before).unwrap();
             let said = link();
             assert_eq!(state.load().unwrap().history, before.history);
             for (reader, is_on) in [("viewer:", viewer), ("mcp:", mcp)] {

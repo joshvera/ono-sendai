@@ -1170,6 +1170,11 @@ submission. Reusing a key with different arguments returns `idempotencyConflict`
 address. The winning delivery's session determines the outcome. `completed` means that turn ended normally.
 The task and its subagents may still need work. Without a link, an unrelated turn ending proves nothing.
 
+For a refused `turn`, `error.data.state` describes the refusal. A repeated request gets the original
+result with `error.data.duplicate` set to `true`. Even an idle agent can have a tab held for an earlier
+delivery (`dirty`), [including with an empty composer](../research/2026-12-31-idle-and-dirty.md).
+If `onod` refuses because it cannot verify an empty composer, the state is `composer`.
+
 `agents_cancel` with a submission removes it if it is still in the mailbox. If it was delivered, it stops the
 turn that took it, and no other ("Which turn took a message"). If it is unconfirmed, it says so and leaves the decision to a person.
 Without a submission it stops the turn that is open when `ono-worker` handles the call.

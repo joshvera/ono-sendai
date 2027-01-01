@@ -140,6 +140,8 @@ export class Worker {
 
   /** What the runtime does once it has given up on an alarm: nothing more. Only with a speed. */
   loseAlarm() { return this.fetch("/test/loseAlarm/0"); }
+  /** At speed zero, deliver a due alarm at the new time. */
+  advance(ms) { return this.fetch(`/test/advance/${ms}`); }
   /** The next so many alarms fail. Only with a speed. */
   failAlarms(count) { return this.fetch(`/test/failAlarms/${count}`); }
 
@@ -274,6 +276,21 @@ export async function team(t, workers = 1, options = {}) {
   const submission = async (tab, { requestId }) =>
     (await worker.tool("agents_submission", { agentId: tab.agentId, submissionId: requestId })).submission;
   return { worker, onod, project, boss, crew, open, works, promote, vacancy, prompt, submission };
+}
+
+/** A prompt that onod typed and gave up on. */
+export async function lose({ worker: cloud, onod, prompt }, tab, text) {
+  tab.takes = false;
+  const sent = await prompt(tab, text);
+  await eventually(() => tab.texts.at(-1) === text);
+  onod.crash();
+  await cloud.connect(onod);
+  tab.takes = true;
+  const [open] = await eventually(async () => {
+    const { unresolved } = await cloud.view();
+    return unresolved.length === 1 && unresolved;
+  }, "the unresolved delivery");
+  return { sent, open };
 }
 
 const heads = tab => tab.texts.map(text => text.split("\n")[0]);

@@ -34,6 +34,8 @@ pub enum HistoryReply {
         items: Vec<HistoryItem>,
         cursor: Option<String>,
         partial: bool,
+        #[serde(default)]
+        rewound: bool,
     },
     Refuse {
         id: String,

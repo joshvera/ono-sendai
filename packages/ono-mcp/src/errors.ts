@@ -1,6 +1,6 @@
 import type { ContractError, HistoryProblem } from "ono-otp/contract";
 import type { Issue } from "#src/schema";
-import { wireAgent } from "#src/wire";
+import { refusalMessage, type RefusalState, wireAgent } from "#src/wire";
 
 // Axo's tool families spell the same failure differently. Orchestrators match on these codes.
 export type Family = "agents" | "projects" | "extension" | "elicitation";
@@ -15,6 +15,7 @@ export type ToolResult = {
 
 type Reason =
   | { type: "contract"; error: ContractError }
+  | { type: "refusedTurn"; state: RefusalState; duplicate: boolean }
   | { type: "issue"; issue: Issue }
   // The call to ono-otp itself failed. A command may still have been applied.
   | { type: "lost"; command: boolean }
@@ -86,6 +87,14 @@ const HISTORY: Record<HistoryProblem, ToolError> = {
   unsupported: { code: "unsupported", retry: "never", message: "The agent has no transcript that ono can read." },
   too_large: { code: "limitExceeded", retry: "never", message: "The transcript is too large to read this from it." },
 };
+
+function busy(codes: Codes, state: RefusalState, duplicate = false): ToolError {
+  const message = refusalMessage(state);
+  return {
+    code: codes.busy, retry: codes.later, data: { state, ...(duplicate && { duplicate }) },
+    message: duplicate ? `This is the original result for this requestId. ${message}` : message,
+  };
+}
 
 function contractError(tool: string, family: Family, error: ContractError): ToolError {
   const codes = CODES[family];
@@ -167,10 +176,7 @@ function contractError(tool: string, family: Family, error: ContractError): Tool
         details: { currentRevision: error.current },
       };
     case "busy":
-      return {
-        code: codes.busy, message: `The agent cannot take a turn now (${error.state}).`, retry: codes.later,
-        data: { state: error.state },
-      };
+      return busy(codes, error.state);
     case "invalid_argument":
       return { code: codes.invalid, message: `${error.field}: ${error.reason}`, retry: "never" };
     case "unsupported":
@@ -193,6 +199,8 @@ export function toToolError(tool: string, family: Family, { reason }: ToolFailur
   switch (reason.type) {
     case "contract":
       return contractError(tool, family, reason.error);
+    case "refusedTurn":
+      return busy(codes, reason.state, reason.duplicate);
     case "issue": {
       const { path, reason: text, kind, unknownKeys } = reason.issue;
       if (unknownKeys && path === "") {

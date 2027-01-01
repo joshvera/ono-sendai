@@ -81,6 +81,7 @@ pub(super) struct Questions {
     /// The same for what an agent asks of a task.
     pub(super) takes_lookups: bool,
     takes_inbox: bool,
+    takes_records: bool,
     takes_role_changes: bool,
     posed: BTreeMap<String, Posed>,
 }
@@ -101,6 +102,11 @@ impl Engine {
 
     pub(crate) fn worker_takes_inbox(&mut self, features: &[String]) {
         self.questions.takes_inbox = crate::handoff::inbox::supports(features);
+        self.questions.takes_records = crate::handoff::records::supports(features);
+    }
+
+    pub(crate) fn records_available(&self) -> bool {
+        self.has_connection() && self.questions.takes_records
     }
 
     pub(crate) fn inbox_available(&self) -> bool {
@@ -128,6 +134,18 @@ impl Engine {
                 self.questions.takes_role_changes,
                 "the worker is too old for role changes from a tab",
             ),
+            Question::Inbox { ref query, .. }
+                if matches!(
+                    query.as_ref(),
+                    ono_harnesses::inbox::InboxQuery::Heads { .. }
+                        | ono_harnesses::inbox::InboxQuery::Record { .. }
+                ) =>
+            {
+                (
+                    self.questions.takes_records,
+                    "the worker cannot verify record heads",
+                )
+            }
             Question::Inbox { .. } => (
                 self.questions.takes_inbox,
                 "the worker is too old for the role inbox",
@@ -190,6 +208,7 @@ impl Engine {
         self.questions.takes_reports = false;
         self.questions.takes_lookups = false;
         self.questions.takes_inbox = false;
+        self.questions.takes_records = false;
         self.questions.takes_role_changes = false;
         for posed in self.questions.posed.values_mut() {
             posed.told.get_or_insert_with(|| {
@@ -288,12 +307,22 @@ mod tests {
             }),
         };
         engine.worker_begins();
-        engine.worker_takes_inbox(&["inbox".into()]);
+        engine.worker_takes_inbox(&["inbox".into(), "records".into()]);
+        assert!(engine.records_available());
         let lost = engine.pose(write.clone()).unwrap().unwrap();
         engine.worker_gone();
         engine.worker_begins();
         assert!(!engine.inbox_available());
+        assert!(!engine.records_available());
         assert!(engine.pose(write.clone()).unwrap().is_err());
+        engine.worker_takes_inbox(&["inbox".into()]);
+        assert!(!engine.records_available());
+        let heads = Question::Inbox {
+            session: "tab".into(),
+            project: "forecast".try_into().unwrap(),
+            query: Box::new(InboxQuery::Heads { task: None }),
+        };
+        assert!(engine.pose(heads).unwrap().is_err());
         engine.worker_takes_inbox(&["lookups".into()]);
         assert!(engine.pose(write).unwrap().is_err());
         assert!(engine.drain_questions().is_empty());

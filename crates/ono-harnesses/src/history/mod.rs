@@ -1,5 +1,6 @@
 //! Reads an agent's transcript when somebody asks: whose text it is, and one page of it.
 //! See docs/research/2026-12-23-agents-history.md and specs/history.spock.
+mod branch;
 pub mod full;
 mod lines;
 mod record;
@@ -13,6 +14,7 @@ use crate::{
     context::{behind_block, without_assignment},
     event::Harness,
 };
+use branch::Branch;
 use lines::{Backward, Forward, Line};
 use record::{Block, Record, Status};
 use std::{collections::HashMap, fmt, fs::File, io, os::unix::fs::MetadataExt, path::Path};
@@ -94,8 +96,10 @@ pub struct Page {
     pub items: Vec<HistoryItem>,
     /// None if this was the last one.
     pub next: Option<Position>,
-    /// Something is missing that no other page has.
+    /// Paging cannot restore some content or establish the active branch.
     pub partial: bool,
+    /// A whole-session read omitted an abandoned branch.
+    pub rewound: bool,
 }
 
 #[derive(Debug)]
@@ -264,8 +268,13 @@ impl<'a> Transcript<'a> {
             }
         };
         let position = self.check(query, begin, end)?;
+        let branch = match query.turn {
+            None => Branch::of(self)?,
+            Some(_) => Branch::default(),
+        };
         let mut sheet = Sheet {
             transcript: self,
+            branch,
             only: query.turn.map(|(linked, _)| linked),
             from: query.from,
             limit: query.limit.max(1),
@@ -563,6 +572,7 @@ impl Linked {
 /// A page while it is being filled.
 struct Sheet<'a> {
     transcript: &'a Transcript<'a>,
+    branch: Branch,
     /// The turn that was asked for.
     only: Option<&'a Linked>,
     from: HistoryEnd,
@@ -581,6 +591,12 @@ impl Sheet<'_> {
     /// None if all of the line is on the page now. Otherwise the page is full, and this
     /// is how many of the line's items are on it besides those skipped.
     fn take(&mut self, line: &Line<'_>, skip: u32) -> Result<Option<u32>, Failure> {
+        if !self.branch.contains(line.at) {
+            if skip != 0 {
+                return Err(HistoryRefusal::StaleCursor.into());
+            }
+            return Ok(None);
+        }
         let source = self.transcript;
         let record = readable(line)
             .and_then(|text| record::parse(source.harness, source.conversation, text));
@@ -743,7 +759,8 @@ impl Sheet<'_> {
         Ok(Page {
             items: self.drafts.into_iter().map(|draft| draft.item).collect(),
             next,
-            partial: self.partial,
+            partial: self.partial || self.branch.partial,
+            rewound: self.branch.rewound,
         })
     }
 
@@ -761,6 +778,9 @@ impl Sheet<'_> {
             };
             if line.end - self.top > RESULTS {
                 break;
+            }
+            if !self.branch.contains(line.at) {
+                continue;
             }
             let record = readable(&line)
                 .and_then(|text| record::parse(source.harness, source.conversation, text));
@@ -797,7 +817,9 @@ impl Sheet<'_> {
         let Some(first) = self.drafts.first() else {
             return;
         };
-        let mut over = source.turn_over(first.at);
+        let mut over = source
+            .turn_over(first.at)
+            .filter(|(turn, _)| self.branch.contains(turn.begin));
         for draft in &mut self.drafts {
             if let Some(message) = &draft.item.message {
                 let linked = source.linked.iter().filter(|l| l.message == *message);

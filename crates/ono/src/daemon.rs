@@ -126,14 +126,14 @@ fn parse_rex(args: &mut Args) -> Result<RexSelection, String> {
 
 /// `--rex` or `--default-rex`, which is then remembered, or the remembered one.
 fn resolve_rex(state: &State, selection: RexSelection) -> Result<(PathBuf, bool), String> {
-    let mut config = state.load()?;
+    let (mut config, revision) = state.edit()?;
     match selection {
         RexSelection::Default => {
             let path = daemon::default_rex(&config::home()?);
             if config.rex.as_ref() != Some(&path) || !config.allow_default_rex {
                 config.rex = Some(path);
                 config.allow_default_rex = true;
-                state.save(&config)?;
+                revision.save(&config)?;
             }
         }
         RexSelection::Custom(given) => {
@@ -143,7 +143,7 @@ fn resolve_rex(state: &State, selection: RexSelection) -> Result<(PathBuf, bool)
             if config.rex.as_ref() != Some(&path) || config.allow_default_rex {
                 config.rex = Some(path);
                 config.allow_default_rex = false;
-                state.save(&config)?;
+                revision.save(&config)?;
             }
         }
         RexSelection::Remembered => {}

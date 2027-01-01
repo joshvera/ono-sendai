@@ -59,7 +59,8 @@ pub struct LaunchRequest<'a> {
     pub config_dir: &'a Path,
     /// Per-session auto-compact threshold in tokens (set for orchestrators only).
     pub autocompact_tokens: Option<u64>,
-    /// The local `ono` for handoffs (Codex and Claude Code) and reports (Claude Code only).
+    /// Local ono for launch-time MCP servers. Claude Code takes report
+    /// and handoff, Codex only handoff. See also `report::is_ready`.
     pub reporter: Option<&'a str>,
 }
 

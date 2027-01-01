@@ -518,7 +518,7 @@ pub(crate) fn parse(path: &Path, text: Option<&str>) -> Result<Map<String, Value
 }
 
 /// Follows every link in the part of the path that exists.
-pub(crate) fn resolve(path: &Path) -> Result<PathBuf, InstallError> {
+pub fn resolve(path: &Path) -> Result<PathBuf, InstallError> {
     let error = |source| InstallError::Io {
         path: path.to_owned(),
         source,
@@ -541,7 +541,7 @@ pub(crate) fn resolve(path: &Path) -> Result<PathBuf, InstallError> {
 }
 
 /// Puts the new text in place in one step, if the file is still what it was.
-pub(crate) fn replace(path: &Path, before: Option<&str>, text: &str) -> Result<(), InstallError> {
+pub fn replace(path: &Path, before: Option<&str>, text: &str) -> Result<(), InstallError> {
     let error = |source| InstallError::Io {
         path: path.to_owned(),
         source,

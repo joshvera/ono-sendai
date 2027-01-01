@@ -432,14 +432,33 @@ fn a_message_that_is_too_long_is_refused_before_its_end() {
 
 #[test]
 fn it_ends_with_its_input_and_takes_back_the_calls_that_wait() {
-    let mut mcp = Mcp::start();
-    mcp.call(1, "blocked");
+    // Keep the output occupied, just as in the cancellation test. Even if onod's
+    // timeout expires while this test is descheduled, call 2 still waits to answer.
+    let (mut mcp, mut output) = Mcp::unheard();
+    mcp.call(1, "done");
+    let long = Response::Error {
+        message: "x".repeat(1 << 20),
+    };
+    ipc::send(&mcp.accept_done(), &long).unwrap();
+    assert!(!output.fill_buf().unwrap().is_empty());
+
+    mcp.call(2, "blocked");
     let onod = mcp.accept();
-    asked(&onod).unwrap();
+    assert_eq!(asked(&onod).unwrap().0, ReportState::Blocked);
     drop(mcp.input.take());
     assert!(is_closed(&onod));
     assert!(mcp.child.wait().unwrap().success());
-    assert!(mcp.said.recv_timeout(LIMIT).is_err(), "nobody listens");
+    // At most the unfinished first answer. No response to the waiting call.
+    let mut said = String::new();
+    output.read_to_string(&mut said).unwrap();
+    assert!(
+        !said.contains('\n'),
+        "no complete answer should have been sent"
+    );
+    assert!(
+        said.contains(&"x".repeat(128)),
+        "only call 1 had begun to answer"
+    );
 }
 
 /// Nor is anything sent a second time, which could be another turn by then.
@@ -577,6 +596,52 @@ fn a_daemon_without_the_inbox_is_only_asked_for_status() {
 }
 
 #[test]
+fn a_daemon_with_only_inbox_support_never_receives_a_record_request() {
+    use ono_handoff::{
+        names::{Digest, Role},
+        record::{ContentRef, Contents},
+    };
+    use onod::handoff::records::Proposal;
+
+    let note = ContentRef {
+        locator: "notes/decision.md".try_into().unwrap(),
+        sha256: Digest::of(b"rain"),
+    };
+    let proposal = Proposal {
+        task: "rain".try_into().unwrap(),
+        operation: "operation-rain".try_into().unwrap(),
+        expected: None,
+        next: Contents {
+            owner: Role::Orchestrator,
+            decision: note.clone(),
+            acceptance: note,
+            evidence: vec![],
+            starts: vec![],
+        },
+    };
+    let mut mcp = Mcp::serving("handoff");
+    let mut call = reads(1, "record", serde_json::to_value(proposal).unwrap());
+    call["params"]["_meta"] = json!({"claudecode/toolUseId": "call-A"});
+    mcp.say(&call);
+    // The previous daemon has no records capability field.
+    let mut socket = status_probe(&mcp);
+    writeln!(
+        socket,
+        "{}",
+        json!({"type":"status","status":{
+            "version":"0.1.0","pid":7,"rex":"example.sock","rex_error":null,"sessions":1,"inbox":true
+        }})
+    )
+    .unwrap();
+    let (failed, why) = mcp.told(1);
+    assert!(
+        failed && why.contains("does not support record writes"),
+        "{why}"
+    );
+    mcp.nobody_asks_onod();
+}
+
+#[test]
 fn an_unsigned_or_mixed_answer_never_reaches_onod_and_a_lost_write_is_uncertain() {
     use ono_harnesses::handoff::{Sign, Tool};
     let mut mcp = Mcp::serving("handoff");
@@ -605,6 +670,7 @@ fn an_unsigned_or_mixed_answer_never_reaches_onod_and_a_lost_write_is_uncertain(
         &Response::Status {
             status: ipc::DaemonStatus {
                 inbox: true,
+                records: true,
                 version: "0.1.0".into(),
                 pid: 7,
                 rex: "example.sock".into(),
@@ -702,6 +768,7 @@ fn the_server_for_handoffs_separates_reads_from_writes() {
             "pending",
             "inbox",
             "read",
+            "record",
             "offer",
             "accept",
             "decline",
@@ -722,6 +789,25 @@ fn the_server_for_handoffs_separates_reads_from_writes() {
     for tool in &tools[4..tools.len() - 1] {
         assert_eq!(tool["annotations"]["readOnlyHint"], false);
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        if tool["name"] == "record" {
+            let start = &tool["inputSchema"]["properties"]["next"]["properties"]["starts"]["items"];
+            let late = &start["properties"]["late"];
+            let unclaimed = ono_handoff::record::Late { claimed: None };
+            assert_eq!(
+                serde_json::to_value(unclaimed).unwrap()["claimed"],
+                Value::Null
+            );
+            assert_eq!(
+                late["properties"]["claimed"]["oneOf"],
+                json!([{"type":"integer","minimum":1},{"type":"null"}]),
+                "keep the null claim shown by status without admitting revision zero"
+            );
+            assert_eq!(
+                tool["inputSchema"]["required"],
+                json!(["task", "operation", "expected", "next"])
+            );
+            continue;
+        }
         for field in ["project", "operation", "task", "text"] {
             assert!(
                 tool["inputSchema"]["required"]

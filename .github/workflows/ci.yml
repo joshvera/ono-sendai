@@ -40,8 +40,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - run: node --test tools/spock/discover.test.mjs
       - id: shards
-        run: node tools/spock/discover.mjs | tee -a "$GITHUB_OUTPUT"
+        run: node tools/spock/discover.mjs >> "$GITHUB_OUTPUT"
 
   spock-specs:
     name: spock-specs (${{ matrix.shard.name }})

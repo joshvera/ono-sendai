@@ -14,6 +14,7 @@ use crate::{
         drain,
         link::{Approvals, Link},
         outgoing::Outgoing,
+        read_message,
         wire::{HostMessage, Own, Refusal, WorkerMessage},
     },
 };
@@ -59,7 +60,10 @@ const REPLACED: u16 = 4409;
 
 /// What this onod knows that an older one would ignore without a word. It is in the
 /// handshake, since the worker repeats its commands before onod has said anything.
-const FEATURES: (&str, &str) = ("ono-features", "effort,names,recovery,adopt,park,inbox");
+const FEATURES: (&str, &str) = (
+    "ono-features",
+    "effort,names,recovery,adopt,park,inbox,records",
+);
 
 type Tls = MaybeTlsStream<TcpStream>;
 pub(super) struct Socket {
@@ -99,7 +103,7 @@ impl Socket {
     ) -> Result<bool, End> {
         let mut heard = false;
         loop {
-            let message = match self.web.read() {
+            let message = match read_message(|| self.web.read()) {
                 Ok(message) => message,
                 Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => return Ok(heard),
                 Err(error) => return Err(End::Lost(error.to_string())),

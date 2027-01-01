@@ -967,7 +967,18 @@ fn claude_gets_the_tool_for_reports_with_its_permission_at_a_start_and_a_resume(
             );
             assert_eq!(args[at + 2], "--settings");
             assert_eq!(
-                json(at + 3),
+                {
+                    let mut settings = json(at + 3);
+                    let hooks = settings["hooks"]["PreToolUse"].as_array_mut().unwrap();
+                    let handoff = hooks.pop().unwrap();
+                    assert_eq!(handoff["hooks"][0]["command"], "/a \"b\"/ono");
+                    assert_eq!(
+                        handoff["hooks"][0]["args"],
+                        serde_json::json!(["hook", "--harness", "claude", "--event", "PreToolUse"])
+                    );
+                    assert!(handoff["matcher"].as_str().unwrap().contains("record"));
+                    settings
+                },
                 serde_json::json!({
                     "permissions": {"allow": ["mcp__ono_report__report_status"]},
                     "hooks": {"PreToolUse": [{

@@ -41,6 +41,18 @@ For 12 minutes, the transcripts of the agents that were working on this machine 
 
 No file became shorter or was replaced by another. A line of `agy` has the time at which its step began, so its delay includes the step.
 
+### Size and modification time only, 2026-12-31
+
+On the Mac, a second probe sampled files modified in the preceding ten minutes every half second for one minute per harness. It used the main transcript for Claude Code and the full transcript for `agy`. It never read file contents. A single interval can include several writes.
+
+| Harness | Files that grew | Intervals with growth | Of those, modification time changed |
+|---|---:|---:|---:|
+| Claude Code | 6 | 50 | 50 |
+| Codex | 16 | 200 | 200 |
+| `agy` | 2 | 12 | 12 |
+
+Pi had no recently modified file. Its evidence remains the controlled turn above. File metadata alone does not tell where a turn starts or ends.
+
 ## Long turns of the last 14 days
 
 From the times in the transcripts of this machine. A turn is what lies between two prompts (Claude Code, `agy`) or between `task_started` and its end (Codex).
