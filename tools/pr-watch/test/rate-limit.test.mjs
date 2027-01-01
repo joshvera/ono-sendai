@@ -385,8 +385,9 @@ test("a used-up hour is printed once, with which API it is and when it ends", as
 
 // Only gh's failed response headers count. Neither earlier exchanges, the
 // request, the body, nor inherited debug output may choose a deadline.
-async function refusedOnce(t, { headers, status = 429, words = "HTTP 429: Too Many Requests", where = isList }) {
+async function refusedOnce(t, { headers, status = 429, words = "HTTP 429: Too Many Requests", where = isList, restMinutes }) {
   const it = await watching({ defaultBranch: true, passWhenRequired: true });
+  if (restMinutes !== undefined) useUpRest(it, restMinutes);
   it.hub.checks(7, { build: "SUCCESS" });
   const exchange = [
     "* Request to https://api.example.test",
@@ -522,6 +523,70 @@ test("the exhausted response's reset is authoritative even when the probe would 
   });
   assert.deepEqual(await it.minutes(3, isList), [3]);
 });
+
+for (const value of ["0", "00", new Date(START + 3 * MINUTE).toUTCString()]) {
+  test("a non-future Retry-After stops the rest of this poll and reports both fallback deadlines: " + value, async t => {
+    const it = await refusedOnce(t, { where: isBranch, headers: ["Retry-After: " + value] });
+    const at = n => new Date(it.hub.now + n * MINUTE).toISOString();
+    assert.deepEqual(it.hub.calls.map(args => args[1]), ["graphql", "rate_limit"]);
+    assert.equal(it.said.length, 1);
+    assert.ok(it.said[0].includes(at(5)) && it.said[0].includes(at(10)) && !it.said[0].includes(at(0)), it.said[0]);
+    assert.deepEqual(await it.minutes(4, () => true), []);
+    assert.equal(it.fine, false);
+    assert.equal(it.said.length, 1);
+    assert.deepEqual(await it.minutes(1, isList), [1]);
+    assert.deepEqual(await it.minutes(5, isBranch), [5]);
+    assert.equal(it.fine, true);
+  });
+}
+
+for (const source of ["refusal", "quota probe"]) {
+  test("zero on the " + source + " preserves exponential backoff across repeated refusals", async t => {
+    const it = await watching({ defaultBranch: true });
+    await ghSays(t, "HTTP 429: Too Many Requests", {}, "< HTTP/2.0 429\n< Retry-After: 0\n\n{}\n* Request took 2ms");
+    const answer = it.hub.gh;
+    it.hub.gh = async args => {
+      if (source === "refusal" ? !isBranch(args) : args[1] !== "rate_limit") return answer(args);
+      it.hub.calls.push(args);
+      return gh(args);
+    };
+    if (source === "quota probe") it.hub.refuse = args => isBranch(args) ? SECONDARY : null;
+    it.restart();
+    it.hub.calls = [];
+    it.said.length = 0;
+    await it.poll();
+    const first = it.hub.now;
+    const initial = it.hub.calls.map(args => args[1]);
+    const attempts = await it.minutes(70, isBranch);
+    assert.deepEqual({ initial, attempts }, { initial: ["graphql", "rate_limit"], attempts: [10, 30, 70] });
+    const at = n => new Date(first + n * MINUTE).toISOString();
+    assert.equal(it.said.length, 4);
+    for (const [index, minute] of [0, 10, 30, 70].entries()) {
+      const line = it.said[index];
+      assert.ok(line.includes(at(minute + 5)) && line.includes(at([10, 30, 70, 110][index])) && !line.includes(at(minute)), line);
+    }
+  });
+}
+
+for (const source of ["header", "probe"]) {
+  test("zero with exhausted REST quota uses the " + source + " reset and reports only the REST pause", async t => {
+    const end = START + 11 * MINUTE;
+    const headers = ["Retry-After: 00", "X-RateLimit-Remaining: 0"];
+    if (source === "header") headers.push("X-RateLimit-Reset: " + end / 1_000);
+    const it = await refusedOnce(t, { where: isRest, headers, status: 403, words: "gh: Forbidden (HTTP 403)", restMinutes: 8 });
+    assert.equal(it.hub.calls.filter(args => args[1] === "rate_limit").length, source === "probe" ? 1 : 0);
+    assert.equal(it.said.length, 1);
+    assert.match(it.said[0], /REST/);
+    assert.doesNotMatch(it.said[0], /Retry-After|PR and default branch/);
+    assert.ok(it.said[0].includes(new Date(end).toISOString()), it.said[0]);
+    assert.deepEqual(await it.minutes(1, isList), [1]);
+    assert.ok(!it.hub.calls.some(isRest));
+    assert.deepEqual(await it.minutes(6, isRest), []);
+    assert.equal(it.fine, false);
+    assert.deepEqual(await it.poll(), ["7 checks-pass"]);
+    assert.equal(it.fine, true);
+  });
+}
 
 for (const value of ["-1", "9.5", "123seconds", "99999999999999999999"]) {
   test("a malformed Retry-After uses the reported fallback: " + value, async t => {
