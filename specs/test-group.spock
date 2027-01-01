@@ -4,8 +4,13 @@
 const SUPERVISED: Bool;
 const CLEAN_ON_EXIT: Bool;
 const SIGNAL_AGAIN: Bool;
+const HANDLES_GROUP_TERM: Bool;
+const HANDLES_REPEATS: Bool;
+const TERM_OVERRIDES_RESULT: Bool;
 
-type Cause = | Running | Alone | First | Timeout | Interrupt
+// Interrupt is INT to the wrapper. GroupTerm reaches the private session
+// leader, the command and its child. Both descendants ignore TERM and HUP.
+type Cause = | Running | Alone | First | Timeout | Interrupt | GroupTerm
 
 struct Group {
     cause: Cause,
@@ -22,8 +27,22 @@ impl Group {
     // Either the command exits (alone or before its child), the timer fires
     // or the wrapper is interrupted. The first result wins.
     action stop(self, why: Cause) -> Group {
-        require self.cause == Running && why != Running;
+        require self.status == 0 && self.cause == Running && why != Running && why != GroupTerm;
         Self { ..self, cause: why }
+    }
+
+    // Handlers are in place before spawn. The leader can report TERM over IPC
+    // but must stay alive until disconnect, even if another result won first.
+    // TERM before spawn has no descendants to leave behind.
+    action group_term(self) -> Group {
+        require self.status == 0;
+        if !HANDLES_GROUP_TERM || (self.cause == GroupTerm && !HANDLES_REPEATS) {
+            // Default disposition. The wrapper sees an unexpected leader exit.
+            Self { ..self, status: 1, orphan: self.cause != Alone }
+        } else {
+            let wins = self.cause == Running || TERM_OVERRIDES_RESULT;
+            Self { ..self, cause: if wins { GroupTerm } else { self.cause } }
+        }
     }
 
     action cleanup(self) -> Group {
@@ -34,7 +53,9 @@ impl Group {
         // the command has exited and been reaped, before JS hears of it.
         let raced = one_of({true, false});
         let still_held = SUPERVISED || (!exited && !raced);
-        let code = if exited { 17 } else { if self.cause == Timeout { 124 } else { 130 } };
+        let code = if exited { 17 } else {
+            if self.cause == Timeout { 124 } else { if self.cause == GroupTerm { 143 } else { 130 } }
+        };
         Self { ..self, status: code, orphan: self.cause != Alone && !sends,
                unowned: sends && !still_held }
     }
@@ -53,20 +74,30 @@ impl Group {
     }
 
     action next(self) -> Group {
-        any { self.driven(), self.late_callback() }
+        any { self.driven(), self.group_term(), self.late_callback() }
     }
 
     fn signals_only_its_own_group(self) -> Bool { !self.unowned }
     fn no_child_left_running(self) -> Bool { !self.orphan }
+    fn first_result_stands(self, next: Group) -> Bool {
+        self.cause == Running || self.cause == next.cause
+    }
+    fn no_group_term_cleanup(self) -> Bool {
+        !(self.cause == GroupTerm && self.status == 143 && !self.orphan && !self.unowned)
+    }
 }
 
 model test_group {
     const SUPERVISED = true;
     const CLEAN_ON_EXIT = true;
     const SIGNAL_AGAIN = false;
+    const HANDLES_GROUP_TERM = true;
+    const HANDLES_REPEATS = true;
+    const TERM_OVERRIDES_RESULT = false;
     init = Group::init;
     next = Group::next;
     invariants = [Group::signals_only_its_own_group, Group::no_child_left_running];
+    step_properties = [Group::first_result_stands];
     deadlock = false;
 }
 
@@ -86,6 +117,30 @@ model leaves_a_child {
     ..test_group;
     const CLEAN_ON_EXIT = false;
     expect = invariant(Group::no_child_left_running);
+}
+
+model group_term_kills_the_leader {
+    ..test_group;
+    const HANDLES_GROUP_TERM = false;
+    expect = invariant(Group::no_child_left_running);
+}
+
+model leader_handles_term_only_once {
+    ..test_group;
+    const HANDLES_REPEATS = false;
+    expect = invariant(Group::no_child_left_running);
+}
+
+model group_term_overrides_a_result {
+    ..test_group;
+    const TERM_OVERRIDES_RESULT = true;
+    expect = step_property(Group::first_result_stands);
+}
+
+model group_term_can_clean_up {
+    ..test_group;
+    invariants = [Group::no_group_term_cleanup];
+    expect = invariant(Group::no_group_term_cleanup);
 }
 
 model driven_group {

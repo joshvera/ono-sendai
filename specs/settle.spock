@@ -48,6 +48,9 @@ const REFUSES_BEFORE_IT_TRIES: Bool;
 const OLDER_WORKER_IS_ASKED_NOTHING: Bool;
 const FORGETS_WHAT_THE_LAST_WORKER_KNEW: Bool;
 const WAITS_FOR_THE_HELLO: Bool;
+// Faults in the observation of hello_deadline, independent of the worker.
+const SILENCE_COUNTS: Bool;
+const ANOTHER_WAITER_COUNTS: Bool;
 const LOST_IS_NO_YES: Bool;
 const LOST_IS_NO_NO: Bool;
 const QUESTION_ENDS_WITH_ITS_CONNECTION: Bool;
@@ -1425,6 +1428,8 @@ model settle {
     const OLDER_WORKER_IS_ASKED_NOTHING = true;
     const FORGETS_WHAT_THE_LAST_WORKER_KNEW = true;
     const WAITS_FOR_THE_HELLO = true;
+    const SILENCE_COUNTS = false;
+    const ANOTHER_WAITER_COUNTS = false;
     const LOST_IS_NO_YES = true;
     const LOST_IS_NO_NO = true;
     const QUESTION_ENDS_WITH_ITS_CONNECTION = true;
@@ -1744,6 +1749,146 @@ model a_question_arrives_after_all {
     invariants = [];
     step_properties = [State::no_stray_settles];
     expect = step_property(State::no_stray_settles);
+}
+
+// What lets the drive report the last two steps of hello_deadline. After
+// connection_breaks and connects(Older), the clock is paused at +1999 ms.
+// The CLI has been launched. Neither that nor a quiet observation window
+// means its list request has reached wait_for_hello. No hello will arrive.
+type HelloReading = | Unseen | Waiting | Rejected
+type Arrival = | Promptly | Delayed | AfterTick
+
+struct HelloProbe {
+    limit_ms: 1..=2001,
+    elapsed_ms: 1999..=2000,
+    arrival: Arrival,
+    // The daemon's decision for this request, then the drive's observations.
+    actual: HelloReading,
+    before: HelloReading,
+    after: HelloReading,
+}
+
+impl HelloProbe {
+    action init() -> HelloProbe {
+        let limit = one_of({1, 2000, 2001});
+        Self {
+            limit_ms: limit, elapsed_ms: 1999, arrival: Promptly,
+            actual: Unseen, before: Unseen, after: Unseen,
+        }
+    }
+
+    // The old wall-clock window can end before the CLI runs or after onod
+    // rejects it but before its exit is observed. It never ticks onod's clock.
+    action quiet_window_ends(self) -> HelloProbe {
+        require self.arrival == Promptly && self.before == Unseen;
+        require self.actual == Unseen || SILENCE_COUNTS;
+        Self { ..self, arrival: if self.actual == Unseen { Delayed } else { Promptly },
+               before: if SILENCE_COUNTS { Waiting } else { Unseen } }
+    }
+
+    action unrelated_wait(self) -> HelloProbe {
+        require ANOTHER_WAITER_COUNTS && self.before == Unseen;
+        Self { ..self, before: Waiting }
+    }
+
+    action request_arrives(self) -> HelloProbe {
+        require self.actual == Unseen;
+        Self { ..self, arrival: if self.elapsed_ms == 2000 { AfterTick } else { self.arrival },
+               actual: if self.elapsed_ms < self.limit_ms { Waiting } else { Rejected } }
+    }
+
+    // An observation is either this list request in the daemon's wait loop
+    // or its actual TooOld result. Rejection ends the trace at ono_settle.
+    action observe(self) -> HelloProbe {
+        require self.actual != Unseen;
+        require self.before == Unseen || (self.elapsed_ms == 2000 && self.after == Unseen);
+        if self.before == Unseen {
+            Self { ..self, before: self.actual }
+        } else {
+            Self { ..self, after: self.actual }
+        }
+    }
+
+    action last_millisecond(self) -> HelloProbe {
+        require self.before == Waiting && self.elapsed_ms == 1999;
+        // A pending request rechecks the deadline. An unstarted one can
+        // arrive later in a broken drive and see only the expired deadline.
+        Self { ..self, elapsed_ms: 2000,
+            actual: if self.actual == Waiting && 2000 >= self.limit_ms { Rejected } else { self.actual } }
+    }
+
+    action next(self) -> HelloProbe {
+        any {
+            self.quiet_window_ends(), self.unrelated_wait(), self.request_arrives(),
+            self.observe(), self.last_millisecond(),
+        }
+    }
+
+    fn this_request_is_waiting(self) -> Bool {
+        self.before != Waiting || self.elapsed_ms == 2000 || self.actual == Waiting
+    }
+
+    // State::ono_settle requires Waits, State::hello_is_late requires TooOld.
+    fn only_two_seconds_match(self) -> Bool {
+        (self.before == Unseen || (self.before == Waiting) == (self.limit_ms >= 2000))
+        && (self.after == Unseen || (self.after == Rejected) == (self.limit_ms == 2000))
+    }
+
+    fn no_short_hello_slips_through_after_the_tick(self) -> Bool {
+        !(self.arrival == AfterTick && self.limit_ms == 1 && self.before == Waiting && self.after == Rejected)
+    }
+
+    fn no_late_cli_matches(self) -> Bool {
+        !(self.arrival == Delayed && self.before == Waiting && self.after == Rejected)
+    }
+
+    fn no_short_hello_is_caught(self) -> Bool {
+        !(self.arrival == Delayed && self.limit_ms == 1 && self.before == Rejected)
+    }
+
+    fn no_long_hello_is_caught(self) -> Bool {
+        !(self.arrival == Delayed && self.limit_ms == 2001 && self.after == Waiting)
+    }
+}
+
+model observing_hello {
+    ..hello_deadline;
+    init = HelloProbe::init;
+    next = HelloProbe::next;
+    invariants = [HelloProbe::this_request_is_waiting, HelloProbe::only_two_seconds_match];
+    deadlock = false;
+}
+
+model silence_hides_a_short_hello {
+    ..observing_hello;
+    const SILENCE_COUNTS = true;
+    invariants = [HelloProbe::no_short_hello_slips_through_after_the_tick];
+    expect = invariant(HelloProbe::no_short_hello_slips_through_after_the_tick);
+}
+
+model a_wait_for_another_request {
+    ..observing_hello;
+    const ANOTHER_WAITER_COUNTS = true;
+    invariants = [HelloProbe::this_request_is_waiting];
+    expect = invariant(HelloProbe::this_request_is_waiting);
+}
+
+model a_late_cli_can_match {
+    ..observing_hello;
+    invariants = [HelloProbe::no_late_cli_matches];
+    expect = invariant(HelloProbe::no_late_cli_matches);
+}
+
+model a_late_cli_catches_a_short_hello {
+    ..observing_hello;
+    invariants = [HelloProbe::no_short_hello_is_caught];
+    expect = invariant(HelloProbe::no_short_hello_is_caught);
+}
+
+model a_late_cli_catches_a_long_hello {
+    ..observing_hello;
+    invariants = [HelloProbe::no_long_hello_is_caught];
+    expect = invariant(HelloProbe::no_long_hello_is_caught);
 }
 
 // ─── The shipped code ────────────────────────────────────────────────────────
