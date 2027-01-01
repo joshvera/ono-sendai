@@ -70,7 +70,6 @@ const designOnly = new Set([
   "specs/recalld.spock",
   "specs/restart.spock",
   "specs/resting.spock",
-  "specs/role-change-otp.spock",
   "specs/role-change-protocol.spock",
   "specs/role-change-worker.spock",
   "specs/shared-daemon.spock",

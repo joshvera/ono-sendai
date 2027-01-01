@@ -788,3 +788,99 @@ model ended_archive_needs_say { ..account; const FAULT = EndedArchiveNeedsSay; e
 model partial_batch { ..account; const FAULT = PartialBatch; expect = invariant(Account::refused_changes_nothing); }
 model any_target { ..account; const FAULT = AnyTarget; expect = invariant(Account::holders_are_members); }
 model deletes_the_lead { ..account; const FAULT = DeletesTheLead; expect = invariant(Account::the_lead_is_not_deleted); }
+
+// ─── The shipped code: part 1 (deletes) ──────────────────────────────────────
+
+// packages/ono-otp/drive/role-deletes.mjs drives `deletes` against real `transition` (host.ts and agents.ts).
+test role_deletes_drive {
+    model = deletes;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/driver.mjs";
+    args = ["role_deletes"];
+    seeds = 512;
+    steps = 20;
+    coverage = strict;
+    disabled_every = 4;
+    expect = ok;
+}
+
+// The code before the change (1a55ec90) diverges from `deletes`, as does each broken rule in mutations.mjs.
+
+test shipped {
+    ..role_deletes_drive;
+    args = ["role_deletes", "shipped"];
+    expect = diverges;
+}
+
+test forgets_at_end {
+    ..role_deletes_drive;
+    args = ["role_deletes", "forgets_at_end"];
+    expect = diverges;
+}
+
+test forgets_after_end {
+    ..role_deletes_drive;
+    args = ["role_deletes", "forgets_after_end"];
+    expect = diverges;
+}
+
+test forgets_by_hand {
+    ..role_deletes_drive;
+    args = ["role_deletes", "forgets_by_hand"];
+    expect = diverges;
+}
+
+test second_answer_counts {
+    ..role_deletes_drive;
+    args = ["role_deletes", "second_answer_counts"];
+    expect = diverges;
+}
+
+test first_failure_restores {
+    ..role_deletes_drive;
+    args = ["role_deletes", "first_failure_restores"];
+    expect = diverges;
+}
+
+test never_restores {
+    ..role_deletes_drive;
+    args = ["role_deletes", "never_restores"];
+    expect = diverges;
+}
+
+test never_restores_ended {
+    ..role_deletes_drive;
+    args = ["role_deletes", "never_restores_ended"];
+    expect = diverges;
+}
+
+test erases_unconfirmed {
+    ..role_deletes_drive;
+    args = ["role_deletes", "erases_unconfirmed"];
+    expect = diverges;
+}
+
+test archive_erases {
+    ..role_deletes_drive;
+    args = ["role_deletes", "archive_erases"];
+    expect = diverges;
+}
+
+test loses_erase {
+    ..role_deletes_drive;
+    args = ["role_deletes", "loses_erase"];
+    expect = diverges;
+}
+
+test archive_strips_last {
+    ..role_deletes_drive;
+    args = ["role_deletes", "archive_strips_last"];
+    expect = diverges;
+}
+
+test certain_lingers {
+    ..role_deletes_drive;
+    args = ["role_deletes", "certain_lingers"];
+    expect = diverges;
+}

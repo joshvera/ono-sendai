@@ -5,7 +5,7 @@ import { assignmentFor } from "#otp/assignment";
 import { holderOf, ORCHESTRATOR, storedFor } from "#otp/holders";
 import { labelOf } from "#otp/label";
 import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Sent, type Target } from "#otp/draft";
-import { erase, requestStop, understands } from "#otp/host";
+import { archiveEnded, erase, requestStop, settleDeletes, understands } from "#otp/host";
 import { deliver, forget, isFull, place } from "#otp/mailbox";
 import { rests } from "#otp/queries";
 import { checkRemoval } from "#otp/role-changes";
@@ -169,8 +169,10 @@ export function remove(draft: Draft, request: Extract<Command, { name: "agents_d
     if (denied) return denied;
   }
   if (session.ended) {
-    if (mode === "erase") erase(draft, agentId);
-    else draft.session(agentId, { archived: true });
+    if (mode === "erase") {
+      erase(draft, agentId);
+      settleDeletes(draft, agentId);
+    } else archiveEnded(draft, session, request);
     return undefined;
   }
   if (session.adoption !== null) {
