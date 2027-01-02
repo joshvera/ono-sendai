@@ -366,6 +366,44 @@ export const cases = {
       assert.doesNotMatch(recovered.error, /audit|would not fit|Shorten/);
     }, { texts: { research: "R".repeat(4_000), audit: "A".repeat(4_000) } });
   },
+  member_refusal() {
+    return fixture(({ worker, projectId, state, event, failWake, command, open, apply, reload }) => {
+      event(worker, ended);
+      failWake(worker, ["eng", "audit"]);
+      command("agents_wake", { agentId: worker });
+      const successor = open({ type: "ok" });
+      command("projects_role", { projectId, role: "ops", session: successor });
+      // Even a shortened audit would not fit if the refused eng lead counted toward the limit.
+      command("projects_update", { projectId, orchestratorInstructions: "O".repeat(3_000) });
+      reload();
+      const restart = audit => {
+        apply({ type: "restart", session: worker });
+        reload();
+        const project = state().projects.get(projectId);
+        assert.deepEqual(state().sessions.get(successor).belongs, { project: projectId, lead: "research" });
+        assert.deepEqual(project.roleBindings, { ops: successor, ...(audit && { audit: successor }) });
+        assert.deepEqual(project.lastHolders, { eng: worker, ...(!audit && { audit: worker }) });
+        assert.equal(project.orchestrator, "vacant");
+        const answer = restored(state(), worker);
+        assert.equal(answer.successor, successor);
+        assert.equal(answer.role, "vacant");
+        assert.deepEqual(answer.roles.filter(r => r.waits).map(r => r.role), audit ? ["eng"] : ["audit", "eng"]);
+        assert.match(answer.error, /already belongs to "research"\. Use projects_role to fill "eng"\./);
+        return answer;
+      };
+      const before = state();
+      const refused = restart(false);
+      assert.deepEqual(state(), before);
+      assert.deepEqual(restart(false), refused);
+      assert.deepEqual(state(), before);
+      assert.match(refused.error, /would not fit in 8000 characters with "audit" as well\. Shorten .*restart it once more/);
+
+      command("projects_update", { projectId, workerRoles: { audit: "A".repeat(2_000) } });
+      reload();
+      assert.doesNotMatch(restored(state(), worker).error, /would not fit|Shorten/);
+      assert.doesNotMatch(restart(true).error, /audit|would not fit|Shorten/);
+    }, { texts: { ops: "P".repeat(4_000), audit: "A".repeat(4_000) } });
+  },
   already_leads: () => alreadyLeads(false),
   also_plain: () => alreadyLeads(true),
   eng_first: () => severalLeads("design", "eng", "eng"),

@@ -91,14 +91,18 @@ function whyNot(
   }
   const member = leadTarget(state, successor);
   const vacantLeads = waiting.filter(role => isLead(open, role));
-  const back = givesBack(open, old.id, successor.id);
+  // An affiliated successor can receive only plain roles. A refused lead costs it no text.
+  const back = member && vacantLeads.length > 0
+    ? whatFits(open, rolesStoredFor(open, successor.id), waiting.filter(role => !isLead(open, role)))
+    : givesBack(open, old.id, successor.id);
   const excluded = waiting.filter(other => !back.includes(other));
   if (vacantLeads.length > 0) {
     const held = rolesStoredFor(open, successor.id).find(role => isLead(open, role));
     const fill = `Use projects_role to fill ${named(vacantLeads)}.`;
     const plain = excluded.filter(role => !isLead(open, role));
-    if (held) return `The new session already holds the lead "${held}". ${fill}${plain.length ? " " + fitError(plain) : ""}`;
-    if (member) return `The new session already belongs to "${member.lead}". ${fill}`;
+    const advice = `${fill}${plain.length ? " " + fitError(plain) : ""}`;
+    if (held) return `The new session already holds the lead "${held}". ${advice}`;
+    if (member) return `The new session already belongs to "${member.lead}". ${advice}`;
   }
   if (excluded.length > 0) return fitError(excluded);
   if (back.length > 0) return `It is still the last holder of ${named(back)}. Restart it once more.`;

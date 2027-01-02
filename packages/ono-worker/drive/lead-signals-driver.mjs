@@ -12,6 +12,8 @@ const faults = {
   false_success: ["restart", "waiting.includes(project?.team?.orchestrator ?? ORCHESTRATOR)", "waiting.includes(ORCHESTRATOR)"],
   silent_refusal: ["restart", "if (held) return", "if (false) return"],
   hide_plain_error: ["restart", '${plain.length ? " " + fitError(plain) : ""}', ""],
+  hide_member_error: ["restart", 'belongs to "${member.lead}". ${advice}', 'belongs to "${member.lead}". ${fill}'],
+  count_refused_lead: ["restart", "member && vacantLeads.length > 0", "false"],
   wrong_priority: ["restart", "waiting.includes(orchestrator) ? orchestrator : ", ""],
   last_by_name: ["restart", "waiting.find(role => isLead(project, role))", "waiting.findLast(role => isLead(project, role))"],
   substitute: ["restart", "if (!fitsFor(project, withLead)) return whatFits(project, held, plain);",
