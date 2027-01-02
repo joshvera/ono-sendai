@@ -88,6 +88,7 @@ export class AccountOtp implements Otp {
     },
     projects_update: args => this.#project(this.#run({ name: "projects_update", args }), args.projectId),
     projects_orchestrate: args => this.#project(this.#run({ name: "projects_orchestrate", args }), args.projectId),
+    projects_team_set: args => this.#project(this.#run({ name: "projects_team_set", args }), args.projectId),
     projects_role: args => this.#project(this.#run({ name: "projects_role", args }), args.projectId),
     projects_move: args => {
       const applied = this.#run({ name: "projects_move", args });

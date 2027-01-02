@@ -25,12 +25,21 @@ export function projects(state: Directory, { includeArchived = true }: Queries["
   return { revision: state.revision, projects };
 }
 
+// The versioned, canonical encoding is a comparison token, with no dependency on mutable project state.
+export const teamPlan = (team: ProjectSnapshot["project"]["team"]) => team
+  ? { orchestrator: team.orchestrator, leads: Object.keys(team.leads).sort() } : null;
+
+export const teamDigest = (team: ProjectSnapshot["project"]["team"]): string => {
+  const plan = teamPlan(team);
+  return "team:v1:" + JSON.stringify(plan === null ? null : [plan.orchestrator, plan.leads]);
+};
+
 export function project(state: Directory & Schedule, by: { projectId: string } | { name: string }): Lookup<ProjectSnapshot> {
   const found = "projectId" in by ? state.projects.get(by.projectId)
     : [...state.projects.values()].find(({ name }) => nameKey(name) === nameKey(by.name));
   if (!found) return { ok: false, error: notFound("project", "projectId" in by ? by.projectId : by.name) };
   const members = [...state.sessions.values()].filter(s => !s.archived && s.assignment.projectId === found.id);
-  return { ok: true, value: { revision: state.revision, project: shown(state, found), members, timers: timersOf(state, found.id) } };
+  return { ok: true, value: { revision: state.revision, teamDigest: teamDigest(found.team), project: shown(state, found), members, timers: timersOf(state, found.id) } };
 }
 
 /**

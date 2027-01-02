@@ -1,5 +1,6 @@
 // An in-memory ono-otp. It keeps enough state to refuse what the real one refuses.
 import { project, projects } from "ono-otp/queries";
+import { empty, transition } from "ono-otp/transition";
 import { ownerOf } from "ono-otp/tabs";
 import type {
   Adoptable, Commands, ContractError, HistoryPage, Host, Otp, Project, Queries, Result, Session, State, Submission, Supervision,
@@ -164,6 +165,15 @@ export class Stub implements Otp {
     projects_orchestrate: ({ projectId, session: id }) => {
       const found = this.projects.get(projectId);
       return found ? ok(this.project({ ...found, orchestrator: { session: id } })) : missing("project", projectId);
+    },
+    projects_team_set: args => {
+      const updated = transition({ ...empty, projects: this.projects, sessions: this.sessions, revision: this.revision,
+        supervisions: this.supervisions }, { type: "command", caller: "viewer", command: { name: "projects_team_set", args } },
+        { now: 1, inputId: "team-plan", mailboxLimit: 50 });
+      if (!updated.ok) return updated;
+      this.revision = updated.value.state.revision;
+      const found = updated.value.state.projects.get(args.projectId);
+      return found ? ok(this.project(found)) : missing("project", args.projectId);
     },
     projects_role: ({ projectId, role, session: id }) => {
       const found = this.projects.get(projectId);

@@ -316,6 +316,7 @@ export class Account extends DurableObject {
           return (command.args.projectId === null || command.args.projectId === project) && allHere(command.args.sessions);
         case "projects_update":
         case "projects_role":
+        case "projects_team_set":
         case "projects_orchestrate": return command.args.projectId === project;
         default: return false;
       }

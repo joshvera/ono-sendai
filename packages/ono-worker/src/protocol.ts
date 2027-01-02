@@ -30,7 +30,7 @@ export const MOST_LOOK_UPS = 100;
 // The same public arguments as the remote tools. The account parses them with ono-mcp.
 // Adoption can only fill a vacancy, in which case only the viewer can give the role.
 const change = object({
-  name: oneOf("projects_orchestrate", "projects_role", "projects_move", "projects_create", "projects_update", "agents_delete"),
+  name: oneOf("projects_orchestrate", "projects_role", "projects_team_set", "projects_move", "projects_create", "projects_update", "agents_delete"),
   arguments: record,
 });
 export type RoleChange = { type: "role_change"; request: string; session: string; project: string; change: ReturnType<typeof change> };

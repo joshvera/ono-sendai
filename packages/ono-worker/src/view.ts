@@ -161,7 +161,7 @@ export function view(state: State, questions: readonly Question[]): View {
     hosts: [...state.hosts.values()].map(({ id, online }) => ({ id, online })),
     projects: [...state.projects.values()].map(project => shown(state, project)).map(({
       orchestrator, silentAfterMinutes: _limit, orchestratorInstructions: _orchestrators, workerInstructions: _workers,
-      workerRoles: _workerRoles, roleBindings: _roleBindings, ...project
+      workerRoles: _workerRoles, roleBindings: _roleBindings, team: _team, ...project
     }) => ({
       ...project,
       orchestrator: orchestrator === "vacant" ? null : orchestrator.session,

@@ -1,0 +1,1004 @@
+// RFD 0020, step 1: a plan for a team, and what becomes of it. Design: docs/rfds/RFD0020-leads-and-spawned-roles.md, sections 7 and 8.
+//
+// `projects_team_set` carries the whole team, or none, and the digest of what the plan was made from. Two people plan at once, a first team, another one or
+// its removal. An agent can send a team that makes no sense, or that would be refused. Meanwhile roles are given and taken, the account gets or loses a
+// role, something waits for a lead, and the project is archived.
+//
+// Step 1 comes in two releases. Both know all that is stored, and the first one makes no team: that is a setting. It can change at any moment here, and
+// all it does is to refuse a step. So whatever holds for a team in the other specs holds in both releases, and after a rollback from the second one.
+//
+// How far it goes. Two people who plan, two roles and two sessions, or one, three and two. Each can change as often as it likes.
+//
+// A plan can also name the team that is there by then. Whether that counts as refused or not, it changes nothing, and a plan that is refused changes nothing
+// either: who holds what, who did last, who is the orchestrator, what waits, and the roles of the account stay as they were.
+//
+// Not modeled. Texts are neither in a plan nor in its digest, so a new one makes no plan stale. What else a step looks at again is where its rule is: that
+// nobody works as a new lead in `leads-texts.spock`, and in `leads.spock` that no agent has two leads, that no lead goes that has agents, and that nobody gets
+// a lead while being deleted. A session that has ended and the one that is opened after it share a name here.
+//
+// A model whose name says what goes wrong leaves one rule out, and has to fail.
+
+type Session;
+// Roles of the account. Any can be a lead.
+type Role;
+
+const APPLY_COMPARES_THE_DIGEST: Bool;
+const THE_DIGEST_HAS_THE_ORCHESTRATOR: Bool;
+const NO_TEAM_HAS_A_DIGEST_TOO: Bool;
+const APPLY_IS_ONE_STEP: Bool;
+// A plan shows what would be refused. But the digest has no holders, no mail and no roles of the account.
+const APPLY_LOOKS_AGAIN_AT_WHAT_IT_REFUSES: Bool;
+const APPLY_CHECKS_THAT_THE_ORCHESTRATORS_IS_A_LEAD: Bool;
+const A_REMOVAL_LOOKS_FOR_WHAT_WAITS: Bool;
+const A_ROLE_THAT_A_TEAM_NAMES_STAYS: Bool;
+const THE_FIRST_RELEASE_REFUSES_TO_CHANGE_A_TEAM: Bool;
+// Or no rollback beyond the first release could be prepared.
+const THE_FIRST_RELEASE_REMOVES_A_TEAM: Bool;
+const AN_ARCHIVED_PROJECT_CAN_LOSE_ITS_TEAM: Bool;
+// What the step had changed before it was refused, if the code does not put that back.
+const A_REFUSED_PLAN_LEAVES: Option<Part>;
+const THE_TEAM_THAT_IS_THERE_IS_NO_CHANGE: Bool;
+
+type Part =
+    | WhoHoldsWhat
+    | WhoDidLast
+    | WhoIsTheOrchestrator
+    | WhoWasTheOrchestrator
+    | WhatNoLongerWaits
+
+type Planner;
+
+struct Team {
+    leads: Set<Role>,
+    orchestrator: Role,
+}
+
+struct Plan {
+    from: Option<Team>,
+    to: Option<Team>,
+    // Only without the rule that it is one step.
+    is_half_done: Bool,
+}
+
+struct Applies {
+    // The setting.
+    can_make_teams: Bool,
+    archived: Bool,
+    roles: Set<Role>,
+    team: Option<Team>,
+    // Without a team.
+    orchestrator: Option<Session>,
+    last_orchestrator: Option<Session>,
+    // Of leads and of plain custom roles. `last` is who had it when its session ended.
+    holder: Map<Role, Option<Session>>,
+    last: Map<Role, Option<Session>>,
+    // For which leads a prompt waits of which no attempt is out.
+    waits: Set<Role>,
+    plans: Map<Planner, Option<Plan>>,
+}
+
+impl Applies {
+    action init() -> Applies {
+        any roles: Set<Role>, can_make_teams: Bool {
+            Applies {
+                can_make_teams,
+                archived: false,
+                roles,
+                team: None,
+                orchestrator: None,
+                last_orchestrator: None,
+                holder: {r -> None for r: Role},
+                last: {r -> None for r: Role},
+                waits: {},
+                plans: {p -> None for p: Planner},
+            }
+        }
+    }
+
+    fn leads(self) -> Set<Role> {
+        leads_of(self.team)
+    }
+
+    fn orchestrator_now(self) -> Option<Session> {
+        match self.team {
+            Some(t) => self.holder[t.orchestrator],
+            None => self.orchestrator,
+        }
+    }
+
+    fn has_two_of(self, leads: Set<Role>, holder: Map<Role, Option<Session>>) -> Bool {
+        exists s: Session { {l for l in leads if holder[l] == Some(s)}.len() > 1 }
+    }
+
+    // ─── What is refused ─────────────────────────────────────────────────────
+
+    // The orchestrator gets the lead that is named.
+    fn holders_after(self, to: Team) -> Map<Role, Option<Session>> {
+        if self.team == None && self.orchestrator != None { self.holder.update(to.orchestrator, self.orchestrator) } else { self.holder }
+    }
+
+    // By what is there after the step.
+    fn refuses_a_team(self, to: Team) -> Bool {
+        let gone = self.leads() - to.leads;
+        let has_other_holder = self.team == None && self.orchestrator != None && self.holder[to.orchestrator] != None
+            && self.holder[to.orchestrator] != self.orchestrator;
+        let costs_the_orchestrator = self.orchestrator_now() != None && self.holders_after(to)[to.orchestrator] == None;
+        !(to.leads <= self.roles) || APPLY_CHECKS_THAT_THE_ORCHESTRATORS_IS_A_LEAD && !(to.orchestrator in to.leads)
+            || self.archived || has_other_holder || costs_the_orchestrator || self.has_two_of(to.leads, self.holders_after(to))
+            || exists l in gone { self.holder[l] != None || l in self.waits }
+    }
+
+    fn refuses_a_removal(self) -> Bool {
+        self.archived && !AN_ARCHIVED_PROJECT_CAN_LOSE_ITS_TEAM || match self.team {
+            Some(t) => A_REMOVAL_LOOKS_FOR_WHAT_WAITS && exists l in self.waits { l != t.orchestrator && self.holder[l] == None },
+            None => true,
+        }
+    }
+
+    fn refuses(self, to: Option<Team>) -> Bool {
+        match to {
+            Some(t) => self.refuses_a_team(t),
+            None => self.refuses_a_removal(),
+        }
+    }
+
+    fn is_allowed_by_the_setting(self, to: Option<Team>) -> Bool {
+        self.can_make_teams || (if to == None { THE_FIRST_RELEASE_REMOVES_A_TEAM } else { self.team != None && !THE_FIRST_RELEASE_REFUSES_TO_CHANGE_A_TEAM })
+    }
+
+    // ─── Steps ───────────────────────────────────────────────────────────────
+
+    action a_release_comes(self) -> Applies {
+        Applies { ..self, can_make_teams: !self.can_make_teams }
+    }
+
+    action is_archived_or_back(self) -> Applies {
+        Applies { ..self, archived: !self.archived }
+    }
+
+    // `roles_set` and `roles_remove`.
+    action the_account_gets_or_loses(self, r: Role) -> Applies {
+        require self.holder[r] == None && !(r in self.leads() && A_ROLE_THAT_A_TEAM_NAMES_STAYS);
+        Applies { ..self, roles: if r in self.roles { self.roles - {r} } else { self.roles | {r} } }
+    }
+
+    action is_given(self, r: Role, s: Session) -> Applies {
+        require !self.archived && r in self.roles && self.holder[r] != Some(s);
+        let holder = self.holder.update(r, Some(s));
+        require !self.has_two_of(self.leads(), holder);
+        Applies { ..self, holder, last: self.last.update(r, None) }
+    }
+
+    // Not the orchestrator's lead.
+    action is_taken_away(self, r: Role) -> Applies {
+        require !self.archived && (self.holder[r] != None || self.last[r] != None) && !(match self.team { Some(t) => t.orchestrator == r, None => false });
+        Applies { ..self, holder: self.holder.update(r, None), last: self.last.update(r, None) }
+    }
+
+    action ends(self, s: Session) -> Applies {
+        require self.orchestrator == Some(s) || exists r: Role { self.holder[r] == Some(s) };
+        Applies {
+            ..self,
+            orchestrator: if self.orchestrator == Some(s) { None } else { self.orchestrator },
+            last_orchestrator: if self.orchestrator == Some(s) { Some(s) } else { self.last_orchestrator },
+            holder: {r -> if self.holder[r] == Some(s) { None } else { self.holder[r] } for r: Role},
+            last: {r -> if self.holder[r] == Some(s) { Some(s) } else { self.last[r] } for r: Role},
+        }
+    }
+
+    action is_promoted(self, s: Session) -> Applies {
+        require self.team == None && self.orchestrator != Some(s) && !self.archived;
+        Applies { ..self, orchestrator: Some(s), last_orchestrator: None }
+    }
+
+    // Or is read, typed or cancelled.
+    action a_prompt_waits_or_goes(self, l: Role) -> Applies {
+        require l in self.waits || l in self.leads() && self.holder[l] != None;
+        Applies { ..self, waits: if l in self.waits { self.waits - {l} } else { self.waits | {l} } }
+    }
+
+    // `ono team plan` shows what would be refused. But an agent can send anything.
+    action plans(self, p: Planner, leads: Set<Role>, orchestrator: Option<Role>) -> Applies {
+        require orchestrator != None || leads == {};
+        let to = match orchestrator {
+            Some(l) => Some(Team { leads, orchestrator: l }),
+            None => None,
+        };
+        require !self.is_halfway(p);
+        Applies { ..self, plans: self.plans.update(p, Some(Plan { from: self.team, to, is_half_done: false })) }
+    }
+
+    fn is_halfway(self, p: Planner) -> Bool {
+        match self.plans[p] { Some(plan) => plan.is_half_done, None => false }
+    }
+
+    fn is_as_planned(self, from: Option<Team>) -> Bool {
+        !APPLY_COMPARES_THE_DIGEST || match (from, self.team) {
+            (Some(then), Some(now)) => then.leads == now.leads && (then.orchestrator == now.orchestrator || !THE_DIGEST_HAS_THE_ORCHESTRATOR),
+            (None, None) => true,
+            (None, Some(_)) => !NO_TEAM_HAS_A_DIGEST_TOO,
+            (Some(_), None) => false,
+        }
+    }
+
+    fn with_team(self, to: Option<Team>) -> Applies {
+        match to {
+            Some(t) => {
+                let holder = self.holders_after(t);
+                let was_its = fn(r: Role) { if self.team == None && r == t.orchestrator && self.last_orchestrator != None { self.last_orchestrator } else { self.last[r] } };
+                Applies {
+                    ..self,
+                    team: to,
+                    orchestrator: None,
+                    last_orchestrator: None,
+                    holder,
+                    last: {r -> if holder[r] != None || to == self.team && !THE_TEAM_THAT_IS_THERE_IS_NO_CHANGE { None } else { was_its(r) } for r: Role},
+                }
+            },
+            // What waited for the orchestrator's lead is the orchestrator's now, and what waited for another one is for its holder alone.
+            None => Applies {
+                ..self,
+                team: None,
+                orchestrator: self.orchestrator_now(),
+                last_orchestrator: match self.team {
+                    Some(t) => if self.holder[t.orchestrator] == None { self.last[t.orchestrator] } else { None },
+                    None => self.last_orchestrator,
+                },
+                waits: {},
+            },
+        }
+    }
+
+    // All but what was put back.
+    fn but_keeps(self, done: Applies) -> Applies {
+        match A_REFUSED_PLAN_LEAVES {
+            None => self,
+            Some(WhoHoldsWhat) => Applies { ..self, holder: done.holder },
+            Some(WhoDidLast) => Applies { ..self, last: done.last },
+            Some(WhoIsTheOrchestrator) => Applies { ..self, orchestrator: done.orchestrator },
+            Some(WhoWasTheOrchestrator) => Applies { ..self, last_orchestrator: done.last_orchestrator },
+            Some(WhatNoLongerWaits) => Applies { ..self, waits: done.waits },
+        }
+    }
+
+    action applies(self, p: Planner) -> Applies {
+        require let Some(plan) = self.plans[p];
+        self.after(p, plan)
+    }
+
+    // If it is refused, nothing else changes.
+    fn after(self, p: Planner, plan: Plan) -> Applies {
+        let over = Applies { ..self, plans: self.plans.update(p, None) };
+        let is_refused = !self.is_as_planned(plan.from) || APPLY_LOOKS_AGAIN_AT_WHAT_IT_REFUSES && self.refuses(plan.to)
+            || !self.is_allowed_by_the_setting(plan.to);
+        if plan.is_half_done {
+            over.with_team(plan.to)
+        } else if is_refused {
+            over.but_keeps(over.with_team(plan.to))
+        } else {
+            match (self.team, plan.to) {
+                (Some(now), Some(to)) => if APPLY_IS_ONE_STEP || now.leads == to.leads || now.orchestrator == to.orchestrator {
+                    over.with_team(plan.to)
+                } else {
+                    Applies { ..self, plans: self.plans.update(p, Some(Plan { ..plan, is_half_done: true })) }
+                        .with_team(Some(Team { leads: now.leads | to.leads, orchestrator: to.orchestrator }))
+                },
+                _ => over.with_team(plan.to),
+            }
+        }
+    }
+
+    // ─── The same by the RFD alone ───────────────────────────────────────────
+    //
+    // What is right is judged by these, and no step uses them.
+
+    fn is_a_lead(self, r: Role) -> Bool {
+        match self.team { Some(t) => r in t.leads, None => false }
+    }
+
+    fn is_the_orchestrator(self, s: Session) -> Bool {
+        match self.team { Some(t) => self.holder[t.orchestrator] == Some(s), None => self.orchestrator == Some(s) }
+    }
+
+    fn has_an_orchestrator(self) -> Bool {
+        exists s: Session { self.is_the_orchestrator(s) }
+    }
+
+    // If somebody plans that now and applies it at once.
+    fn can_become(self, leads: Set<Role>, orchestrator: Option<Role>) -> Bool {
+        let to = match orchestrator { Some(l) => Some(Team { leads, orchestrator: l }), None => None };
+        exists p: Planner { enabled(self.plans(p, leads, orchestrator)) && self.after(p, Plan { from: self.team, to, is_half_done: false }).team == to }
+    }
+
+    action next(self) -> Applies {
+        any {
+            self.a_release_comes(),
+            self.is_archived_or_back(),
+            any s: Session {
+                self.is_promoted(s),
+                self.ends(s),
+            },
+            any r: Role {
+                self.the_account_gets_or_loses(r),
+                self.is_taken_away(r),
+                self.a_prompt_waits_or_goes(r),
+                any s: Session {
+                    self.is_given(r, s)
+                },
+            },
+            any p: Planner {
+                self.applies(p),
+                any leads: Set<Role>, orchestrator: Option<Role> {
+                    self.plans(p, leads, orchestrator)
+                },
+            },
+        }
+    }
+
+    // ─── What has to hold ────────────────────────────────────────────────────
+
+    // (h). The team changes into the whole of what somebody has planned, and from what that was planned from. So no change is undone unseen, and nobody
+    // sees half a team.
+    fn a_plan_holds_whole_and_only_for_the_team_it_was_made_from(self, next: Applies) -> Bool {
+        self.team != next.team ==> exists p: Planner {
+            match self.plans[p] {
+                Some(plan) => plan.from == self.team && plan.to == next.team && next.plans[p] == None,
+                None => false,
+            }
+        }
+    }
+
+    // (h), the other half. A plan is made, is refused, or names the team that is there. Of none of these anything else is seen.
+    fn a_plan_that_changes_no_team_changes_nothing(self, next: Applies) -> Bool {
+        self.team == next.team && self.plans != next.plans ==> next == Applies { ..self, plans: next.plans }
+    }
+
+    // Section 7: a role that is vacant stays that of whoever had it last. The orchestrator's goes with its lead, into the first team and out of the last one.
+    fn a_change_of_the_team_keeps_who_had_a_role_last(self, next: Applies) -> Bool {
+        let was_the_orchestrators = fn(r: Role) { match next.team { Some(t) => self.team == None && t.orchestrator == r && self.last_orchestrator != None, None => false } };
+        self.team != next.team ==> (all r: Role {
+            next.holder[r] != None || next.last[r] == if was_the_orchestrators(r) { self.last_orchestrator } else { self.last[r] }
+        }) && next.last_orchestrator == match (self.team, next.team) {
+            (Some(t), None) => if self.holder[t.orchestrator] == None { self.last[t.orchestrator] } else { None },
+            _ => None,
+        }
+    }
+
+    // Section 7, by the two teams and by who holds what, and not by what the code refuses. All roles of a team that is removed stay with their holders.
+    fn a_change_of_the_team_costs_nobody_a_role(self, next: Applies) -> Bool {
+        self.team != next.team ==> (self.has_an_orchestrator() ==> next.has_an_orchestrator())
+            && (all r: Role { self.holder[r] == None || next.holder[r] == self.holder[r] })
+            && (all r: Role { self.holder[r] != None && self.is_a_lead(r) && next.team != None ==> next.is_a_lead(r) })
+    }
+
+    // Only what the step says: the first team and the removal keep who the orchestrator is.
+    fn the_first_and_the_last_step_keep_the_orchestrator(self, next: Applies) -> Bool {
+        (self.team == None) != (next.team == None) ==> all s: Session { self.is_the_orchestrator(s) ==> next.is_the_orchestrator(s) }
+    }
+
+    fn each_lead_is_a_role_of_the_account(self) -> Bool {
+        all r: Role { self.is_a_lead(r) ==> r in self.roles }
+    }
+
+    // Section 7: whatever has sent the team.
+    fn the_orchestrators_is_a_lead(self) -> Bool {
+        match self.team { Some(t) => t.orchestrator in t.leads, None => true }
+    }
+
+    fn nobody_has_two_leads(self) -> Bool {
+        all a: Role, b: Role { a != b && self.is_a_lead(a) && self.is_a_lead(b) ==> self.holder[a] == None || self.holder[a] != self.holder[b] }
+    }
+
+    // It would be for nobody, and nothing names a lead without a team.
+    fn nothing_waits_for_what_is_no_lead(self) -> Bool {
+        all r in self.waits { self.is_a_lead(r) }
+    }
+
+    // Section 8. It becomes one for the present holder, or the orchestrator's, whoever that will be.
+    fn what_waits_for_a_lead_has_somebody_after_a_removal(self, next: Applies) -> Bool {
+        match self.team {
+            Some(t) => next.team != None || all l in self.waits { l == t.orchestrator || self.holder[l] != None },
+            None => true,
+        }
+    }
+
+    // Section 8: the first release refuses to add or change a team. Section 7: so does an archived project. A removal stays possible in both.
+    fn a_team_only_goes_in_the_first_release_and_in_an_archive(self, next: Applies) -> Bool {
+        (!self.can_make_teams || self.archived) && self.team != next.team ==> next.team == None
+    }
+
+    // In either release, and in an archived project. What waits for a vacant lead can be cancelled before.
+    fn a_team_can_always_be_removed(self) -> Bool {
+        match self.team {
+            Some(t) => (exists l in self.waits { l != t.orchestrator && self.holder[l] == None }) || self.can_become({}, None),
+            None => true,
+        }
+    }
+
+    // Any other team is refused only if one of the above would not hold with it, if the project is archived, and in the first release.
+    fn a_team_is_refused_only_for_a_reason(self) -> Bool {
+        self.archived || !self.can_make_teams || all leads: Set<Role>, l in leads {
+            let to = Some(Team { leads, orchestrator: l });
+            // The present orchestrator gets the lead that is named.
+            let holder = if self.team == None && self.orchestrator != None { self.holder.update(l, self.orchestrator) } else { self.holder };
+            let next = Applies { ..self, team: to, orchestrator: None, holder };
+            let is_right = next.each_lead_is_a_role_of_the_account() && next.nobody_has_two_leads() && next.nothing_waits_for_what_is_no_lead()
+                && self.a_change_of_the_team_costs_nobody_a_role(next);
+            to != self.team && is_right ==> self.can_become(leads, Some(l))
+        }
+    }
+
+    // So an archive refuses a team only for as long as it lasts.
+    fn an_archived_project_can_come_back(self) -> Bool {
+        !self.archived || enabled(self.the_project_is_back())
+    }
+
+    // No step by itself. It says what has to come of one that is possible.
+    action the_project_is_back(self) -> Applies {
+        let next = self.is_archived_or_back();
+        require !next.archived;
+        next
+    }
+
+    // ─── Reachable ───────────────────────────────────────────────────────────
+
+    fn no_plan_is_too_old(self) -> Bool {
+        all p: Planner { match self.plans[p] { Some(plan) => plan.from == self.team, None => true } }
+    }
+
+    // The digest agrees, and the plan could have been applied before this step.
+    fn no_plan_is_refused_for_what_has_happened_since(self, next: Applies) -> Bool {
+        self.team != next.team || all p: Planner { match self.plans[p] {
+            Some(plan) => next.plans[p] != self.plans[p] || plan.from != self.team || self.refuses(plan.to) || !next.refuses(plan.to),
+            None => true,
+        } }
+    }
+
+    // It would have been applied, if it named another one.
+    fn no_plan_names_the_team_that_is_there(self, next: Applies) -> Bool {
+        all p: Planner { match self.plans[p] {
+            Some(plan) => next.plans[p] != None || self.team == None || plan.from != self.team || plan.to != self.team || self.refuses(plan.to),
+            None => true,
+        } }
+    }
+
+    fn no_plan_changes_leads_and_the_orchestrator(self, next: Applies) -> Bool {
+        match (self.team, next.team) {
+            (Some(had), Some(has)) => had.leads == has.leads || had.orchestrator == has.orchestrator,
+            _ => true,
+        }
+    }
+
+    fn no_team_is_there_in_the_first_release(self) -> Bool {
+        self.can_make_teams || self.team == None
+    }
+
+    fn no_archived_project_loses_its_team_in_the_first_release(self, next: Applies) -> Bool {
+        !(self.archived && !self.can_make_teams && self.team != None && next.team == None)
+    }
+}
+
+fn leads_of(team: Option<Team>) -> Set<Role> {
+    match team {
+        Some(t) => t.leads,
+        None => ({}),
+    }
+}
+
+model applies {
+    type Session = {s1, s2};
+    type Role = {eng, research};
+    type Planner = {one, other};
+    const APPLY_COMPARES_THE_DIGEST = true;
+    const THE_DIGEST_HAS_THE_ORCHESTRATOR = true;
+    const NO_TEAM_HAS_A_DIGEST_TOO = true;
+    const APPLY_IS_ONE_STEP = true;
+    const APPLY_LOOKS_AGAIN_AT_WHAT_IT_REFUSES = true;
+    const APPLY_CHECKS_THAT_THE_ORCHESTRATORS_IS_A_LEAD = true;
+    const A_REMOVAL_LOOKS_FOR_WHAT_WAITS = true;
+    const A_ROLE_THAT_A_TEAM_NAMES_STAYS = true;
+    const THE_FIRST_RELEASE_REFUSES_TO_CHANGE_A_TEAM = true;
+    const THE_FIRST_RELEASE_REMOVES_A_TEAM = true;
+    const AN_ARCHIVED_PROJECT_CAN_LOSE_ITS_TEAM = true;
+    const A_REFUSED_PLAN_LEAVES = None;
+    const THE_TEAM_THAT_IS_THERE_IS_NO_CHANGE = true;
+    symmetry = [Session, Role, Planner];
+    init = Applies::init;
+    next = Applies::next;
+    invariants = [
+        Applies::each_lead_is_a_role_of_the_account,
+        Applies::the_orchestrators_is_a_lead,
+        Applies::nobody_has_two_leads,
+        Applies::nothing_waits_for_what_is_no_lead,
+        Applies::a_team_can_always_be_removed,
+        Applies::a_team_is_refused_only_for_a_reason,
+        Applies::an_archived_project_can_come_back,
+    ];
+    step_properties = [
+        Applies::a_plan_holds_whole_and_only_for_the_team_it_was_made_from,
+        Applies::a_plan_that_changes_no_team_changes_nothing,
+        Applies::a_change_of_the_team_keeps_who_had_a_role_last,
+        Applies::a_change_of_the_team_costs_nobody_a_role,
+        Applies::the_first_and_the_last_step_keep_the_orchestrator,
+        Applies::what_waits_for_a_lead_has_somebody_after_a_removal,
+        Applies::a_team_only_goes_in_the_first_release_and_in_an_archive,
+    ];
+    deadlock = false;
+}
+
+model applies_with_three_roles {
+    ..applies;
+    type Role = {eng, research, ops};
+    type Planner = {one};
+    symmetry = [Session, Role];
+}
+
+// Rules left out.
+
+model apply_ignores_the_digest {
+    ..applies;
+    const APPLY_COMPARES_THE_DIGEST = false;
+    invariants = [];
+    step_properties = [Applies::a_plan_holds_whole_and_only_for_the_team_it_was_made_from];
+    expect = step_property(Applies::a_plan_holds_whole_and_only_for_the_team_it_was_made_from);
+}
+
+model the_digest_leaves_the_orchestrator_out {
+    ..applies;
+    const THE_DIGEST_HAS_THE_ORCHESTRATOR = false;
+    invariants = [];
+    step_properties = [Applies::a_plan_holds_whole_and_only_for_the_team_it_was_made_from];
+    expect = step_property(Applies::a_plan_holds_whole_and_only_for_the_team_it_was_made_from);
+}
+
+model a_plan_for_a_first_team_replaces_another_one {
+    ..applies;
+    const NO_TEAM_HAS_A_DIGEST_TOO = false;
+    invariants = [];
+    step_properties = [Applies::a_plan_holds_whole_and_only_for_the_team_it_was_made_from];
+    expect = step_property(Applies::a_plan_holds_whole_and_only_for_the_team_it_was_made_from);
+}
+
+model apply_is_two_steps {
+    ..applies;
+    const APPLY_IS_ONE_STEP = false;
+    invariants = [];
+    step_properties = [Applies::a_plan_holds_whole_and_only_for_the_team_it_was_made_from];
+    expect = step_property(Applies::a_plan_holds_whole_and_only_for_the_team_it_was_made_from);
+}
+
+model apply_trusts_that_nobody_holds_what_goes {
+    ..applies;
+    const APPLY_LOOKS_AGAIN_AT_WHAT_IT_REFUSES = false;
+    invariants = [];
+    step_properties = [Applies::a_change_of_the_team_costs_nobody_a_role];
+    expect = step_property(Applies::a_change_of_the_team_costs_nobody_a_role);
+}
+
+model apply_trusts_the_plan_about_roles_of_the_account {
+    ..applies;
+    const APPLY_LOOKS_AGAIN_AT_WHAT_IT_REFUSES = false;
+    invariants = [Applies::each_lead_is_a_role_of_the_account];
+    step_properties = [];
+    expect = invariant(Applies::each_lead_is_a_role_of_the_account);
+}
+
+model apply_trusts_the_plan_about_who_has_which_role {
+    ..applies;
+    const APPLY_LOOKS_AGAIN_AT_WHAT_IT_REFUSES = false;
+    invariants = [Applies::nobody_has_two_leads];
+    step_properties = [];
+    expect = invariant(Applies::nobody_has_two_leads);
+}
+
+model apply_trusts_that_nothing_waits_for_what_goes {
+    ..applies;
+    const APPLY_LOOKS_AGAIN_AT_WHAT_IT_REFUSES = false;
+    invariants = [Applies::nothing_waits_for_what_is_no_lead];
+    step_properties = [];
+    expect = invariant(Applies::nothing_waits_for_what_is_no_lead);
+}
+
+// A team in which nobody can ever be the orchestrator.
+model apply_trusts_what_was_sent {
+    ..applies;
+    const APPLY_CHECKS_THAT_THE_ORCHESTRATORS_IS_A_LEAD = false;
+    invariants = [Applies::the_orchestrators_is_a_lead];
+    step_properties = [];
+    expect = invariant(Applies::the_orchestrators_is_a_lead);
+}
+
+model a_removal_overlooks_what_waits_for_a_vacant_lead {
+    ..applies;
+    const A_REMOVAL_LOOKS_FOR_WHAT_WAITS = false;
+    invariants = [];
+    step_properties = [Applies::what_waits_for_a_lead_has_somebody_after_a_removal];
+    expect = step_property(Applies::what_waits_for_a_lead_has_somebody_after_a_removal);
+}
+
+model the_account_loses_a_role_that_a_team_names {
+    ..applies;
+    const A_ROLE_THAT_A_TEAM_NAMES_STAYS = false;
+    invariants = [Applies::each_lead_is_a_role_of_the_account];
+    step_properties = [];
+    expect = invariant(Applies::each_lead_is_a_role_of_the_account);
+}
+
+model the_first_release_changes_a_team {
+    ..applies;
+    const THE_FIRST_RELEASE_REFUSES_TO_CHANGE_A_TEAM = false;
+    invariants = [];
+    step_properties = [Applies::a_team_only_goes_in_the_first_release_and_in_an_archive];
+    expect = step_property(Applies::a_team_only_goes_in_the_first_release_and_in_an_archive);
+}
+
+model the_first_release_keeps_a_team {
+    ..applies;
+    const THE_FIRST_RELEASE_REMOVES_A_TEAM = false;
+    invariants = [Applies::a_team_can_always_be_removed];
+    step_properties = [];
+    expect = invariant(Applies::a_team_can_always_be_removed);
+}
+
+model an_archived_project_keeps_its_team {
+    ..applies;
+    const AN_ARCHIVED_PROJECT_CAN_LOSE_ITS_TEAM = false;
+    invariants = [Applies::a_team_can_always_be_removed];
+    step_properties = [];
+    expect = invariant(Applies::a_team_can_always_be_removed);
+}
+
+// A step that is refused half way, and leaves one part as it was by then.
+model a_refused_plan_leaves_its_holders {
+    ..applies;
+    const A_REFUSED_PLAN_LEAVES = Some(WhoHoldsWhat);
+    invariants = [];
+    step_properties = [Applies::a_plan_that_changes_no_team_changes_nothing];
+    expect = step_property(Applies::a_plan_that_changes_no_team_changes_nothing);
+}
+
+model a_refused_plan_leaves_its_last_holders {
+    ..applies;
+    const A_REFUSED_PLAN_LEAVES = Some(WhoDidLast);
+    invariants = [];
+    step_properties = [Applies::a_plan_that_changes_no_team_changes_nothing];
+    expect = step_property(Applies::a_plan_that_changes_no_team_changes_nothing);
+}
+
+model a_refused_plan_leaves_no_orchestrator {
+    ..applies;
+    const A_REFUSED_PLAN_LEAVES = Some(WhoIsTheOrchestrator);
+    invariants = [];
+    step_properties = [Applies::a_plan_that_changes_no_team_changes_nothing];
+    expect = step_property(Applies::a_plan_that_changes_no_team_changes_nothing);
+}
+
+model a_refused_plan_leaves_no_last_orchestrator {
+    ..applies;
+    const A_REFUSED_PLAN_LEAVES = Some(WhoWasTheOrchestrator);
+    invariants = [];
+    step_properties = [Applies::a_plan_that_changes_no_team_changes_nothing];
+    expect = step_property(Applies::a_plan_that_changes_no_team_changes_nothing);
+}
+
+model a_refused_removal_drops_what_waits {
+    ..applies;
+    const A_REFUSED_PLAN_LEAVES = Some(WhatNoLongerWaits);
+    invariants = [];
+    step_properties = [Applies::a_plan_that_changes_no_team_changes_nothing];
+    expect = step_property(Applies::a_plan_that_changes_no_team_changes_nothing);
+}
+
+// As if all of its leads were new.
+model the_team_that_is_there_forgets_who_had_its_leads_last {
+    ..applies;
+    const THE_TEAM_THAT_IS_THERE_IS_NO_CHANGE = false;
+    invariants = [];
+    step_properties = [Applies::a_plan_that_changes_no_team_changes_nothing];
+    expect = step_property(Applies::a_plan_that_changes_no_team_changes_nothing);
+}
+
+// Reachable.
+
+model a_plan_names_the_team_that_is_there {
+    ..applies;
+    invariants = [];
+    step_properties = [Applies::no_plan_names_the_team_that_is_there];
+    expect = step_property(Applies::no_plan_names_the_team_that_is_there);
+}
+
+model a_plan_is_too_old {
+    ..applies;
+    invariants = [Applies::no_plan_is_too_old];
+    step_properties = [];
+    expect = invariant(Applies::no_plan_is_too_old);
+}
+
+model a_plan_is_refused_for_what_has_happened_since {
+    ..applies;
+    invariants = [];
+    step_properties = [Applies::no_plan_is_refused_for_what_has_happened_since];
+    expect = step_property(Applies::no_plan_is_refused_for_what_has_happened_since);
+}
+
+model a_plan_changes_leads_and_the_orchestrator {
+    ..applies;
+    invariants = [];
+    step_properties = [Applies::no_plan_changes_leads_and_the_orchestrator];
+    expect = step_property(Applies::no_plan_changes_leads_and_the_orchestrator);
+}
+
+// After a rollback.
+model a_team_is_there_in_the_first_release {
+    ..applies;
+    invariants = [Applies::no_team_is_there_in_the_first_release];
+    step_properties = [];
+    expect = invariant(Applies::no_team_is_there_in_the_first_release);
+}
+
+model an_archived_project_loses_its_team_in_the_first_release {
+    ..applies;
+    invariants = [];
+    step_properties = [Applies::no_archived_project_loses_its_team_in_the_first_release];
+    expect = step_property(Applies::no_archived_project_loses_its_team_in_the_first_release);
+}
+
+// A finite L1 replay of the API with creation disabled. The driver seeds each stored team,
+// issues real account commands, and compares the returned decision and resulting state.
+struct TeamApi {
+    phase: 0..=8,
+    sound: Bool,
+}
+
+impl TeamApi {
+    action init() -> TeamApi { TeamApi { phase: 0, sound: true } }
+    action digest_and_disabled(self) -> TeamApi {
+        require self.phase == 0;
+        TeamApi { phase: 1, sound: true }
+    }
+    action rejects_stale_plans(self) -> TeamApi {
+        require self.phase == 1;
+        TeamApi { phase: 2, sound: true }
+    }
+    action same_plan_is_noop(self) -> TeamApi {
+        require self.phase == 2;
+        TeamApi { phase: 3, sound: true }
+    }
+    action holder_can_change_under_a_plan(self) -> TeamApi {
+        require self.phase == 3;
+        TeamApi { phase: 4, sound: true }
+    }
+    action removes_archived_atomically(self) -> TeamApi {
+        require self.phase == 4;
+        TeamApi { phase: 5, sound: true }
+    }
+    action restores_last_orchestrator(self) -> TeamApi {
+        require self.phase == 5;
+        TeamApi { phase: 6, sound: true }
+    }
+    action does_not_redirect_an_attempt(self) -> TeamApi {
+        require self.phase == 6;
+        TeamApi { phase: 7, sound: true }
+    }
+    action role_api_obeys_stored_team(self) -> TeamApi {
+        require self.phase == 7;
+        TeamApi { phase: 8, sound: true }
+    }
+
+    action next(self) -> TeamApi {
+        any {
+            self.digest_and_disabled(),
+            self.rejects_stale_plans(),
+            self.same_plan_is_noop(),
+            self.holder_can_change_under_a_plan(),
+            self.removes_archived_atomically(),
+            self.restores_last_orchestrator(),
+            self.does_not_redirect_an_attempt(),
+            self.role_api_obeys_stored_team(),
+        }
+    }
+
+    fn keeps_the_plan_contract(self) -> Bool { self.sound }
+}
+
+model team_api_l1 {
+    ..applies;
+    symmetry = [];
+    step_properties = [];
+    init = TeamApi::init;
+    next = TeamApi::next;
+    invariants = [TeamApi::keeps_the_plan_contract];
+    deadlock = false;
+}
+
+test leads_l1_team_api {
+    model = team_api_l1;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/team-plans-driver.mjs";
+    seeds = 1;
+    steps = 8;
+    coverage = strict;
+    expect = ok;
+}
+
+test leads_l1_stale_removal_accepted {
+    ..leads_l1_team_api;
+    args = ["stale_removal_accepted"];
+    expect = diverges;
+}
+
+test leads_l1_refusal_writes_last_holders {
+    ..leads_l1_team_api;
+    args = ["refusal_writes_last_holders"];
+    expect = diverges;
+}
+
+test leads_l1_removal_loses_suspended_orchestrator {
+    ..leads_l1_team_api;
+    args = ["removal_loses_suspended_orchestrator"];
+    expect = diverges;
+}
+
+test leads_l1_removal_ignores_pending_prompt {
+    ..leads_l1_team_api;
+    args = ["removal_ignores_pending_prompt"];
+    expect = diverges;
+}
+
+test leads_l1_removal_changes_attempt_tab {
+    ..leads_l1_team_api;
+    args = ["removal_changes_attempt_tab"];
+    expect = diverges;
+}
+
+
+// Replay the rollback checks separately so each guarantees an observed contract.
+struct TeamRollback {
+    phase: 0..=5,
+    authority: Bool,
+    newest_attempt: Bool,
+    no_self_signal: Bool,
+    event_union: Bool,
+    compatible_expiry: Bool,
+}
+
+impl TeamRollback {
+    action init() -> TeamRollback {
+        TeamRollback { phase: 0, authority: false, newest_attempt: false, no_self_signal: false, event_union: false, compatible_expiry: false }
+    }
+    action rollback_checks_current_authority(self) -> TeamRollback {
+        require self.phase == 0;
+        TeamRollback { ..self, phase: 1, authority: true }
+    }
+    action rollback_keeps_newest_attempt(self) -> TeamRollback {
+        require self.phase == 1;
+        TeamRollback { ..self, phase: 2, newest_attempt: true }
+    }
+    action rollback_drops_self_signal(self) -> TeamRollback {
+        require self.phase == 2;
+        TeamRollback { ..self, phase: 3, no_self_signal: true }
+    }
+    action rollback_coalesces_supervisions(self) -> TeamRollback {
+        require self.phase == 3;
+        TeamRollback { ..self, phase: 4, event_union: true }
+    }
+    action rollback_preserves_compatible_expiry(self) -> TeamRollback {
+        require self.phase == 4;
+        TeamRollback { ..self, phase: 5, compatible_expiry: true }
+    }
+    action next(self) -> TeamRollback {
+        any {
+            self.rollback_checks_current_authority(),
+            self.rollback_keeps_newest_attempt(),
+            self.rollback_drops_self_signal(),
+            self.rollback_coalesces_supervisions(),
+            self.rollback_preserves_compatible_expiry(),
+        }
+    }
+    fn verified_authority(self) -> Bool { self.phase < 1 || self.authority }
+    fn most_recent_attempt(self) -> Bool { self.phase < 2 || self.newest_attempt }
+    fn only_other_workers_signal(self) -> Bool { self.phase < 3 || self.no_self_signal }
+    fn keeps_future_completions(self) -> Bool { self.phase < 4 || self.event_union }
+    fn expires_only_together(self) -> Bool { self.phase < 5 || self.compatible_expiry }
+}
+
+model team_rollback_l1 {
+    ..applies;
+    symmetry = [];
+    step_properties = [];
+    init = TeamRollback::init;
+    next = TeamRollback::next;
+    invariants = [TeamRollback::verified_authority, TeamRollback::most_recent_attempt,
+        TeamRollback::only_other_workers_signal, TeamRollback::keeps_future_completions, TeamRollback::expires_only_together];
+    deadlock = false;
+}
+
+test leads_l1_rollback {
+    model = team_rollback_l1;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/team-plans-driver.mjs";
+    args = ["rollback"];
+    seeds = 1;
+    steps = 5;
+    coverage = strict;
+    expect = ok;
+}
+
+test leads_l1_rollback_skips_authority {
+    ..leads_l1_rollback;
+    args = ["rollback_skips_authority"];
+    expect = diverges;
+}
+test leads_l1_rollback_orders_by_busy {
+    ..leads_l1_rollback;
+    args = ["rollback_orders_by_busy"];
+    expect = diverges;
+}
+test leads_l1_rollback_keeps_self_signal {
+    ..leads_l1_rollback;
+    args = ["rollback_keeps_self_signal"];
+    expect = diverges;
+}
+test leads_l1_rollback_keeps_split_supervisions {
+    ..leads_l1_rollback;
+    args = ["rollback_keeps_split_supervisions"];
+    expect = diverges;
+}
+test leads_l1_rollback_expires_either_once {
+    ..leads_l1_rollback;
+    args = ["rollback_expires_either_once"];
+    expect = diverges;
+}
+
+// Run the same policy through MCP, viewer and the host WebSocket.
+struct TeamRemovalWorker {
+    phase: 0..=2,
+    token_and_viewer: Bool,
+    verified_tab: Bool,
+}
+
+impl TeamRemovalWorker {
+    action init() -> TeamRemovalWorker {
+        TeamRemovalWorker { phase: 0, token_and_viewer: false, verified_tab: false }
+    }
+    action token_and_viewer(self) -> TeamRemovalWorker {
+        require self.phase == 0;
+        TeamRemovalWorker { ..self, phase: 1, token_and_viewer: true }
+    }
+    action verified_tab(self) -> TeamRemovalWorker {
+        require self.phase == 1;
+        TeamRemovalWorker { ..self, phase: 2, verified_tab: true }
+    }
+    action next(self) -> TeamRemovalWorker { any { self.token_and_viewer(), self.verified_tab() } }
+    fn checks_mcp_authority(self) -> Bool { self.phase < 1 || self.token_and_viewer }
+    fn checks_current_tab(self) -> Bool { self.phase < 2 || self.verified_tab }
+}
+
+model team_removal_worker_l1 {
+    ..applies;
+    symmetry = [];
+    step_properties = [];
+    init = TeamRemovalWorker::init;
+    next = TeamRemovalWorker::next;
+    invariants = [TeamRemovalWorker::checks_mcp_authority, TeamRemovalWorker::checks_current_tab];
+    deadlock = false;
+}
+
+test leads_l1_worker_rollback {
+    model = team_removal_worker_l1;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-worker/drive/team-removal.mjs";
+    seeds = 1;
+    steps = 2;
+    coverage = strict;
+    expect = ok;
+}
+
+test leads_l1_worker_missing_wire_route {
+    ..leads_l1_worker_rollback;
+    args = ["missing_wire_route"];
+    expect = diverges;
+}

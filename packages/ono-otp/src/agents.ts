@@ -3,7 +3,7 @@ import type {
   Command, Commands, HostCommand, MonitorOptions, Opening, Placement, Project, Requested, Session, Signal,
 } from "./contract";
 import { assignmentFor } from "#otp/assignment";
-import { holderOf, ORCHESTRATOR, storedFor } from "#otp/holders";
+import { holderOf, isLead, ORCHESTRATOR, rolesStoredFor, storedFor } from "#otp/holders";
 import { labelOf } from "#otp/label";
 import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Sent, type Target } from "#otp/draft";
 import { archiveEnded, erase, requestStop, settleDeletes, understands } from "#otp/host";
@@ -178,6 +178,9 @@ export function remove(draft: Draft, request: Extract<Command, { name: "agents_d
   }
   // Also while its role is suspended with the project: it has it again when that comes back.
   const project = draft.next.projects.get(session.assignment.projectId ?? "");
+  if (project && rolesStoredFor(project, agentId).some(role => isLead(project, role))) {
+    return invalid("agentId", "Hand over this session's lead role before deleting it.");
+  }
   if (project && storedFor(project, ORCHESTRATOR) === agentId) {
     return { code: "orchestrator_protected", session: agentId, ...(project.archived && { suspended: true as const }) };
   }

@@ -25,25 +25,30 @@ export type Roles = {
   readonly last: ReadonlyMap<string, string>;
 };
 
-export const storedIn = ({ orchestrator, roleBindings, lastHolders }: Project): Roles => ({
-  held: new Map([
-    ...(orchestrator === "vacant" ? [] : [[ORCHESTRATOR, orchestrator.session] as const]),
-    ...Object.entries(roleBindings ?? {}),
-  ]),
-  last: new Map(Object.entries(lastHolders ?? {})),
-});
+export const isLead = (project: Project, role: string): boolean =>
+  project.team !== undefined && Object.hasOwn(project.team.leads, role);
+
+export function storedIn({ orchestrator, roleBindings, lastHolders, team }: Project): Roles {
+  const bindings = new Map(Object.entries(roleBindings ?? {}));
+  const last = new Map(Object.entries(lastHolders ?? {}));
+  const holder = team ? bindings.get(team.orchestrator) : orchestrator === "vacant" ? undefined : orchestrator.session;
+  const held = holder === undefined ? bindings : new Map([[ORCHESTRATOR, holder], ...bindings]);
+  if (team) last.delete(ORCHESTRATOR);
+  return { held, last };
+}
 
 /** Without an empty field, as in a project that never had a custom role. */
 export function withRoles(project: Project, { held, last }: Roles): Project {
   const { roleBindings: _bindings, lastHolders: _last, ...rest } = project;
-  const orchestrator = held.get(ORCHESTRATOR);
+  const orchestrator = held.get(project.team?.orchestrator ?? ORCHESTRATOR);
+  const previous = [...last].filter(([role]) => !project.team || role !== ORCHESTRATOR);
   const bindings = [...held].filter(([role]) => role !== ORCHESTRATOR);
   return {
     ...rest,
     orchestrator: orchestrator === undefined ? "vacant" : { session: orchestrator },
     vacancyReason: orchestrator === undefined ? project.vacancyReason : null,
     ...(bindings.length > 0 && { roleBindings: Object.fromEntries(bindings) }),
-    ...(last.size > 0 && { lastHolders: Object.fromEntries(last) }),
+    ...(previous.length > 0 && { lastHolders: Object.fromEntries(previous) }),
   };
 }
 
@@ -53,8 +58,9 @@ const drop = (from: ReadonlyMap<string, string>, isGone: (role: string, session:
 /** Whoever has it now, the last holder is forgotten. */
 export function given(project: Project, roles: readonly string[], session: string): Project {
   const { held, last } = storedIn(project);
+  const names = roles.map(role => role === ORCHESTRATOR ? project.team?.orchestrator ?? role : role);
   return withRoles(project, {
-    held: new Map([...held, ...roles.map(role => [role, session] as const)]), last: drop(last, role => roles.includes(role)),
+    held: new Map([...held, ...names.map(role => [role, session] as const)]), last: drop(last, role => names.includes(role)),
   });
 }
 

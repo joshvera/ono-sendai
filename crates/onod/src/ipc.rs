@@ -45,6 +45,7 @@ pub struct RoleChange {
 pub enum RoleTool {
     ProjectsOrchestrate,
     ProjectsRole,
+    ProjectsTeamSet,
     ProjectsMove,
     ProjectsCreate,
     ProjectsUpdate,
@@ -506,6 +507,7 @@ mod tests {
         for name in [
             "projects_orchestrate",
             "projects_role",
+            "projects_team_set",
             "projects_move",
             "projects_create",
             "projects_update",

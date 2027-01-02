@@ -2,12 +2,13 @@ import { needsTab } from "#otp/parking";
 import type { Commands, Project, State } from "./contract";
 import { ASSIGNMENT_LIMIT, assignmentFor, fitsFor, fitsShared, isValidRoleName } from "#otp/assignment";
 import { invalid, nameKey, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
-import { cleared, given, holderOf, isDefined, ORCHESTRATOR, rolesStoredFor, storedFor, storedIn, suspension } from "#otp/holders";
+import { cleared, given, holderOf, isDefined, isLead, ORCHESTRATOR, rolesStoredFor, storedFor, storedIn, suspension } from "#otp/holders";
 import { releaseMisdirected } from "#otp/mailbox";
 import { needsRole } from "#otp/inbox";
 import { checkChange, checkRemoval } from "#otp/role-changes";
-import { beginsToRead, promote, setProject, strip, superviseByRole, tell, unsupervise } from "#otp/roles";
+import { beginsToRead, promote, setProject, strip, superviseByRole, takesLead, tell, unsupervise } from "#otp/roles";
 import * as timers from "#otp/timers";
+import { checkLead } from "#otp/teams";
 
 type Args<K extends keyof Commands> = Commands[K]["args"];
 
@@ -55,9 +56,9 @@ function checkText(state: State, project: Project): Refusal {
 const named = (roles: readonly string[]) => roles.map(role => `"${role}"`).join(", ");
 
 /** Before a session is given a role. What it has already counts, also the orchestrator's text in place of that for workers. */
-function checkRoom(project: Project, role: string, session: string): Refusal {
+function checkRoom(project: Project, role: string, session: string, lead?: string): Refusal {
   const has = rolesStoredFor(project, session);
-  if (fitsFor(project, [...has, role])) return undefined;
+  if (fitsFor(project, [...has, role, ...(lead === undefined ? [] : [lead])])) return undefined;
   return invalid("session",
     `Session ${session} has the role${has.length === 1 ? "" : "s"} ${named(has)}. With "${role}" as well, what it is told would not fit in ${ASSIGNMENT_LIMIT} characters. One of them has to go first, or a text has to become shorter.`);
 }
@@ -66,7 +67,7 @@ function checkRoom(project: Project, role: string, session: string): Refusal {
 function checkFormer(project: Project): Refusal {
   const former = storedFor(project, ORCHESTRATOR);
   if (former === null) return undefined;
-  const left = rolesStoredFor(project, former).filter(role => role !== ORCHESTRATOR);
+  const left = rolesStoredFor(project, former).filter(role => role !== ORCHESTRATOR && role !== project.team?.orchestrator);
   if (fitsFor(project, left)) return undefined;
   return invalid("session",
     `Session ${former} would become a worker with the role${left.length === 1 ? "" : "s"} ${named(left)}, and what it is told would not fit in ${ASSIGNMENT_LIMIT} characters. One of them has to go first, or a text has to become shorter. If that session does not answer any more, end it.`);
@@ -86,6 +87,7 @@ function applyRolePatch(
         `Role "${role}" must match /^[a-z][a-z0-9_-]{0,31}$/ and cannot be "orchestrator" or "worker".`);
     }
     if (value === null || value === "") {
+      if (isLead(project, role)) return invalid("workerRoles", 'Role "' + role + '" is a lead of this team.');
       const tasks = needsRole(state, project.id, role);
       if (tasks.length > 0) return invalid("workerRoles", `Role "${role}" is needed by open tasks: ${tasks.join(", ")}.`);
       const holder = storedFor(project, role);
@@ -106,6 +108,7 @@ function applyRolePatch(
 
 export function create(draft: Draft, args: Args<"projects_create">): Refusal {
   const { revision, sessions = [], workerRoles: rolePatch, ...fields } = args;
+  if ("team" in fields) return invalid("team", "Use projects_team_set to set a team.");
   if ("parkWhenDone" in fields || "parkAfterMinutes" in fields) return invalid("parkWhenDone", "Parking is not available yet.");
   const revRefusal = checkRevision(draft, revision);
   if (revRefusal) return revRefusal;
@@ -123,6 +126,7 @@ export function create(draft: Draft, args: Args<"projects_create">): Refusal {
 
 export function update(draft: Draft, args: Args<"projects_update">): Refusal {
   const { revision, projectId, workerRoles: rolePatch, ...fields } = args;
+  if ("team" in fields) return invalid("team", "Use projects_team_set to set a team.");
   const old = draft.next.projects.get(projectId);
   if (!old) return notFound("project", projectId);
   if ("parkWhenDone" in fields || "parkAfterMinutes" in fields) return invalid("parkWhenDone", "Parking is not available yet.");
@@ -217,7 +221,9 @@ export function orchestrate(draft: Draft, args: Args<"projects_orchestrate">): R
   const member = session.assignment.projectId;
   if (member !== projectId && mode === "promote") return { code: "not_a_member" };
   if (member !== projectId && member !== null) return { code: "session_in_other_project" };
-  const tooLong = checkRoom(project, ORCHESTRATOR, id) ?? checkFormer(project);
+  const lead = project.team?.orchestrator;
+  const tooLong = (lead === undefined ? undefined : checkLead(project, lead, id))
+    ?? checkRoom(project, ORCHESTRATOR, id, lead) ?? checkFormer(project);
   if (tooLong) return tooLong;
   if (member !== projectId) {
     const refused = refile(draft, [id], projectId);
@@ -253,8 +259,10 @@ export function assignRole(draft: Draft, args: Args<"projects_role">): Refusal {
     return invalid("expectedSession",
       `Role "${role}" is bound to ${current ?? "no session"}, not ${expectedSession ?? "no session"}.${why}`);
   }
+  const runsProject = project.team?.orchestrator === role;
   let next: Project;
   if (targetId === null) {
+    if (runsProject) return invalid("session", "The orchestrator's lead can be handed over, but cannot be unassigned.");
     // Also of a vacant role: then nobody is to get it back.
     next = cleared(project, role);
     if (stored === null && !storedIn(project).last.has(role)) return undefined;
@@ -264,13 +272,23 @@ export function assignRole(draft: Draft, args: Args<"projects_role">): Refusal {
     if (session.ended || session.archived) return { code: "session_ended", session: targetId };
     if (session.assignment.projectId !== projectId) return { code: "not_a_member" };
     if (current === targetId) return undefined;
-    const tooLong = checkRoom(project, role, targetId);
+    const tooLong = checkLead(project, role, targetId)
+      ?? (runsProject ? checkRoom(project, ORCHESTRATOR, targetId, role) ?? checkFormer(project) : checkRoom(project, role, targetId));
     if (tooLong) return tooLong;
+    if (runsProject) {
+      promote(draft, projectId, targetId);
+      draft.next.revision += 1;
+      return undefined;
+    }
+    if (isLead(project, role)) takesLead(draft, projectId, targetId);
     next = given(project, [role], targetId);
   }
   setProject(draft, next);
   if (targetId !== null) tell(draft, targetId);
-  if (stored !== null) tell(draft, stored);
+  if (stored !== null) {
+    if (isLead(project, role)) superviseByRole(draft, stored, projectId);
+    tell(draft, stored);
+  }
   draft.next.revision += 1;
   return undefined;
 }

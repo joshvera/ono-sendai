@@ -24,8 +24,12 @@ async function sessionAddress(account: Account, session: string): Promise<string
 
 async function supervisorOf(account: Account, { target }: Supervision): Promise<string> {
   if ("session" in target) return sessionAddress(account, target.session);
-  const { project: { orchestrator } } = await account.query("projects_get", { projectId: target.orchestratorOf });
-  return orchestrator === "vacant" ? "vacant" : sessionAddress(account, orchestrator.session);
+  const { project } = await account.query("projects_get", {
+    projectId: "leadOf" in target ? target.leadOf : target.orchestratorOf,
+  });
+  const holder = "leadOf" in target ? project.roleBindings?.[target.lead]
+    : project.orchestrator === "vacant" ? undefined : project.orchestrator.session;
+  return holder === undefined ? "vacant" : sessionAddress(account, holder);
 }
 
 export async function wireSupervision(account: Account, supervision: Supervision) {
