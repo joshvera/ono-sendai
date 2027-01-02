@@ -1,0 +1,97 @@
+// RFD 0021 §6. The release transitions are explored in specs/shared-roles.spock.
+// Under First the same rows remain readable. Only Today needs this diagnostic.
+struct Downgrade {
+    absent: Bool, empty: Bool, combined: Bool, populated: Bool, task: Bool, rights: Bool,
+    archive: Bool, team: Bool, linked: Bool, back: Bool, pending: 0..=2, settled: Bool,
+}
+
+impl Downgrade {
+    action init() -> Downgrade {
+        Downgrade { absent: false, empty: false, combined: false, populated: false, task: false,
+            rights: false, archive: false, team: false, linked: false, back: false, pending: 0, settled: false }
+    }
+    action legacy(self) -> Downgrade {
+        require !self.absent;
+        Downgrade { ..self, absent: true }
+    }
+    action limits(self) -> Downgrade {
+        require self.absent && !self.empty;
+        Downgrade { ..self, empty: true, combined: true }
+    }
+    action addresses(self) -> Downgrade {
+        require self.empty && !self.populated;
+        Downgrade { ..self, populated: true, task: true, rights: true, archive: true, team: true }
+    }
+    action disconnected(self) -> Downgrade {
+        require self.populated && !self.linked;
+        Downgrade { ..self, linked: true, pending: 2 }
+    }
+    action reconverge(self) -> Downgrade {
+        require self.linked && !self.back;
+        Downgrade { ..self, back: true }
+    }
+    action confirm_holder(self) -> Downgrade {
+        require self.back && self.pending == 2;
+        Downgrade { ..self, pending: 1 }
+    }
+    action settle(self) -> Downgrade {
+        require self.back && self.pending == 1;
+        Downgrade { ..self, pending: 0, settled: true }
+    }
+    action next(self) -> Downgrade {
+        any { self.legacy(), self.limits(), self.addresses(), self.disconnected(), self.reconverge(), self.confirm_holder(), self.settle() }
+    }
+    fn all_addresses_count(self) -> Bool {
+        !self.populated || (self.task && self.rights && self.archive && self.team)
+    }
+    fn reconvergence_is_not_settlement(self) -> Bool { !self.linked || self.settled || self.pending > 0 }
+}
+
+model shared_role_downgrade {
+    init = Downgrade::init;
+    next = Downgrade::next;
+    invariants = [Downgrade::all_addresses_count, Downgrade::reconvergence_is_not_settlement];
+    deadlock = false;
+}
+
+test downgrade_worker {
+    model = shared_role_downgrade;
+    mode = drive;
+    runtime = node;
+    entry = "drive/shared-role-downgrade.mjs";
+    seeds = 1;
+    steps = 7;
+    coverage = strict;
+    shrink = false;
+    expect = ok;
+}
+
+test downgrade_omit_task {
+    ..downgrade_worker;
+    args = ["omit_task"];
+    expect = diverges;
+}
+
+test downgrade_omit_archive {
+    ..downgrade_worker;
+    args = ["omit_archive"];
+    expect = diverges;
+}
+
+test downgrade_omit_team {
+    ..downgrade_worker;
+    args = ["omit_team"];
+    expect = diverges;
+}
+
+test downgrade_omit_resume {
+    ..downgrade_worker;
+    args = ["omit_resume"];
+    expect = diverges;
+}
+
+test downgrade_new_limit {
+    ..downgrade_worker;
+    args = ["new_limit"];
+    expect = diverges;
+}

@@ -1,0 +1,105 @@
+// RFD 0021 §§3,5,7. Replay paired accounts, one read-only and one admitting
+// the corresponding operation. specs/shared-roles.spock explores the transitions.
+struct Preflight {
+    exact: Bool, oversized: Bool, mixed: Bool, deferred: Bool, history: Bool, team: Bool, empty: Bool,
+}
+
+impl Preflight {
+    action init() -> Preflight {
+        Preflight { exact: false, oversized: false, mixed: false, deferred: false, history: false, team: false, empty: false }
+    }
+    action exact(self) -> Preflight {
+        require !self.exact;
+        Preflight { ..self, exact: true }
+    }
+    action oversized(self) -> Preflight {
+        require self.exact && !self.oversized;
+        Preflight { ..self, oversized: true }
+    }
+    action mixed(self) -> Preflight {
+        require self.oversized && !self.mixed;
+        Preflight { ..self, mixed: true }
+    }
+    action deferred(self) -> Preflight {
+        require self.mixed && !self.deferred;
+        Preflight { ..self, deferred: true }
+    }
+    action history(self) -> Preflight {
+        require self.deferred && !self.history;
+        Preflight { ..self, history: true }
+    }
+    action team(self) -> Preflight {
+        require self.history && !self.team;
+        Preflight { ..self, team: true }
+    }
+    action empty(self) -> Preflight {
+        require self.team && !self.empty;
+        Preflight { ..self, empty: true }
+    }
+    action next(self) -> Preflight {
+        any { self.exact(), self.oversized(), self.mixed(), self.deferred(), self.history(), self.team(), self.empty() }
+    }
+    fn separate_limits(self) -> Bool { !self.mixed || (self.exact && self.oversized) }
+    fn separate_returns(self) -> Bool { !self.history || self.deferred }
+}
+
+model shared_role_preflight {
+    init = Preflight::init;
+    next = Preflight::next;
+    invariants = [Preflight::separate_limits, Preflight::separate_returns];
+    deadlock = false;
+}
+
+test preflight_worker {
+    model = shared_role_preflight;
+    mode = drive;
+    runtime = node;
+    entry = "drive/shared-role-preflight.mjs";
+    seeds = 1;
+    steps = 7;
+    coverage = strict;
+    shrink = false;
+    expect = ok;
+}
+
+test preflight_archive_active {
+    ..preflight_worker;
+    args = ["archive_active"];
+    expect = diverges;
+}
+
+test preflight_skip_suspended {
+    ..preflight_worker;
+    args = ["skip_suspended"];
+    expect = diverges;
+}
+
+test preflight_skip_work {
+    ..preflight_worker;
+    args = ["skip_work"];
+    expect = diverges;
+}
+
+test preflight_skip_last {
+    ..preflight_worker;
+    args = ["skip_last"];
+    expect = diverges;
+}
+
+test preflight_empty_absent {
+    ..preflight_worker;
+    args = ["empty_absent"];
+    expect = diverges;
+}
+
+test preflight_raw_size {
+    ..preflight_worker;
+    args = ["raw_size"];
+    expect = diverges;
+}
+
+test preflight_history_blocks {
+    ..preflight_worker;
+    args = ["history_blocks"];
+    expect = diverges;
+}
