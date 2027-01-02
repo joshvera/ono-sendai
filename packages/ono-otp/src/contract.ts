@@ -83,6 +83,8 @@ export type Report = Said & { turn: string; at: number };
 export type Said = { state: ReportState; summary: string };
 
 export type Session = {
+  // A job, independent of inbox ownership or membership of a lead's team (RFD 0021).
+  worksAs?: string;
   belongs?: { project: string; lead: string };
   createdAt: number;
   id: string;
@@ -260,6 +262,8 @@ export type CancelResult =
   | { status: "stop"; stop: Stop; result: StopResult };
 
 export type State = {
+  // Absent until the first account role. Removing the last one leaves an empty map.
+  readonly roles?: ReadonlyMap<string, { text: string }>;
   readonly recordHeads: ReadonlyMap<string, SavedHead>;
   readonly inbox: ReadonlyMap<string, Entry>;
   readonly inboxHints: ReadonlyMap<string, Hint>;

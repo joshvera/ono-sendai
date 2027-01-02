@@ -109,6 +109,12 @@ export const rolesLastOf = (project: Project | undefined, session: string): read
 export const isDefined = ({ workerRoles }: Project, role: string): boolean =>
   role === ORCHESTRATOR || Object.hasOwn(workerRoles ?? {}, role);
 
+/** Local definitions replace account text, even for somebody who only works as the role. */
+export function roleText({ workerRoles }: Pick<Project, "workerRoles">, role: string, roles?: State["roles"]): string | undefined {
+  if (workerRoles && Object.hasOwn(workerRoles, role)) return workerRoles[role];
+  return roles?.get(role)?.text;
+}
+
 // ─── Who holds it ────────────────────────────────────────────────────────────
 
 /** Why nobody holds a role of this project that this session was given, or null if it is not suspended. */

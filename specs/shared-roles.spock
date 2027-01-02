@@ -1,0 +1,3461 @@
+// RFD 0021: the text of a role belongs to the account, and a project's three texts to the project. An agent is told both.
+// Design: docs/rfds/RFD0021-shared-roles.md, sections 2 to 7.
+//
+// `Account` is what `ono-otp` stores, and what it told each session last. `Today` is the code at 892bf5c, `First` the release that knows all of this
+// and refuses to store it, and `Second` the one that stores it. `begun` says that the account has had a role, so that the new limits hold.
+//
+// Lengths are in thousands of characters. What a session is told is counted as it is, with the contract that `onod` adds:
+// - `HOOK` is what Claude Code takes from a hook (10,000), without what `onod` puts around it.
+// - `OF_A_PROJECT` is for the shared text and that for the orchestrator, or for the shared one and that for workers. Each project has all three.
+// - `OF_THE_ROLES` is for all that one session is told because of its roles.
+// - `OF_TODAY` is for all of that together, until the account has a role. The contract is beside it.
+//
+// A rule is what the RFD asks of the code. `WITHOUT` breaks one of them, for the control that has its name. "As an earlier text had it" shows why the
+// RFD says now what it says.
+//
+// `ono restart` is two steps: it closes the tab, and it opens the conversation again. Anything can happen between them. `closed` stands for the note in
+// which `onod` keeps what it has closed for that, and `ono-otp` stores nothing of it.
+//
+// Left to drives: how the texts are put together, names, headings and JSON in the lengths, a blank text, and that a session which holds a role and works
+// as it is told the text once (here it counts once). Also `projects_create`, `roles_list` and the wording of answers, adoption, the reports of RFD 0020,
+// whom `ono restart` asks and in which order it goes, and calls that do two of these steps at once. What is told
+// goes to `onod` as in `role-instructions.spock`. Parking and its effects on the worker limit and updates are checked in the spawned-role model. In place of mail there are tasks: both wait for whoever holds a role.
+//
+// Bounds: the two roles beside the orchestrator's, one or two projects, up to four sessions, and the texts that each model names. A session that has
+// ended, and that nobody can get anything back from, is forgotten and its name used again, so a chain of wakes has no bound. No model has everything.
+// The max model alone combines three sessions and two custom roles. No model combines two projects and two releases.
+// In the Atlas/Harbor example, Critic denotes eng. The max model uses it as an ordinary critic address.
+// A length unit is coarse. The contract costs one here. Drives must reserve the full 1,400 and check escaped JSON at the boundaries.
+// Tab failures retain the link until failure, erasure or genuine exit. This model stutters over readiness and retry delivery.
+// Conversation identity, mixed-version siblings and origin checks belong to the restart models.
+
+type Session;
+type Project;
+
+type Role =
+    | Orchestrator
+    | Research
+    | Critic
+
+type Release =
+    | Today
+    | First
+    | Second
+
+// 0 is none. 1 to 4 are as long as they say, and 5 to 8 are other texts as long as 1. Those are what two callers make of one: 5 has the change of
+// neither, 6 and 7 that of one, and 8 both.
+type Text = 0..=8;
+
+type Caller =
+    | One
+    | Other
+
+const HOOK: Int = 9;
+const OF_A_PROJECT: Int = 6;
+const OF_THE_ROLES: Int = 3;
+const OF_TODAY: Int = 8;
+const CONTRACT: Int = 1;
+
+fn long(t: Text) -> Int {
+    if t <= 4 { t } else { 1 }
+}
+
+// ─── Rules ───────────────────────────────────────────────────────────────────
+
+type Rule =
+    // Section 3
+    | ThePartsHaveTheirOwnLimits
+    | EachReaderCounts
+    | TheContractCounts
+    | WhatALeadIsToldBesideCounts
+    // Section 4: a change of a role
+    | AChangeLooksAtEveryProject
+    | AChangeLooksAtSuspendedHolders
+    | AChangeLooksAtLastHolders
+    | AChangeLooksAtWhoWorksAsIt
+    | AChangeIsToldInEveryProject
+    | AChangeIsToldToWhoWorksAsIt
+    | AChangeSaysWhatItWasMadeFrom
+    | WithoutADigestItOnlyCreates
+    | ARemovalSaysWhatItSaw
+    | ARemovalLooksAtEveryProject
+    | ARemovalLooksAtWhoWorksAsIt
+    | ARemovalLooksAtTasks
+    | ARemovalLooksAtTeams
+    | ARemovalForgetsLastHolders
+    | ARemovalLeavesOldTextsTheirLastHolders
+    | ARemovalLeavesWhoHasEndedItsRole
+    | AProjectWithAnOldTextDoesNotCount
+    | WhoeverWorksBesideAnOldTextCounts
+    | ASpawnedRoleIsTheAccounts
+    // Who has one
+    | GivingLooksAtWhatOneHolds
+    | GivingLooksAtWhatOneWorksAs
+    | WhoeverHoldsARoleHasLessRoomToWorkAsOne
+    | OneTextCountsOnce
+    | AnArchivedProjectTakesNothingFromWhoWorks
+    | WorkingNeedsAProjectThatIsNotArchived
+    | NobodyWorksAsALead
+    | WhoeverIsBeingDeletedKeepsItsRole
+    | WhoeverWorksInTheArchiveKeepsItsRole
+    | AWakeNeedsAProjectThatIsNotArchived
+    | AWakeKeepsTheRole
+    | AWakeLooksWhetherTheRoleIsThere
+    | AWakeLooksWhetherItIsALead
+    | AMoveKeepsTheRole
+    | AMoveLooksAtLeads
+    | AMoveOutOfAllProjectsEndsIt
+    | OnlyWhoeverHoldsARoleIsRestarted
+    | ARestartGivesTheOrchestratorsRoleFirst
+    | ARestartTakesNothingFromWhoeverIsAtWork
+    | ARestartGivesOnlyWhatFits
+    | ARestartGivesAllThatFits
+    | TheAddressIsTheHolders
+    | ATaskNeedsSomebody
+    // RFD 0020, as far as section 4 names it
+    | ARoleInUseBecomesNoLead
+    | ATeamLooksAtLengths
+    | ASpawnedRoleHasNoHolder
+    | ASpawnedRoleHasNoLastHolder
+    | AStartLooksAtTheMax
+    | AMoveLooksAtTheMax
+    | ARestartGoesAboveTheMax
+    | ALeadIsCountedWithoutAHolder
+    // Section 5
+    | AnOldTextWins
+    | TheFirstRoleLooksAtEachReader
+    | TheFirstRoleLooksAtOldTexts
+    | TheFirstRoleLooksAtHolders
+    | TheFirstRoleLooksAtLastHolders
+    | TheNewLimitsStay
+    | OldTextsAreOnlyRemoved
+    | ArchivesFreezeTeams
+    | ArchivesKeepBindings
+    | AnEmptyAddressCanBeCleared
+    | ArchivesBlockAwakeRestore
+    | WorkAllowsLeaving
+    | BindingsAllowArchive
+    | AnAwakeSessionCanRetry
+    | ProjectRepairsMayTakeSteps
+    | EveryArchivedReaderCounts
+    | FallbackMayTakeSteps
+    | FallbackUsesEffectiveText
+    | RemovingAnOldTextLooksAtTheHolder
+    | RemovingAnOldTextLooksAtWhoWorksAsIt
+    | RemovingAnOldTextLooksForTheAccounts
+    | RemovingAnOldTextIsTold
+    | AReturnLooksAtTheProject
+    | AReturnLooksAtTheRoles
+    | WhatComesBackIsTold
+    // Section 6
+    | TheFirstReleaseKnowsTheRoles
+    | TheFirstReleaseKnowsWhoWorksAsOne
+    | TheFirstReleaseCarriesItThroughAWake
+    | TheFirstReleaseStoresNothing
+    | AnUpdateTakesNoRole
+    | LeadSkipsWorkerInstructions
+    | MovesBreakTabFallback
+    | TheRunbookWaitsForResumes
+    | TheRunbookLooksAtTeams
+    | TheRunbookLooksAtTasks
+    | LeadsNeedAccountRoles
+    | TheRunbookLooksAtLengths
+    | TheRunbookLooksAtLastHolders
+    // Nothing in the code keeps this one.
+    | WhoeverGoesBackToTodayStaysThere
+
+const WITHOUT: Option<Rule>;
+
+fn keeps(rule: Rule) -> Bool {
+    WITHOUT != Some(rule)
+}
+
+// ─── Bounds ──────────────────────────────────────────────────────────────────
+
+const RELEASES: Set<Release>;
+const START: Release;
+const PROJECT_TEXTS: Set<Texts>;
+const ROLES: Set<Role>;
+const ROLE_TEXTS: Set<Text>;
+const OLD_TEXTS: Set<Text>;
+// Of `ROLES`, those that agents work as.
+const WORKED_AS: Set<Role>;
+const HAS_SUSPENSIONS: Bool;
+const HAS_TASKS: Bool;
+const HAS_TEAMS: Bool;
+// The `max` of each role that a team spawns.
+const MAX: Int;
+// Whether a session can be in no project.
+const HAS_NO_PROJECT: Bool;
+const TABS_CAN_FAIL: Bool;
+const CALLERS: Set<Caller>;
+
+type Status =
+    | NotYet
+    | Runs
+    // It is being deleted.
+    | Closing
+    | Ended
+
+type Duty =
+    | Lead
+    | Spawned
+
+struct Texts {
+    shared: Int,
+    orchestrator: Int,
+    workers: Int,
+}
+
+struct Told {
+    at: Project,
+    is_orchestrator: Bool,
+    shared: Int,
+    // Orchestrator or worker instructions. Zero for another lead.
+    own: Int,
+    texts: Map<Role, Text>,
+    // `onod` adds it.
+    contract: Bool,
+    // The other names in the team, for a lead.
+    list: Int,
+}
+
+struct Account {
+    release: Release,
+    begun: Bool,
+    roles: Map<Role, Text>,
+    project: Map<Project, Texts>,
+    // `Project.workerRoles`
+    old: Map<(Project, Role), Text>,
+    // As they are stored, also while they are suspended.
+    holder: Map<(Project, Role), Option<Session>>,
+    last: Map<(Project, Role), Option<Session>>,
+    status: Map<Session, Status>,
+    place: Map<Session, Option<Project>>,
+    // `resumedFrom`, while it says something.
+    follows: Map<Session, Option<Session>>,
+    // An open attempt cannot hand roles back once either endpoint has moved.
+    moved_links: Set<Session>,
+    // The note of `onod`: those whose tab `ono restart` has closed, until somebody opens the conversation again.
+    closed: Set<Session>,
+    // `Session.worksAs`
+    works: Map<Session, Option<Role>>,
+    team: Map<(Project, Role), Option<Duty>>,
+    archived: Set<Project>,
+    // The roles that an open task of the inbox needs.
+    tasks: Set<(Project, Role)>,
+    told: Map<Session, Option<Told>>,
+    // The digest that each caller has from `roles_list`.
+    seen: Map<Caller, Option<Text>>,
+    // Only to judge by: whose change was accepted, and nobody who knew of it has removed it.
+    kept: Set<Caller>,
+}
+
+// ─── What the texts have together ────────────────────────────────────────────
+
+fn part(t: Texts, of: Set<Role>) -> Int {
+    t.shared + (if Orchestrator in of { t.orchestrator } else { t.workers })
+}
+
+fn is_short(t: Texts) -> Bool {
+    part(t, {Orchestrator}) <= OF_A_PROJECT && part(t, {}) <= OF_A_PROJECT
+}
+
+// ─── Changes of one text by two callers ──────────────────────────────────────
+
+fn has_change(t: Text, c: Caller) -> Bool {
+    t == 8 || t == (if c == One { 6 } else { 7 })
+}
+
+fn with_change(t: Text, c: Caller) -> Text {
+    if has_change(t, if c == One { Other } else { One }) { 8 } else { if c == One { 6 } else { 7 } }
+}
+
+impl Account {
+    action init() -> Account {
+        any texts in PROJECT_TEXTS {
+            Account {
+                release: START,
+                begun: false,
+                roles: {r -> 0 for r: Role},
+                project: {p -> texts for p: Project},
+                old: {(p, r) -> 0 for p: Project, r: Role},
+                holder: {(p, r) -> None for p: Project, r: Role},
+                last: {(p, r) -> None for p: Project, r: Role},
+                status: {s -> NotYet for s: Session},
+                place: {s -> None for s: Session},
+                follows: {s -> None for s: Session},
+                moved_links: {},
+                closed: {},
+                works: {s -> None for s: Session},
+                team: {(p, r) -> None for p: Project, r: Role},
+                archived: {},
+                tasks: {},
+                told: {s -> None for s: Session},
+                seen: {c -> None for c: Caller},
+                kept: {},
+            }
+        }
+    }
+
+    // ─── What a session is told ──────────────────────────────────────────────
+
+    // Whether the limits of section 3 hold.
+    fn is_new(self) -> Bool {
+        self.release != Today && self.begun
+    }
+
+    // The one function that says whether a role exists there (0 if not) and what its text is.
+    fn text(self, p: Project, r: Role) -> Text {
+        let own = self.old[(p, r)];
+        let shared = if self.release == Today || self.release == First && !keeps(TheFirstReleaseKnowsTheRoles) { 0 } else { self.roles[r] };
+        if shared == 0 || own != 0 && keeps(AnOldTextWins) { own } else { shared }
+    }
+
+    fn is_open(self, s: Session) -> Bool {
+        self.status[s] == Runs || self.status[s] == Closing
+    }
+
+    // `rolesStoredFor`
+    fn stored(self, p: Project, s: Session) -> Set<Role> {
+        {r for r: Role if self.holder[(p, r)] == Some(s)}
+    }
+
+    // `rolesOf`: none while they are suspended.
+    fn held(self, p: Project, s: Session) -> Set<Role> {
+        if self.status[s] == Runs && !(p in self.archived) { self.stored(p, s) } else { {} }
+    }
+
+    // `rolesLastOf`
+    fn had(self, p: Project, s: Session) -> Set<Role> {
+        {r for r: Role if self.last[(p, r)] == Some(s)}
+    }
+
+    // Nothing suspends it: it is what the agent does, and no address. One that has ended does nothing.
+    fn worked(self, p: Project, s: Session) -> Set<Role> {
+        let is_known = self.release == Second || self.release == First && keeps(TheFirstReleaseKnowsWhoWorksAsOne);
+        let is_there = !(p in self.archived) || keeps(AnArchivedProjectTakesNothingFromWhoWorks);
+        {r for r: Role if is_known && is_there && self.works[s] == Some(r) && self.is_open(s) && self.place[s] == Some(p)}
+    }
+
+    fn leads(self, p: Project, of: Set<Role>) -> Bool {
+        exists r in of { self.team[(p, r)] == Some(Lead) }
+    }
+
+    // How long the list of a team is for one of its leads: the names of all others.
+    fn list(self, p: Project) -> Int {
+        {r for r: Role if self.team[(p, r)] != None}.len() - 1
+    }
+
+    fn assignment(self, s: Session) -> Option<Told> {
+        match self.place[s] {
+            None => None,
+            Some(p) => {
+                let has = self.held(p, s);
+                let its = has | self.worked(p, s);
+                Some(Told {
+                    at: p,
+                    is_orchestrator: Orchestrator in has,
+                    shared: self.project[p].shared,
+                    own: if Orchestrator in has { self.project[p].orchestrator }
+                        else if self.leads(p, has) && keeps(LeadSkipsWorkerInstructions) { 0 } else { self.project[p].workers },
+                    texts: {r -> if r in its { self.text(p, r) } else { 0 } for r: Role},
+                    contract: Orchestrator in has || self.leads(p, has),
+                    list: if self.leads(p, has) { self.list(p) } else { 0 },
+                })
+            },
+        }
+    }
+
+    // Whoever is not to hear of it keeps what they were told last.
+    fn tell(self, who: Set<Session>) -> Account {
+        Account {
+            ..self,
+            told: {s -> if !self.is_open(s) { None } else { if s in who { self.assignment(s) } else { self.told[s] } } for s: Session},
+        }
+    }
+
+    fn members(self, p: Project) -> Set<Session> {
+        {s for s: Session if self.place[s] == Some(p)}
+    }
+
+    // At the end of a step. A session that has ended is forgotten if nobody can get anything back from it. Waking it is starting another one.
+    fn done(self) -> Account {
+        let is_gone = fn(s: Session) {
+            self.status[s] == NotYet || self.status[s] == Ended && self.works[s] == None && !(s in self.closed && !self.has_successor(s))
+                && !(TABS_CAN_FAIL && self.has_successor(s))
+                && all p: Project { self.had(p, s) == {} }
+        };
+        Account {
+            ..self,
+            status: {s -> if is_gone(s) { NotYet } else { self.status[s] } for s: Session},
+            place: {s -> if is_gone(s) { None } else { self.place[s] } for s: Session},
+            closed: {s for s in self.closed if !is_gone(s) && (TABS_CAN_FAIL || !self.has_successor(s))},
+            moved_links: {s for s in self.moved_links if self.is_open(s)
+                && exists o: Session { self.follows[s] == Some(o) && !is_gone(o) }},
+            follows: {
+                s -> match self.follows[s] { None => None, Some(o) => if !self.is_open(s) || is_gone(o) { None } else { Some(o) } } for s: Session
+            },
+        }
+    }
+
+    // ─── What fits ───────────────────────────────────────────────────────────
+
+    fn length(self, p: Project, of: Set<Role>) -> Int {
+        (if Research in of { long(self.text(p, Research)) } else { 0 }) + (if Critic in of { long(self.text(p, Critic)) } else { 0 })
+    }
+
+    // All that a session with these roles is told because of them.
+    fn length_with_a_team(self, p: Project, of: Set<Role>) -> Int {
+        let leads = self.leads(p, of) && keeps(WhatALeadIsToldBesideCounts);
+        self.length(p, of) + (if leads || Orchestrator in of && keeps(TheContractCounts) { CONTRACT } else { 0 })
+            + (if leads { self.list(p) } else { 0 })
+    }
+
+    fn has_room(self, p: Project, its: Set<Role>) -> Bool {
+        if self.is_new() && keeps(ThePartsHaveTheirOwnLimits) {
+            self.length_with_a_team(p, its) <= OF_THE_ROLES
+        } else {
+            part(self.project[p], its) + self.length(p, its) <= OF_TODAY
+        }
+    }
+
+    // The roles of a session whose texts count together. One that has ended has only those that a restart gives back.
+    fn counted(self, p: Project, s: Session) -> Set<Role> {
+        self.stored(p, s) | self.had(p, s) | self.worked(p, s)
+    }
+
+    // `checkText` of today: each reader, each role beside the text for workers, and all that one session has.
+    fn is_as_today_wants_it(self, p: Project) -> Bool {
+        part(self.project[p], {Orchestrator}) <= OF_TODAY && part(self.project[p], {}) <= OF_TODAY
+            && (all r in ROLES { self.old[(p, r)] == 0 || part(self.project[p], {}) + long(self.old[(p, r)]) <= OF_TODAY })
+            && all s: Session { part(self.project[p], self.stored(p, s)) + self.length(p, self.stored(p, s)) <= OF_TODAY }
+    }
+
+    // A lead that nobody holds is counted as well, or it could be given to nobody.
+    fn lead_fits(self, p: Project, r: Role) -> Bool {
+        self.team[(p, r)] != Some(Lead) || self.has_room(p, {r}) || !keeps(ALeadIsCountedWithoutAHolder)
+    }
+
+    // Section 5: a project with everything in it, before the first role of the account and when it comes back from the archive.
+    fn roles_fit(self, p: Project) -> Bool {
+        (all r in ROLES { long(self.old[(p, r)]) <= OF_THE_ROLES && self.lead_fits(p, r) }) && all s: Session { self.has_room(p, self.stored(p, s) | self.worked(p, s)) }
+    }
+
+    fn is_ready(self, p: Project) -> Bool {
+        (if keeps(TheFirstRoleLooksAtEachReader) { is_short(self.project[p]) } else { part(self.project[p], {}) <= OF_A_PROJECT })
+            && (!keeps(TheFirstRoleLooksAtOldTexts) || all r in ROLES { long(self.old[(p, r)]) <= OF_THE_ROLES })
+            && all s: Session {
+                (!keeps(TheFirstRoleLooksAtHolders) || self.has_room(p, self.stored(p, s)))
+                    && (!keeps(TheFirstRoleLooksAtLastHolders) || self.has_room(p, self.had(p, s)))
+            }
+    }
+
+    // ─── Roles of the account ────────────────────────────────────────────────
+
+    // After a change of this role: nobody who is told its text, or can be told it without another check, has more than fits.
+    // Failed opens can combine historical roles that never had to fit together.
+    fn fits_or_recovers(self, before: Account, p: Project, s: Session, its: Set<Role>) -> Bool {
+        self.has_room(p, its) || self.status[s] == Ended && self.length_with_a_team(p, its) <= before.length_with_a_team(p, its)
+    }
+
+    fn leaves_room(self, before: Account, r: Role) -> Bool {
+        let fits = fn(p: Project) {
+            (self.old[(p, r)] != 0 || self.lead_fits(p, r)) && all s: Session {
+                let its = (if keeps(AChangeLooksAtSuspendedHolders) { self.stored(p, s) } else { self.held(p, s) })
+                    | (if keeps(AChangeLooksAtLastHolders) { self.had(p, s) } else { {} })
+                    | (if keeps(AChangeLooksAtWhoWorksAsIt) { self.worked(p, s) } else { {} });
+                !(r in its) || self.old[(p, r)] != 0 || self.fits_or_recovers(before, p, s, its)
+            }
+        };
+        if keeps(AChangeLooksAtEveryProject) { all p: Project { fits(p) } } else { exists p: Project { fits(p) } }
+    }
+
+    // `from` is the text whose digest the call has, and 0 without one.
+    fn can_set(self, r: Role, from: Text, t: Text) -> Bool {
+        let next = Account { ..self, begun: true, roles: self.roles.update(r, t) };
+        (self.release == Second || self.release == First && !keeps(TheFirstReleaseStoresNothing))
+            && t != 0 && long(t) <= OF_THE_ROLES && self.roles[r] == from
+            && if self.begun { next.leaves_room(self, r) } else { all p: Project { p in self.archived || next.is_ready(p) } }
+    }
+
+    fn with_role(self, r: Role, t: Text) -> Account {
+        let next = Account { ..self, begun: true, roles: self.roles.update(r, t) };
+        let holders = {s for s: Session if exists p: Project { r in next.held(p, s) }};
+        let workers = {s for s: Session if exists p: Project { r in next.worked(p, s) }};
+        let who = holders | (if keeps(AChangeIsToldToWhoWorksAsIt) { workers } else { {} });
+        // Or it stops at the first project.
+        next.tell(if keeps(AChangeIsToldInEveryProject) || who.len() <= 1 { who } else { {} })
+    }
+
+    // By somebody who has just read it.
+    action roles_set(self, r: Role, t: Text) -> Account {
+        require r in ROLES && t != self.roles[r] && self.can_set(r, self.roles[r], t);
+        self.with_role(r, t)
+    }
+
+    fn can_remove(self, r: Role, from: Text) -> Bool {
+        // Where an old text keeps the role, nobody loses it, but for a team that spawns it: whoever works as a role needs that of the account.
+        let is_free = fn(p: Project) {
+            self.old[(p, r)] != 0 && keeps(AProjectWithAnOldTextDoesNotCount)
+                    && self.team[(p, r)] != Some(Lead)
+                    && (self.team[(p, r)] != Some(Spawned) || !keeps(ASpawnedRoleIsTheAccounts))
+                || self.holder[(p, r)] == None && (!((p, r) in self.tasks) || !keeps(ARemovalLooksAtTasks))
+                && (self.team[(p, r)] == None || !keeps(ARemovalLooksAtTeams))
+        };
+        self.release != Today && from != 0 && self.roles[r] == from
+            && (if keeps(ARemovalLooksAtEveryProject) { all p: Project { is_free(p) } } else { exists p: Project { is_free(p) } })
+            && (!keeps(ARemovalLooksAtWhoWorksAsIt) || all s: Session {
+                !(self.is_open(s) && self.works[s] == Some(r))
+                    || !keeps(WhoeverWorksBesideAnOldTextCounts) && exists p: Project { self.place[s] == Some(p) && self.old[(p, r)] != 0 }
+            })
+    }
+
+    fn without_role(self, r: Role) -> Account {
+        let is_forgotten = fn(p: Project) {
+            keeps(ARemovalForgetsLastHolders) && (self.old[(p, r)] == 0 || !keeps(ARemovalLeavesOldTextsTheirLastHolders))
+        };
+        let roles = self.roles.update(r, 0);
+        Account {
+            ..self,
+            begun: keeps(TheNewLimitsStay) || exists o: Role { roles[o] != 0 },
+            roles,
+            last: {(p, o) -> if o == r && is_forgotten(p) { None } else { self.last[(p, o)] } for p: Project, o: Role},
+            // Whoever has ended keeps the name, and works as whatever role has it when somebody wakes it.
+            works: {
+                s -> if self.status[s] == Ended && self.works[s] == Some(r) && !keeps(ARemovalLeavesWhoHasEndedItsRole) { None } else { self.works[s] }
+                    for s: Session
+            },
+        }.done()
+    }
+
+    action roles_remove(self, r: Role) -> Account {
+        require r in ROLES && self.can_remove(r, self.roles[r]);
+        let next = self.without_role(r);
+        Account { ..next, kept: {} }
+    }
+
+    // ─── The same by two callers, who can have read it long ago ──────────────
+
+    action roles_list(self, c: Caller) -> Account {
+        require c in CALLERS && self.seen[c] != Some(self.roles[Research]);
+        Account { ..self, seen: self.seen.update(c, Some(self.roles[Research])) }
+    }
+
+    // It puts its own change into the text that it has read, or into the one that it begins with.
+    action caller_sets(self, c: Caller, has_digest: Bool) -> Account {
+        require c in CALLERS;
+        let read = match self.seen[c] { None => 0, Some(t) => t };
+        require has_digest ==> read != 0;
+        let base = if has_digest { read } else { 5 };
+        require !has_change(base, c);
+        let is_as_said = if has_digest { keeps(AChangeSaysWhatItWasMadeFrom) } else { keeps(WithoutADigestItOnlyCreates) };
+        let from = if is_as_said { if has_digest { read } else { 0 } } else { self.roles[Research] };
+        let t = with_change(base, c);
+        require self.can_set(Research, from, t);
+        let next = self.with_role(Research, t);
+        Account { ..next, kept: self.kept | {c} }
+    }
+
+    action caller_removes(self, c: Caller) -> Account {
+        require c in CALLERS;
+        require let Some(read) = self.seen[c];
+        require read != 0 && self.can_remove(Research, if keeps(ARemovalSaysWhatItSaw) { read } else { self.roles[Research] });
+        let next = self.without_role(Research);
+        Account { ..next, kept: {o for o in self.kept if !has_change(read, o)} }
+    }
+
+    // ─── Texts of a project ──────────────────────────────────────────────────
+
+    // A partial repair can only shorten fields contributing to an existing excess.
+    fn shortens_instructions(self, p: Project, t: Texts) -> Bool {
+        let before = self.project[p];
+        let orch = part(before, {Orchestrator}) > OF_A_PROJECT;
+        let worker = part(before, {}) > OF_A_PROJECT;
+        p in self.archived && (orch || worker) && keeps(ProjectRepairsMayTakeSteps)
+            && (t.shared <= before.shared)
+            && (t.orchestrator == before.orchestrator || orch && t.orchestrator < before.orchestrator)
+            && (!keeps(EveryArchivedReaderCounts) || t.workers == before.workers || worker && t.workers < before.workers)
+    }
+
+    // `projects_update` with any of the three, or the name.
+    action project_is_told(self, p: Project, t: Texts) -> Account {
+        require t != self.project[p];
+        let next = Account { ..self, project: self.project.update(p, t) };
+        require if !self.is_new() {
+            next.is_as_today_wants_it(p)
+        } else {
+            if !keeps(ThePartsHaveTheirOwnLimits) {
+                is_short(t) && all s: Session { next.has_room(p, next.counted(p, s)) }
+            } else {
+                if keeps(EachReaderCounts) { is_short(t) || self.shortens_instructions(p, t) } else { part(t, {}) <= OF_A_PROJECT }
+            }
+        };
+        next.tell(self.members(p))
+    }
+
+    // The compatibility release permits write-back. After activation the only in-place edits are archived repairs.
+    fn repairs(self, p: Project, r: Role, t: Text) -> Bool {
+        p in self.archived && long(t) < long(self.old[(p, r)])
+            && (long(self.old[(p, r)]) > OF_THE_ROLES || exists s: Session {
+                r in self.counted(p, s) && !self.has_room(p, self.counted(p, s))
+            })
+    }
+
+    action old_text_is_written(self, p: Project, r: Role, t: Text) -> Account {
+        require r in ROLES && t != 0 && t != self.old[(p, r)];
+        let next = Account { ..self, old: self.old.update((p, r), t) };
+        require if self.is_new() {
+            self.repairs(p, r, t) || (self.release == First || !keeps(OldTextsAreOnlyRemoved)) && long(t) <= OF_THE_ROLES && next.lead_fits(p, r)
+                && all s: Session { !(r in next.counted(p, s)) || next.has_room(p, next.counted(p, s)) }
+        } else {
+            next.is_as_today_wants_it(p)
+        };
+        next.tell(self.members(p))
+    }
+
+    // And with `null`, for one or both.
+    action old_texts_are_removed(self, p: Project, which: Set<Role>) -> Account {
+        require which != {} && all r in which { self.old[(p, r)] != 0 };
+        let next = Account { ..self, old: {(q, r) -> if q == p && r in which { 0 } else { self.old[(q, r)] } for q: Project, r: Role} };
+        let has_another = fn(r: Role) { self.release != Today && self.roles[r] != 0 };
+        require all r in which {
+            has_another(r) || !keeps(RemovingAnOldTextLooksForTheAccounts)
+                || self.holder[(p, r)] == None && !((p, r) in self.tasks)
+                    && self.team[(p, r)] == None
+        };
+        require !self.is_new() || all s: Session {
+            let its = (if keeps(RemovingAnOldTextLooksAtTheHolder) { next.stored(p, s) } else { {} }) | next.had(p, s)
+                | (if keeps(RemovingAnOldTextLooksAtWhoWorksAsIt) { next.worked(p, s) } else { {} });
+            !(exists r in its & which { has_another(r) }) || next.fits_or_recovers(self, p, s, its)
+                || p in self.archived && keeps(FallbackMayTakeSteps)
+                    && (!keeps(FallbackUsesEffectiveText) || next.length_with_a_team(p, its) < self.length_with_a_team(p, its))
+        };
+        require !self.is_new() || all r in which { !has_another(r) || next.lead_fits(p, r) };
+        Account { ..next, last: {(q, r) -> if q == p && r in which && !has_another(r) { None } else { self.last[(q, r)] } for q: Project, r: Role} }
+            .tell(if keeps(RemovingAnOldTextIsTold) { self.members(p) } else { {} })
+            .done()
+    }
+
+    // ─── Who holds a role ────────────────────────────────────────────────────
+
+    // `projects_role`, and `projects_orchestrate`, which also takes a session that is in no project.
+    action role_is_given(self, p: Project, r: Role, s: Session) -> Account {
+        require (r == Orchestrator || r in ROLES && self.text(p, r) != 0) && !(p in self.archived);
+        require self.status[s] == Runs && (self.place[s] == Some(p) || r == Orchestrator && self.place[s] == None);
+        require self.holder[(p, r)] != Some(s) && (self.team[(p, r)] != Some(Spawned) || !keeps(ASpawnedRoleHasNoHolder));
+        let its = {r} | (if keeps(GivingLooksAtWhatOneHolds) { self.stored(p, s) } else { {} })
+            | (if keeps(GivingLooksAtWhatOneWorksAs) { self.worked(p, s) } else { {} });
+        require !self.mixes_lead_and_spawned(p, {r}, self.worked(p, s));
+        require self.has_room(p, its);
+        // Or the text that it is told counts for each of the two.
+        require keeps(OneTextCountsOnce)
+            || self.length_with_a_team(p, {r} | self.stored(p, s)) + self.length_with_a_team(p, self.worked(p, s)) <= OF_THE_ROLES;
+        let former = {o for o: Session if self.holder[(p, r)] == Some(o)};
+        // `checkFormer`: it becomes a worker, whose text can be longer.
+        require self.is_new() || r != Orchestrator || all o in former { self.has_room(p, self.stored(p, o) - {Orchestrator}) };
+        Account {
+            ..self,
+            holder: self.holder.update((p, r), Some(s)),
+            last: self.last.update((p, r), None),
+            place: self.place.update(s, Some(p)),
+            // Giving a projectless successor the orchestrator address also changes membership.
+            moved_links: if TABS_CAN_FAIL && self.place[s] == None && self.follows[s] != None {
+                self.moved_links | {s}
+            } else { self.moved_links },
+        }.tell(former | {s}).done()
+    }
+
+    // `projects_role` with `session: null`
+    action role_is_taken(self, p: Project, r: Role) -> Account {
+        require r in ROLES && (!(p in self.archived) || !keeps(ArchivesKeepBindings)) && self.text(p, r) != 0;
+        require self.holder[(p, r)] != None || keeps(AnEmptyAddressCanBeCleared) && self.last[(p, r)] != None;
+        let former = {o for o: Session if self.holder[(p, r)] == Some(o)};
+        Account { ..self, holder: self.holder.update((p, r), None), last: self.last.update((p, r), None) }.tell(former).done()
+    }
+
+    // ─── Sessions ────────────────────────────────────────────────────────────
+
+    fn starts_in(self, s: Session, to: Option<Project>) -> Account {
+        Account { ..self, status: self.status.update(s, Runs), place: self.place.update(s, to) }
+    }
+
+    // `agents_create`
+    action starts(self, s: Session, to: Option<Project>) -> Account {
+        require self.status[s] == NotYet && (HAS_NO_PROJECT || to != None) && all p in self.archived { to != Some(p) };
+        self.starts_in(s, to).tell({s})
+    }
+
+    // RFD 0020: `max` counts whoever has not ended. It ends nobody, so there can be more, but nobody comes to them.
+    fn is_full(self, p: Project, r: Role) -> Bool {
+        self.team[(p, r)] == Some(Spawned) && {s for s: Session if self.is_open(s) && self.place[s] == Some(p) && self.works[s] == Some(r)}.len() >= MAX
+    }
+
+    // Whether this session, which is open, can work as this role.
+    fn mixes_lead_and_spawned(self, p: Project, held: Set<Role>, work: Set<Role>) -> Bool {
+        (Orchestrator in held || self.leads(p, held)) && exists r in work { self.team[(p, r)] == Some(Spawned) }
+    }
+
+    fn can_work_as(self, s: Session, r: Role) -> Bool {
+        match self.place[s] {
+            None => false,
+            Some(p) => (self.release == Second || self.release == First && !keeps(TheFirstReleaseStoresNothing))
+                && r in WORKED_AS && self.roles[r] != 0
+                && (!(p in self.archived) || !keeps(WorkingNeedsAProjectThatIsNotArchived))
+                && (self.team[(p, r)] != Some(Lead) || !keeps(NobodyWorksAsALead))
+                && !self.mixes_lead_and_spawned(p, self.stored(p, s), {r})
+                && (!self.is_full(p, r) || !keeps(AStartLooksAtTheMax))
+                && self.has_room(p, {r} | (if keeps(WhoeverHoldsARoleHasLessRoomToWorkAsOne) { self.stored(p, s) } else { {} })),
+        }
+    }
+
+    // `agents_create` with `role`
+    action starts_as(self, s: Session, p: Project, r: Role) -> Account {
+        require self.status[s] == NotYet && (!(p in self.archived) || !keeps(WorkingNeedsAProjectThatIsNotArchived));
+        let next = self.starts_in(s, Some(p));
+        require next.can_work_as(s, r);
+        Account { ..next, works: self.works.update(s, Some(r)) }.tell({s})
+    }
+
+    fn can_change(self, s: Session) -> Bool {
+        (self.status[s] == Runs || self.status[s] == Closing && !keeps(WhoeverIsBeingDeletedKeepsItsRole))
+            && (!keeps(WhoeverWorksInTheArchiveKeepsItsRole) || all p in self.archived { self.place[s] != Some(p) })
+    }
+
+    // `agents_update` with `role`
+    action is_to_work_as(self, s: Session, r: Role) -> Account {
+        require self.can_change(s) && self.works[s] != Some(r) && self.can_work_as(s, r);
+        Account { ..self, works: self.works.update(s, Some(r)) }.tell({s})
+    }
+
+    // With `null`
+    action works_as_nothing(self, s: Session) -> Account {
+        require self.release != Today && self.can_change(s) && self.works[s] != None;
+        Account { ..self, works: self.works.update(s, None) }.tell({s})
+    }
+
+    action ends(self, s: Session) -> Account {
+        require self.is_open(s);
+        self.without(s).done()
+    }
+
+    // The first half of `ono restart`, which closes the tab. `restartable`: it is for whoever holds a role, whatever it works as.
+    action is_closed_for_a_restart(self, s: Session) -> Account {
+        require self.status[s] == Runs;
+        require let Some(p) = self.place[s];
+        require !(p in self.archived) && (self.held(p, s) != {} || !keeps(OnlyWhoeverHoldsARoleIsRestarted));
+        let next = self.without(s);
+        Account { ..next, closed: self.closed | {s} }.done()
+    }
+
+    fn without(self, s: Session) -> Account {
+        Account {
+            ..self,
+            status: self.status.update(s, Ended),
+            // An actual exit confirms the tab opened. A failed open never visits this action.
+            closed: {o for o in self.closed if self.follows[s] != Some(o)},
+            holder: {k -> if self.holder[k] == Some(s) { None } else { self.holder[k] } for k in self.holder.keys()},
+            last: {k -> if self.holder[k] == Some(s) { Some(s) } else { self.last[k] } for k in self.last.keys()},
+        }.tell({})
+    }
+
+    fn has_successor(self, old: Session) -> Bool {
+        exists s: Session { self.is_open(s) && self.follows[s] == Some(old) }
+    }
+
+    // The conversation goes on in a new session, in the same project and without what the old one held.
+    fn woken(self, old: Session, s: Session) -> Account {
+        let is_kept = fn(r: Role) {
+            (self.release == Second || self.release == First && keeps(TheFirstReleaseCarriesItThroughAWake)) && keeps(AWakeKeepsTheRole)
+                && (self.roles[r] != 0 || !keeps(AWakeLooksWhetherTheRoleIsThere))
+                && (!keeps(AWakeLooksWhetherItIsALead) || all p: Project { !(self.place[old] == Some(p) && self.team[(p, r)] == Some(Lead)) })
+        };
+        let next = self.starts_in(s, self.place[old]);
+        Account {
+            ..next,
+            follows: self.follows.update(s, Some(old)),
+            works: self.works.update(s, match self.works[old] { None => None, Some(r) => if is_kept(r) { Some(r) } else { None } }),
+        }
+    }
+
+    // A wake counts as a start. The code of today wakes somebody in an archived project as well.
+    fn can_be_woken(self, old: Session) -> Bool {
+        let is_there = self.release == Today || !keeps(AWakeNeedsAProjectThatIsNotArchived) || all p in self.archived { self.place[old] != Some(p) };
+        is_there && (!keeps(AStartLooksAtTheMax) || all p: Project, r: Role { !(self.place[old] == Some(p) && self.works[old] == Some(r) && self.is_full(p, r)) })
+    }
+
+    // `agents_wake`
+    action is_woken(self, old: Session, s: Session) -> Account {
+        require self.status[old] == Ended && self.status[s] == NotYet && !self.has_successor(old) && self.can_be_woken(old);
+        let next = self.woken(old, s);
+        next.tell({s}).done()
+    }
+
+    // `whatFits`: one role more, if there is room beside these.
+    fn and_if_it_fits(self, p: Project, has: Set<Role>, r: Role, wants: Set<Role>) -> Set<Role> {
+        if r in wants && (self.has_room(p, has | {r}) || !keeps(ARestartGivesOnlyWhatFits)) { has | {r} } else { has }
+    }
+
+    fn what_fits(self, p: Project, has: Set<Role>, wants: Set<Role>) -> Set<Role> {
+        let one = self.and_if_it_fits(p, has, Orchestrator, wants);
+        let two = self.and_if_it_fits(p, one, Critic, wants);
+        self.and_if_it_fits(p, two, Research, wants)
+    }
+
+    // The second half of `ono restart`, or the same once more for who was the last holder of something. It wakes the session, unless somebody has
+    // already, and the new one gets what the old one held last: a lead or the orchestrator's role first, then it works as before, and then the others,
+    // as far as they fit. If somebody has, that one is at work already: it keeps what it has, and gets what fits beside that. The tab is closed, so
+    // this does not ask whether the team has a place for it. (In the archive the code of today opens it as well.)
+    action restarts(self, old: Session, s: Session) -> Account {
+        require self.status[old] == Ended && (old in self.closed || exists p: Project { self.had(p, old) != {} });
+        require !keeps(ArchivesBlockAwakeRestore) && self.has_successor(old) || all p in self.archived { self.place[old] != Some(p) };
+        require keeps(AnAwakeSessionCanRetry) || !self.has_successor(old);
+        require if self.has_successor(old) {
+            self.follows[s] == Some(old) && self.status[s] == Runs && self.place[s] == self.place[old]
+        } else {
+            self.status[s] == NotYet && (keeps(ARestartGoesAboveTheMax) || self.can_be_woken(old))
+        };
+        let now = if self.has_successor(old) { self } else { self.woken(old, s) };
+        let next = match self.place[old] { None => now, Some(p) => now.with_what_fits(p, s, self.had(p, old), self.has_successor(old)) };
+        next.tell({s}).done()
+    }
+
+    fn with_what_fits(self, p: Project, s: Session, wants: Set<Role>, is_at_work: Bool) -> Account {
+        let works = self.worked(p, s);
+        let keeps_all = is_at_work && keeps(ARestartTakesNothingFromWhoeverIsAtWork);
+        let starts = if keeps_all { self.stored(p, s) | works } else { self.stored(p, s) };
+        let eligible = {r for r in wants if !is_at_work || !self.mixes_lead_and_spawned(p, {r}, works)};
+        let first = {r for r in eligible if r == Orchestrator || self.team[(p, r)] == Some(Lead)};
+        let begins = if keeps(ARestartGivesTheOrchestratorsRoleFirst) { self.what_fits(p, starts, first) } else { starts };
+        let goes_on = !self.mixes_lead_and_spawned(p, begins & first, works) && (self.has_room(p, begins | works) || !keeps(ARestartGivesOnlyWhatFits));
+        let has = if goes_on { begins | works } else { begins };
+        let gets = if keeps(ARestartGivesAllThatFits) || self.has_room(p, has | eligible) { self.what_fits(p, has, eligible) & eligible } else { {} };
+        Account {
+            ..self,
+            works: if goes_on { self.works } else { self.works.update(s, None) },
+            holder: {(q, r) -> if q == p && r in gets { Some(s) } else { self.holder[(q, r)] } for q: Project, r: Role},
+            last: {(q, r) -> if q == p && r in gets { None } else { self.last[(q, r)] } for q: Project, r: Role},
+        }
+    }
+
+    // `neverThere`: only live grants on an uninterrupted project link return, including later grants.
+    action never_opens(self, s: Session) -> Account {
+        require TABS_CAN_FAIL && self.is_open(s);
+        require let Some(old) = self.follows[s];
+        let back = self.status[old] == Ended && self.place[old] == self.place[s]
+            && (!keeps(MovesBreakTabFallback) || !(s in self.moved_links));
+        Account {
+            ..self,
+            status: self.status.update(s, NotYet),
+            works: self.works.update(s, None),
+            holder: {k -> if self.holder[k] == Some(s) { None } else { self.holder[k] } for k in self.holder.keys()},
+            last: {k -> if self.holder[k] == Some(s) && back { Some(old) } else { self.last[k] } for k in self.last.keys()},
+        }.tell({}).done()
+    }
+
+    // `agents_delete` with `erase`, of one that has ended.
+    action is_erased(self, s: Session) -> Account {
+        require self.status[s] == Ended;
+        Account {
+            ..self,
+            status: self.status.update(s, NotYet),
+            works: self.works.update(s, None),
+            last: {k -> if self.last[k] == Some(s) { None } else { self.last[k] } for k in self.last.keys()},
+        }.tell({}).done()
+    }
+
+    // `projects_move`, also of a session that has ended, or whose project is archived. It leaves what it holds, and what it held last.
+    action moves(self, s: Session, to: Option<Project>) -> Account {
+        require self.status[s] != NotYet && self.place[s] != to && (HAS_NO_PROJECT || to != None) && all p in self.archived { to != Some(p) };
+        require keeps(WorkAllowsLeaving) || to != None || self.works[s] == None;
+        require !keeps(AMoveLooksAtLeads) || self.release == Today || all p: Project, r: Role {
+            !(to == Some(p) && self.works[s] == Some(r) && self.team[(p, r)] == Some(Lead))
+        };
+        // One that has ended takes no place.
+        require !keeps(AMoveLooksAtTheMax) || !self.is_open(s) || all p: Project, r: Role {
+            !(to == Some(p) && self.works[s] == Some(r) && self.is_full(p, r))
+        };
+        let is_kept = keeps(AMoveKeepsTheRole) && (to != None || !keeps(AMoveOutOfAllProjectsEndsIt));
+        Account {
+            ..self,
+            place: self.place.update(s, to),
+            moved_links: self.moved_links | {x for x: Session if TABS_CAN_FAIL && self.follows[x] != None
+                && (s == x || self.follows[x] == Some(s))},
+            works: self.works.update(s, if is_kept { self.works[s] } else { None }),
+            holder: {k -> if self.holder[k] == Some(s) { None } else { self.holder[k] } for k in self.holder.keys()},
+            last: {k -> if self.last[k] == Some(s) { None } else { self.last[k] } for k in self.last.keys()},
+        }.tell({s}).done()
+    }
+
+    // ─── What suspends a role ────────────────────────────────────────────────
+
+    action is_archived(self, p: Project) -> Account {
+        require HAS_SUSPENSIONS && !(p in self.archived);
+        require keeps(BindingsAllowArchive) || all r in ROLES { self.holder[(p, r)] == None };
+        Account { ..self, archived: self.archived | {p} }.tell(self.members(p))
+    }
+
+    action is_back(self, p: Project) -> Account {
+        require p in self.archived;
+        require if self.is_new() {
+            (is_short(self.project[p]) || !keeps(AReturnLooksAtTheProject)) && (self.roles_fit(p) || !keeps(AReturnLooksAtTheRoles))
+        } else {
+            self.is_as_today_wants_it(p)
+        };
+        Account { ..self, archived: self.archived - {p} }.tell(if keeps(WhatComesBackIsTold) { self.members(p) } else { {} })
+    }
+
+    // `agents_delete`, which is refused for the orchestrator.
+    action deletion_begins(self, s: Session) -> Account {
+        require HAS_SUSPENSIONS && self.status[s] == Runs && all p: Project { self.holder[(p, Orchestrator)] != Some(s) };
+        Account { ..self, status: self.status.update(s, Closing) }.tell({s})
+    }
+
+    action deletion_fails(self, s: Session) -> Account {
+        require self.status[s] == Closing;
+        Account { ..self, status: self.status.update(s, Runs) }.tell(if keeps(WhatComesBackIsTold) { {s} } else { {} })
+    }
+
+    // ─── What is sent to a role ──────────────────────────────────────────────
+
+    action task_is_offered(self, p: Project, r: Role) -> Account {
+        require HAS_TASKS && r in ROLES && self.text(p, r) != 0 && !(p in self.archived) && !((p, r) in self.tasks);
+        require !self.is_new() || !keeps(ATaskNeedsSomebody) || self.holder[(p, r)] != None || self.last[(p, r)] != None;
+        Account { ..self, tasks: self.tasks | {(p, r)} }
+    }
+
+    action task_is_closed(self, p: Project, r: Role) -> Account {
+        require (p, r) in self.tasks;
+        Account { ..self, tasks: self.tasks - {(p, r)} }
+    }
+
+    // The inbox, a timer or a handover. It changes nothing here.
+    action reads(self, p: Project, r: Role, s: Session) -> Account {
+        require (p, r) in self.tasks;
+        require r in self.held(p, s) || r in self.worked(p, s) && !keeps(TheAddressIsTheHolders);
+        self
+    }
+
+    // ─── The team of a project ───────────────────────────────────────────────
+
+    // One name of `projects_team_set`. It is not said when a team comes before the first role of the account, so here it does not.
+    action team_names(self, p: Project, r: Role, duty: Option<Duty>) -> Account {
+        require HAS_TEAMS && self.is_new() && r in ROLES && (!(p in self.archived) || !keeps(ArchivesFreezeTeams)) && duty != self.team[(p, r)];
+        require match duty {
+            None => true,
+            Some(Lead) => (self.roles[r] != 0 || !keeps(LeadsNeedAccountRoles) && self.old[(p, r)] != 0)
+                && (all s: Session { self.holder[(p, r)] == Some(s) ==> self.status[s] != Closing })
+                && (!keeps(ARoleInUseBecomesNoLead) || all s: Session { !(r in self.worked(p, s)) }),
+            Some(Spawned) => self.roles[r] != 0 && (self.holder[(p, r)] == None || !keeps(ASpawnedRoleHasNoHolder)) && !((p, r) in self.tasks),
+        };
+        let next = Account {
+            ..self,
+            team: self.team.update((p, r), duty),
+            last: if duty == Some(Spawned) && keeps(ASpawnedRoleHasNoLastHolder) { self.last.update((p, r), None) } else { self.last },
+        };
+        require all s: Session { !next.mixes_lead_and_spawned(p, next.stored(p, s), next.worked(p, s)) };
+        require !keeps(ATeamLooksAtLengths) || (all o in ROLES { next.lead_fits(p, o) }) && all s: Session { next.has_room(p, next.counted(p, s)) };
+        next.tell(self.members(p)).done()
+    }
+
+    // ─── Releases ────────────────────────────────────────────────────────────
+
+    // `upgrade` puts right what it loads, and tells everybody anew. `rolesPutRight` takes a role that has no text, and what does not fit.
+    action release_is(self, to: Release) -> Account {
+        require to in RELEASES && (self.release == First || to == First) && to != self.release;
+        require self.release != Today || !self.begun || !keeps(WhoeverGoesBackToTodayStaysThere);
+        // Section 6: how to go back to the code of today all the same.
+        require to != Today || !TABS_CAN_FAIL || !keeps(TheRunbookWaitsForResumes)
+            || all s: Session { self.follows[s] == None };
+        require to != Today || !keeps(TheRunbookLooksAtTeams) || all k in self.team.keys() { self.team[k] == None };
+        require to != Today || all p: Project {
+            (all r in ROLES {
+                let is_needed = (p, r) in self.tasks && keeps(TheRunbookLooksAtTasks) || self.holder[(p, r)] != None || self.last[(p, r)] != None && keeps(TheRunbookLooksAtLastHolders);
+                is_needed ==> self.old[(p, r)] != 0
+            }) && (!keeps(TheRunbookLooksAtLengths) || self.is_as_today_wants_it(p))
+        };
+        let next = Account { ..self, release: to };
+        let stays = fn(p: Project, r: Role) {
+            match self.holder[(p, r)] {
+                None => true,
+                Some(s) => (r == Orchestrator || next.text(p, r) != 0)
+                    && (next.is_new() && keeps(AnUpdateTakesNoRole) || r in next.what_fits(p, {}, self.stored(p, s))),
+            }
+        };
+        Account {
+            ..next,
+            holder: {(p, r) -> if stays(p, r) { self.holder[(p, r)] } else { None } for p: Project, r: Role},
+            last: {(p, r) -> if r == Orchestrator || next.text(p, r) != 0 { self.last[(p, r)] } else { None } for p: Project, r: Role},
+        }.tell({s for s: Session}).done()
+    }
+
+    action next(self) -> Account {
+        any { self.of_projects(), self.of_the_rest() }
+    }
+
+    action of_projects(self) -> Account {
+        any p: Project, t in PROJECT_TEXTS { self.project_is_told(p, t) }
+    }
+
+    // Every other step there is.
+    action of_the_rest(self) -> Account {
+        any { self.of_roles(), self.of_sessions(), self.of_projects_besides_their_texts(), any to in RELEASES { self.release_is(to) } }
+    }
+
+    action of_roles(self) -> Account {
+        any {
+            any r in ROLES, t in ROLE_TEXTS { self.roles_set(r, t) },
+            any r in ROLES { self.roles_remove(r) },
+            any c in CALLERS { self.roles_list(c) },
+            any c in CALLERS, has_digest: Bool { self.caller_sets(c, has_digest) },
+            any c in CALLERS { self.caller_removes(c) },
+            any p: Project, r in ROLES, t in OLD_TEXTS { self.old_text_is_written(p, r, t) },
+            any p: Project, which in ROLES.subsets() { self.old_texts_are_removed(p, which) },
+            any p: Project, r in ROLES | {Orchestrator}, s: Session { self.role_is_given(p, r, s) },
+            any p: Project, r in ROLES { self.role_is_taken(p, r) },
+        }
+    }
+
+    action of_sessions(self) -> Account {
+        any {
+            any s: Session, to: Option<Project> { self.starts(s, to) },
+            any s: Session, p: Project, r in WORKED_AS { self.starts_as(s, p, r) },
+            any s: Session, r in WORKED_AS { self.is_to_work_as(s, r) },
+            any s: Session { self.works_as_nothing(s) },
+            any s: Session { self.ends(s) },
+            any s: Session { self.is_closed_for_a_restart(s) },
+            any old: Session, s: Session { self.is_woken(old, s) },
+            any old: Session, s: Session { self.restarts(old, s) },
+            any s: Session { self.never_opens(s) },
+            any s: Session { self.is_erased(s) },
+            any s: Session, to: Option<Project> { self.moves(s, to) },
+            any s: Session { self.deletion_begins(s) },
+            any s: Session { self.deletion_fails(s) },
+        }
+    }
+
+    action of_projects_besides_their_texts(self) -> Account {
+        any {
+            any p: Project { self.is_archived(p) },
+            any p: Project { self.is_back(p) },
+            any p: Project, r in ROLES { self.task_is_offered(p, r) },
+            any p: Project, r in ROLES { self.task_is_closed(p, r) },
+            any p: Project, r in ROLES, s: Session { self.reads(p, r, s) },
+            any p: Project, r in ROLES, duty: Option<Duty> { self.team_names(p, r, duty) },
+        }
+    }
+
+    // ─── What must hold ──────────────────────────────────────────────────────
+    //
+    // These judge by what is stored and what was told. Of the functions that a step goes by they use only `long` and `has_change`, and ask of the steps
+    // themselves whether they can be taken.
+
+    fn is_after_the_first_role(self) -> Bool {
+        self.begun && self.release != Today
+    }
+
+    // The code of today knows no role of the account.
+    fn present(self, p: Project, r: Role) -> Text {
+        if self.old[(p, r)] != 0 || self.release == Today { self.old[(p, r)] } else { self.roles[r] }
+    }
+
+    fn is_lead(self, p: Project, of: Set<Role>) -> Bool {
+        exists r in of { self.team[(p, r)] == Some(Lead) }
+    }
+
+    fn others_in_the_team(self, p: Project) -> Int {
+        {r for r in ROLES if self.team[(p, r)] != None}.len() - 1
+    }
+
+    // All that these roles add to what one session is told.
+    fn weight(self, p: Project, of: Set<Role>) -> Int {
+        (if Research in of { long(self.present(p, Research)) } else { 0 }) + (if Critic in of { long(self.present(p, Critic)) } else { 0 })
+            + (if Orchestrator in of || self.is_lead(p, of) { CONTRACT } else { 0 })
+            + (if self.is_lead(p, of) { self.others_in_the_team(p) } else { 0 })
+    }
+
+    fn is_doing(self, p: Project, s: Session, r: Role) -> Bool {
+        self.works[s] == Some(r) && self.place[s] == Some(p) && self.status[s] in {Runs, Closing}
+    }
+
+    fn are_doing(self, p: Project, r: Role) -> Int {
+        {s for s: Session if self.is_doing(p, s, r)}.len()
+    }
+
+    // RFD 0020: what one team spawns is as many as it says.
+    fn has_place(self, p: Project, r: Role) -> Bool {
+        self.team[(p, r)] != Some(Spawned) || self.are_doing(p, r) < MAX
+    }
+
+    // What a session has or would get back without another check.
+    fn everything(self, p: Project, s: Session) -> Set<Role> {
+        {r for r: Role if self.holder[(p, r)] == Some(s) || self.last[(p, r)] == Some(s) || self.is_doing(p, s, r)}
+    }
+
+    // Whether the role's address is this session's now.
+    fn answers_for(self, p: Project, s: Session, r: Role) -> Bool {
+        self.holder[(p, r)] == Some(s) && self.status[s] == Runs && !(p in self.archived)
+    }
+
+    // (a) and (c). Every open session, each of the three texts for whom it is, every text of its roles, and nothing else.
+    fn everybody_is_told_what_holds(self) -> Bool {
+        self.release != Today ==> all s: Session {
+            match self.told[s] {
+                None => !(self.status[s] in {Runs, Closing}) || self.place[s] == None,
+                Some(told) => {
+                    let p = told.at;
+                    let answers = {r for r: Role if self.answers_for(p, s, r)};
+                    self.status[s] in {Runs, Closing} && self.place[s] == Some(p) && told.is_orchestrator == (Orchestrator in answers)
+                        && told.shared == self.project[p].shared
+                        && told.own == (if Orchestrator in answers { self.project[p].orchestrator }
+                            else if self.is_lead(p, answers) { 0 } else { self.project[p].workers })
+                        && (all r in ROLES { told.texts[r] == (if r in answers || self.is_doing(p, s, r) { self.present(p, r) } else { 0 }) })
+                        && told.contract == (Orchestrator in answers || self.is_lead(p, answers))
+                        && told.list == (if self.is_lead(p, answers) { self.others_in_the_team(p) } else { 0 })
+                },
+            }
+        }
+    }
+
+    // (d), by what was told and with what `onod` adds, before the first role of the account and after it.
+    fn what_is_told_fits(self) -> Bool {
+        all s: Session {
+            match self.told[s] {
+                None => true,
+                Some(told) => told.shared + told.own + long(told.texts[Research]) + long(told.texts[Critic])
+                    + (if told.contract { CONTRACT } else { 0 }) + told.list <= HOOK,
+            }
+        }
+    }
+
+    // (d), each part by itself. A project that has been in the archive since before the first role can still be too long.
+    fn each_part_is_in_its_allowance(self) -> Bool {
+        self.is_after_the_first_role() ==> all s: Session {
+            match self.told[s] {
+                None => true,
+                Some(told) => told.at in self.archived || told.shared + told.own <= OF_A_PROJECT
+                    && long(told.texts[Research]) + long(told.texts[Critic]) + (if told.contract { CONTRACT } else { 0 }) + told.list <= OF_THE_ROLES,
+            }
+        }
+    }
+
+    // (d), for what nobody checks again: "No role's text is longer than 3,000, so one role alone always fits", and a restart.
+    fn every_text_fits_alone(self) -> Bool {
+        self.is_after_the_first_role() ==> all p: Project, r in ROLES { p in self.archived || long(self.present(p, r)) <= OF_THE_ROLES }
+    }
+
+    fn a_restart_can_give_everything_back(self) -> Bool {
+        self.is_after_the_first_role() ==> all p: Project, s: Session {
+            p in self.archived || self.weight(p, {r for r: Role if self.last[(p, r)] == Some(s)}) <= OF_THE_ROLES
+        }
+    }
+
+    // For the same reason: "or it could be stored and given to nobody".
+    fn every_lead_can_be_given_to_somebody(self) -> Bool {
+        all p: Project, r in ROLES { self.team[(p, r)] == Some(Lead) ==> self.weight(p, {r}) <= OF_THE_ROLES }
+    }
+
+    // (e) and (f). Agents work as a role of the account alone, and not as an old text of one project.
+    fn whatever_somebody_has_is_there(self) -> Bool {
+        (all (p, r) in self.tasks { self.present(p, r) != 0 }) && (self.release != Today ==> all p: Project, r in ROLES {
+            (self.holder[(p, r)] != None || self.last[(p, r)] != None || (p, r) in self.tasks || self.team[(p, r)] != None ==> self.present(p, r) != 0)
+                && (self.team[(p, r)] == Some(Spawned) ==> self.roles[r] != 0) && (self.team[(p, r)] == Some(Lead) ==> self.roles[r] != 0)
+                && all s: Session { self.is_doing(p, s, r) ==> self.roles[r] != 0 }
+        })
+    }
+
+    fn only_who_is_there_has_a_role(self) -> Bool {
+        all p: Project, r: Role, s: Session {
+            (self.holder[(p, r)] == Some(s) ==> self.status[s] in {Runs, Closing} && self.place[s] == Some(p))
+                && (self.last[(p, r)] == Some(s) ==> self.status[s] == Ended && self.place[s] == Some(p) && self.holder[(p, r)] == None)
+        }
+    }
+
+    fn whoever_works_as_a_role_is_in_a_project(self) -> Bool {
+        all s: Session { self.works[s] != None ==> self.status[s] != NotYet && self.place[s] != None }
+    }
+
+    // (h). Whoever has the address can read what comes there, and nobody else.
+    fn only_the_holder_reads(self) -> Bool {
+        all (p, r) in self.tasks, s: Session { enabled(self.reads(p, r, s)) == self.answers_for(p, s, r) }
+    }
+
+    fn a_spawned_role_has_no_address(self) -> Bool {
+        all p: Project, r in ROLES {
+            self.team[(p, r)] == Some(Spawned) ==> self.holder[(p, r)] == None && self.last[(p, r)] == None && !((p, r) in self.tasks)
+        }
+    }
+
+    // The text of a lead is about a position that one has.
+    fn nobody_works_as_a_lead(self) -> Bool {
+        all p: Project, r in ROLES, s: Session { self.team[(p, r)] == Some(Lead) ==> !self.is_doing(p, s, r) }
+    }
+
+    // (c). Neither of the two is lost unseen, and what somebody has removed does not come back.
+    fn the_text_has_every_change(self) -> Bool {
+        CALLERS != {} ==> all c in CALLERS { has_change(self.roles[Research], c) == (c in self.kept) }
+    }
+
+    // (b), for a project: nothing but its own three texts refuses a change of them.
+    fn only_its_own_texts_refuse_a_change_of_a_project(self) -> Bool {
+        self.is_after_the_first_role() ==> all p: Project, t in PROJECT_TEXTS {
+            let before = self.project[p];
+            let partial = p in self.archived && t.shared <= before.shared
+                && (t.orchestrator == before.orchestrator || before.shared + before.orchestrator > OF_A_PROJECT && t.orchestrator < before.orchestrator)
+                && (t.workers == before.workers || before.shared + before.workers > OF_A_PROJECT && t.workers < before.workers);
+            t == before || enabled(self.project_is_told(p, t)) ==
+                (t.shared + t.orchestrator <= OF_A_PROJECT && t.shared + t.workers <= OF_A_PROJECT || partial)
+        }
+    }
+
+    // (b), for roles, in both directions: `only` is every reason that the RFD has. None of them is a text of the project.
+    fn a_role_is_refused_only_for_roles(self) -> Bool {
+        self.is_after_the_first_role() ==> all r in ROLES {
+            let is_there = self.roles[r] != 0;
+            let is_nobodys_in = fn(p: Project) { self.holder[(p, r)] == None && !((p, r) in self.tasks) && self.team[(p, r)] == None };
+            let is_kept_in = fn(p: Project) { self.old[(p, r)] != 0 && self.team[(p, r)] == None };
+            let is_no_lead_or_fits = fn(p: Project, next: Account) { self.team[(p, r)] != Some(Lead) || next.weight(p, {r}) <= OF_THE_ROLES };
+            (all t in ROLE_TEXTS {
+                let next = Account { ..self, roles: self.roles.update(r, t) };
+                t == self.roles[r] || enabled(self.roles_set(r, t)) == (self.release == Second && long(t) <= OF_THE_ROLES && all p: Project {
+                    self.old[(p, r)] != 0 || is_no_lead_or_fits(p, next)
+                        && all s: Session { !(r in self.everything(p, s)) || next.weight(p, self.everything(p, s)) <= OF_THE_ROLES
+                            || self.status[s] == Ended && next.weight(p, self.everything(p, s)) <= self.weight(p, self.everything(p, s)) }
+                })
+            }) && enabled(self.roles_remove(r)) == (is_there && all p: Project {
+                (is_kept_in(p) || is_nobodys_in(p)) && all s: Session { !self.is_doing(p, s, r) }
+            })
+                && all p: Project {
+                    let without = Account { ..self, old: self.old.update((p, r), 0) };
+                    (self.old[(p, r)] == 0 || enabled(self.old_texts_are_removed(p, {r})) == (if is_there {
+                        is_no_lead_or_fits(p, without)
+                            && all s: Session { !(r in self.everything(p, s)) || without.weight(p, self.everything(p, s)) <= OF_THE_ROLES
+                            || self.status[s] == Ended && without.weight(p, self.everything(p, s)) <= self.weight(p, self.everything(p, s))
+                            || p in self.archived && long(self.roles[r]) < long(self.old[(p, r)]) }
+                    } else {
+                        is_nobodys_in(p)
+                    }))
+                }
+        }
+    }
+
+    // Section 5: the one step that looks at both.
+    fn the_first_role_is_refused_only_for_what_is_too_long(self) -> Bool {
+        self.release == Second && !self.begun ==> all r in ROLES, t in ROLE_TEXTS {
+            enabled(self.roles_set(r, t)) == (long(t) <= OF_THE_ROLES && all p: Project {
+                let its = self.project[p];
+                p in self.archived || its.shared + its.orchestrator <= OF_A_PROJECT && its.shared + its.workers <= OF_A_PROJECT
+                    && (all o in ROLES { long(self.old[(p, o)]) <= OF_THE_ROLES })
+                    && all s: Session { self.weight(p, self.everything(p, s)) <= OF_THE_ROLES }
+            })
+        }
+    }
+
+    fn incompatible(self, p: Project, s: Session, r: Role) -> Bool {
+        (r == Orchestrator || self.team[(p, r)] == Some(Lead))
+            && exists w in ROLES { self.is_doing(p, s, w) && self.team[(p, w)] == Some(Spawned) }
+    }
+
+    fn leaders_are_not_spawned_workers(self) -> Bool {
+        all p: Project, r: Role, s: Session { self.holder[(p, r)] == Some(s) ==> !self.incompatible(p, s, r) }
+    }
+
+    fn having_a_role_is_refused_only_for_roles(self) -> Bool {
+        self.is_after_the_first_role() ==> all p: Project, s: Session {
+            let its = self.everything(p, s);
+            let is_here = self.status[s] == Runs && self.place[s] == Some(p) && !(p in self.archived);
+            let is_new_here = self.status[s] == NotYet && !(p in self.archived);
+            (all r in ROLES | {Orchestrator} {
+                enabled(self.role_is_given(p, r, s)) == ((is_here || r == Orchestrator && self.status[s] == Runs && self.place[s] == None && !(p in self.archived))
+                    && self.holder[(p, r)] != Some(s) && self.team[(p, r)] != Some(Spawned) && (r == Orchestrator || self.present(p, r) != 0)
+                    && !self.incompatible(p, s, r) && self.weight(p, its | {r}) <= OF_THE_ROLES)
+            }) && enabled(self.starts(s, Some(p))) == is_new_here
+                && all r in WORKED_AS {
+                    let can_be = self.release == Second && self.roles[r] != 0 && self.team[(p, r)] != Some(Lead) && self.has_place(p, r);
+                    enabled(self.starts_as(s, p, r)) == (can_be && is_new_here)
+                        && (!is_here || self.works[s] == Some(r) || enabled(self.is_to_work_as(s, r))
+                            == (can_be && (self.team[(p, r)] != Some(Spawned) || all h: Role {
+                                self.holder[(p, h)] != Some(s) || h != Orchestrator && self.team[(p, h)] != Some(Lead)
+                            }) && self.weight(p, {o for o: Role if self.holder[(p, o)] == Some(s)} | {r}) <= OF_THE_ROLES))
+                }
+        }
+    }
+
+    // RFD 0020, as far as section 4 names it: neither who works elsewhere nor a text of the project says no to a team.
+    fn a_team_is_refused_only_for_roles(self) -> Bool {
+        HAS_TEAMS && self.is_after_the_first_role() ==> all p: Project, r in ROLES, duty in {None, Some(Lead), Some(Spawned)} {
+            let next = Account {
+                ..self,
+                team: self.team.update((p, r), duty),
+                last: if duty == Some(Spawned) { self.last.update((p, r), None) } else { self.last },
+            };
+            let can_be = match duty {
+                None => true,
+                Some(Lead) => self.roles[r] != 0 && all s: Session { !self.is_doing(p, s, r) && !(self.status[s] == Closing && self.holder[(p, r)] == Some(s)) },
+                Some(Spawned) => self.roles[r] != 0 && self.holder[(p, r)] == None && !((p, r) in self.tasks),
+            };
+            enabled(self.team_names(p, r, duty)) == (duty != self.team[(p, r)] && !(p in self.archived) && can_be && next.leaders_are_not_spawned_workers()
+                    && (all o in ROLES { next.team[(p, o)] != Some(Lead) || next.weight(p, {o}) <= OF_THE_ROLES })
+                    && all s: Session { next.weight(p, next.everything(p, s)) <= OF_THE_ROLES })
+        }
+    }
+
+    fn a_task_is_refused_only_without_somebody(self) -> Bool {
+        HAS_TASKS && self.is_after_the_first_role() ==> all p: Project, r in ROLES {
+            enabled(self.task_is_offered(p, r))
+                == (!(p in self.archived) && !((p, r) in self.tasks) && (self.holder[(p, r)] != None || self.last[(p, r)] != None))
+        }
+    }
+
+    // A session goes on, comes back or goes elsewhere whatever anybody's texts are, if only its team has a place for it and its project is not in the
+    // archive. It works as nothing whenever somebody says so, unless it is being deleted or in the archive.
+    fn no_text_keeps_a_session(self) -> Bool {
+        self.is_after_the_first_role() ==> all s: Session {
+            let has_ended = self.status[s] == Ended;
+            let is_open = self.status[s] in {Runs, Closing};
+            enabled(self.works_as_nothing(s))
+                == (self.status[s] == Runs && self.works[s] != None && all p in self.archived { self.place[s] != Some(p) })
+                && enabled(self.ends(s)) == is_open && (all o: Session {
+                let is_free = self.status[o] == NotYet && all other: Session { self.follows[other] != Some(s) };
+                let has_place = all p: Project, r in ROLES { !(self.place[s] == Some(p) && self.works[s] == Some(r)) || self.has_place(p, r) };
+                has_ended && is_free ==> enabled(self.is_woken(s, o)) == (has_place && all p in self.archived { self.place[s] != Some(p) })
+            }) && all p: Project {
+                self.status[s] != NotYet && self.place[s] != Some(p) ==> enabled(self.moves(s, Some(p)))
+                    == (!(p in self.archived) && all r in ROLES {
+                        self.works[s] != Some(r) || self.team[(p, r)] != Some(Lead) && (self.status[s] == Ended || self.has_place(p, r))
+                    })
+            }
+        }
+    }
+
+    // Section 4: `ono restart` is for whoever holds a role, and for whoever was the last to.
+    fn a_restart_is_for_whoever_holds_a_role(self) -> Bool {
+        self.release != Today ==> all s: Session {
+            enabled(self.is_closed_for_a_restart(s)) == (exists p: Project, r: Role { self.answers_for(p, s, r) }) && all o: Session {
+                enabled(self.restarts(s, o)) ==> s in self.closed || exists p: Project, r: Role { self.last[(p, r)] == Some(s) }
+            }
+        }
+    }
+
+    // It has closed the tab itself, so it opens the conversation again, whatever has happened since. Only the archive keeps it, as it keeps everybody.
+    fn no_conversation_stays_closed(self) -> Bool {
+        self.release != Today ==> all s in self.closed, o: Session {
+            self.status[o] == NotYet && !self.has_successor(s) ==> enabled(self.restarts(s, o)) == all p in self.archived { self.place[s] != Some(p) }
+        }
+    }
+
+    // Section 5: "A project that comes back from the archive has to fit as well", and one that does can.
+    // Check refusals as well as effects, including calls that leave no trace.
+    fn address_and_archive_guards(self) -> Bool {
+        all p: Project {
+            enabled(self.is_archived(p)) == (HAS_SUSPENSIONS && !(p in self.archived))
+                && all r in ROLES {
+                    enabled(self.role_is_taken(p, r)) == (!(p in self.archived) && self.present(p, r) != 0
+                        && (self.holder[(p, r)] != None || self.last[(p, r)] != None))
+                }
+        }
+    }
+
+    fn moves_and_retries(self) -> Bool {
+        all s: Session {
+            enabled(self.moves(s, None)) == (HAS_NO_PROJECT && self.status[s] != NotYet && self.place[s] != None)
+                && all o: Session {
+                    self.follows[o] == Some(s) ==> enabled(self.restarts(s, o)) ==
+                        (self.status[s] == Ended && self.status[o] == Runs && self.place[o] == self.place[s]
+                            && (all p in self.archived { self.place[s] != Some(p) })
+                            && (s in self.closed || exists p: Project, r: Role { self.last[(p, r)] == Some(s) }))
+                }
+        }
+    }
+
+    fn a_project_comes_back_if_it_fits(self) -> Bool {
+        self.is_after_the_first_role() ==> all p in self.archived {
+            let t = self.project[p];
+            enabled(self.is_back(p)) == (t.shared + t.orchestrator <= OF_A_PROJECT && t.shared + t.workers <= OF_A_PROJECT
+                && (all r in ROLES { long(self.old[(p, r)]) <= OF_THE_ROLES }) && all s: Session { self.status[s] == Ended || self.weight(p, self.everything(p, s)) <= OF_THE_ROLES })
+        }
+    }
+
+    // ─── What a step must not do ─────────────────────────────────────────────
+
+    fn with_texts(self, p: Project, t: Texts) -> Account {
+        Account {
+            ..self,
+            project: self.project.update(p, t),
+            told: {
+                s -> match self.told[s] {
+                    None => None,
+                    Some(told) => Some(if told.at != p {
+                        told
+                    } else {
+                        Told { ..told, shared: t.shared, own: if told.is_orchestrator { t.orchestrator } else if told.contract { 0 } else { t.workers } }
+                    }),
+                } for s: Session
+            },
+        }
+    }
+
+    // (b), for every step there is, with all that it does: with other texts in a project the same step leads to the same, but for those texts. So no
+    // start, move, wake or restart goes by them either.
+    fn no_step_goes_by_the_texts_of_a_project(self, next: Account) -> Bool {
+        self.is_after_the_first_role() && next.is_after_the_first_role() && next.project == self.project ==> all p: Project, t in PROJECT_TEXTS {
+            t == self.project[p] || t.shared + t.orchestrator > OF_A_PROJECT || t.shared + t.workers > OF_A_PROJECT
+                || steps_to(self.with_texts(p, t).of_the_rest(), next.with_texts(p, t))
+        }
+    }
+
+    // (b), the other way round, at any time.
+    fn a_change_of_a_project_changes_nothing_else(self, next: Account) -> Bool {
+        next.project != self.project ==> Account { ..next, project: self.project, told: self.told } == self && all s: Session {
+            match (self.told[s], next.told[s]) {
+                (None, None) => true,
+                (Some(told), Some(now)) => Told { ..now, shared: told.shared, own: told.own } == told,
+                _ => false,
+            }
+        }
+    }
+
+    // (b): whoever is in the archive does not have to stay there because somebody has changed a role.
+    fn no_role_keeps_a_project_in_the_archive(self, next: Account) -> Bool {
+        self.is_after_the_first_role() && next.roles != self.roles ==> all p: Project { enabled(self.is_back(p)) ==> enabled(next.is_back(p)) }
+    }
+
+    // (e), and (f) for what is removed. A last holder stays too, unless the project has the role no more.
+    fn no_change_of_a_text_moves_a_role(self, next: Account) -> Bool {
+        next.roles != self.roles || next.old != self.old || next.project != self.project ==>
+            next.holder == self.holder && next.tasks == self.tasks && next.team == self.team && next.archived == self.archived
+                && (all s: Session { next.works[s] == self.works[s] && (next.place[s] == self.place[s] || self.status[s] == Ended) })
+                && all p: Project, r: Role { next.last[(p, r)] == self.last[(p, r)] || r != Orchestrator && next.present(p, r) == 0 }
+    }
+
+    // And whoever held a role before it was removed does not get the next one of that name.
+    fn a_new_role_has_no_last_holder(self, next: Account) -> Bool {
+        all r in ROLES, p: Project { self.present(p, r) == 0 && next.present(p, r) != 0 ==> self.last[(p, r)] == None && next.last[(p, r)] == None }
+    }
+
+    fn nobody_notices(self, next: Account) -> Bool {
+        next.told == self.told && next.holder == self.holder && next.last == self.last && next.works == self.works && next.team == self.team
+            && next.tasks == self.tasks && next.old == self.old && next.project == self.project && next.archived == self.archived
+    }
+
+    // (f)
+    fn the_first_role_changes_nothing_for_anybody(self, next: Account) -> Bool {
+        next.begun && !self.begun ==> self.nobody_notices(next)
+    }
+
+    // (f) for the deploy, and (g)
+    fn a_change_of_release_changes_nothing_for_anybody(self, next: Account) -> Bool {
+        next.release != self.release && next.release != Today && self.release != Today || self.release == Today && next.release == First && !self.begun
+            ==> self.nobody_notices(next) && next.roles == self.roles && next.begun == self.begun
+    }
+
+    // (g). What one release does the other does too, but for what is new to store and for the old texts that only the first one writes.
+    fn both_releases_have_the_same_rules(self, next: Account) -> Bool {
+        let stores = (exists r in ROLES { next.roles[r] != self.roles[r] && next.roles[r] != 0 })
+            || (exists p: Project, r in ROLES { next.old[(p, r)] != self.old[(p, r)] && next.old[(p, r)] != 0 })
+            || exists s: Session { next.works[s] != self.works[s] && next.works[s] != None && (self.status[s] != NotYet || next.follows[s] == None) };
+        self.release != Today && next.release == self.release && !stores ==> {
+            let other = if self.release == First { Second } else { First };
+            steps_to(Account { ..self, release: other }.next(), Account { ..next, release: other })
+        }
+    }
+
+    // Before the second release nothing is stored that the code of today does not know.
+    fn the_first_release_stores_nothing_new(self, next: Account) -> Bool {
+        self.release == First && next.release == First ==> next.begun == self.begun
+            && (all r in ROLES { next.roles[r] == self.roles[r] || next.roles[r] == 0 })
+            && all s: Session { next.works[s] == self.works[s] || next.works[s] == None || self.status[s] == NotYet && next.follows[s] != None }
+    }
+
+    // Section 5: "The new rules stay when the last role is removed again."
+    fn the_new_limits_stay(self, next: Account) -> Bool {
+        self.begun ==> next.begun
+    }
+
+    // Section 5: what is left of them gets less.
+    fn old_texts_only_go(self, next: Account) -> Bool {
+        self.release == Second && self.begun ==> all p: Project, r in ROLES { next.old[(p, r)] == self.old[(p, r)] || next.old[(p, r)] == 0
+            || p in self.archived && long(next.old[(p, r)]) < long(self.old[(p, r)])
+                && (long(self.old[(p, r)]) > OF_THE_ROLES || exists s: Session {
+                    r in self.everything(p, s) && self.weight(p, self.everything(p, s)) > OF_THE_ROLES
+                }) }
+    }
+
+    // Section 6, for how to go further back: no holder and no last holder is lost, and only who works as a role hears of it.
+    fn nobody_loses_a_role_to_the_code_of_today(self, next: Account) -> Bool {
+        self.release != Today && next.release == Today ==> (all k in self.team.keys() { self.team[k] == None }) && next.holder == self.holder && next.last == self.last
+            && all s: Session { next.told[s] == self.told[s] || self.works[s] != None }
+    }
+
+    // (h). Whoever begins to work as a role, or ends, changes nothing for a holder and for the others, and comes to no address by it.
+    fn working_as_a_role_is_nobody_elses_concern(self, next: Account) -> Bool {
+        all s: Session {
+            next.works[s] == self.works[s] || next.tasks == self.tasks && next.team == self.team && next.roles == self.roles
+                && (all o: Session { o == s || next.told[o] == self.told[o] })
+                && all p: Project, r: Role {
+                    let is_same = next.holder[(p, r)] == self.holder[(p, r)] && next.last[(p, r)] == self.last[(p, r)];
+                    is_same || self.holder[(p, r)] == Some(s) || self.last[(p, r)] == Some(s)
+                        // `ono restart`
+                        || self.holder[(p, r)] == None && self.last[(p, r)] != None && next.holder[(p, r)] == Some(s)
+                }
+        }
+    }
+
+    // Section 4: nothing but the calls for it, a move out of all projects and an erase takes it away, also from one that has ended. A call for it changes
+    // nothing else.
+    fn an_agent_goes_on_to_work_as_it_did(self, next: Account) -> Bool {
+        all s: Session {
+            next.works[s] == self.works[s] || self.status[s] == NotYet
+                || steps_to(self.moves(s, None), next) || steps_to(self.is_erased(s), next) || steps_to(self.never_opens(s), next)
+                || self.status[s] == Runs && (all p in self.archived { self.place[s] != Some(p) })
+                    && Account { ..next, works: self.works, told: self.told } == self
+        }
+    }
+
+    // No role is without a holder and a last holder, once it has had one, but for a reason that one can name: somebody takes it away, the project has it
+    // no more or spawns it, or whoever had it has left. If that one's tab never opened, it goes back to the session before.
+    fn no_role_is_lost(self, next: Account) -> Bool {
+        all p: Project, r: Role, s: Session {
+            (self.holder[(p, r)] == Some(s) || self.last[(p, r)] == Some(s)) && next.holder[(p, r)] == None && next.last[(p, r)] == None ==> {
+                let has_left = next.place[s] != self.place[s]
+                    && !(exists old: Session { self.follows[s] == Some(old) && self.status[old] == Ended && self.place[old] == Some(p) && !(s in self.moved_links) && next.status[s] == NotYet });
+                has_left || r != Orchestrator && next.present(p, r) == 0 || next.team[(p, r)] == Some(Spawned) || steps_to(self.role_is_taken(p, r), next)
+                    || self.release != next.release
+            }
+        }
+    }
+
+    // Nobody starts there, is woken there or goes there.
+    fn nobody_comes_into_the_archive(self, next: Account) -> Bool {
+        self.release != Today ==> all s: Session, p in self.archived { next.place[s] == Some(p) ==> self.place[s] == Some(p) }
+    }
+
+    // What a session works as that goes on with this one.
+    fn goes_on_as(self, old: Session) -> Option<Role> {
+        match self.works[old] {
+            None => None,
+            Some(r) => {
+                let is_lead_there = exists p: Project { self.place[old] == Some(p) && self.team[(p, r)] == Some(Lead) };
+                if self.roles[r] == 0 || is_lead_there { None } else { Some(r) }
+            },
+        }
+    }
+
+    // And whoever goes on with a session works as that did, however many went on with it before.
+    fn a_wake_keeps_what_an_agent_works_as(self, next: Account) -> Bool {
+        self.release != Today && next.release == self.release ==> all s: Session, old: Session {
+            self.status[s] == NotYet && next.follows[s] == Some(old) ==> next.works[s] == self.goes_on_as(old)
+                // And the next property says when.
+                || next.works[s] == None && steps_to(self.restarts(old, s), next)
+        }
+    }
+
+    // Section 4: "its lead or the orchestrator's role first, then what it works as, then the other roles that it held, by name, as far as they fit".
+    // "If somebody has woken the conversation already, the session keeps what it has by then, also what it works as, and gets back only what fits".
+    fn a_restart_gives_back_what_fits(self, next: Account) -> Bool {
+        self.is_after_the_first_role() && next.release == self.release ==> all old: Session, s: Session, p: Project {
+            self.place[old] == Some(p) && steps_to(self.restarts(old, s), next) ==> {
+                let had = {r for r: Role if self.last[(p, r)] == Some(old)};
+                let first = {r for r in had if r == Orchestrator || self.team[(p, r)] == Some(Lead)};
+                let gets = {r for r in had if next.holder[(p, r)] == Some(s)};
+                let is_new = self.status[s] == NotYet;
+                let has = {r for r: Role if self.holder[(p, r)] == Some(s) || self.works[s] == Some(r)};
+                let works = if is_new { self.goes_on_as(old) } else { self.works[s] };
+                let and_works = has | (first & gets) | {r for r: Role if next.works[s] == Some(r)};
+                let is_left = fn(r: Role, beside: Set<Role>) {
+                    let before = {o for o in gets if o == Orchestrator || o == Critic && r == Research};
+                    next.last[(p, r)] == Some(old) && self.weight(p, beside | (if r in first { before & first } else { before }) | {r}) > OF_THE_ROLES
+                };
+                (all r in first - gets { is_left(r, has) || !is_new && self.incompatible(p, s, r) }) && (all r in had - first - gets { is_left(r, and_works) })
+                    && (next.works[s] == works
+                        || is_new && next.works[s] == None
+                            && exists r: Role { works == Some(r) && (self.weight(p, has | (first & gets) | {r}) > OF_THE_ROLES || (first & gets) != {} && self.team[(p, r)] == Some(Spawned)) })
+            }
+        }
+    }
+
+    // A step that changes nothing is not looked at above. So this asks whether a restart that does nothing had nothing to give.
+    fn a_restart_does_nothing_only_if_nothing_fits(self) -> Bool {
+        self.a_restart_gives_back_what_fits(self)
+    }
+
+    // RFD 0020 (g), and section 4 for a move. There can be more, since a team can begin to spawn what many work as, and
+    // since a restart is no start.
+    fn no_team_has_more_than_it_wants(self, next: Account) -> Bool {
+        all p: Project, r in ROLES {
+            self.team[(p, r)] == Some(Spawned) && next.are_doing(p, r) > self.are_doing(p, r) ==> next.are_doing(p, r) <= MAX
+                || exists old: Session, s: Session { steps_to(self.restarts(old, s), next) }
+        }
+    }
+
+    // Section 4: its name alone says nothing.
+    fn a_task_is_for_somebody(self, next: Account) -> Bool {
+        self.is_after_the_first_role() ==> all (p, r) in next.tasks - self.tasks { self.holder[(p, r)] != None || self.last[(p, r)] != None }
+    }
+
+    // ─── Reachable ───────────────────────────────────────────────────────────
+
+    // Each is what does not happen, so that its model shows how it does.
+
+    fn work_never_assigns_an_address(self, next: Account) -> Bool {
+        all s: Session, r in WORKED_AS {
+            steps_to(self.is_to_work_as(s, r), next) ==> self.place[s] != None && self.place == next.place
+                && self.holder == next.holder && self.last == next.last && self.tasks == next.tasks
+        }
+    }
+
+    fn historical_edits_do_not_increase_excess(self, next: Account) -> Bool {
+        self.is_after_the_first_role() && (self.roles != next.roles || self.old != next.old) ==> all p: Project, s: Session {
+            let after = next.weight(p, next.had(p, s));
+            after <= OF_THE_ROLES || after <= self.weight(p, self.had(p, s))
+        }
+    }
+
+    fn pending_transfer_survives(self, next: Account) -> Bool {
+        TABS_CAN_FAIL ==> all old: Session, s: Session {
+            (old in self.closed && self.status[s] == NotYet && steps_to(self.restarts(old, s), next)
+                ==> next.follows[s] == Some(old) && old in next.closed && next.status[old] == Ended)
+            && (next.follows[s] == Some(old) ==> (s in next.moved_links) ==
+                (self.follows[s] == Some(old) && (s in self.moved_links || self.place[old] != next.place[old] || self.place[s] != next.place[s])))
+            && (self.follows[s] == Some(old) && steps_to(self.never_opens(s), next)
+                ==> (!(old in self.closed) || old in next.closed) && next.tasks == self.tasks && all k in self.holder.keys() {
+                    next.holder[k] == (if self.holder[k] == Some(s) { None } else { self.holder[k] })
+                    && next.last[k] == (if self.holder[k] == Some(s) && !(s in self.moved_links) { Some(old) } else { self.last[k] })
+                })
+        }
+    }
+
+    fn no_worker_becomes_a_named_lead(self, next: Account) -> Bool {
+        !(exists s: Session { match (self.told[s], next.told[s]) {
+            (Some(before), Some(after)) => before.own > 0 && !before.contract && after.contract && !after.is_orchestrator && after.own == 0,
+            _ => false,
+        } })
+    }
+
+    fn no_new_grant_returns_after_failure(self, next: Account) -> Bool {
+        !(exists s: Session, old: Session, p: Project {
+            self.follows[s] == Some(old) && !(old in self.closed) && self.holder[(p, Research)] == Some(s)
+                && steps_to(self.never_opens(s), next) && next.last[(p, Research)] == Some(old)
+        })
+    }
+
+    fn no_failed_tab_after_refiling(self, next: Account) -> Bool {
+        !(exists s in self.moved_links, old: Session, p: Project {
+            self.follows[s] == Some(old) && self.place[old] == Some(p) && self.holder[(p, Research)] == Some(s)
+                && steps_to(self.never_opens(s), next) && next.last[(p, Research)] == None
+        })
+    }
+
+    fn today_never_inherits_an_unsettled_resume(self, next: Account) -> Bool {
+        self.release == First && next.release == Today ==> all s: Session { !enabled(self.never_opens(s)) }
+    }
+
+    fn no_cancelled_attempt_blocks_only_today(self, next: Account) -> Bool {
+        !(self.release == Second && next.release == First && !enabled(next.release_is(Today))
+            && exists s in self.moved_links, old in self.closed, p: Project {
+                self.follows[s] == Some(old) && self.place[old] == Some(p) && self.holder[(p, Orchestrator)] == Some(s)
+                    && s in next.moved_links && old in next.closed && next.holder == self.holder && enabled(next.never_opens(s))
+            })
+    }
+
+    fn no_downgrade_after_a_cancelled_handback(self, next: Account) -> Bool {
+        !(self.release == First && !enabled(self.release_is(Today)) && enabled(next.release_is(Today))
+            && exists s in self.moved_links, old in self.closed, p: Project {
+                self.follows[s] == Some(old) && self.place[old] == Some(p) && self.holder[(p, Orchestrator)] == Some(s)
+                    && steps_to(self.never_opens(s), next) && next.last[(p, Orchestrator)] == None && old in next.closed
+            })
+    }
+
+    fn no_team_survives_one_rollback(self, next: Account) -> Bool {
+        !(self.release == Second && next.release == First && exists p: Project {
+            next.team[(p, Research)] == Some(Lead) && next.holder[(p, Research)] == None
+                && next.old[(p, Research)] != 0 && !enabled(next.release_is(Today))
+        })
+
+    }
+
+    fn no_failed_full_transfer(self, next: Account) -> Bool {
+        !(exists old in self.closed, s: Session, p: Project {
+            self.works[old] == None && self.works[s] == None && self.status[s] == NotYet && self.had(p, old) != {}
+                && steps_to(self.restarts(old, s), next) && next.had(p, old) == {} && next.stored(p, s) == self.had(p, old)
+                && next.follows[s] == Some(old) && old in next.closed && enabled(next.never_opens(s))
+        })
+    }
+
+    // Compare the whole result, including a batch of local removals exposing account texts.
+    fn archive_edits_never_increase_excess(self, next: Account) -> Bool {
+        self.is_after_the_first_role() && next.old != self.old ==> all p in self.archived {
+            self.holder == next.holder && self.tasks == next.tasks && self.team == next.team
+                && all s: Session {
+                    let its = self.everything(p, s);
+                    next.weight(p, its) <= OF_THE_ROLES || next.weight(p, its) <= self.weight(p, its)
+                }
+        }
+    }
+
+    fn partial_instruction_repair_never_occurs(self, next: Account) -> Bool {
+        !(self.is_after_the_first_role() && exists p in self.archived {
+            let old = self.project[p];
+            let new = next.project[p];
+            old.shared + old.orchestrator > new.shared + new.orchestrator
+                && new.shared + new.orchestrator > OF_A_PROJECT && !enabled(next.is_back(p))
+        })
+    }
+
+    fn a_fallback_never_partly_repairs_a_holder(self, next: Account) -> Bool {
+        !(self.is_after_the_first_role() && exists p in self.archived, s: Session {
+            let its = self.everything(p, s);
+            self.holder[(p, Research)] == Some(s) && self.old[(p, Research)] != 0 && next.old[(p, Research)] == 0
+                && next.roles[Research] != 0 && self.weight(p, its) > next.weight(p, its)
+                && next.weight(p, its) > OF_THE_ROLES && !enabled(next.is_back(p))
+                && self.tasks == next.tasks && self.holder == next.holder
+        })
+    }
+
+    fn archive_repair_is_available(self) -> Bool {
+        self.is_after_the_first_role() ==> all p in self.archived, r in ROLES, t in OLD_TEXTS {
+            self.release == Second && long(t) < long(self.old[(p, r)]) && (long(self.old[(p, r)]) > OF_THE_ROLES
+                || exists s: Session { r in self.everything(p, s) && self.weight(p, self.everything(p, s)) > OF_THE_ROLES })
+                ==> enabled(self.old_text_is_written(p, r, t))
+        }
+    }
+
+    fn no_local_repair_allows_return(self, next: Account) -> Bool {
+        !(self.begun && self.release == Second && exists p in self.archived, s: Session {
+            self.holder[(p, Orchestrator)] == Some(s) && self.holder[(p, Research)] == Some(s)
+                && self.roles[Research] == 0 && !enabled(self.is_back(p)) && enabled(next.is_back(p))
+                && next.old[(p, Research)] != 0 && self.old != next.old && self.holder == next.holder
+                && self.tasks == next.tasks && self.roles == next.roles && self.project == next.project
+        })
+    }
+
+    fn no_historical_excess_can_shrink(self, next: Account) -> Bool {
+        !(self.is_after_the_first_role() && exists p: Project, s: Session, r in ROLES {
+            self.last[(p, r)] == Some(s) && self.last == next.last && self.weight(p, self.had(p, s)) > next.weight(p, self.had(p, s))
+                && next.weight(p, self.had(p, s)) > OF_THE_ROLES && next.roles[r] != self.roles[r]
+        })
+    }
+
+    fn no_return_with_only_historical_excess(self) -> Bool {
+        !(self.is_after_the_first_role() && exists p in self.archived, s: Session {
+            self.weight(p, self.had(p, s)) > OF_THE_ROLES && enabled(self.is_back(p))
+        })
+    }
+
+    fn no_shared_jobs_in_distinct_projects(self) -> Bool {
+        !(exists p: Project, q: Project, a: Session, b: Session {
+            p != q && self.project[p] != self.project[q] && self.answers_for(p, a, Critic) && self.answers_for(p, a, Research)
+                && self.answers_for(q, b, Critic) && self.roles[Research] != 0 && self.roles[Critic] != 0
+                && self.old[(p, Critic)] == 0 && self.old[(q, Critic)] == 0 && self.old[(p, Research)] == 0
+        })
+    }
+
+    fn no_replacement_with_an_open_task(self, next: Account) -> Bool {
+        !(exists (p, r) in self.tasks, s: Session {
+            self.answers_for(p, s, r) && self.old[(p, r)] != 0 && next.old[(p, r)] == 0
+                && self.roles[r] != 0 && self.told[s] != next.told[s] && next.answers_for(p, s, r) && (p, r) in next.tasks
+        })
+    }
+
+    fn no_old_text_is_beside_the_accounts(self) -> Bool {
+        !(exists p: Project, s: Session {
+            self.answers_for(p, s, Research) && self.old[(p, Research)] != 0 && self.roles[Research] != 0 && self.old[(p, Research)] != self.roles[Research]
+        })
+    }
+
+    fn no_role_is_held_in_two_projects(self) -> Bool {
+        !(exists p: Project, q: Project, a: Session, b: Session {
+            p != q && self.answers_for(p, a, Research) && self.answers_for(q, b, Research) && self.old[(p, Research)] == 0 && self.old[(q, Research)] == 0
+        })
+    }
+
+    fn no_old_text_wins_in_one_project_only(self) -> Bool {
+        !(exists p: Project, q: Project, a: Session, b: Session {
+            p != q && self.is_doing(p, a, Research) && self.is_doing(q, b, Research) && self.old[(p, Research)] != 0 && self.old[(q, Research)] == 0
+                && self.present(p, Research) != self.present(q, Research)
+        })
+    }
+
+    fn nobody_holds_three_roles(self) -> Bool {
+        !(exists p: Project, s: Session { all r: Role { self.answers_for(p, s, r) } })
+    }
+
+    // In the archive, with a holder whose role is suspended.
+    fn nobody_works_in_the_archive(self) -> Bool {
+        !(exists p in self.archived, a: Session, b: Session {
+            a != b && self.is_doing(p, a, Research) && self.holder[(p, Research)] == Some(b)
+                && self.told[a] != None && self.told[b] != None
+        })
+    }
+
+    fn no_team_is_full(self) -> Bool {
+        !(exists p: Project, q: Project, r in ROLES, a: Session, b: Session {
+            p != q && self.team[(p, r)] == Some(Spawned) && !self.has_place(p, r) && self.is_doing(p, a, r) && self.is_doing(q, b, r)
+        })
+    }
+
+    fn no_three_work_as_what_another_holds(self) -> Bool {
+        !(exists p: Project, h: Session {
+            self.answers_for(p, h, Research) && {s for s: Session if s != h && self.is_doing(p, s, Research)}.len() >= 3
+        })
+    }
+
+    fn no_two_work_as_what_another_holds(self) -> Bool {
+        !(exists p: Project, h: Session {
+            self.answers_for(p, h, Research) && {s for s: Session if s != h && self.is_doing(p, s, Research)}.len() >= 2
+        })
+    }
+
+    fn nobody_holds_what_it_works_as(self) -> Bool {
+        !(exists p: Project, s: Session { self.answers_for(p, s, Research) && self.is_doing(p, s, Research) })
+    }
+
+    // From one session to another, both of which hold something else too.
+    fn no_role_is_handed_over(self, next: Account) -> Bool {
+        !(self.is_after_the_first_role() && exists p: Project, a: Session, b: Session {
+            a != b && self.answers_for(p, a, Research) && next.answers_for(p, b, Research) && self.answers_for(p, a, Orchestrator) && self.answers_for(p, b, Critic)
+        })
+    }
+
+    fn no_orchestrator_is_followed_by_another(self, next: Account) -> Bool {
+        !(self.is_after_the_first_role() && exists p: Project, a: Session, b: Session {
+            a != b && self.answers_for(p, a, Orchestrator) && next.answers_for(p, b, Orchestrator)
+                && self.project[p].orchestrator != self.project[p].workers && self.weight(p, self.everything(p, a)) == OF_THE_ROLES
+        })
+    }
+
+    fn no_role_changes_while_its_holder_is_suspended(self, next: Account) -> Bool {
+        !(self.is_after_the_first_role() && self.roles[Research] != 0 && next.roles[Research] != self.roles[Research] && exists p: Project, s: Session {
+            self.holder[(p, Research)] == Some(s) && !self.answers_for(p, s, Research) && self.old[(p, Research)] == 0
+        })
+    }
+
+    fn no_old_text_is_removed_from_a_holder_and_a_worker(self, next: Account) -> Bool {
+        !(self.is_after_the_first_role() && exists p: Project, a: Session, b: Session {
+            a != b && self.answers_for(p, a, Research) && self.is_doing(p, b, Research) && self.old[(p, Research)] != 0 && next.old[(p, Research)] == 0
+                && next.told[a] != self.told[a] && next.told[b] != self.told[b]
+        })
+    }
+
+    // From before the first role.
+    fn no_project_in_the_archive_is_too_long(self) -> Bool {
+        !(self.is_after_the_first_role() && exists p in self.archived, s: Session {
+            self.project[p].shared + self.project[p].workers > OF_A_PROJECT && self.holder[(p, Orchestrator)] == Some(s)
+        })
+    }
+
+    fn nobody_in_the_archive_has_too_much(self) -> Bool {
+        !(self.is_after_the_first_role() && exists p in self.archived, s: Session {
+            self.holder[(p, Research)] == Some(s) && self.weight(p, self.everything(p, s)) > OF_THE_ROLES
+        })
+    }
+
+    // Somebody has woken it, and it was given another role since.
+    fn no_restart_leaves_the_orchestrators_role(self) -> Bool {
+        !(self.is_after_the_first_role() && exists old: Session, s: Session, p: Project {
+            self.last[(p, Orchestrator)] == Some(old) && self.answers_for(p, s, Research) && steps_to(self.restarts(old, s), self)
+        })
+    }
+
+    // And here it works as something, and the orchestrator's role does not fit beside that.
+    fn no_orchestrators_role_waits_for_whoever_is_at_work(self) -> Bool {
+        !(self.is_after_the_first_role() && exists old: Session, s: Session, p: Project {
+            self.last[(p, Orchestrator)] == Some(old) && self.works[s] != None && steps_to(self.restarts(old, s), self)
+        })
+    }
+
+    fn no_restart_goes_above_the_max(self, next: Account) -> Bool {
+        !(exists p: Project, r in ROLES, old in self.closed, s: Session {
+            self.team[(p, r)] == Some(Spawned) && next.are_doing(p, r) > MAX && self.are_doing(p, r) == MAX && steps_to(self.restarts(old, s), next)
+        })
+    }
+
+    // Its tab is closed, and then its project goes into the archive. RFD 0020, section 6: an archived project opens nothing, a person is told, and the
+    // restart goes on when the project is back. The note of `onod` remembers it.
+    fn no_conversation_waits_for_its_project(self) -> Bool {
+        !(exists s in self.closed, p in self.archived { self.place[s] == Some(p) })
+    }
+
+    // The account has the role no more, and one project has it still.
+    fn no_old_text_outlives_the_role(self) -> Bool {
+        !(self.is_after_the_first_role() && exists p: Project, s: Session {
+            self.answers_for(p, s, Research) && self.old[(p, Research)] != 0 && self.roles[Research] == 0
+        })
+    }
+
+    // It is told nothing, although it works as something.
+    fn nobody_works_as_a_role_without_a_text(self) -> Bool {
+        all p: Project, s: Session, r in ROLES { self.is_doing(p, s, r) ==> self.present(p, r) != 0 }
+    }
+
+    fn every_spawned_role_can_be_started(self) -> Bool {
+        HAS_TEAMS && self.release == Second ==> all p: Project, r in ROLES, s: Session {
+            self.team[(p, r)] == Some(Spawned) && self.has_place(p, r) && self.status[s] == NotYet && !(p in self.archived)
+                ==> enabled(self.starts_as(s, p, r))
+        }
+    }
+
+    fn no_restart_finds_somebody_with_another_role(self, next: Account) -> Bool {
+        !(self.is_after_the_first_role() && exists old: Session, s: Session, p: Project {
+            self.follows[s] == Some(old) && self.answers_for(p, s, Critic) && self.last[(p, Research)] == Some(old) && next.answers_for(p, s, Research)
+        })
+    }
+
+    // Three wakes, one after the other, and the last session still works as the first one did.
+    fn no_chain_has_four(self) -> Bool {
+        !(exists a: Session, b: Session, c: Session, d: Session {
+            self.is_doing_somewhere(d) && self.works[a] != None && self.works[b] == self.works[a] && self.works[c] == self.works[a]
+                && self.works[d] == self.works[a] && {a, b, c, d}.len() == 4 && self.status[a] == Ended && self.status[b] == Ended && self.status[c] == Ended
+                && self.follows[d] == Some(c)
+        })
+    }
+
+    fn is_doing_somewhere(self, s: Session) -> Bool {
+        exists p: Project, r in ROLES { self.is_doing(p, s, r) }
+    }
+
+    fn nobody_works_as_nothing_after_a_wake(self, next: Account) -> Bool {
+        !(exists old: Session, s: Session { self.status[s] == NotYet && next.follows[s] == Some(old) && self.works[old] != None && next.works[s] == None })
+    }
+
+    fn no_lead_is_the_orchestrator(self) -> Bool {
+        !(exists p: Project, s: Session, r in ROLES {
+            self.answers_for(p, s, Orchestrator) && self.answers_for(p, s, r) && self.team[(p, r)] == Some(Lead) && self.others_in_the_team(p) == 1
+        })
+    }
+
+    fn nobody_works_as_a_spawned_role(self) -> Bool {
+        !(exists p: Project, r in ROLES, a: Session, b: Session { a != b && self.team[(p, r)] == Some(Spawned) && self.is_doing(p, a, r) && self.is_doing(p, b, r) })
+    }
+
+    fn no_change_is_refused_for_another_one(self) -> Bool {
+        !(exists c in CALLERS { self.seen[c] != None && self.seen[c] != Some(0) && self.seen[c] != Some(self.roles[Research]) && self.roles[Research] != 0 })
+    }
+
+    fn no_two_changes_are_in_one_text(self) -> Bool {
+        self.kept != {One, Other}
+    }
+
+    fn nobody_works_as_a_role_in_the_first_release(self) -> Bool {
+        !(self.release == First && exists p: Project, a: Session, b: Session { a != b && self.is_doing(p, a, Research) && self.answers_for(p, b, Research) })
+    }
+
+    fn no_text_is_written_back(self, next: Account) -> Bool {
+        !(self.release == First && self.begun && exists p: Project, s: Session {
+            self.answers_for(p, s, Research) && self.old[(p, Research)] == 0 && next.old[(p, Research)] != 0
+        })
+    }
+
+    fn nobody_goes_back_to_the_code_of_today(self, next: Account) -> Bool {
+        !(self.begun && self.release == First && next.release == Today && exists p: Project, s: Session { self.answers_for(p, s, Research) && self.roles[Research] != 0 })
+    }
+}
+// ─── The full models ─────────────────────────────────────────────────────────
+
+// The shortest texts with which each reader has another sum: the orchestrator's is the longer one, or the workers', and each of the two can be too long.
+// Two roles in one project, which one session can hold together or not, and a session
+// that is in no project. Nobody works as a role here, and there is no suspension, no task, no team and one release.
+model account {
+    type Session = {s1, s2};
+    type Project = {here};
+    const WITHOUT = None;
+    const RELEASES = {};
+    const START = Second;
+    const PROJECT_TEXTS = {
+        Texts { shared: 2, orchestrator: 4, workers: 1 },
+        Texts { shared: 2, orchestrator: 1, workers: 4 },
+        Texts { shared: 3, orchestrator: 4, workers: 1 },
+        Texts { shared: 3, orchestrator: 1, workers: 4 },
+    };
+    const ROLES = {Research, Critic};
+    const ROLE_TEXTS = {1, 2, 3};
+    const OLD_TEXTS = {1, 2, 4};
+    const WORKED_AS = {};
+    const HAS_SUSPENSIONS = false;
+    const HAS_TASKS = false;
+    const HAS_TEAMS = false;
+    const MAX = 2;
+    const HAS_NO_PROJECT = true;
+    const TABS_CAN_FAIL = false;
+    const CALLERS = {};
+    init = Account::init;
+    next = Account::next;
+    symmetry = [Session, Project];
+    invariants = [
+        Account::everybody_is_told_what_holds,
+        Account::what_is_told_fits,
+        Account::each_part_is_in_its_allowance,
+        Account::every_text_fits_alone,
+        Account::every_lead_can_be_given_to_somebody,
+        Account::whatever_somebody_has_is_there,
+        Account::only_who_is_there_has_a_role,
+        Account::whoever_works_as_a_role_is_in_a_project,
+        Account::only_the_holder_reads,
+        Account::a_spawned_role_has_no_address,
+        Account::nobody_works_as_a_lead,
+        Account::the_text_has_every_change,
+        Account::only_its_own_texts_refuse_a_change_of_a_project,
+        Account::a_role_is_refused_only_for_roles,
+        Account::the_first_role_is_refused_only_for_what_is_too_long,
+        Account::having_a_role_is_refused_only_for_roles,
+        Account::a_team_is_refused_only_for_roles,
+        Account::a_task_is_refused_only_without_somebody,
+        Account::no_text_keeps_a_session,
+        Account::a_restart_is_for_whoever_holds_a_role,
+        Account::no_conversation_stays_closed,
+        Account::a_restart_does_nothing_only_if_nothing_fits,
+        Account::leaders_are_not_spawned_workers,
+        Account::archive_repair_is_available,
+        Account::address_and_archive_guards,
+        Account::moves_and_retries,
+        Account::a_project_comes_back_if_it_fits,
+    ];
+    step_properties = [
+        Account::work_never_assigns_an_address,
+        // Historical bundles may exceed the limit after a failed tab or return from archive.
+        Account::historical_edits_do_not_increase_excess,
+        Account::archive_edits_never_increase_excess,
+        Account::pending_transfer_survives,
+        Account::today_never_inherits_an_unsettled_resume,
+        Account::no_step_goes_by_the_texts_of_a_project,
+        Account::a_change_of_a_project_changes_nothing_else,
+        Account::no_role_keeps_a_project_in_the_archive,
+        Account::no_change_of_a_text_moves_a_role,
+        Account::a_new_role_has_no_last_holder,
+        Account::the_first_role_changes_nothing_for_anybody,
+        Account::a_change_of_release_changes_nothing_for_anybody,
+        Account::both_releases_have_the_same_rules,
+        Account::the_first_release_stores_nothing_new,
+        Account::the_new_limits_stay,
+        Account::old_texts_only_go,
+        Account::nobody_loses_a_role_to_the_code_of_today,
+        Account::working_as_a_role_is_nobody_elses_concern,
+        Account::an_agent_goes_on_to_work_as_it_did,
+        Account::no_role_is_lost,
+        Account::nobody_comes_into_the_archive,
+        Account::a_wake_keeps_what_an_agent_works_as,
+        Account::a_restart_gives_back_what_fits,
+        Account::a_task_is_for_somebody,
+        Account::no_team_has_more_than_it_wants,
+    ];
+    deadlock = false;
+}
+
+// Who works as a role, and holds the same one, another one or none.
+model account_of_who_works_as_one {
+    ..account;
+    const WORKED_AS = {Research, Critic};
+    const OLD_TEXTS = {2, 5};
+}
+
+// A project in the archive, also from before the first role and with too much in it, a session that is being deleted, and tasks.
+model account_with_suspensions {
+    ..account;
+    const HAS_NO_PROJECT = false;
+    const HAS_SUSPENSIONS = true;
+    const HAS_TASKS = true;
+    const WORKED_AS = {Research};
+    const ROLE_TEXTS = {1, 3};
+    const OLD_TEXTS = {2, 4};
+}
+
+// Two roles in each of two projects, where an old text can win in one of them. Each project's texts change, and are never too long.
+model account_of_two_projects {
+    ..account;
+    type Project = {here, there};
+    const HAS_NO_PROJECT = false;
+    const PROJECT_TEXTS = {Texts { shared: 2, orchestrator: 4, workers: 1 }, Texts { shared: 2, orchestrator: 1, workers: 4 }};
+    const WORKED_AS = {Research};
+    const ROLE_TEXTS = {1, 2};
+    const OLD_TEXTS = {5};
+}
+
+// Three sessions: one that holds the role and two that work as it, a handover between two, and what the third hears of that.
+model account_of_three_sessions {
+    ..account_with_suspensions;
+    type Session = {s1, s2, s3};
+    const ROLES = {Research};
+    const ROLE_TEXTS = {1, 2, 3};
+    const OLD_TEXTS = {1, 2, 4};
+}
+
+// One that holds the role and three that work as it, and three wakes in a chain.
+model account_of_four_sessions {
+    ..account;
+    type Session = {s1, s2, s3, s4};
+    const PROJECT_TEXTS = {Texts { shared: 2, orchestrator: 4, workers: 1 }, Texts { shared: 2, orchestrator: 1, workers: 4 }};
+    const ROLES = {Research};
+    const WORKED_AS = {Research};
+    const ROLE_TEXTS = {1, 3};
+    const OLD_TEXTS = {5};
+}
+
+// A lead and a role that the team spawns, or two leads.
+model account_with_a_team {
+    ..account;
+    const PROJECT_TEXTS = {Texts { shared: 2, orchestrator: 4, workers: 1 }, Texts { shared: 2, orchestrator: 1, workers: 4 }};
+    const HAS_NO_PROJECT = false;
+    const HAS_TEAMS = true;
+    const HAS_TASKS = true;
+    const WORKED_AS = {Research, Critic};
+    const ROLE_TEXTS = {1, 2};
+    const OLD_TEXTS = {5};
+}
+
+// A role that a team spawns once, and three sessions, so that somebody can take the place of one that is being restarted.
+model account_with_a_max {
+    ..account_with_a_team;
+    type Session = {s1, s2, s3};
+    const MAX = 1;
+    const HAS_TASKS = false;
+    // Critic is an ordinary inbox holder. A lead cannot supply this witness.
+    const ROLES = {Research, Critic};
+    const WORKED_AS = {Research};
+    const ROLE_TEXTS = {1};
+    const OLD_TEXTS = {};
+    const PROJECT_TEXTS = {Texts { shared: 2, orchestrator: 4, workers: 1 }};
+}
+
+// A role that is a lead in one of two projects, or spawned there with a `max` of one, also in the archive.
+model account_of_two_projects_with_teams {
+    ..account_of_two_projects;
+    const HAS_TEAMS = true;
+    const MAX = 1;
+    const HAS_SUSPENSIONS = true;
+    const HAS_NO_PROJECT = true;
+    const ROLES = {Research};
+}
+
+// One project in the archive while roles change for the other one.
+model account_of_two_projects_with_suspensions {
+    ..account_of_two_projects;
+    const HAS_SUSPENSIONS = true;
+    const HAS_TASKS = true;
+    const ROLES = {Research};
+    const PROJECT_TEXTS = {Texts { shared: 2, orchestrator: 4, workers: 1 }, Texts { shared: 3, orchestrator: 1, workers: 4 }};
+    const ROLE_TEXTS = {1, 3};
+    const OLD_TEXTS = {5, 4};
+}
+
+// The first release and the second, as often as anybody likes, also with a project in the archive that has too much in it.
+model account_in_two_releases {
+    ..account;
+    const RELEASES = {First, Second};
+    const START = First;
+    const HAS_NO_PROJECT = false;
+    const HAS_SUSPENSIONS = true;
+    const PROJECT_TEXTS = {Texts { shared: 2, orchestrator: 4, workers: 1 }, Texts { shared: 2, orchestrator: 1, workers: 4 }};
+    const WORKED_AS = {Research};
+    const ROLE_TEXTS = {1, 2};
+    const OLD_TEXTS = {2};
+}
+
+// The same with a team.
+model account_in_two_releases_with_a_team {
+    ..account_with_a_team;
+    const RELEASES = {First, Second};
+    const START = First;
+    const HAS_TASKS = false;
+    const WORKED_AS = {Research};
+    const ROLE_TEXTS = {1, 2};
+}
+
+// The deploy, and the way back to the code of today after the first role.
+model account_from_today {
+    ..account;
+    const RELEASES = {Today, First, Second};
+    const START = Today;
+    const HAS_NO_PROJECT = false;
+    const WORKED_AS = {Research};
+    const ROLE_TEXTS = {2, 3};
+    const OLD_TEXTS = {2, 3};
+}
+
+// Two callers, who have read the role at any time before they change or remove it.
+model account_from_today_with_tasks {
+    ..account_from_today;
+    const HAS_TASKS = true;
+    const ROLES = {Research};
+}
+
+model rollback_strands_a_task {
+    ..account_from_today_with_tasks;
+    const WITHOUT = Some(TheRunbookLooksAtTasks);
+    invariants = [Account::whatever_somebody_has_is_there];
+    step_properties = [];
+    expect = invariant(Account::whatever_somebody_has_is_there);
+}
+
+model account_of_two_callers {
+    ..account;
+    const HAS_NO_PROJECT = false;
+    const CALLERS = {One, Other};
+    const ROLES = {Research};
+    const WORKED_AS = {Research};
+    const ROLE_TEXTS = {};
+    const OLD_TEXTS = {2};
+}
+
+// A new session whose tab never opens. What it held goes back to the session before it, which can hold more then than anybody could be given.
+model account_when_tabs_fail {
+    ..account_of_who_works_as_one;
+    const TABS_CAN_FAIL = true;
+}
+
+// ─── As an earlier text had it ────────────────────────────────────────────────
+
+// Section 3 counted the contract for whoever leads a team, and said that an orchestrator without a role has room for it. One with a role has not:
+// 6,000 + 3,000 + 1,300, and what onod puts around it.
+model the_contract_is_beside_the_roles {
+    ..account;
+    const WITHOUT = Some(TheContractCounts);
+    invariants = [Account::what_is_told_fits];
+    step_properties = [];
+    expect = invariant(Account::what_is_told_fits);
+}
+
+// Section 5 said "It is refused if that is too much for the holder." Whoever works as the role is told the account's text as well.
+model an_old_text_goes_and_only_the_holder_counts {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(RemovingAnOldTextLooksAtWhoWorksAsIt);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+// Section 4 said that `roles_remove` "forgets who held the role last", also where the project has an old text and so the role.
+model a_removed_role_takes_its_name_from_a_project {
+    ..account;
+    const WITHOUT = Some(ARemovalLeavesOldTextsTheirLastHolders);
+    invariants = [];
+    step_properties = [Account::no_change_of_a_text_moves_a_role];
+    expect = step_property(Account::no_change_of_a_text_moves_a_role);
+}
+
+// A local legacy text cannot supply the missing account definition for a lead.
+model a_lead_has_only_a_local_definition {
+    ..account_with_a_team;
+    const WITHOUT = Some(LeadsNeedAccountRoles);
+    invariants = [Account::whatever_somebody_has_is_there];
+    step_properties = [];
+    expect = invariant(Account::whatever_somebody_has_is_there);
+}
+
+// Section 4: a role that the team spawns "has no holder at all". It does not say so of the last holder.
+model a_spawned_role_comes_back_with_a_restart {
+    ..account_with_a_team;
+    const WITHOUT = Some(ASpawnedRoleHasNoLastHolder);
+    invariants = [Account::a_spawned_role_has_no_address];
+    step_properties = [];
+    expect = invariant(Account::a_spawned_role_has_no_address);
+}
+
+// Section 6 said only "write the text back into each project where somebody holds the role", within the limits of section 3. Those are 9,000 together,
+// and the code of today takes a role that does not fit in 8,000.
+model the_text_is_written_back_and_does_not_fit {
+    ..account_from_today;
+    const WITHOUT = Some(TheRunbookLooksAtLengths);
+    invariants = [];
+    step_properties = [Account::nobody_loses_a_role_to_the_code_of_today];
+    expect = step_property(Account::nobody_loses_a_role_to_the_code_of_today);
+}
+
+// The same sentence. Whoever held the role last did not get it back from the code of today.
+model the_text_is_written_back_only_for_holders {
+    ..account_from_today;
+    const WITHOUT = Some(TheRunbookLooksAtLastHolders);
+    invariants = [];
+    step_properties = [Account::nobody_loses_a_role_to_the_code_of_today];
+    expect = step_property(Account::nobody_loses_a_role_to_the_code_of_today);
+}
+
+// And from there forward again: the new limits hold at once, and nobody had looked whether everything fits. Section 6 has a check for that now, by
+// hand. The full models do not go there.
+model a_project_grows_in_the_code_of_today {
+    ..account_from_today;
+    const WITHOUT = Some(WhoeverGoesBackToTodayStaysThere);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+// Section 4 said that `roles_remove` does not count "a project whose own old text keeps the role", and so not who works as it there either. But "the
+// role has to be the account's". Afterwards a move or the end of the old text leaves it without a text, and nothing refuses that.
+model who_works_beside_an_old_text_does_not_count {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(WhoeverWorksBesideAnOldTextCounts);
+    invariants = [Account::nobody_works_as_a_role_without_a_text];
+    step_properties = [];
+    expect = invariant(Account::nobody_works_as_a_role_without_a_text);
+}
+
+// The same sentence, about a team that spawns the role. Nobody can be started as it any more.
+model a_spawned_role_beside_an_old_text_does_not_count {
+    ..account_with_a_team;
+    const WITHOUT = Some(ASpawnedRoleIsTheAccounts);
+    invariants = [Account::every_spawned_role_can_be_started];
+    step_properties = [];
+    expect = invariant(Account::every_spawned_role_can_be_started);
+}
+
+// ─── Without one of the rules ────────────────────────────────────────────────
+
+model a_long_project_refuses_a_role {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(ThePartsHaveTheirOwnLimits);
+    invariants = [];
+    step_properties = [Account::no_step_goes_by_the_texts_of_a_project];
+    expect = step_property(Account::no_step_goes_by_the_texts_of_a_project);
+}
+
+model a_long_role_refuses_a_project {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(ThePartsHaveTheirOwnLimits);
+    invariants = [Account::only_its_own_texts_refuse_a_change_of_a_project];
+    step_properties = [];
+    expect = invariant(Account::only_its_own_texts_refuse_a_change_of_a_project);
+}
+
+model only_the_text_for_workers_counts {
+    ..account;
+    const WITHOUT = Some(EachReaderCounts);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+model a_lead_is_counted_like_anybody {
+    ..account_with_a_team;
+    const WITHOUT = Some(WhatALeadIsToldBesideCounts);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+model a_change_looks_at_one_project {
+    ..account_of_two_projects;
+    const WITHOUT = Some(AChangeLooksAtEveryProject);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+model a_role_grows_while_its_holder_is_being_deleted {
+    ..account_with_suspensions;
+    const WITHOUT = Some(AChangeLooksAtSuspendedHolders);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+model a_role_grows_and_a_project_cannot_come_back {
+    ..account_with_suspensions;
+    const WITHOUT = Some(AChangeLooksAtSuspendedHolders);
+    invariants = [];
+    step_properties = [Account::no_role_keeps_a_project_in_the_archive];
+    expect = step_property(Account::no_role_keeps_a_project_in_the_archive);
+}
+
+model a_role_grows_after_its_holder_has_ended {
+    ..account;
+    const WITHOUT = Some(AChangeLooksAtLastHolders);
+    invariants = [Account::a_restart_can_give_everything_back];
+    step_properties = [];
+    expect = invariant(Account::a_restart_can_give_everything_back);
+}
+
+model a_role_grows_for_who_works_as_it {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(AChangeLooksAtWhoWorksAsIt);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+model a_change_is_told_in_one_project {
+    ..account_of_two_projects;
+    const WITHOUT = Some(AChangeIsToldInEveryProject);
+    invariants = [Account::everybody_is_told_what_holds];
+    step_properties = [];
+    expect = invariant(Account::everybody_is_told_what_holds);
+}
+
+model a_change_is_told_to_the_holder_alone {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(AChangeIsToldToWhoWorksAsIt);
+    invariants = [Account::everybody_is_told_what_holds];
+    step_properties = [];
+    expect = invariant(Account::everybody_is_told_what_holds);
+}
+
+model a_change_does_not_say_what_it_was_made_from {
+    ..account_of_two_callers;
+    const WITHOUT = Some(AChangeSaysWhatItWasMadeFrom);
+    invariants = [Account::the_text_has_every_change];
+    step_properties = [];
+    expect = invariant(Account::the_text_has_every_change);
+}
+
+model two_create_the_same_role {
+    ..account_of_two_callers;
+    const WITHOUT = Some(WithoutADigestItOnlyCreates);
+    invariants = [Account::the_text_has_every_change];
+    step_properties = [];
+    expect = invariant(Account::the_text_has_every_change);
+}
+
+model a_removal_does_not_say_what_it_saw {
+    ..account_of_two_callers;
+    const WITHOUT = Some(ARemovalSaysWhatItSaw);
+    invariants = [Account::the_text_has_every_change];
+    step_properties = [];
+    expect = invariant(Account::the_text_has_every_change);
+}
+
+model a_role_is_removed_that_another_project_holds {
+    ..account_of_two_projects;
+    const WITHOUT = Some(ARemovalLooksAtEveryProject);
+    invariants = [Account::whatever_somebody_has_is_there];
+    step_properties = [];
+    expect = invariant(Account::whatever_somebody_has_is_there);
+}
+
+model a_role_is_removed_that_somebody_works_as {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(ARemovalLooksAtWhoWorksAsIt);
+    invariants = [Account::whatever_somebody_has_is_there];
+    step_properties = [];
+    expect = invariant(Account::whatever_somebody_has_is_there);
+}
+
+model a_role_is_removed_that_a_task_needs {
+    ..account_with_suspensions;
+    const WITHOUT = Some(ARemovalLooksAtTasks);
+    invariants = [Account::whatever_somebody_has_is_there];
+    step_properties = [];
+    expect = invariant(Account::whatever_somebody_has_is_there);
+}
+
+model a_role_is_removed_that_a_team_names {
+    ..account_with_a_team;
+    const WITHOUT = Some(ARemovalLooksAtTeams);
+    invariants = [Account::whatever_somebody_has_is_there];
+    step_properties = [];
+    expect = invariant(Account::whatever_somebody_has_is_there);
+}
+
+model a_new_role_goes_to_who_held_the_former_one {
+    ..account;
+    const WITHOUT = Some(ARemovalForgetsLastHolders);
+    invariants = [];
+    step_properties = [Account::a_new_role_has_no_last_holder];
+    expect = step_property(Account::a_new_role_has_no_last_holder);
+}
+
+model a_role_is_given_beside_others {
+    ..account;
+    const WITHOUT = Some(GivingLooksAtWhatOneHolds);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+model a_role_is_given_to_who_works_as_another {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(GivingLooksAtWhatOneWorksAs);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+model a_holder_begins_to_work_as_another {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(WhoeverHoldsARoleHasLessRoomToWorkAsOne);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+model somebody_starts_in_the_archive {
+    ..account_with_suspensions;
+    const WITHOUT = Some(WorkingNeedsAProjectThatIsNotArchived);
+    invariants = [Account::what_is_told_fits];
+    step_properties = [];
+    expect = invariant(Account::what_is_told_fits);
+}
+
+model somebody_starts_as_a_lead {
+    ..account_with_a_team;
+    const WITHOUT = Some(NobodyWorksAsALead);
+    invariants = [Account::nobody_works_as_a_lead];
+    step_properties = [];
+    expect = invariant(Account::nobody_works_as_a_lead);
+}
+
+model a_wake_forgets_the_role {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(AWakeKeepsTheRole);
+    invariants = [];
+    step_properties = [Account::a_wake_keeps_what_an_agent_works_as];
+    expect = step_property(Account::a_wake_keeps_what_an_agent_works_as);
+}
+
+model a_wake_brings_back_a_role_that_is_gone {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(AWakeLooksWhetherTheRoleIsThere);
+    invariants = [Account::whatever_somebody_has_is_there];
+    step_properties = [];
+    expect = invariant(Account::whatever_somebody_has_is_there);
+}
+
+model a_wake_makes_somebody_a_lead {
+    ..account_with_a_team;
+    const WITHOUT = Some(AWakeLooksWhetherItIsALead);
+    invariants = [Account::nobody_works_as_a_lead];
+    step_properties = [];
+    expect = invariant(Account::nobody_works_as_a_lead);
+}
+
+model a_move_forgets_the_role {
+    ..account_of_two_projects;
+    const WITHOUT = Some(AMoveKeepsTheRole);
+    invariants = [];
+    step_properties = [Account::an_agent_goes_on_to_work_as_it_did];
+    expect = step_property(Account::an_agent_goes_on_to_work_as_it_did);
+}
+
+model a_move_makes_somebody_a_lead {
+    ..account_of_two_projects_with_teams;
+    const WITHOUT = Some(AMoveLooksAtLeads);
+    invariants = [Account::nobody_works_as_a_lead];
+    step_properties = [];
+    expect = invariant(Account::nobody_works_as_a_lead);
+}
+
+model somebody_works_as_a_role_in_no_project {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(AMoveOutOfAllProjectsEndsIt);
+    invariants = [Account::whoever_works_as_a_role_is_in_a_project];
+    step_properties = [];
+    expect = invariant(Account::whoever_works_as_a_role_is_in_a_project);
+}
+
+model a_restart_gives_back_too_much {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(ARestartGivesOnlyWhatFits);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+model a_restart_gives_back_all_or_nothing {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(ARestartGivesAllThatFits);
+    invariants = [];
+    step_properties = [Account::a_restart_gives_back_what_fits];
+    expect = step_property(Account::a_restart_gives_back_what_fits);
+}
+
+model whoever_works_as_a_role_reads_what_is_sent_to_it {
+    ..account_with_suspensions;
+    const WITHOUT = Some(TheAddressIsTheHolders);
+    invariants = [Account::only_the_holder_reads];
+    step_properties = [];
+    expect = invariant(Account::only_the_holder_reads);
+}
+
+model a_task_is_for_a_role_that_nobody_has {
+    ..account_with_suspensions;
+    const WITHOUT = Some(ATaskNeedsSomebody);
+    invariants = [];
+    step_properties = [Account::a_task_is_for_somebody];
+    expect = step_property(Account::a_task_is_for_somebody);
+}
+
+model a_role_in_use_becomes_a_lead {
+    ..account_with_a_team;
+    const WITHOUT = Some(ARoleInUseBecomesNoLead);
+    invariants = [Account::nobody_works_as_a_lead];
+    step_properties = [];
+    expect = invariant(Account::nobody_works_as_a_lead);
+}
+
+model a_team_grows_too_long_for_its_lead {
+    ..account_with_a_team;
+    const WITHOUT = Some(ATeamLooksAtLengths);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+model a_spawned_role_is_held {
+    ..account_with_a_team;
+    const WITHOUT = Some(ASpawnedRoleHasNoHolder);
+    invariants = [Account::a_spawned_role_has_no_address];
+    step_properties = [];
+    expect = invariant(Account::a_spawned_role_has_no_address);
+}
+
+model the_accounts_text_wins {
+    ..account;
+    const WITHOUT = Some(AnOldTextWins);
+    invariants = [];
+    step_properties = [Account::the_first_role_changes_nothing_for_anybody];
+    expect = step_property(Account::the_first_role_changes_nothing_for_anybody);
+}
+
+model the_first_role_looks_at_the_text_for_workers {
+    ..account;
+    const WITHOUT = Some(TheFirstRoleLooksAtEachReader);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+model the_first_role_does_not_look_at_old_texts {
+    ..account;
+    const WITHOUT = Some(TheFirstRoleLooksAtOldTexts);
+    invariants = [Account::every_text_fits_alone];
+    step_properties = [];
+    expect = invariant(Account::every_text_fits_alone);
+}
+
+model the_first_role_does_not_look_at_holders {
+    ..account;
+    const WITHOUT = Some(TheFirstRoleLooksAtHolders);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+model the_first_role_does_not_look_at_last_holders {
+    ..account;
+    const WITHOUT = Some(TheFirstRoleLooksAtLastHolders);
+    invariants = [Account::a_restart_can_give_everything_back];
+    step_properties = [];
+    expect = invariant(Account::a_restart_can_give_everything_back);
+}
+
+model the_old_limit_comes_back {
+    ..account;
+    const WITHOUT = Some(TheNewLimitsStay);
+    invariants = [];
+    step_properties = [Account::the_new_limits_stay];
+    expect = step_property(Account::the_new_limits_stay);
+}
+
+model old_texts_are_still_written {
+    ..account;
+    const WITHOUT = Some(OldTextsAreOnlyRemoved);
+    invariants = [];
+    step_properties = [Account::old_texts_only_go];
+    expect = step_property(Account::old_texts_only_go);
+}
+
+model an_old_text_goes_and_the_other_is_too_long {
+    ..account;
+    const WITHOUT = Some(RemovingAnOldTextLooksAtTheHolder);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+model an_old_text_goes_and_there_is_no_other {
+    ..account;
+    const WITHOUT = Some(RemovingAnOldTextLooksForTheAccounts);
+    invariants = [Account::whatever_somebody_has_is_there];
+    step_properties = [];
+    expect = invariant(Account::whatever_somebody_has_is_there);
+}
+
+model an_old_text_goes_and_nobody_is_told {
+    ..account;
+    const WITHOUT = Some(RemovingAnOldTextIsTold);
+    invariants = [Account::everybody_is_told_what_holds];
+    step_properties = [];
+    expect = invariant(Account::everybody_is_told_what_holds);
+}
+
+model a_long_project_comes_back {
+    ..account_with_suspensions;
+    const WITHOUT = Some(AReturnLooksAtTheProject);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+model a_project_comes_back_with_too_much_for_a_holder {
+    ..account_with_suspensions;
+    const WITHOUT = Some(AReturnLooksAtTheRoles);
+    invariants = [Account::each_part_is_in_its_allowance];
+    step_properties = [];
+    expect = invariant(Account::each_part_is_in_its_allowance);
+}
+
+model a_role_comes_back_and_is_not_told {
+    ..account_with_suspensions;
+    const WITHOUT = Some(WhatComesBackIsTold);
+    invariants = [Account::everybody_is_told_what_holds];
+    step_properties = [];
+    expect = invariant(Account::everybody_is_told_what_holds);
+}
+
+model the_first_release_does_not_know_the_roles {
+    ..account_in_two_releases;
+    const WITHOUT = Some(TheFirstReleaseKnowsTheRoles);
+    invariants = [];
+    step_properties = [Account::a_change_of_release_changes_nothing_for_anybody];
+    expect = step_property(Account::a_change_of_release_changes_nothing_for_anybody);
+}
+
+model the_first_release_does_not_know_who_works_as_one {
+    ..account_in_two_releases;
+    const WITHOUT = Some(TheFirstReleaseKnowsWhoWorksAsOne);
+    invariants = [];
+    step_properties = [Account::a_change_of_release_changes_nothing_for_anybody];
+    expect = step_property(Account::a_change_of_release_changes_nothing_for_anybody);
+}
+
+model the_first_release_stores_a_role {
+    ..account_in_two_releases;
+    const WITHOUT = Some(TheFirstReleaseStoresNothing);
+    invariants = [];
+    step_properties = [Account::the_first_release_stores_nothing_new];
+    expect = step_property(Account::the_first_release_stores_nothing_new);
+}
+
+model an_update_takes_what_is_too_long {
+    ..account_in_two_releases;
+    const WITHOUT = Some(AnUpdateTakesNoRole);
+    invariants = [];
+    step_properties = [Account::a_change_of_release_changes_nothing_for_anybody];
+    expect = step_property(Account::a_change_of_release_changes_nothing_for_anybody);
+}
+
+model who_has_ended_loses_a_removed_role {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(ARemovalLeavesWhoHasEndedItsRole);
+    invariants = [];
+    step_properties = [Account::an_agent_goes_on_to_work_as_it_did];
+    expect = step_property(Account::an_agent_goes_on_to_work_as_it_did);
+}
+
+model one_text_counts_twice {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(OneTextCountsOnce);
+    invariants = [Account::having_a_role_is_refused_only_for_roles];
+    step_properties = [];
+    expect = invariant(Account::having_a_role_is_refused_only_for_roles);
+}
+
+model the_archive_suspends_who_works_as_a_role {
+    ..account_with_suspensions;
+    const WITHOUT = Some(AnArchivedProjectTakesNothingFromWhoWorks);
+    invariants = [Account::everybody_is_told_what_holds];
+    step_properties = [];
+    expect = invariant(Account::everybody_is_told_what_holds);
+}
+
+model a_start_goes_above_the_max {
+    ..account_of_two_projects_with_teams;
+    const WITHOUT = Some(AStartLooksAtTheMax);
+    invariants = [];
+    step_properties = [Account::no_team_has_more_than_it_wants];
+    expect = step_property(Account::no_team_has_more_than_it_wants);
+}
+
+model a_move_goes_above_the_max {
+    ..account_of_two_projects_with_teams;
+    const WITHOUT = Some(AMoveLooksAtTheMax);
+    invariants = [];
+    step_properties = [Account::no_team_has_more_than_it_wants];
+    expect = step_property(Account::no_team_has_more_than_it_wants);
+}
+
+model the_first_release_wakes_without_the_role {
+    ..account_in_two_releases;
+    const WITHOUT = Some(TheFirstReleaseCarriesItThroughAWake);
+    invariants = [];
+    step_properties = [Account::a_wake_keeps_what_an_agent_works_as];
+    expect = step_property(Account::a_wake_keeps_what_an_agent_works_as);
+}
+
+model a_role_changes_for_who_is_being_deleted {
+    ..account_with_suspensions;
+    const WITHOUT = Some(WhoeverIsBeingDeletedKeepsItsRole);
+    invariants = [];
+    step_properties = [Account::an_agent_goes_on_to_work_as_it_did];
+    expect = step_property(Account::an_agent_goes_on_to_work_as_it_did);
+}
+
+model somebody_is_woken_in_the_archive {
+    ..account_with_suspensions;
+    const WITHOUT = Some(AWakeNeedsAProjectThatIsNotArchived);
+    invariants = [];
+    step_properties = [Account::nobody_comes_into_the_archive];
+    expect = step_property(Account::nobody_comes_into_the_archive);
+}
+
+model a_removal_counts_where_an_old_text_keeps_the_role {
+    ..account;
+    const WITHOUT = Some(AProjectWithAnOldTextDoesNotCount);
+    invariants = [Account::a_role_is_refused_only_for_roles];
+    step_properties = [];
+    expect = invariant(Account::a_role_is_refused_only_for_roles);
+}
+
+model a_role_changes_in_the_archive {
+    ..account_with_suspensions;
+    const WITHOUT = Some(WhoeverWorksInTheArchiveKeepsItsRole);
+    invariants = [];
+    step_properties = [Account::an_agent_goes_on_to_work_as_it_did];
+    expect = step_property(Account::an_agent_goes_on_to_work_as_it_did);
+}
+
+model a_restart_leaves_the_orchestrators_role {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(ARestartGivesTheOrchestratorsRoleFirst);
+    invariants = [];
+    step_properties = [Account::a_restart_gives_back_what_fits];
+    expect = step_property(Account::a_restart_gives_back_what_fits);
+}
+
+model a_restart_ends_what_somebody_works_as {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(ARestartTakesNothingFromWhoeverIsAtWork);
+    invariants = [];
+    step_properties = [Account::an_agent_goes_on_to_work_as_it_did];
+    expect = step_property(Account::an_agent_goes_on_to_work_as_it_did);
+}
+
+model a_lead_is_nobodys_to_be {
+    ..account_with_a_team;
+    const WITHOUT = Some(ALeadIsCountedWithoutAHolder);
+    invariants = [Account::every_lead_can_be_given_to_somebody];
+    step_properties = [];
+    expect = invariant(Account::every_lead_can_be_given_to_somebody);
+}
+
+model who_only_works_as_a_role_is_restarted {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(OnlyWhoeverHoldsARoleIsRestarted);
+    invariants = [Account::a_restart_is_for_whoever_holds_a_role];
+    step_properties = [];
+    expect = invariant(Account::a_restart_is_for_whoever_holds_a_role);
+}
+
+model a_restart_is_refused_at_the_max {
+    ..account_with_a_max;
+    const WITHOUT = Some(ARestartGoesAboveTheMax);
+    invariants = [Account::no_conversation_stays_closed];
+    step_properties = [];
+    expect = invariant(Account::no_conversation_stays_closed);
+}
+
+// ─── Witnesses: these are reached in the full models ─────────────────────────
+
+model an_old_text_is_beside_the_accounts {
+    ..account_of_who_works_as_one;
+    invariants = [Account::no_old_text_is_beside_the_accounts];
+    step_properties = [];
+    expect = invariant(Account::no_old_text_is_beside_the_accounts);
+}
+
+model an_old_text_wins_in_one_project_only {
+    ..account_of_two_projects;
+    invariants = [Account::no_old_text_wins_in_one_project_only];
+    step_properties = [];
+    expect = invariant(Account::no_old_text_wins_in_one_project_only);
+}
+
+model a_role_is_held_in_two_projects {
+    ..account_of_two_projects;
+    invariants = [Account::no_role_is_held_in_two_projects];
+    step_properties = [];
+    expect = invariant(Account::no_role_is_held_in_two_projects);
+}
+
+model two_work_as_what_another_holds {
+    ..account_of_three_sessions;
+    invariants = [Account::no_two_work_as_what_another_holds];
+    step_properties = [];
+    expect = invariant(Account::no_two_work_as_what_another_holds);
+}
+
+model three_work_as_what_another_holds {
+    ..account_of_four_sessions;
+    invariants = [Account::no_three_work_as_what_another_holds];
+    step_properties = [];
+    expect = invariant(Account::no_three_work_as_what_another_holds);
+}
+
+model somebody_holds_what_it_works_as {
+    ..account_of_who_works_as_one;
+    invariants = [Account::nobody_holds_what_it_works_as];
+    step_properties = [];
+    expect = invariant(Account::nobody_holds_what_it_works_as);
+}
+
+model a_role_is_handed_over {
+    ..account;
+    invariants = [];
+    step_properties = [Account::no_role_is_handed_over];
+    expect = step_property(Account::no_role_is_handed_over);
+}
+
+model an_orchestrator_is_followed_by_another {
+    ..account_of_who_works_as_one;
+    invariants = [];
+    step_properties = [Account::no_orchestrator_is_followed_by_another];
+    expect = step_property(Account::no_orchestrator_is_followed_by_another);
+}
+
+model a_role_changes_while_its_holder_is_suspended {
+    ..account_with_suspensions;
+    invariants = [];
+    step_properties = [Account::no_role_changes_while_its_holder_is_suspended];
+    expect = step_property(Account::no_role_changes_while_its_holder_is_suspended);
+}
+
+model an_old_text_is_removed_from_a_holder_and_a_worker {
+    ..account_of_who_works_as_one;
+    invariants = [];
+    step_properties = [Account::no_old_text_is_removed_from_a_holder_and_a_worker];
+    expect = step_property(Account::no_old_text_is_removed_from_a_holder_and_a_worker);
+}
+
+model a_project_in_the_archive_is_too_long {
+    ..account_with_suspensions;
+    invariants = [Account::no_project_in_the_archive_is_too_long];
+    step_properties = [];
+    expect = invariant(Account::no_project_in_the_archive_is_too_long);
+}
+
+model somebody_in_the_archive_has_too_much {
+    ..account_with_suspensions;
+    invariants = [Account::nobody_in_the_archive_has_too_much];
+    step_properties = [];
+    expect = invariant(Account::nobody_in_the_archive_has_too_much);
+}
+
+model a_restart_finds_somebody_with_another_role {
+    ..account_of_who_works_as_one;
+    invariants = [];
+    step_properties = [Account::no_restart_finds_somebody_with_another_role];
+    expect = step_property(Account::no_restart_finds_somebody_with_another_role);
+}
+
+model a_chain_has_four {
+    ..account_of_four_sessions;
+    invariants = [Account::no_chain_has_four];
+    step_properties = [];
+    expect = invariant(Account::no_chain_has_four);
+}
+
+model somebody_works_as_nothing_after_a_wake {
+    ..account_with_a_team;
+    invariants = [];
+    step_properties = [Account::nobody_works_as_nothing_after_a_wake];
+    expect = step_property(Account::nobody_works_as_nothing_after_a_wake);
+}
+
+model a_lead_is_the_orchestrator {
+    ..account_with_a_team;
+    invariants = [Account::no_lead_is_the_orchestrator];
+    step_properties = [];
+    expect = invariant(Account::no_lead_is_the_orchestrator);
+}
+
+model two_work_as_a_spawned_role {
+    ..account_with_a_team;
+    invariants = [Account::nobody_works_as_a_spawned_role];
+    step_properties = [];
+    expect = invariant(Account::nobody_works_as_a_spawned_role);
+}
+
+model a_caller_has_an_old_digest {
+    ..account_of_two_callers;
+    invariants = [Account::no_change_is_refused_for_another_one];
+    step_properties = [];
+    expect = invariant(Account::no_change_is_refused_for_another_one);
+}
+
+model two_changes_are_in_one_text {
+    ..account_of_two_callers;
+    invariants = [Account::no_two_changes_are_in_one_text];
+    step_properties = [];
+    expect = invariant(Account::no_two_changes_are_in_one_text);
+}
+
+model somebody_works_as_a_role_in_the_first_release {
+    ..account_in_two_releases;
+    invariants = [Account::nobody_works_as_a_role_in_the_first_release];
+    step_properties = [];
+    expect = invariant(Account::nobody_works_as_a_role_in_the_first_release);
+}
+
+model a_text_is_written_back {
+    ..account_in_two_releases;
+    invariants = [];
+    step_properties = [Account::no_text_is_written_back];
+    expect = step_property(Account::no_text_is_written_back);
+}
+
+model somebody_goes_back_to_the_code_of_today {
+    ..account_from_today;
+    invariants = [];
+    step_properties = [Account::nobody_goes_back_to_the_code_of_today];
+    expect = step_property(Account::nobody_goes_back_to_the_code_of_today);
+}
+
+model a_last_holder_has_too_much_after_a_tab_failed {
+    ..account_when_tabs_fail;
+    invariants = [Account::a_restart_can_give_everything_back];
+    step_properties = [];
+    expect = invariant(Account::a_restart_can_give_everything_back);
+}
+
+model one_session_holds_three_roles {
+    ..account;
+    invariants = [Account::nobody_holds_three_roles];
+    step_properties = [];
+    expect = invariant(Account::nobody_holds_three_roles);
+}
+
+model somebody_works_in_the_archive {
+    ..account_of_three_sessions;
+    invariants = [Account::nobody_works_in_the_archive];
+    step_properties = [];
+    expect = invariant(Account::nobody_works_in_the_archive);
+}
+
+model a_team_is_full {
+    ..account_of_two_projects_with_teams;
+    invariants = [Account::no_team_is_full];
+    step_properties = [];
+    expect = invariant(Account::no_team_is_full);
+}
+
+model a_restart_has_no_room_for_the_orchestrators_role {
+    ..account;
+    invariants = [Account::no_restart_leaves_the_orchestrators_role];
+    step_properties = [];
+    expect = invariant(Account::no_restart_leaves_the_orchestrators_role);
+}
+
+model the_orchestrators_role_waits_for_whoever_is_at_work {
+    ..account_of_who_works_as_one;
+    invariants = [Account::no_orchestrators_role_waits_for_whoever_is_at_work];
+    step_properties = [];
+    expect = invariant(Account::no_orchestrators_role_waits_for_whoever_is_at_work);
+}
+
+model a_restart_goes_above_the_max {
+    ..account_with_a_max;
+    invariants = [];
+    step_properties = [Account::no_restart_goes_above_the_max];
+    expect = step_property(Account::no_restart_goes_above_the_max);
+}
+
+model a_closed_conversation_waits_for_its_project {
+    ..account_with_suspensions;
+    invariants = [Account::no_conversation_waits_for_its_project];
+    step_properties = [];
+    expect = invariant(Account::no_conversation_waits_for_its_project);
+}
+
+model an_old_text_outlives_the_role {
+    ..account;
+    invariants = [Account::no_old_text_outlives_the_role];
+    step_properties = [];
+    expect = invariant(Account::no_old_text_outlives_the_role);
+}
+
+// With just one variable role and the contract, an archived total of four can shrink to three.
+model account_in_archive_repair {
+    ..account_with_suspensions;
+    const OLD_TEXTS = {1, 2, 3};
+    const ROLES = {Research};
+    const PROJECT_TEXTS = {Texts { shared: 2, orchestrator: 1, workers: 1 }};
+}
+
+model account_returns_after_failed_open {
+    ..account_when_tabs_fail;
+    const HAS_SUSPENSIONS = true;
+    const WORKED_AS = {};
+    const PROJECT_TEXTS = {Texts { shared: 2, orchestrator: 1, workers: 1 }};
+    const OLD_TEXTS = {};
+    const ROLE_TEXTS = {2, 3};
+}
+
+model all_roles_transferred_before_tab_failure {
+    ..account_when_tabs_fail;
+    invariants = [];
+    step_properties = [Account::no_failed_full_transfer];
+    expect = step_property(Account::no_failed_full_transfer);
+}
+
+model shortening_a_local_role_allows_return {
+    ..account_in_archive_repair;
+    invariants = [];
+    step_properties = [Account::no_local_repair_allows_return];
+    expect = step_property(Account::no_local_repair_allows_return);
+}
+
+model a_historical_total_shrinks_in_stages {
+    ..account_when_tabs_fail;
+    invariants = [];
+    step_properties = [Account::no_historical_excess_can_shrink];
+    expect = step_property(Account::no_historical_excess_can_shrink);
+}
+
+model a_project_returns_with_historical_excess {
+    ..account_returns_after_failed_open;
+    invariants = [Account::no_return_with_only_historical_excess];
+    step_properties = [];
+    expect = invariant(Account::no_return_with_only_historical_excess);
+}
+
+model atlas_and_harbor_use_the_same_engineering_role {
+    ..account_of_two_projects;
+    invariants = [Account::no_shared_jobs_in_distinct_projects];
+    step_properties = [];
+    expect = invariant(Account::no_shared_jobs_in_distinct_projects);
+}
+
+model a_replacement_preserves_the_inbox {
+    ..account_with_suspensions;
+    invariants = [];
+    step_properties = [Account::no_replacement_with_an_open_task];
+    expect = step_property(Account::no_replacement_with_an_open_task);
+}
+
+
+model account_downgrade_with_a_team {
+    ..account_from_today;
+    const HAS_TEAMS = true;
+    const ROLES = {Research};
+    const PROJECT_TEXTS = {Texts { shared: 2, orchestrator: 1, workers: 2 }};
+    const WORKED_AS = {};
+    const ROLE_TEXTS = {1};
+    const OLD_TEXTS = {1};
+}
+
+model account_refiled_during_open {
+    ..account_returns_after_failed_open;
+    type Project = {here, there};
+    const ROLES = {Research};
+    const ROLE_TEXTS = {1};
+    const HAS_SUSPENSIONS = false;
+    const HAS_NO_PROJECT = false;
+}
+
+model a_lead_gets_worker_text {
+    ..account_downgrade_with_a_team;
+    const WITHOUT = Some(LeadSkipsWorkerInstructions);
+    invariants = [Account::everybody_is_told_what_holds];
+    step_properties = [];
+    expect = invariant(Account::everybody_is_told_what_holds);
+}
+
+model a_worker_becomes_a_named_lead {
+    ..account_downgrade_with_a_team;
+    invariants = [];
+    step_properties = [Account::no_worker_becomes_a_named_lead];
+    expect = step_property(Account::no_worker_becomes_a_named_lead);
+}
+
+model a_team_reaches_today {
+    ..account_downgrade_with_a_team;
+    const WITHOUT = Some(TheRunbookLooksAtTeams);
+    invariants = [];
+    step_properties = [Account::nobody_loses_a_role_to_the_code_of_today];
+    expect = step_property(Account::nobody_loses_a_role_to_the_code_of_today);
+}
+
+model a_vacant_team_survives_one_rollback {
+    ..account_downgrade_with_a_team;
+    invariants = [];
+    step_properties = [Account::no_team_survives_one_rollback];
+    expect = step_property(Account::no_team_survives_one_rollback);
+}
+
+model a_refiled_grant_returns_to_the_wrong_session {
+    ..account_refiled_during_open;
+    const WITHOUT = Some(MovesBreakTabFallback);
+    invariants = [];
+    step_properties = [Account::pending_transfer_survives];
+    expect = step_property(Account::pending_transfer_survives);
+}
+
+model a_refiled_tab_fails {
+    ..account_refiled_during_open;
+    invariants = [];
+    step_properties = [Account::no_failed_tab_after_refiling];
+    expect = step_property(Account::no_failed_tab_after_refiling);
+}
+
+model an_independent_grant_returns_after_failure {
+    ..account_refiled_during_open;
+    invariants = [];
+    step_properties = [Account::no_new_grant_returns_after_failure];
+    expect = step_property(Account::no_new_grant_returns_after_failure);
+}
+
+
+// Only the built-in address, so no local name, size or team can block the downgrade.
+// In this slice a linked open can still fail until definitive failure or a genuine exit.
+model account_downgrade_during_open {
+    ..account_refiled_during_open;
+    const START = Second;
+    const RELEASES = {First, Second, Today};
+    const ROLES = {};
+    const ROLE_TEXTS = {};
+}
+
+model today_inherits_a_pending_resume {
+    ..account_downgrade_during_open;
+    const WITHOUT = Some(TheRunbookWaitsForResumes);
+    invariants = [];
+    step_properties = [Account::today_never_inherits_an_unsettled_resume];
+    expect = step_property(Account::today_never_inherits_an_unsettled_resume);
+}
+
+model a_cancelled_attempt_blocks_only_today {
+    ..account_downgrade_during_open;
+    invariants = [];
+    step_properties = [Account::no_cancelled_attempt_blocks_only_today];
+    expect = step_property(Account::no_cancelled_attempt_blocks_only_today);
+}
+
+model a_settled_failure_releases_the_downgrade {
+    ..account_downgrade_during_open;
+    invariants = [];
+    step_properties = [Account::no_downgrade_after_a_cancelled_handback];
+    expect = step_property(Account::no_downgrade_after_a_cancelled_handback);
+}
+
+
+model account_project_repair {
+    ..account_in_archive_repair;
+    type Session = {s1};
+    const OLD_TEXTS = {};
+    const ROLE_TEXTS = {1};
+    const WORKED_AS = {};
+    const HAS_TASKS = false;
+    const PROJECT_TEXTS = {Texts {shared: 2, orchestrator: 6, workers: 1}, Texts {shared: 2, orchestrator: 5, workers: 1}, Texts {shared: 2, orchestrator: 4, workers: 1}, Texts {shared: 2, orchestrator: 5, workers: 6}};
+}
+
+model account_local_fallback {
+    ..account_in_archive_repair;
+    type Session = {s1};
+    const OLD_TEXTS = {1, 3, 4};
+    const ROLE_TEXTS = {1, 3};
+    const WORKED_AS = {};
+}
+
+
+model an_archived_instruction_shrinks_in_stages {
+    ..account_project_repair;
+    invariants = [];
+    step_properties = [Account::partial_instruction_repair_never_occurs];
+    expect = step_property(Account::partial_instruction_repair_never_occurs);
+}
+
+model a_shorter_shared_fallback_still_needs_repair {
+    ..account_local_fallback;
+    invariants = [];
+    step_properties = [Account::a_fallback_never_partly_repairs_a_holder];
+    expect = step_property(Account::a_fallback_never_partly_repairs_a_holder);
+}
+
+model an_archive_requires_full_instruction_repair {
+    ..account_project_repair;
+    const WITHOUT = Some(ProjectRepairsMayTakeSteps);
+    invariants = [Account::only_its_own_texts_refuse_a_change_of_a_project];
+    step_properties = [];
+    expect = invariant(Account::only_its_own_texts_refuse_a_change_of_a_project);
+}
+
+model an_archive_repairs_one_reader_by_overloading_another {
+    ..account_project_repair;
+    const WITHOUT = Some(EveryArchivedReaderCounts);
+    invariants = [Account::only_its_own_texts_refuse_a_change_of_a_project];
+    step_properties = [];
+    expect = invariant(Account::only_its_own_texts_refuse_a_change_of_a_project);
+}
+
+model an_archive_requires_full_fallback_repair {
+    ..account_local_fallback;
+    const WITHOUT = Some(FallbackMayTakeSteps);
+    invariants = [Account::a_role_is_refused_only_for_roles];
+    step_properties = [];
+    expect = invariant(Account::a_role_is_refused_only_for_roles);
+}
+
+model an_archive_ignores_longer_shared_text {
+    ..account_local_fallback;
+    const WITHOUT = Some(FallbackUsesEffectiveText);
+    invariants = [Account::a_role_is_refused_only_for_roles];
+    step_properties = [];
+    expect = invariant(Account::a_role_is_refused_only_for_roles);
+}
+
+// Round 2 H2. Each guard is broken alone, including refusals that change no state.
+
+model a_team_changes_inside_an_archive {
+    ..account_of_two_projects_with_teams;
+    const WITHOUT = Some(ArchivesFreezeTeams);
+    invariants = [Account::a_team_is_refused_only_for_roles];
+    step_properties = [];
+    expect = invariant(Account::a_team_is_refused_only_for_roles);
+}
+
+model an_archived_address_is_taken {
+    ..account_with_suspensions;
+    const WITHOUT = Some(ArchivesKeepBindings);
+    invariants = [Account::address_and_archive_guards];
+    step_properties = [];
+    expect = invariant(Account::address_and_archive_guards);
+}
+
+model a_last_holder_cannot_be_cleared {
+    ..account;
+    const WITHOUT = Some(AnEmptyAddressCanBeCleared);
+    invariants = [Account::address_and_archive_guards];
+    step_properties = [];
+    expect = invariant(Account::address_and_archive_guards);
+}
+
+model an_awake_successor_restores_in_an_archive {
+    ..account_with_suspensions;
+    const WITHOUT = Some(ArchivesBlockAwakeRestore);
+    invariants = [Account::moves_and_retries];
+    step_properties = [];
+    expect = invariant(Account::moves_and_retries);
+}
+
+model a_worker_cannot_leave_all_projects {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(WorkAllowsLeaving);
+    invariants = [Account::moves_and_retries];
+    step_properties = [];
+    expect = invariant(Account::moves_and_retries);
+}
+
+model a_binding_blocks_archival {
+    ..account_with_suspensions;
+    const WITHOUT = Some(BindingsAllowArchive);
+    invariants = [Account::address_and_archive_guards];
+    step_properties = [];
+    expect = invariant(Account::address_and_archive_guards);
+}
+
+model a_retry_rejects_an_awake_session {
+    ..account_of_who_works_as_one;
+    const WITHOUT = Some(AnAwakeSessionCanRetry);
+    invariants = [Account::moves_and_retries];
+    step_properties = [];
+    expect = invariant(Account::moves_and_retries);
+}
+
+model account_batched_archive_repairs {
+    ..account_local_fallback;
+    const ROLES = {Research, Critic};
+    const OLD_TEXTS = {1, 3};
+    const HAS_TASKS = false;
+}
+
+// Slice A. Load three successive snapshots with the same task and address history.
+// Each step includes a fresh workerd process over the previous SQLite database.
+struct RoleStorage {
+    phase: 0..=3,
+    begun: Bool,
+    definitions: 0..=7,
+    intact: Bool,
+    held: Bool,
+    suspended: Bool,
+    archived: Bool,
+    vacant_lead: Bool,
+    last: Bool,
+    task_only: Bool,
+    workers: Bool,
+    local: Bool,
+    fallback: Bool,
+}
+
+impl RoleStorage {
+    action init() -> RoleStorage {
+        RoleStorage { phase: 0, begun: false, definitions: 0, intact: false, held: false, suspended: false,
+            archived: false, vacant_lead: false, last: false, task_only: false, workers: false, local: false, fallback: false }
+    }
+    action legacy(self) -> RoleStorage {
+        require self.phase == 0;
+        RoleStorage { ..self, phase: 1, intact: true, held: true, suspended: true, archived: true,
+            last: true, task_only: true, local: true }
+    }
+    action active(self) -> RoleStorage {
+        require self.phase == 1;
+        RoleStorage { ..self, phase: 2, begun: true, definitions: 7, workers: true, fallback: true, vacant_lead: true }
+    }
+    action empty(self) -> RoleStorage {
+        require self.phase == 2;
+        RoleStorage { ..self, phase: 3, definitions: 0, workers: false, fallback: false, vacant_lead: false }
+    }
+    action next(self) -> RoleStorage { any { self.legacy(), self.active(), self.empty() } }
+
+    fn keeps_references(self) -> Bool {
+        self.phase == 0 || (self.intact && self.held && self.suspended && self.archived && self.last && self.task_only
+            && self.vacant_lead == (self.phase == 2))
+    }
+    fn keeps_format(self) -> Bool {
+        self.begun == (self.phase >= 2) && (self.definitions > 0) == (self.phase == 2)
+    }
+    fn uses_one_definition(self) -> Bool {
+        self.phase == 0 || (self.local && self.fallback == (self.definitions > 0) && self.workers == self.fallback)
+    }
+}
+
+model shared_role_storage {
+    ..account;
+    symmetry = [];
+    init = RoleStorage::init;
+    next = RoleStorage::next;
+    invariants = [RoleStorage::keeps_references, RoleStorage::keeps_format, RoleStorage::uses_one_definition];
+    step_properties = [];
+}
+
+test shared_role_storage_worker {
+    model = shared_role_storage;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-worker/drive/shared-role-storage.mjs";
+    seeds = 1;
+    steps = 3;
+    coverage = strict;
+    expect = ok;
+}
+
+test shared_role_storage_lost_task_name {
+    ..shared_role_storage_worker;
+    args = ["lost_task_name"];
+    expect = diverges;
+}
+
+test shared_role_storage_lost_work_name {
+    ..shared_role_storage_worker;
+    args = ["lost_work_name"];
+    expect = diverges;
+}
+
+test shared_role_storage_merged_text {
+    ..shared_role_storage_worker;
+    args = ["merged_text"];
+    expect = diverges;
+}
+
+test shared_role_storage_lost_empty_map {
+    ..shared_role_storage_worker;
+    args = ["lost_empty_map"];
+    expect = diverges;
+}

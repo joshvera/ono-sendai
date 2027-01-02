@@ -1,6 +1,7 @@
 import type { Mail, Project, Session, State } from "./contract";
 import { assignmentFor, isToldAlready, whatFits } from "#otp/assignment";
-import { isDefined, rolesOf, storedIn, withRoles } from "#otp/holders";
+import { isDefined, rolesOf, storedIn, suspension, withRoles } from "#otp/holders";
+import { tasks } from "#otp/inbox";
 import { currentDone, pendingResume, resumePlacement } from "#otp/parking";
 import { forgetComposer, hasTab, rootOf } from "#otp/tabs";
 import { unitsOf } from "#otp/units";
@@ -34,6 +35,48 @@ const isCurrent = (state: Stored): state is State => ![...state.inFlight, ...sta
 function isStanding({ sessions }: Stored, { source }: Queued): boolean {
   return source.type !== "signal" || source.kind !== "blocked"
     || sessions.get(source.worker)?.blocks.get(source.record)?.eventId === source.eventId;
+}
+
+type RoleReferences = {
+  holder: string | null;
+  suspended: boolean;
+  last: string | null;
+  lead: boolean;
+  workers: string[];
+  tasks: string[];
+};
+
+/** References in one project, including archives. Start from uses, not definitions:
+ * even a missing definition must show up for a rollback inventory (RFD 0021 §6). */
+export function roleInventory(state: State, project: Project): ReadonlyMap<string, Readonly<RoleReferences>> {
+  const references = new Map<string, RoleReferences>();
+  function entry(role: string): RoleReferences {
+    const existing = references.get(role);
+    if (existing) return existing;
+    const created = { holder: null, suspended: false, last: null, lead: false, workers: [], tasks: [] };
+    references.set(role, created);
+    return created;
+  }
+  const { held, last } = storedIn(project);
+  for (const [role, id] of held) {
+    const ref = entry(role);
+    ref.holder = id;
+    ref.suspended = suspension(project, state.sessions.get(id)) !== null;
+  }
+  for (const [role, id] of last) entry(role).last = id;
+  for (const role of Object.keys(project.team?.leads ?? {})) entry(role).lead = true;
+  for (const session of state.sessions.values()) {
+    if (!session.ended && session.assignment.projectId === project.id && session.worksAs !== undefined)
+      entry(session.worksAs).workers.push(session.id);
+  }
+  // Both parties of an open task and every outstanding question still need their addresses (inbox.needsRole).
+  for (const [name, task] of tasks(state, project.id)) {
+    if (task.status === "closed") continue;
+    const roles = new Set([task.offering, task.home]);
+    for (const { from, to } of task.questions.values()) roles.add(from).add(to);
+    for (const role of roles) entry(role).tasks.push(name);
+  }
+  return references;
 }
 
 // ─── Roles (RFD 0018, section 3) ─────────────────────────────────────────────
@@ -79,6 +122,9 @@ function each<T>(from: ReadonlyMap<string, T>, change: (value: T) => T): Readonl
 }
 
 function withRolesPutRight(state: State): State {
+  // Only a legacy account needs this repair. Its local definitions and combined limit
+  // cannot reconstruct bindings or assignments written under RFD 0021, even after the last removal.
+  if (state.roles !== undefined) return state;
   const projects = each(state.projects, project => rolesPutRight(state, project));
   const settled = projects === state.projects ? state : { ...state, projects };
   const sessions = each(state.sessions, session => toldAnew(settled, session));

@@ -45,38 +45,44 @@ The rest is proposed here. Section 9 lists what is open.
 | | Fixed: a lead | Spawned |
 |---|---|---|
 | What it is | A position | A template |
-| Agents | One holder at most | From none to `max` |
+| Agents | One holder at most | Any number, or up to `max` if it is given |
 | Lifetime | Survives its tab | An agent is for one task. Its lead deletes it after that (section 5) |
 | Who gives it work | The user, another lead, the role's inbox | The lead that it belongs to |
 | Can be bound with `projects_role` | Yes | No |
 | Can have an inbox | Yes | No. An offer goes to its lead |
 
-- A lead is a custom role of today with a mark. Its text, holder, last holder and inbox stay where they are.
+- A lead is a custom role of today with a mark. Its holder, last holder and inbox stay where they are.
 - All roles of a project share one set of names, and a spawned role belongs to exactly one lead. So **its name says which lead**.
 - A custom role that is neither stays possible, and works as today.
-- **A session has one lead's role at most.** To give it a second one is refused. A restart gives none back to a successor that has another one by then, and its answer says so. If a session was the last holder of two, it gives back the orchestrator's, and none if the texts of that one do not fit.
+- **A session has one lead's role at most.** To give it a second one is refused. A restart gives none back to a successor that has another one by then, and its answer says so. If a session was the last holder of two or more, which a wake that failed can bring about, it gives back the orchestrator's, or else the first by name, and before any other role. It gives back none if that one does not fit beside a role that the successor was given meanwhile. The others stay vacant, and the answer names them.
 - **Whoever gets a lead's role belongs to no lead any more**, and its supervisions for its former lead and for the orchestrator go. One that somebody made for a session by name stays.
-- A spawned agent, one with a template, can get no fixed role at all. Other custom roles still compose, as in RFD 0018.
+- Whoever holds a lead works as no spawned role and belongs to no lead. Other custom roles still compose, as in RFD 0018.
 - What a spawned agent has learned ends with it. What has to last, such as a backlog or measurements to compare with, belongs in files or issues. The texts of the roles have to say where.
+
+**That several agents can have one role does not need any of this.** RFD 0021 gives every role of the account to any number of agents, without a team. A spawned role adds the lead that they belong to, a `max` if somebody wants one, and what they are started with. Its text is the account's. With that:
+
+- A role that this project's team spawns can have no holder and no tasks here, though the account has it. `projects_role` and an offer look at the team for that.
+- The team file names roles and has no texts, and neither has the digest of a plan. A text is changed with `roles_set`, which has a digest of its own. So a new text makes no plan stale.
 
 ### What is stored
 
 ```ts
 type Project = {
-  // ... as today. The text of a lead is in workerRoles, its holder in roleBindings, its last one in lastHolders.
+  // ... as today. The text of a lead is the account's (RFD 0021), its holder in roleBindings, its last one in lastHolders.
   team?: {
     orchestrator: string;                            // one of leads
     leads: Record<string, { vacantSince: number | null; toldVacant: boolean }>;
     spawns: Record<string, Spawn>;                   // not in workerRoles, so nobody can bind one or offer it a task
-    asLeft: { holders: Record<string, string>; digest: string };   // whether an older ono-worker has run since (section 8)
   };
 };
-type Spawn = { lead: string; text: string; max: number; harness?: Harness; model?: string; effort?: Effort };
-type Session = { /* ... */ belongs?: { project: string; lead: string; spawn?: string } };   // whom it belongs to, and its template
+type Spawn = { lead: string; max?: number; harness?: Harness; model?: string; effort?: Effort };
+type Session = { /* ... */ belongs?: { project: string; lead: string } };   // whom it belongs to. As what it works is worksAs (RFD 0021)
 type Target = { session: string } | { orchestratorOf: string } | { leadOf: string; lead: string };
 ```
 
-**`belongs` counts only while the session is in that project and the project has that lead.** An older `ono-worker` can move a session, also one that has ended, and leaves `belongs` as it was. Without the project in it, the session would belong to a lead of the same name in another project. Below, `lead` and `spawn` of a session mean what counts.
+**`belongs` counts only while the session is in that project and the project has that lead.** A move takes the mark away, so this is a safety: without the project in it, one that was left would belong to a lead of the same name in another project. Below, the `lead` of a session means what counts.
+
+**That an agent was started from a template is stored nowhere.** It works as a role of the account (RFD 0021), and it belongs to a lead. The template says what a start takes from it, and how many may work as the role. So a changed template changes no agent that runs.
 
 **A project without `team` works as today**, in all that follows.
 
@@ -95,17 +101,17 @@ type Target = { session: string } | { orchestratorOf: string } | { leadOf: strin
 
 **The orchestrator's role is no longer given to a session. It follows from the lead that the project names**: whoever holds that lead is the orchestrator. With a team, `holderOf(project, "orchestrator")` is `holderOf(project, team.orchestrator)`, and nothing stores it apart. So the two cannot come apart when a session ends, is suspended, is restarted or hands over.
 
-- `Project.orchestrator` is still written, as a copy for an older `ono-worker` and for clients. No step reads it while there is a team.
+- `Project.orchestrator` is still written, as a copy for clients. No step reads it while there is a team.
 - `lastHolders` has no entry for the orchestrator while there is a team.
-- **Their texts count as one.** The holder of that lead is told `orchestratorInstructions` and the lead's text. Whether they fit together is checked also while the lead is vacant, and a restart or an upgrade gives back both or none.
+- **Their texts are counted apart** (RFD 0021): `orchestratorInstructions` with the project, for each kind of reader, whoever that is at the moment. The lead's text, the contract and the list of section 6 count toward the 3,000 for roles, for each lead, vacant ones too. So no handover and no other orchestrator is ever refused for a length, and a restart gives back both.
 - `projects_orchestrate` gives a session that lead.
 - `projects_role` with `session: null` is refused for that lead. It can be handed over, or its session can end.
 
-**To name another lead** moves the project's duties and no team. It is refused if that lead is vacant while the present one is held, since the project would lose its orchestrator, and if the new holder's texts would not fit. A prompt to the orchestrator is stored as one for its lead, so it stays with that lead. What waits for `{ orchestratorOf }`, such as signals, goes to the new one, apart from what is about itself, and what waits for a lead stays with that lead. From then on the former orchestrator is a lead of whose trouble the new one hears.
+**To name another lead** moves the project's duties and no team. It is refused if that lead is vacant while the present one is held or suspended, since the project would lose its orchestrator. A prompt to the orchestrator is stored as one for its lead, so it stays with that lead. What waits for `{ orchestratorOf }`, such as signals, goes to the new one, apart from what is about itself, and what waits for a lead stays with that lead. From then on the former orchestrator is a lead of whose trouble the new one hears.
 
 **A lead's finished turns wake nobody.** The orchestrator hears of each other lead's `blocked`, `failed` and `silent` alone. **No supervision is stored for that. It follows from the team**, so it is right at once when a lead is handed over or another one becomes the orchestrator's. Only who was told of a silence is kept, with the silence and by role. **For that, the orchestrator and the lead that the project names are one role**, kept under the lead's name while there is a team. The same goes for prompts that are stuck or wait. Otherwise one session would hear of the same thing twice when an agent without a lead is given to the orchestrator's own. Whoever reads of a silence because it asked by name counts as told for the role it holds. When another lead becomes the orchestrator's, an unread report of an agent without a lead goes to it: from then on the new one counts as told and the former one not, and the report goes if the new one knew already. So a role hears of it once, also if the lead is replaced, another one becomes the orchestrator's, or the team is removed. The trouble goes by who was given the lead, also while the project is archived, so that none is lost there. It cannot be turned off with `agents_unsupervise`. That is new for lasting custom roles, which are supervised for everything today. The orchestrator itself reports to nobody, as today.
 
-**Whoever loses a lead's role** and stays in the project is a worker that belongs to no lead. It is told what is for workers then, which can be longer, so a handover is also refused if that would not fit (`checkFormer` does this for the orchestrator today).
+**Whoever loses a lead's role** and stays in the project is a worker that belongs to no lead, and is told what is for workers.
 
 ## 4. Whom an agent reports to
 
@@ -113,29 +119,32 @@ ono cannot see which agent calls `agents_create`. It goes by what the call names
 
 | The call has | It belongs to | It reports to |
 |---|---|---|
-| `role: "formalizer"` | The lead of that spawned role | That lead |
-| `lead: "research"` | That lead, without a template | That lead |
+| `role: "formalizer"` | The lead that spawns this role | That lead |
+| `role` and `lead` | The lead that is named | That lead. So `research` can start a reviewer of its own, though `eng` spawns that role |
+| `lead: "research"` | That lead | That lead |
 | `supervisor`: the session that holds a lead of this project | That lead | That lead, and not that session alone |
 | `supervisor`: another session | No lead | That session, as today |
 | `supervisor: null` | No lead | Nobody, as today |
 | none of these | No lead | The orchestrator, as today |
 
-- **So a lead has to name the role, or itself.** Its instructions say so (section 6). If it forgets, the agent reports to the orchestrator until `agents_update` with `lead` puts it right. That replaces the supervision for the orchestrator. The same call turns the supervision for the lead on again after `agents_unsupervise`. Signals that wait already stay where they are.
-- More than one of `role`, `lead` and `supervisor` in a call is refused.
-- `agents_update` with `lead` is refused for an agent with a template, since the template says its lead, and for whoever holds a lead.
+- **So a lead has to name the role, or itself.** Its instructions say so (section 6). If it forgets, the agent reports to the orchestrator until `agents_update` with `lead` puts it right. The same call turns the supervision for the lead on again after `agents_unsupervise`. Signals that wait already stay where they are.
+- `supervisor` together with `role` of a spawned role, or with `lead`, is refused.
+- `agents_update` with `lead` works for every agent but one that holds a lead, and with `null` it belongs to none. The supervision for its former lead of this project, or for this project's orchestrator, is replaced by the one for the new lead, or it would report to two. One for a session, or for another project's orchestrator, stays. Naming its own lead turns the supervision on again.
+- **Neither `lead` nor `role` can be changed** for a session that has ended, is being deleted or parked, or in an archived project. A session that is being deleted has its roles only suspended, and has them again if that fails, so what it is stored to hold counts everywhere. As a supervisor it counts as the lead that it is.
+- **Where two supervisions of one worker become one**, in a first team, a removal or when a supervisor ends, it hears whatever either heard. It lasts for one turn only if both would have ended with the same turn.
 - `agents_supervise` stays what it is: one more session that hears of a worker. It does not change whom the worker belongs to.
 - **This is about where reports go, and gives no right.** A wrong name sends reports to the wrong lead and lets nobody do more than today. So it needs no verified caller. Once `ono mcp` can say which session calls, a call from a lead's tab that names nothing can go to that lead by itself.
 - An agent that a *spawned* agent starts belongs to no lead unless the call names one.
 - Subagents inside a harness are not ono's agents. They report to the agent that started them, and ono does not count them.
 
-**What the agent keeps.** `agents_wake`, `ono restart` and a park (RFD 0014) pass `lead` and `spawn` on. To move the session to another project removes both, and its supervision for the lead. If its template is gone when it is woken, it keeps its lead alone. If the lead is gone too, it belongs to none.
+**What the agent keeps.** `agents_wake`, `ono restart` and a park (RFD 0014) pass its lead and its role on. If the lead is gone when it is woken, it belongs to none. A move to another project ends that it belongs to a lead, and its supervision for the lead. It keeps its role (RFD 0021), so in a project that spawns the role it counts there: the move is refused with `role_full` if there is no room, and otherwise it belongs to the role's lead. Who was told of a stuck prompt to it is forgotten with a move, as today, also if it comes back.
 
 **When a supervisor's session ends**, what it supervised moves to the worker's lead. If the worker belongs to none, it moves to the orchestrator of the supervisor's own project, as today. A supervisor in no project leaves it as it is, as today too, but a worker with a lead goes to that lead also then. If the worker holds a lead itself, it just goes, since the orchestrator hears of that worker's trouble anyway. Its waiting signals go the same way.
 
 ### A lead that is vacant
 
 - Its team's signals, its prompts and its timers **wait for the next holder**. They do not go to the orchestrator, and the agents go on.
-- **The orchestrator is told once**, five minutes after the role became vacant: which lead, since when, and how many of its agents are blocked or have failed. If the role is filled before that is read, the message goes. While the project is archived nobody is told, and the five minutes start again when it comes back. The report then names that time. `ono restart` waits for the tab's rest before it closes the tab, and asks for the new one right after, so its waiting time does not count.
+- **The orchestrator is told once**, five minutes after the role became vacant: which lead, since when, and how many of its agents are blocked or have failed. If the role is filled before that is read, the message goes. While the project is archived nobody is told, and the five minutes start again when it comes back. The report then names that time. `ono restart` waits for the tab's rest before it closes the tab, and asks for the new one right after, so its waiting time does not count. **A tab that never opened does not count as filling the role**, or each failed try of a restart would start the five minutes anew and tell the orchestrator again.
 - A lead that nobody has held yet is not reported.
 - If the vacant lead is the orchestrator's own, there is nobody to tell. That is so today.
 - While the project is archived every lead is suspended: no clock runs, and nothing is sent. When it is back, each lead gets what waited for it, as the orchestrator does today.
@@ -144,7 +153,7 @@ ono cannot see which agent calls `agents_create`. It goes by what the call names
 
 - A prompt to the session that holds a lead is stored for the role, as for the orchestrator today. `delivery: "turn"` stays for that session alone.
 - It still names a session. So a vacant lead cannot be prompted, as with the orchestrator today. The inbox is the way to leave something for a role.
-- `projects_timer_set` and `projects_timer_cancel` take an optional `lead`. Without it they mean the orchestrator, as today. Names are unique for each lead. The limit of 20 stays one for the project.
+- `projects_timer_set` and `projects_timer_cancel` take an optional `lead`. Without it they mean the orchestrator, as today. Names are unique for each lead. The limit of 20 stays one for the project. A timer without `lead` is the orchestrator's and goes with that role when another lead is named. One with `lead` is that lead's and stays with it, also if it is the orchestrator's own.
 
 ### What has to change in the code
 
@@ -169,13 +178,15 @@ Every place that knows only `{ orchestratorOf }` as a role:
 
 `agents_create` with `role` and a prompt takes `harness`, `model` and `effort` from the template. What the call says itself wins. The workspace always comes from the call, since each agent needs a checkout of its own.
 
-- **The agent is told** the shared text, that for workers, and that of its spawned role. If the text changes later, it is told again.
-- **`max` counts the agents with this template that have not ended**, also those that are still starting. Parked ones do not count, since they have no process.
+- **The agent is told** the shared text, that for workers, and that of its role. If the text changes later, it is told again.
+- **`max` counts every agent of the project that works as the role and has not ended**, whoever started it and whenever, also those that are still starting or being deleted. Parked ones do not count, since they have no process.
 - **Nothing ends a finished agent by itself.** It keeps its place until it is deleted or parked, and parking is off today. So a lead has to delete an agent once nothing can come back to it, and its instructions say so.
 - **At the maximum the call is refused** with `role_full`. The answer names the agents of this role and says which are idle. ono does not queue the call: an agent that waits unseen is worse than a lead that knows.
 - The same `idempotencyKey` gets the first answer again, before anything is counted.
-- `agents_wake` counts as a start. A prompt that reopens a parked agent does not, so the number can be above `max` for a while.
+- `agents_wake` counts as a start, by what the team says at that moment. A prompt that reopens a parked agent does not, and neither does `ono restart`, which has closed the tab itself. So the number can be above `max` for a while. In an archived project nobody is woken, as nobody is started there.
 - A lower `max` ends nobody.
+- **`agents_update` with `role` counts like a start** if this project's team spawns the role: it is refused with `role_full`, and otherwise the agent belongs to the role's lead, unless the call names another. With `null` it stays with its lead.
+- An agent that worked as the role before the team spawned it counts too, but stays with whom it reports to.
 - `max` is a limit for one role. The limits of the machine and of the quota are not ono's, and stay above it.
 
 `max: 1` is a way to have one lander at a time. **It does not make it the only one that can push to `main`.** Only Git's own permissions can.
@@ -187,7 +198,7 @@ Every place that knows only `{ orchestratorOf }` as a role:
 - Each lead gets that contract, with the project's duties only for the orchestrator.
 - `ono-otp` puts a short list ahead of the lead's own text: the lead's name, its spawned roles with their `max`, and the names of the other leads. It also says to name `role` or `lead` with each start, and to delete an agent once nothing can come back to it, for an executor after its commit has landed. It is made from the stored team, so it cannot fall out of step with it.
 - A lead is not told what is for workers. It gets no `report_status`, since nobody hears how its turns went.
-- **All of it counts toward the 8,000 characters**, also in the checks of RFD 0018, section 2. The list is short, but it can make a text too long that fits today. Then the change is refused, and the answer says by how much.
+- **All of it counts toward the 3,000 characters for roles** (RFD 0021), with 1,400 for the contract. If a change makes it too long, the change is refused, and the answer says by how much.
 
 An assignment on the wire says `orchestrator` or `worker`. It gets a third value, `lead`, for an `onod` that says it knows `leads`. **`ono-otp` decides that when it sends, and not when it stores**, so an older `onod` that connects later is sent `worker`. What `onod` does for the orchestrator besides, it does for leads as well: compacting at 150,000 tokens, no park, and `ono restart`.
 
@@ -201,11 +212,49 @@ An assignment on the wire says `orchestrator` or `worker`. It gets a third value
 | `ono restart PROJECT --role NAME` | The holder of that role alone |
 | `ono restart --all` | The same as the first, for each project. It replaces `--all-orchestrators` |
 
-- It is one approval with one password, and it lists all sessions with their roles, and why one cannot be restarted.
-- They are restarted one after the other, **the orchestrator last**, so that somebody hears if another lead does not come back. A failure or a refusal does not stop the rest.
-- A session with several roles is restarted once, and gets all of them back.
+- **`ono-otp` makes the list**: which session holds which roles of which project, and which role is the orchestrator's. An assignment on the wire says only `worker` for a custom role. `onod` leaves out what is not open on its machine, and adds its own refusals. `onod` asks only an `ono-otp` that says in the hello that it knows the question, since an older one closes the connection.
+- It is one approval with one password. It lists all sessions with their roles, and why one cannot be restarted. **The approval holds the sessions and the roles that were shown**, and is used once.
+- **Right before each close `onod` asks again and compares the names.** Without an answer nothing is closed. Nor does a turn begin, which holds back mail, once the caller is gone. A session that holds none of the roles that were shown is not closed. With `--role NAME` only that role counts, so whoever has lost it is not closed, also with another role.
+- `onod` works on one session at a time. A refusal does not stop the rest. **It closes no further session of a project until the last one is back**, or a person says to go on without it. That is looked at before each turn and again right before the close. A new session that ends before its turn is over is not back. The other projects of `--all` go on.
+- **To go on without it is a new `ono restart`**: its list shows what is still down, and its approval covers going on. The note of the one that is down stays, and it is tried further.
+  - `onod` works on one `ono restart` at a time. If the first one still waits for a session that is down, the new one takes its place, and the first one says so and closes nothing more. If it is in the middle of a turn, the new one waits for the end of that turn.
+  - The approval covers what its list showed as down. One that went down after the list is waited for. One whose tab may still be closed is not shown as down.
+  - A session that was restarted since the list was made is refused: the approval names the old one.
+- **The orchestrator goes last in its own project**, also with `--all`, so that somebody hears if another lead does not come back. It is whoever is the orchestrator at that moment, looked at before each turn and before the close, and not who it was when the list was made. A session that becomes it while it waits goes to the end. Whoever holds none of the roles that were shown waits for nobody, and is refused at its turn. Otherwise the orchestrators of two projects could wait for each other for ever.
+- A session with several roles is restarted once, only within the project that it was in, and gets back all that nobody else has by then. Not given back: a role that is gone or that the team spawns by now (the team counts as it is when the session comes back, not as the note names it), a second lead (section 2), a role that somebody took away meanwhile, and one whose text does not fit any more.
+- **The answer says of each role where it is**: each that was shown and each that the session held when it was closed. "Not known" is said only if `ono-otp` did not answer. If the end of a tab is not reported in time: "still held by this session, its tab is closed, its end is not reported yet". A role that is vacant because its text does not fit is told apart from one that somebody took away. It names the commands to finish by hand: `projects_orchestrate` for the orchestrator's, `projects_role` for any other. RFD 0010, section 5, has only the first.
+- **The caller.** The tab in which `ono` runs is refused, and the others go on. That goes by the `ono` that starts the restart, not only by the one that made the list. If `ono` goes away while `onod` waits, nothing more is closed. A session that is closed already is finished.
+- Between the last question and the close, a handover cannot be seen. Then the session is closed and opened again without the role, and the answer says so.
 - **Spawned agents are not restarted.** They go on, and what they report waits for their lead.
-- It is so without a team as well: the orchestrator and the holders of custom roles. `ono-otp` allows both already (`restartable`). `onod` has to ask it who holds a role, since an assignment on the wire says only `worker` for a custom one.
+- It is so without a team as well: the orchestrator and the holders of custom roles.
+- **With an older `ono-otp` nothing is restarted**, and `ono` says that `ono-worker` has to be updated first, since it cannot give the names. If it is replaced by an older one while a restart runs, no further tab is closed, and what is noted waits for the newer one.
+
+**A restart that has begun is finished** (asked for by the user on 2026-12-31). The conversation, the waiting mail and the last holder of a role survive a failure today, but nothing goes on with the restart: it is only in the memory of `onod` (RFD 0010, section 7), the worker is asked for half a minute, and the tab is opened once. So a role can stay vacant until a person notices. Instead **`onod` keeps a note of it on its disk**. Only the `onod` of that machine can open the tab, so nobody else could go on anyway.
+
+- **The note is written before the close is sent**, in one step with the last checks: the session, its project, and the roles that were shown. If it cannot be written, nothing is closed.
+- **Once the session has ended and `ono-worker` knows it, `onod` asks `ono-otp` to restore it**, as today, and goes on asking after each start and each new connection. It makes no difference whether `ono` is still there.
+- **To restore is one step in `ono-otp`, and asking again changes nothing.** It wakes the conversation, unless somebody has woken it already, and gives an open successor in the same project the roles that nobody else has and that fit. It goes by who held what last, and not by the note. A successor that never got a tab does not count, so it is tried again.
+- **The note goes when `ono-otp` has answered and the successor has a tab**, whatever became of each role: the answer says that. It also goes if the session was deleted, or if somebody woke the conversation and it has ended again since.
+- **If the tab surely did not open, it is tried again**, with growing pauses, and at once after a new connection. After three failures a person is told. It goes on every 15 minutes.
+- **If it is not known whether a tab opened, it is not opened a second time**, since two tabs could go on with one conversation. `onod` settles that with the key of the open, as today, or a person does (`ono settle`). A person is told.
+- **A tab that did open is not opened again**, whether somebody closed it, it crashed or the machine stopped. `onod` cannot always tell these apart. If it ends before the agent is ready, a person is told.
+- An archived project opens nothing. A person is told, and it goes on when the project is back. If the transcript is gone, a person is told and the note goes, since nothing can be restored.
+- **If Rex does not say whether it closed the tab**, the close can still come later. So the note stays until Rex answers, the session ends, Rex itself was started anew, or an hour has gone by. If the session ends in that time it is restored, also if a person closed it: one tab too many is better than one that is lost. After that hour, a person is told that nothing was closed.
+- If the session ends between the note and the close, it is restored too.
+- **To tell a person** is one message to the orchestrator, or if it is the one that is down, to another lead, and a line in `ono ls` and `ono doctor`. It is told once for each reason, so a new reason is told as well.
+- **No wake and no restart opens a conversation that is open already.** That goes by every session of the same conversation, and not only by the direct successor as today. Those that went on with a session are not enough either: S is woken as A, A ends, S is woken again as B, and then a wake of A would open what B has open. A wake goes on from the newest one that had a tab. **So each session stores the first one of its conversation**, `Session.first?: string`, copied at each wake. `resumedFrom` alone does not do, since an erased session breaks the chain. A session without it, from before, is looked up through `resumedFrom` once, when the state is loaded. See the third fault below.
+- `ono ls` shows each note, and `ono restart --forget SESSION` drops one. That opens and closes nothing.
+- An older `onod` leaves the file alone. A newer one goes on with it by the same rules.
+
+Two things remain. If the machine is off, nobody can open its tabs, and only the vacant role is seen (section 4). And if a tab opened, was closed by hand, and `onod` heard of neither, the key says that there is none, and it opens once more.
+
+The first design kept the note in `ono-otp`. Then both had to agree on whether a close had been sent, could still come, or was dropped, and on who had closed the new tab. The review of its model showed that `onod` cannot know the last two.
+
+Three faults of today have to go with it, all found by the model:
+
+1. `restartable` answers `same` if the session holds any role. So one that hands over the orchestrator's role while `onod` waits, and keeps another, is closed all the same.
+2. `restored` answers `new` without an error if the new session holds any role. So one of several that went to somebody else is not mentioned. The field `roles` has it right, but `onod` does not read it.
+3. `agents_wake` and `ono restart` look only at the direct successor (`agents.ts`, `restart.ts`). If a session was woken twice in a row, a wake of the first one opens its conversation in a second tab, and a restart also gives that one the role. `onod` stops this only for Claude Code, and only once the other process is registered.
 
 ### Who may talk to whom
 
@@ -224,51 +273,46 @@ project = "ono-sendai"
 orchestrator = "eng"
 
 [leads.eng]
-text = "eng.md"
 
 [leads.eng.spawns.executor]
 max = 4
 harness = "claude-code"
 model = "opus"
-text = "executor.md"
 
 [leads.eng.spawns.lander]
 max = 1
-text = "lander.md"
 
 [leads.research]
-text = "research.md"
 
 [leads.research.spawns.formalizer]
 max = 2
-text = "formalizer.md"
 ```
 
-A custom role that is neither lead nor spawned has a section of its own, `[roles.NAME]`, with a `text`. The first real file is [`docs/teams/ono-sendai/team.toml`](../teams/ono-sendai/team.toml).
+The file has no texts: they are the account's (RFD 0021), and a role that the account does not have is an error. A custom role that is neither lead nor spawned need not be in it. The first real file is [`docs/teams/ono-sendai/team.toml`](../teams/ono-sendai/team.toml).
 
-- Paths are relative to the file. It can lie anywhere. **In a public repository it must not hold private details**, and neither must the texts. ono puts it nowhere by itself.
-- Unknown keys, missing texts, a name that is used twice and an `orchestrator` that is no lead are errors, and each names its place in the file.
+- Paths are relative to the file. It can lie anywhere. **In a public repository it must not hold private details.** ono puts it nowhere by itself.
+- Unknown keys, a name that is used twice and an `orchestrator` that is no lead are errors, and each names its place in the file.
 - The file has no holders. Who holds a lead is a fact of the running project, changed with `projects_role`.
 - It has none of the project's three instruction texts (shared, for the orchestrator, for workers). They stay in `projects_update`, and `apply` leaves them alone.
 
 | Command | Does |
 |---|---|
-| `ono team export PROJECT DIR` | Writes the file and the texts from the running project. **A plan made from that shows no change** |
+| `ono team export PROJECT DIR` | Writes the file from the running project. **A plan made from that shows no change** |
 | `ono team plan FILE` | Shows what `apply` would change, and everything that would be refused. Changes nothing |
 | `ono team apply FILE` | Shows the plan, asks, and changes it |
 | `ono team remove PROJECT` | Goes back to a project without a team (section 8) |
 
-**`apply` is one step in `ono-otp`.** The command `projects_team_set` carries the whole team and the digest of the one that the plan was made from, texts included. The digest covers all roles of the project, also the custom ones that are neither lead nor spawned, since `apply` can remove those. `projects_get` returns it. If it has changed since, the step is refused and the plan has to be made again. It does not cover holders, so the step looks again at everything that would be refused. The directory's `revision` does not serve here: it rises with every session of the account that is started. Otherwise all of it holds, or none. So nobody sees half a team.
+**`apply` is one step in `ono-otp`.** The command `projects_team_set` carries the whole team and the digest of the one that the plan was made from, without texts but with who the orchestrator's lead is. "No team" has a digest too. `projects_get` returns it. If it has changed since, the step is refused and the plan has to be made again. It does not cover holders, so the step looks again at everything that would be refused. **It judges by what is left after the whole step**, so a lead can go in the step that gives its spawned roles to another, once it has no agents. It checks itself that the orchestrator and the lead of each spawned role are leads, whatever sent it. A step that is refused changes nothing at all, last holders included. The directory's `revision` does not serve here: it rises with every session of the account that is started. Otherwise all of it holds, or none. So nobody sees half a team.
 
-**The running project is what counts, not the file.** An agent can change a text with `projects_update`, and the next plan shows that as a difference. Nothing watches the file.
+**The running project is what counts, not the file.** An agent can change the team with `projects_team_set`, and the next plan shows that as a difference. Nothing watches the file.
 
 ### The first team of a running project
 
 In the same step, and in this order:
 
 1. **The lead that is named as orchestrator goes to the present orchestrator** if nobody holds it. If nobody is the orchestrator, whoever holds that lead becomes it. If both are vacant, the last orchestrator becomes that lead's last holder, so that a restart that is under way still works.
-2. **Another custom role that becomes a lead keeps its holder.** If that holder belonged to a lead, that ends, and so does its supervision for the orchestrator's role. The orchestrator hears of its trouble, as section 3 says. A supervision that somebody made for one session by name stays, also if that is the orchestrator's: `agents_unsupervise` ends it. A role that is vacant and has a last holder counts as vacant from this step on. The default supervision of the present orchestrator goes too, or it would wake the next one.
-3. **An agent that was supervised by the session of a lead now belongs to that lead.** Its supervision becomes one for the lead, with its options, with what that session was told, and with its waiting report. One for the orchestrator goes, since it was there by default. Holders of leads are left out of this: no lead belongs to another.
+2. **Another custom role that becomes a lead keeps its holder.** If that holder belonged to a lead, that ends, and so do its supervisions for that lead and for the orchestrator's role. The orchestrator hears of its trouble, as section 3 says. A supervision that somebody made for one session by name stays, also if that is the orchestrator's: `agents_unsupervise` ends it. A role that is vacant and has a last holder counts as vacant from this step on. The default supervision of the present orchestrator goes too, or it would wake the next one.
+3. **An agent that was supervised by the session of a lead now belongs to that lead.** Its supervision becomes one for the lead, with its options, with what that session was told, and with its waiting report. One for the orchestrator goes, since it was there by default, and the lead's hears from then on what either heard (section 4). Otherwise nobody would hear of an agent whose new lead had asked for one turn only. Holders of leads are left out of this: no lead belongs to another.
 4. All other agents belong to no lead and go on reporting to the orchestrator.
 5. Prompts that wait for one of these sessions stay for that session. New ones are for the role.
 
@@ -277,6 +321,8 @@ It is refused in an archived project, as `projects_role` is, and with the names 
 - the present orchestrator and the holder of the lead that is named are two sessions,
 - one session would have two leads, or
 - an agent is supervised by the sessions of two leads. `agents_unsupervise` settles that first.
+
+**These hold for every step, not only the first**: a role that the account does not have is refused, since it can have been removed after the plan was made. So is a new lead while an open agent of the project works as that role, or if its holder holds another lead or would hold two.
 
 **A custom role that becomes a lead later** follows points 2, 3 and 5, but takes no agent from another lead: that one stays where it is, and the supervision stays one for the session. A lead that becomes a plain custom role again is a lead that is removed and a custom role that is added, so it has to be given up first. Its last holder stays.
 
@@ -290,11 +336,10 @@ It is refused in an archived project, as `projects_role` is, and with the names 
 | `orchestrator` | The project's duties move, and what waits for them. Both sessions are told |
 | A new lead | It is vacant until somebody is given it, unless it was a custom role with a holder (above). No session is started. The other leads' lists change, so they are told again |
 | A new spawned role | Can be started at once. Its lead is told |
-| A spawned role goes to another lead | Its running agents go along and report to the new one. What waits for the old lead stays there |
-| A spawned role is removed | Refused while an agent of it has not ended, also a parked one. The plan names them |
-| A lead is removed, or becomes a plain custom role | Refused while it is held or suspended, has spawned roles or agents, is the orchestrator's, has anything waiting for it, or is needed by an open task (RFD 0017) |
-| Another custom role is not in the file | Removed, with the same refusals as today. The plan says so |
-| A fixed role becomes a spawned one | Refused while it is held. Its session has to give it up first |
+| A spawned role goes to another lead | From the next start on. Whoever runs goes on reporting to the lead that it was started for |
+| A spawned role is removed | From the next start on it is a role like any other. Whoever works as it goes on, with its lead |
+| A lead is removed, or becomes a plain custom role | Refused while it is held or suspended, has spawned roles after the step, has agents that have not ended, is the orchestrator's, has anything waiting for it, a running timer included, or is needed by an open task (RFD 0017) |
+| A fixed role, or one of the account that the team did not name, becomes a spawned one | Refused while it is held or suspended, or while an open task needs it. Its session has to give it up first. Its last holder is forgotten, or a restart would give back a role that nobody can hold |
 
 **`apply` never closes a tab.**
 
@@ -310,7 +355,7 @@ A new spec, with two leads, one spawned role each and four sessions:
 
 - (a) An agent that belongs to a lead reports to whoever holds it, and to nobody else unless they asked.
 - (b) An agent that belongs to no lead and names no supervisor reports to the orchestrator.
-- (c) No signal is lost or told twice to one session through a handover, a vacancy, a restart, an archived project, a move, or a spawned role that changes its lead.
+- (c) No signal is lost or told twice to one session through a handover, a vacancy, a restart, an archived project, a move.
 - (d) Whoever holds the orchestrator's lead is told that it is the orchestrator, and nobody else is.
 - (e) No lead hears of its own turns.
 - (f) Of each stuck prompt somebody hears who is not its reader, unless it is the orchestrator's own or the role that would hear of it is vacant.
@@ -318,13 +363,13 @@ A new spec, with two leads, one spawned role each and four sessions:
 - (h) `apply` does all or nothing. A plan from an older team changes nothing.
 - (i) The first team moves no holder. Every agent that a role heard of is still heard of by the role that sections 3 and 4 name.
 - (j) The orchestrator is told of each vacancy that lasts, at most once.
-- (k) After `ono team remove` no lead target is left, no prompt is typed into a second tab, and each former lead is supervised by the orchestrator, or after an upgrade by somebody.
+- (k) After `ono team remove` no lead target is left, no prompt is typed into a second tab, and each former lead is supervised by the orchestrator, unless `agents_unsupervise` ended it.
 - (l) A project without a team behaves as today.
 - (m) No session has two leads, and none that has one belongs to another.
 - (n) After another lead is named as orchestrator, (a) to (f) hold, and nobody was told anything twice.
-- (o) After any steps of the older code, the upgrade ends in a state in which (a) to (n) hold, and no prompt is gone without a trace.
+- (o) A rollback to the release that knows teams but makes none, and back, changes nothing for anybody. After a removal nothing is stored that code without this RFD would misread.
 
-Each gets a control that breaks without its rule. At least these: the reports of a vacant lead go to the orchestrator; the orchestrator is stored apart and a restart gives back one of the two; a session that is named as supervisor is stored in place of its lead; a prompt for a role is never reported as stuck; `max` does not count agents that are starting; `apply` ignores the digest; an attempt that is out is given to somebody else by `remove`; a restart gives a second lead; the trouble of leads is a stored supervision, and stays as it was when the orchestrator changes; the upgrade keeps a team although the older code has changed something; a removal leaves former leads without a supervision. Every rule is then driven against the code.
+Each gets a control that breaks without its rule. At least these: the reports of a vacant lead go to the orchestrator; the orchestrator is stored apart and a restart gives back one of the two; a session that is named as supervisor is stored in place of its lead; a prompt for a role is never reported as stuck; `max` does not count agents that are starting; `apply` ignores the digest; an attempt that is out is given to somebody else by `remove`; a restart gives a second lead; the trouble of leads is a stored supervision, and stays as it was when the orchestrator changes; a removal leaves former leads without a supervision. Every rule is then driven against the code.
 
 `custom-worker-roles.spock` changes where the orchestrator's role moves alone, and `role_texts` where the list and the pair of texts add to the length. `stuck-prompt.spock` and `waiting-prompts.spock` get a second reader.
 
@@ -341,28 +386,26 @@ Until step 4 the team is set with the MCP tool `projects_team_set`.
 
 ### Versions and rollback
 
+Decided by the user on 2026-12-31: what is new is first understood and only then used (RFD 0021, section 6).
+
+- RFD 0021 comes first, and a team can only be made once its new limits hold, so that lengths are counted as section 3 says.
 - Steps 1 and 3 deploy `ono-worker` alone. Step 2 deploys `ono-worker` first and `onod` after it.
+- **Each of steps 1 and 3 is two releases.** The first one knows and obeys everything that can be stored, and refuses to store it by a setting: a team in step 1, `spawns` in step 3. The second one turns the setting on. So step 1 needs to know nothing of `spawns`: step 3 goes back to its own first release. That one obeys the `spawns` that it finds in everything: who a start with `role` belongs to, `max` at each start, wake, move and change of role, no holder and no task for such a role, and no removal of a lead that spawns one. It only refuses to add or change one.
+- **A rollback goes one release back, and nobody notices** but whoever wants to change a team.
 - `crates/ono-handoff` reads `orchestrator` and `roleBindings`, which keep their meaning.
-- **An older `ono-worker` cannot read a lead's target. So before a rollback the team is removed from each project**, with `ono team remove` or `projects_team_set` with `team: null`. A setting of `ono-worker` that refuses new teams is turned on first, so that none comes in between. The removal is one step:
+- **It goes no further while a project has a team.** Older code cannot read a lead's target: it would leave its mail unread, and type a prompt again that was typed already. So before that the setting is turned off and the team is removed from each project, with `ono team remove` or `projects_team_set` with `team: null`. The runbook begins with a look whether any project has one. Whoever goes back without it gets no promise. The removal is one step:
   - Leads become plain custom roles with their texts and holders, and the orchestrator stays who it is.
   - **Each former lead's holder but the orchestrator gets the supervision for the orchestrator that every worker has by default.** None was stored while there was a team.
   - If nobody is the orchestrator, the last holder of its lead becomes the orchestrator's last holder too, unless there is one. Otherwise a restart would give back the lead alone.
-  - Supervisions, waiting signals and timers of leads become the orchestrator's. A timer's note names the lead that it was for. A signal about its new reader is dropped, and so is one of a silence or a stuck prompt that the orchestrator was told of already. A report of a vacancy goes.
+  - Supervisions, waiting signals and timers of leads become the orchestrator's. A timer's note names the lead that it was for. If the orchestrator has a timer of the same name, that one keeps it, and the other gets the lead's name added, and a number if that is taken too. A signal about its new reader is dropped, and so is one of a silence or a stuck prompt that the orchestrator was told of already. A report of a vacancy goes.
   - No session belongs to a lead any more. What was told of prompts that wait or are stuck is kept for the orchestrator.
   - Prompts for the orchestrator's lead become the orchestrator's, whether they wait or are on their way.
-  - Of the other leads, a prompt or a timer's message that is on its way or unconfirmed, also at a former holder, becomes one for the session that it was sent to, with several attempts that of the latest. A waiting one becomes one for the lead's present holder.
+  - Of the other leads, a prompt or a timer's message that is on its way or unconfirmed, also at a former holder, becomes one for the session that it was sent to, with several attempts that of the latest. A waiting prompt becomes one for the lead's present holder. A waiting timer's message becomes the orchestrator's, as the timers do. What is said above of two timers with one name counts for messages of timers as well, also for one on its way, so that a new timer of the orchestrator does not withdraw it.
+  - It is never refused for a length: what is for workers fits anyway.
   - It is allowed in an archived project, so that a rollback can always be prepared.
   - It is refused while prompts without an attempt wait for a vacant lead other than the orchestrator's, and names them: they have to be cancelled, or the lead filled.
-  - Templates are dropped, so export the team first. Their agents go on, and are told what is for workers.
-- After that nothing is left that an older one does not know, and nothing that could be out of date when the new one comes back. The team is applied again then.
-- **If somebody rolls back without that**, lead mail stays unread until the new one is back, and the older one may have changed what the team rests on. **Then the upgrade removes the team.** It does not try to repair it, so there is one end state:
-  - **How it knows.** With each step the new code keeps `asLeft`: who holds each lead, and a digest of the project's roles, holders and last holders, of its three instruction texts, of which sessions belong to it and have not ended, and of their supervisions. An older one leaves that as it was. When the state is loaded, the two are compared. If they agree, nothing that matters here has changed and the team stays, so an ordinary start changes nothing. The digest names the version of its rule, and is compared by that rule and before any other step of the upgrade. Otherwise a new version that counts differently would remove every team.
-  - **What it does.** The same as the removal above, with `Project.orchestrator` as the one that counts. It can refuse nothing, so prompts for a vacant lead go to the shelf, where those for a session that has ended go today, for 7 days.
-  - Who held a lead by `asLeft` gets the default supervision too, if it is still in the project, is not the orchestrator and nobody supervises it. A supervisor that has ended does not count. The older code took the role away and gave it none.
-  - A supervision for a lead is dropped if its worker is not in the project any more, and so is the worker's `belongs`. One for the orchestrator is left as the older code left it. If the orchestrator then supervises a worker twice, the two become one that hears whatever either heard.
-  - It is written to the log, with the team as it was, so that it can be applied again.
-- **No prompt for a lead is typed a second time by that, also if the team stays.** The older code finds nobody for such a target, takes that for a handover and puts a prompt that was typed back into the mailbox. The digest does not see it, since mail is not in it. So a prompt for a lead carries the attempt at the lead's present holder, as long as that one is out or a person is asked about it, and otherwise none. It is the whole attempt with its key and not the session alone, since `onod` frees a tab only for the key that it knows. That follows from the state after each step, so it is right after a handover too. When the state is loaded, one that still carries it and has no attempt becomes unconfirmed at that session, and a person decides. If that session has ended, it goes to the shelf. Whoever asks for the submission sees that too. If the team goes, such a prompt becomes one for that session, so `resend` types it there and not for a new orchestrator. So does one whose attempt is still out at a session that is not the orchestrator any more: it may have read the prompt, and the older code does not note that. This goes before the rule that prompts for the orchestrator's lead become the orchestrator's. If somebody decided while the older code ran, or `onod` reported late that the prompt was taken, they are asked once more.
-- **A limit:** if the orchestrator is vacant during such a rollback, a restart by the older code gives back its lead alone. The upgrade then leaves the project without an orchestrator and says so in the log. It gives nobody that role on a guess.
+  - Templates are dropped, so export the team first. Their agents go on, still work as their role and are told its text. They belong to no lead any more, and are told again.
+- After that nothing is left that older code does not know. The team is applied again later.
 
 ## 9. Open
 
