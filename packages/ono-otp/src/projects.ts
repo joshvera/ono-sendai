@@ -1,3 +1,4 @@
+import { needsTab } from "#otp/parking";
 import type { Commands, Project, State } from "./contract";
 import { ASSIGNMENT_LIMIT, assignmentFor, fitsFor, fitsShared, isValidRoleName } from "#otp/assignment";
 import { invalid, nameKey, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
@@ -105,6 +106,7 @@ function applyRolePatch(
 
 export function create(draft: Draft, args: Args<"projects_create">): Refusal {
   const { revision, sessions = [], workerRoles: rolePatch, ...fields } = args;
+  if ("parkWhenDone" in fields || "parkAfterMinutes" in fields) return invalid("parkWhenDone", "Parking is not available yet.");
   const revRefusal = checkRevision(draft, revision);
   if (revRefusal) return revRefusal;
   const base: Project = {
@@ -123,6 +125,7 @@ export function update(draft: Draft, args: Args<"projects_update">): Refusal {
   const { revision, projectId, workerRoles: rolePatch, ...fields } = args;
   const old = draft.next.projects.get(projectId);
   if (!old) return notFound("project", projectId);
+  if ("parkWhenDone" in fields || "parkAfterMinutes" in fields) return invalid("parkWhenDone", "Parking is not available yet.");
   const revRefusal = checkRevision(draft, revision);
   if (revRefusal) return revRefusal;
   if (!old.archived && fields.archived) {
@@ -168,6 +171,8 @@ function refile(draft: Draft, sessions: readonly string[], projectId: string | n
   for (const id of sessions) {
     const session = draft.next.sessions.get(id);
     if (!session) return notFound("session", id);
+    const needs = needsTab(session);
+    if (needs) return needs;
     const old = session.assignment.projectId;
     if (old === projectId) continue;
     if (old !== null) {
@@ -202,6 +207,8 @@ export function orchestrate(draft: Draft, args: Args<"projects_orchestrate">): R
   if (project.archived) return { code: "archived" };
   const session = draft.next.sessions.get(id);
   if (!session) return notFound("session", id);
+  const needs = needsTab(session);
+  if (needs) return needs;
   // A session being deleted is archived ahead of its end.
   if (session.ended || session.archived) return { code: "session_ended", session: id };
   const holder = holderOf(draft.next, projectId, ORCHESTRATOR);

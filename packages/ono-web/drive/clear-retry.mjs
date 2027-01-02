@@ -8,7 +8,8 @@ import { acknowledged, bundled, eventually, team } from "../../ono-worker/test/s
 const COUNTS = `  draft.next.clearSeqs = new Map(draft.next.clearSeqs).set(session, (draft.next.clearSeqs.get(session) ?? 0) + 1);\n`;
 const KEY = "[clear, clearSeq]";
 const MEANT = "return clear.attempt !== undefined && attempt !== undefined ? names(clear, attempt) : holds.some(hold => names(clear, hold));";
-const IN_THE_TAB = `if ("attempt" in key && draft.next.uncleared.some(hold => hold.state === "dirty" && names(key, hold))) {`;
+const IN_THE_TAB = `if ("attempt" in key && session && hasTab(session)
+        && draft.next.uncleared.some(hold => hold.state === "dirty" && names(key, hold))) {`;
 /** Each breaks one rule, in the page or in the worker. */
 const faults = {
   the_key_is_the_clear: { page: [["ono-web/src/ui/tabs.tsx", KEY, "clear"]] },
@@ -22,7 +23,7 @@ const faults = {
     ["ono-otp/src/host.ts", IN_THE_TAB, `${COUNTS.trim().replaceAll("session", "key.session")}\n      ${IN_THE_TAB}`],
   ] },
   one_count_for_everybody: { worker: [["ono-worker/src/view.ts", "state.clearSeqs.get(id) ?? 0", "[...state.clearSeqs.values()].reduce((a, b) => a + b, 0)"]] },
-  any_failure_counts: { worker: [["ono-otp/src/host.ts", IN_THE_TAB, `if ("attempt" in key && draft.next.sessions.has(key.session)) {`]] },
+  any_failure_counts: { worker: [["ono-otp/src/host.ts", IN_THE_TAB, `if ("attempt" in key && session && hasTab(session)) {`]] },
   any_clear_takes_back_the_failure: { worker: [["ono-otp/src/host.ts",
     `if ("attempt" in key && draft.next.failedClears.get(session) === key.attempt) {`, "if (true) {"]] },
   clearing_is_of_the_session: { worker: [["ono-worker/src/view.ts", "isAbout(other, holds)", "other.session === id"]] },

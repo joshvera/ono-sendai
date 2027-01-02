@@ -3,7 +3,7 @@
 import type { HostReport, Session, State, Supervision } from "./contract";
 import { recipient, type Draft } from "#otp/draft";
 import { forget } from "#otp/mailbox";
-import { sessionStatus, SILENT_AFTER_MINUTES } from "#otp/queries";
+import { SILENT_AFTER_MINUTES, tabStatus } from "#otp/queries";
 import { store } from "#otp/roles";
 import { busy, silent } from "#otp/signals";
 
@@ -35,7 +35,7 @@ function set(draft: Draft, worker: string, silence: NonNullable<Session["silence
 export function begin(draft: Draft, worker: string): void {
   const session = draft.next.sessions.get(worker);
   if (!session) return;
-  const isInTurn = sessionStatus({ ...session, archived: false }) === "working";
+  const isInTurn = tabStatus({ ...session, archived: false }) === "working";
   set(draft, worker, isInTurn ? { since: draft.now, notBefore: draft.now } : null);
 }
 
@@ -88,7 +88,7 @@ export function dueAt(state: State, { worker, target, on, toldSilence }: Supervi
   const session = state.sessions.get(worker);
   if (!session?.silence || (on && !on.includes("silent"))) return null;
   const { since, notBefore } = session.silence;
-  if (toldSilence === since || sessionStatus(session) !== "working") return null;
+  if (toldSilence === since || tabStatus(session) !== "working") return null;
   if (state.hosts.get(session.host)?.online !== true || recipient(state, target) === worker) return null;
   const limit = limitOf(state, session);
   if (limit === null) return null;

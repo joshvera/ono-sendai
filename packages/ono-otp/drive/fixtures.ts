@@ -493,7 +493,7 @@ function cancel(): Fixture {
       const now = status();
       const number = (turn: string | null) => turn === null ? 0 : Number(turn.slice(1));
       const message = now?.status === "queued" ? (world.state.inFlight.length ? "Out" : "Queued")
-        : { delivered: "Delivered", unconfirmed: "Unconfirmed", cancelled: "Cancelled", busy: "Busy" }[now?.status ?? "busy"];
+        : { delivered: "Delivered", unconfirmed: "Unconfirmed", cancelled: "Cancelled", busy: "Busy", failed: "Failed" }[now?.status ?? "busy"];
       return {
         turns,
         current: number(current()),

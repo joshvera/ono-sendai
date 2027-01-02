@@ -1973,10 +1973,20 @@ model one_of_two_readers_is_enough {
     expect = invariant(World::nothing_is_lost);
 }
 
+// Spock stops at the first temporal property that fails and leaves the others unchecked. So where a rule is broken and the prompt gets
+// no outcome, the model asks for that alone, and the one after it has the same fault and asks for the answer to a delete.
 model a_prompt_in_flight_is_forgotten {
     ..whatever_waits_is_settled;
     const NOT_WHILE_A_PROMPT_WAITS = false;
+    properties = [World::every_mail_has_an_outcome];
     expect = property(World::every_mail_has_an_outcome);
+}
+
+// Each park gets its answer, and the delete is carried out after one.
+model a_forgotten_prompt_holds_up_no_delete {
+    ..a_prompt_in_flight_is_forgotten;
+    properties = [World::every_delete_is_answered];
+    expect = ok;
 }
 
 model a_lead_is_parked {
@@ -2000,7 +2010,15 @@ model a_worker_without_a_project_is_parked {
 model an_older_onod_is_asked {
     ..whatever_waits_is_settled;
     const ONLY_WITH_THE_FEATURE = false;
+    properties = [World::every_mail_has_an_outcome];
     expect = property(World::every_mail_has_an_outcome);
+}
+
+// It never answers the park, and the delete waits for that answer.
+model an_older_onod_holds_up_a_delete {
+    ..an_older_onod_is_asked;
+    properties = [World::every_delete_is_answered];
+    expect = property(World::every_delete_is_answered);
 }
 
 // ─── Negative controls: onod closes too much, or refuses too soon ────────────
@@ -2139,7 +2157,15 @@ model a_downgrade_undoes_a_park {
 model nothing_ends_a_park_after_a_downgrade {
     ..whatever_waits_is_settled;
     const A_SIGN_OF_LIFE_ENDS_A_PARK = false;
+    properties = [World::every_mail_has_an_outcome];
     expect = property(World::every_mail_has_an_outcome);
+}
+
+// Only the prompt waits for a park that nothing ends.
+model a_park_after_a_downgrade_holds_up_no_delete {
+    ..nothing_ends_a_park_after_a_downgrade;
+    properties = [World::every_delete_is_answered];
+    expect = ok;
 }
 
 model a_deleted_worker_is_parked {
@@ -2223,7 +2249,15 @@ model a_tab_that_a_person_closes_parks_the_worker {
 model a_failed_resume_is_tried_for_ever {
     ..whatever_waits_is_settled;
     const FAILS_WHAT_WAITS = false;
+    properties = [World::every_mail_has_an_outcome];
     expect = property(World::every_mail_has_an_outcome);
+}
+
+// Each try ends, and the delete is carried out after one.
+model a_resume_without_end_holds_up_no_delete {
+    ..a_failed_resume_is_tried_for_ever;
+    properties = [World::every_delete_is_answered];
+    expect = ok;
 }
 
 // It asks about the folder, and the person says no.
@@ -2251,7 +2285,15 @@ model a_failed_resume_ends_the_worker {
 model the_answer_about_a_later_tab_is_dropped {
     ..whatever_waits_is_settled;
     const FINDS_A_COMMAND = ByItsSession;
+    properties = [World::every_mail_has_an_outcome];
     expect = property(World::every_mail_has_an_outcome);
+}
+
+// The answer to the open is dropped, and so is the answer to a delete of that tab.
+model a_dropped_answer_holds_up_a_delete {
+    ..the_answer_about_a_later_tab_is_dropped;
+    properties = [World::every_delete_is_answered];
+    expect = property(World::every_delete_is_answered);
 }
 
 // A delete waits behind an open that fails. Its answer names a tab that is off the list by then.
@@ -2343,4 +2385,537 @@ model a_delete_outlasts_its_tab {
     ..whatever_comes_between;
     step_properties = [World::no_delete_outlasts_its_tab];
     expect = step_property(World::no_delete_outlasts_its_tab);
+}
+
+// ─── Drives of the three safety models ───────────────────────────────────────
+// The host and Rex are the environment here (their own drives are in crates/onod/drive/park.spock).
+// Replay a burst of inputs, including the synchronous dispatch after each transition. Ask for a park at the
+// end of the delay even in negative cases. Refusing that request must be observable too.
+
+type Trial =
+    | Promote | Leave | OlderHost | InFlightMail | StaleReport
+    | Accepted | Crashed | NewTurn | Downgraded | Alive | DeleteClosing | EditClosing
+    | Closed | TryPromote | TryMove | TryCreate | EditOpening | Opening | Reconnect
+    | Refused | Deleted | EarlyEnd | Question | Awake | OldEnd | Holds | TryAlias
+    | Typed | ClosedByHand | Browser | Terminal
+
+impl World {
+    action drain(self) -> World {
+        require self.events.len() > 0;
+        let first = self.it_hears_an_event();
+        if first.events.len() == 0 { first } else { first.it_hears_an_event() }
+    }
+
+    action due(self) -> World {
+        if self.otp.may_be_parked() { self.it_asks_for_a_park() } else { self }
+    }
+
+    action read_if_waiting(self, reader: Reader, wants: Bool) -> World {
+        if wants && reader in self.otp.waiting { self.a_reader_gets_it(reader) } else { self }
+    }
+
+    action check_result(self, both: Bool) -> World {
+        let heard = self.drain();
+        let one = heard.read_if_waiting(Role, true);
+        let all_read = one.read_if_waiting(Lead, both);
+        let checked = all_read.due();
+        checked
+    }
+
+    action drive_results(self) -> World {
+        any both: Bool { self.check_result(both) }
+    }
+
+    // The fake host closes a tab and delivers the end, with or without having answered first.
+    action closed(self, crashed: Bool) -> World {
+        let t = self.otp.tab;
+        let gone = Self {
+            ..self,
+            real: self.real.without(t),
+            onod: Onod { ..self.onod, log: self.onod.log.update(t, IsOver) },
+        };
+        gone.onod_says(Ended(crashed)).it_hears_an_event()
+    }
+
+    action older_host(self) -> World {
+        Self {
+            ..self,
+            online: false,
+            onod: Onod { ..self.onod, knows_park: false },
+        }.the_host_connects()
+    }
+
+    action before_close(self, trial: Trial, m: Mail) -> World {
+        let heard = self.drain();
+        let read = heard.a_reader_gets_it(Role);
+        match trial {
+            Promote => { let lead = read.somebody_promotes_it(); lead.due() },
+            Leave => { let alone = read.somebody_moves_it_out(); alone.due() },
+            OlderHost => { let old = read.older_host(); old.due() },
+            InFlightMail => {
+                let queued = read.somebody_sends(m);
+                let sent = queued.it_delivers(m);
+                let ready = sent.onod_says(Ready).it_hears_an_event();
+                ready.due()
+            },
+            StaleReport => {
+                let running = read.onod_says(Working(Some(m))).it_hears_an_event();
+                let ended = running.onod_says(TurnEnded(Completed)).it_hears_an_event();
+                let again = ended.a_reader_gets_it(Role);
+                again.due()
+            },
+            _ => read.it_asks_for_a_park(),
+        }
+    }
+
+    action during_close(self, trial: Trial) -> World {
+        if self.otp.compute != Parking { self } else { match trial {
+            Accepted => { let ok = self.onod_answers(true); ok.it_hears_the_answer() },
+            Crashed => self.closed(true),
+            NewTurn => { let live = self.onod_says(Working(None)).it_hears_an_event(); live.closed(false) },
+            Downgraded => self.older_host(),
+            Alive => { let old = self.older_host(); old.onod_says(Ready).it_hears_an_event() },
+            DeleteClosing => { let deleted = self.somebody_deletes_it(); deleted.closed(false) },
+            EditClosing => self.the_assignment_changes(),
+            _ => self.closed(false),
+        } }
+    }
+
+    action during_open(self, trial: Trial, m: Mail) -> World {
+        let tab = self.a_tab_opens();
+        let opened = tab.it_hears_the_answer();
+        match trial {
+            EarlyEnd => opened.closed(true),
+            Question => { let asks = opened.the_agent_asks_first(); asks.it_hears_an_event() },
+            TryAlias => {
+                let parked = opened.closed(true);
+                if NO_SECOND_WORKER && A_TAB_NAMES_ITS_WORKER { parked } else { parked.somebody_starts_another_on_it(1) }
+            },
+            _ => {
+                let awake = opened.the_agent_is_up();
+                let up = awake.it_hears_an_event();
+                match trial {
+                    Awake => up.due(),
+                    OldEnd => Self { ..up, echo: true }.it_hears_an_old_end(),
+                    ClosedByHand => up.closed(false),
+                    Holds => up,
+                    _ => {
+                        let queued = up.somebody_sends(m);
+                        let sent = queued.it_delivers(m);
+                        if trial == Typed { let typed = sent.onod_types(m); typed.closed(false) } else {
+                            let doubt = sent.a_prompt_is_in_doubt(m);
+                            doubt.a_person_decides(m, if trial == Browser { Web } else { Shell })
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    action after_close(self, trial: Trial, m: Mail) -> World {
+        match trial {
+            Closed => self,
+            TryPromote => if self.is_open_to(Promotion) { self.somebody_promotes_it() } else { self },
+            TryMove => if self.is_open_to(Move) { self.somebody_moves_it_out() } else { self },
+            TryCreate => if NO_SECOND_WORKER { self } else { self.somebody_starts_another_on_it(0) },
+            _ => {
+                let opening = self.somebody_wakes_it();
+                match trial {
+                    Opening => opening,
+                    Reconnect => { let down = opening.the_connection_drops(); down.the_host_connects() },
+                    EditOpening => opening.the_assignment_changes(),
+                    Refused => { let no = opening.onod_answers(false); no.it_hears_the_answer() },
+                    Deleted => {
+                        let deleted = opening.somebody_deletes_it();
+                        let no = deleted.onod_answers(false);
+                        let failed = no.it_hears_the_answer();
+                        let done = failed.onod_deletes();
+                        done.it_hears_of_the_delete()
+                    },
+                    _ => opening.during_open(trial, m),
+                }
+            },
+        }
+    }
+
+    action finish_trial(self, trial: Trial, m: Mail) -> World {
+        if trial in {Crashed, DeleteClosing} || self.otp.compute != Parked { self } else { self.after_close(trial, m) }
+    }
+
+    action check_trial(self, trial: Trial, m: Mail) -> World {
+        let before = self.before_close(trial, m);
+        let after = before.during_close(trial);
+        let result = after.finish_trial(trial, m);
+        result
+    }
+
+    action drive_changes(self) -> World {
+        any trial: Trial { any m: Mail { self.check_trial(trial, m) } }
+    }
+
+    action answer_pair(self, fails: Bool) -> World {
+        if fails {
+            let no = self.onod_answers(false);
+            no.it_hears_the_answer()
+        } else {
+            let tab = self.a_tab_opens();
+            let opened = tab.it_hears_the_answer();
+            let asks = opened.the_agent_asks_first();
+            asks.it_hears_an_event()
+        }
+    }
+
+    action check_pair(self, first: Mail, second: Mail, fails: Bool) -> World {
+        require first != second;
+        let heard = self.drain();
+        let read = heard.a_reader_gets_it(Role);
+        let closing = read.it_asks_for_a_park();
+        let waiting = closing.somebody_sends(first);
+        let closed = waiting.closed(false);
+        let opening = closed.it_reopens_for_mail();
+        let both = opening.somebody_sends(second);
+        let result = both.answer_pair(fails);
+        result
+    }
+
+    action drive_pairs(self) -> World {
+        any first: Mail {
+            any second: Mail {
+                any fails: Bool { self.check_pair(first, second, fails) }
+            }
+        }
+    }
+}
+
+// Step properties concern individual actions, not their composition. The full models check them above.
+model driven_results {
+    ..whatever_it_did;
+    next = World::drive_results;
+    step_properties = [];
+}
+
+model driven_changes {
+    ..whatever_comes_between;
+    next = World::drive_changes;
+    step_properties = [];
+}
+
+model driven_pairs {
+    ..two_prompts;
+    next = World::drive_pairs;
+    step_properties = [];
+}
+
+test parking_results {
+    model = driven_results;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/parking-driver.mjs";
+    args = ["results"];
+    seeds = 48;
+    steps = 1;
+    coverage = partial;
+    expect = ok;
+}
+
+test parking_changes {
+    ..parking_results;
+    model = driven_changes;
+    args = ["changes"];
+    seeds = 192;
+}
+
+test parking_pairs {
+    ..parking_results;
+    model = driven_pairs;
+    args = ["pairs"];
+    seeds = 16;
+}
+
+test a_worker_that_says_nothing_is_closed {
+    ..parking_results;
+    args = ["results", "a_worker_that_says_nothing_is_closed"];
+    expect = diverges;
+}
+
+test a_worker_in_trouble_is_closed {
+    ..parking_results;
+    args = ["results", "a_worker_in_trouble_is_closed"];
+    expect = diverges;
+}
+
+test an_earlier_done_counts_for_a_later_turn {
+    ..parking_changes;
+    args = ["changes", "an_earlier_done_counts_for_a_later_turn"];
+    expect = diverges;
+}
+
+test an_open_question_is_closed {
+    ..parking_results;
+    args = ["results", "an_open_question_is_closed"];
+    expect = diverges;
+}
+
+test a_failed_turn_is_closed {
+    ..parking_results;
+    args = ["results", "a_failed_turn_is_closed"];
+    expect = diverges;
+}
+
+test a_persons_work_is_closed {
+    ..parking_results;
+    args = ["results", "a_persons_work_is_closed"];
+    expect = diverges;
+}
+
+test a_persons_shell_is_closed {
+    ..parking_results;
+    args = ["results", "a_persons_shell_is_closed"];
+    expect = diverges;
+}
+
+test a_job_that_nobody_can_see_is_closed {
+    ..parking_results;
+    args = ["results", "a_job_that_nobody_can_see_is_closed"];
+    expect = diverges;
+}
+
+test a_result_that_nobody_read_is_closed {
+    ..parking_results;
+    args = ["results", "a_result_that_nobody_read_is_closed"];
+    expect = diverges;
+}
+
+test one_of_two_readers_is_enough {
+    ..parking_results;
+    args = ["results", "one_of_two_readers_is_enough"];
+    expect = diverges;
+}
+
+test a_prompt_in_flight_is_forgotten {
+    ..parking_changes;
+    args = ["changes", "a_prompt_in_flight_is_forgotten"];
+    expect = diverges;
+}
+
+test a_lead_is_parked {
+    ..parking_results;
+    args = ["results", "a_lead_is_parked"];
+    expect = diverges;
+}
+
+test the_orchestrator_is_parked {
+    ..parking_changes;
+    args = ["changes", "the_orchestrator_is_parked"];
+    expect = diverges;
+}
+
+test a_worker_without_a_project_is_parked {
+    ..parking_changes;
+    args = ["changes", "a_worker_without_a_project_is_parked"];
+    expect = diverges;
+}
+
+test an_older_onod_is_asked {
+    ..parking_changes;
+    args = ["changes", "an_older_onod_is_asked"];
+    expect = diverges;
+}
+
+test a_new_tab_opens_before_the_old_one_has_ended {
+    ..parking_changes;
+    args = ["changes", "a_new_tab_opens_before_the_old_one_has_ended"];
+    expect = diverges;
+}
+
+test a_crash_ends_a_parked_worker {
+    ..parking_changes;
+    args = ["changes", "a_crash_ends_a_parked_worker"];
+    expect = diverges;
+}
+
+test a_new_turn_ends_as_a_park {
+    ..parking_changes;
+    args = ["changes", "a_new_turn_ends_as_a_park"];
+    expect = diverges;
+}
+
+test a_downgrade_undoes_a_park {
+    ..parking_changes;
+    args = ["changes", "a_downgrade_undoes_a_park"];
+    expect = diverges;
+}
+
+test nothing_ends_a_park_after_a_downgrade {
+    ..parking_changes;
+    args = ["changes", "nothing_ends_a_park_after_a_downgrade"];
+    expect = diverges;
+}
+
+test a_deleted_worker_is_parked {
+    ..parking_changes;
+    args = ["changes", "a_deleted_worker_is_parked"];
+    expect = diverges;
+}
+
+test the_old_tabs_end_counts_for_the_new_one {
+    ..parking_changes;
+    args = ["changes", "the_old_tabs_end_counts_for_the_new_one"];
+    expect = diverges;
+}
+
+test a_park_ends_the_supervisions {
+    ..parking_changes;
+    args = ["changes", "a_park_ends_the_supervisions"];
+    expect = diverges;
+}
+
+test a_change_during_a_park_is_kept_back {
+    ..parking_changes;
+    args = ["changes", "a_change_during_a_park_is_kept_back"];
+    expect = diverges;
+}
+
+test a_change_during_a_resume_is_kept_back {
+    ..parking_changes;
+    args = ["changes", "a_change_during_a_resume_is_kept_back"];
+    expect = diverges;
+}
+
+test a_new_tab_has_no_assignment {
+    ..parking_changes;
+    args = ["changes", "a_new_tab_has_no_assignment"];
+    expect = diverges;
+}
+
+test a_tab_that_never_was_is_resumed {
+    ..parking_changes;
+    args = ["changes", "a_tab_that_never_was_is_resumed"];
+    expect = diverges;
+}
+
+test a_woken_worker_is_parked_again {
+    ..parking_changes;
+    args = ["changes", "a_woken_worker_is_parked_again"];
+    expect = diverges;
+}
+
+test an_early_end_ends_the_worker {
+    ..parking_changes;
+    args = ["changes", "an_early_end_ends_the_worker"];
+    expect = diverges;
+}
+
+test a_typed_prompt_counts_as_failed {
+    ..parking_changes;
+    args = ["changes", "a_typed_prompt_counts_as_failed"];
+    expect = diverges;
+}
+
+test a_tab_that_a_person_closes_parks_the_worker {
+    ..parking_changes;
+    args = ["changes", "a_tab_that_a_person_closes_parks_the_worker"];
+    expect = diverges;
+}
+
+test a_failed_resume_is_tried_for_ever {
+    ..parking_pairs;
+    args = ["pairs", "a_failed_resume_is_tried_for_ever"];
+    expect = diverges;
+}
+
+test a_question_at_the_start_costs_the_worker {
+    ..parking_changes;
+    args = ["changes", "a_question_at_the_start_costs_the_worker"];
+    expect = diverges;
+}
+
+test nobody_hears_of_a_failed_resume {
+    ..parking_changes;
+    args = ["changes", "nobody_hears_of_a_failed_resume"];
+    expect = diverges;
+}
+
+test a_failed_resume_ends_the_worker {
+    ..parking_changes;
+    args = ["changes", "a_failed_resume_ends_the_worker"];
+    expect = diverges;
+}
+
+test the_answer_about_a_later_tab_is_dropped {
+    ..parking_changes;
+    args = ["changes", "the_answer_about_a_later_tab_is_dropped"];
+    expect = diverges;
+}
+
+test the_answer_about_a_tab_that_never_was_is_dropped {
+    ..parking_changes;
+    args = ["changes", "the_answer_about_a_tab_that_never_was_is_dropped"];
+    expect = diverges;
+}
+
+test the_web_cannot_settle_a_resumed_worker {
+    ..parking_changes;
+    args = ["changes", "the_web_cannot_settle_a_resumed_worker"];
+    expect = diverges;
+}
+
+test ono_settle_cannot_settle_a_resumed_worker {
+    ..parking_changes;
+    args = ["changes", "ono_settle_cannot_settle_a_resumed_worker"];
+    expect = diverges;
+}
+
+test a_parked_worker_gets_the_role {
+    ..parking_changes;
+    args = ["changes", "a_parked_worker_gets_the_role"];
+    expect = diverges;
+}
+
+test a_parked_worker_leaves_its_project {
+    ..parking_changes;
+    args = ["changes", "a_parked_worker_leaves_its_project"];
+    expect = diverges;
+}
+
+test a_second_worker_gets_the_conversation {
+    ..parking_changes;
+    args = ["changes", "a_second_worker_gets_the_conversation"];
+    expect = diverges;
+}
+
+test a_later_tabs_name_starts_a_second_worker {
+    ..parking_changes;
+    args = ["changes", "a_later_tabs_name_starts_a_second_worker"];
+    expect = diverges;
+}
+
+test only_one_prompt_fails {
+    ..parking_pairs;
+    args = ["pairs", "only_one_prompt_fails"];
+    expect = diverges;
+}
+
+test a_failed_resume_erases_the_worker {
+    ..parking_changes;
+    args = ["changes", "a_failed_resume_erases_the_worker"];
+    expect = diverges;
+}
+
+test no_answer_to_an_old_event {
+    ..parking_changes;
+    args = ["changes", "no_answer_to_an_old_event"];
+    expect = diverges;
+}
+
+test holds_name_the_worker {
+    ..parking_changes;
+    args = ["changes", "holds_name_the_worker"];
+    expect = diverges;
+}
+
+test replay_opens_another_tab {
+    ..parking_changes;
+    args = ["changes", "replay_opens_another_tab"];
+    expect = diverges;
 }

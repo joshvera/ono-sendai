@@ -8,6 +8,7 @@ import { finish } from "#otp/outcomes";
 import { endRuns } from "#otp/runs";
 import { aboutOf, format, isTrouble } from "#otp/signals";
 import * as stuck from "#otp/stuck";
+import { forgetComposer } from "#otp/tabs";
 
 // ─── The roles of a project (RFD 0018) ────────────────────────────────────────
 
@@ -166,12 +167,7 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
   draft.session(id, {
     ended, ready: false, activeTurn: null, awaitingSubagents: new Map(), blocks: new Map(),
   });
-  draft.next.uncleared = draft.next.uncleared.filter(({ key }) => key.session !== id);
-  draft.next.pendingClears = draft.next.pendingClears.filter(key => key.session !== id);
-  draft.next.failedClears = without(draft.next.failedClears, id);
-  draft.next.clearSeqs = without(draft.next.clearSeqs, id);
-  draft.next.refusals = without(draft.next.refusals, id);
-  draft.next.stops = draft.next.stops.filter(({ stop }) => stop.session !== id);
+  forgetComposer(draft, id);
 
   unsupervise(draft, other => other.worker === id);
   const role = project ? { orchestratorOf: project } : null;

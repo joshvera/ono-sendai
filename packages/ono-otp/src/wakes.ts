@@ -153,7 +153,11 @@ function settle(draft: Draft, session: string, events: readonly string[]): void 
   const named = new Set(events);
   strike(draft, unit => {
     const isOver = recipient(draft.next, unit.mail.target) === session && unit.events.every(id => named.has(id));
-    if (isOver) openWindow(draft, session, unit.mail);
+    if (isOver) {
+      openWindow(draft, session, unit.mail);
+      const done = draft.next.sessions.get(unit.worker)?.done;
+      if (done && !done.quiet && done.turn === unit.plainTurn && !done.read) draft.session(unit.worker, { done: { ...done, read: true } });
+    }
     return isOver;
   });
   readOfPrompts(draft, session, named);

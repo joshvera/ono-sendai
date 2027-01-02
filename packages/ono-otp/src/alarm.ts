@@ -1,3 +1,4 @@
+import * as parking from "#otp/parking";
 // What has to happen without an input. The caller has one alarm for all of it.
 import type { State } from "./contract";
 import { DAY, type Draft } from "#otp/draft";
@@ -16,6 +17,7 @@ function deadline(state: State, now: number): number | null {
     ...Array.from(state.windows.values(), ({ until }) => until),
     ...Array.from(state.timers.values(), ({ dueAt }) => dueAt),
     ...Array.from(state.supervisions.values(), supervision => silence.dueAt(state, supervision)).filter(at => at !== null),
+    ...parking.deadlines(state, now),
     ...stuck.deadlines(state),
     ...waiting.deadlines(state, now),
   ];

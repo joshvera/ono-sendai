@@ -1,3 +1,4 @@
+import { needsTab } from "#otp/parking";
 // Taking over an agent that a person has started (RFD 0003, section 1). An adoption names an agent and
 // not a tab: the session that onod gave it stands for its process.
 import type { Commands, Project, Session, Supervision } from "./contract";
@@ -76,7 +77,7 @@ function checkSupervisor(draft: Draft, { agentId, supervisor }: Args): Refusal {
   if (typeof supervisor !== "string") return undefined;
   if (supervisor === agentId) return invalid("supervisor", "An agent cannot supervise itself.");
   const found = live(draft, supervisor);
-  return isRefusal(found) ? found : undefined;
+  return isRefusal(found) ? found : needsTab(found);
 }
 
 /** Who hears of the agent: the supervisor that was named, or else the project's orchestrator. */

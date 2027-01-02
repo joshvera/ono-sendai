@@ -368,10 +368,12 @@ test("an onod is sent agents_park only if it has said that it knows it", () => {
   const a = Account.team();
   const park = { type: "host_command", request: "p", host: "h", session: a.worker, command: { name: "agents_park", args: { after: 7 } } };
   a.state = { ...a.state, pendingHostCommands: new Map([["p", { ...park, confirmed: false }]]) };
+  a.online("h", [...RECENT, "park"]);
+  assert.deepEqual(a.sent("host_command"), [park]);
   a.online("h", RECENT);
   assert.deepEqual(a.sent("host_command"), []);
   a.online("h", [...RECENT, "park"]);
-  assert.deepEqual(a.sent("host_command"), [park]);
+  assert.deepEqual(a.sent("host_command"), [], "a downgrade retired the command");
 });
 
 // ─── A conversation goes on ──────────────────────────────────────────────────
@@ -455,7 +457,7 @@ test("what belonged to a tab is gone with it, and what belongs to the worker sta
   const holders = () => Object.fromEntries(Object.entries(sessionsIn(a.state)).map(([field, of]) => [field, [...new Set(of.map(({ session }) => session))].sort()]));
   for (const [field, of] of Object.entries(holders())) assert.deepEqual(of, [...at].sort(), `${field} is filled for both`);
 
-  const { lastTurn: _lastTurn, activeSince: _activeSince, silence: _silence, unexplained: _unexplained, ...old } = session(a, worker);
+  const { opening: _opening, done: _done, parkAt: _parkAt, lastTurn: _lastTurn, activeSince: _activeSince, silence: _silence, unexplained: _unexplained, ...old } = session(a, worker);
   next(a, worker, "second");
   for (const [field, of] of Object.entries(holders())) assert.deepEqual(of, [orchestrator], field);
   const now = session(a, worker);
