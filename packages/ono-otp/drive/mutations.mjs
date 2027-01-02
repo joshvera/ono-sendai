@@ -7,8 +7,8 @@ export const mutations = {
   ...inboxMutations,
   // RFD 0018 §4. Break one check at a time, including each path that removes a role.
   token_is_the_viewer: ["role-changes", 'caller === "viewer"', 'caller === "viewer" || caller === "mcp"'],
-  viewer_cannot_assign: ["role-changes", 'if (caller === "viewer") return undefined;', ""],
-  orchestrator_cannot_assign: ["role-changes", "if (holderOf(before, project, ORCHESTRATOR) === actor.id)", "if (false)"],
+  viewer_cannot_assign: ["role-changes", "if (mayOrchestrate(draft, project, actor)) return undefined;", 'if (draft.caller !== "viewer" && mayOrchestrate(draft, project, actor)) return undefined;'],
+  orchestrator_cannot_assign: ["role-changes", "if (mayOrchestrate(draft, project, actor)) return undefined;", 'if (draft.caller === "viewer") return undefined;'],
   holder_cannot_resign: ["role-changes", "to === null && holderOf", "false && holderOf"],
   holder_can_transfer: ["role-changes", "to === null && holderOf", "holderOf"],
   suspended_has_a_vote: ["role-changes", "holderOf(before, project, role)", "storedIn(before.projects.get(project)).held.get(role)"],
@@ -266,7 +266,7 @@ Object.assign(mutations, {
   a_moved_orchestrator_keeps_its_role: ["projects", "draft.assign(id, assignmentFor(project, []));", "draft.assign(id, assignmentFor(project, project && old !== null && holderOf(draft.next, old, ORCHESTRATOR) === id ? [ORCHESTRATOR] : []));"],
   a_connection_brings_no_assignment: ["host", 'draft.effects.push({ type: "assign", session: id, assignment });', ""],
   // custom-worker-roles.spock
-  custom_transfer_forgets_old_holder: ["projects", "if (stored !== null) tell(draft, stored);", "if (stored !== null && targetId === null) tell(draft, stored);"],
+  custom_transfer_forgets_old_holder: ["projects", "    tell(draft, stored);\n", "    if (targetId === null) tell(draft, stored);\n"],
   custom_promote_takes_role: ["roles", "given(found, [ORCHESTRATOR], session)", "given(stripped(found, session), [ORCHESTRATOR], session)"],
   custom_only_one_role_told: ["assignment", "inOrder(roles).filter(role => role !== ORCHESTRATOR)", "inOrder(roles).filter(role => role !== ORCHESTRATOR).slice(0, 1)"],
   custom_move_keeps_role: ["projects", "      strip(draft, old, id);\n", ""],
@@ -311,7 +311,7 @@ Object.assign(mutations, {
   a_failed_open_loses_the_roles: ["host", "setProject(draft, givenBack(project, roles, before.id));", "return;"],
   a_failed_open_gives_one_back: ["host", "givenBack(project, roles, before.id)", "givenBack(project, roles.slice(0, 1), before.id)"],
   move_takes_only_one_role: ["holders", "  return withRoles(project, { held: drop(held, isIts), last: drop(last, isIts) });", "  const first = [...held].findLast(([, holder]) => holder === session)?.[0];\n  return withRoles(project, { held: drop(held, role => role === first), last: drop(last, isIts) });"],
-  a_given_role_keeps_its_last_holder: ["holders", "last: drop(last, role => roles.includes(role)),", "last,"],
+  a_given_role_keeps_its_last_holder: ["holders", "last: drop(last, role => names.includes(role)),", "last,"],
   a_deleted_role_keeps_its_last_holder: ["projects", "next = cleared(next, role);", ""],
   // What suspends a role, and who is told of it
   an_archived_project_has_holders: ["holders", '  if (project.archived) return "the project is archived";\n', ""],
@@ -319,15 +319,15 @@ Object.assign(mutations, {
   archiving_tells_nobody: ["projects", "if (assignment.projectId === projectId) tell(draft, id);", "if (assignment.projectId === projectId && patched.archived === old.archived) tell(draft, id);"],
   deleting_tells_nobody: ["agents", "  tell(draft, agentId);\n", ""],
   a_failed_deletion_tells_nobody: ["host", "        tell(draft, worker);\n", ""],
-  a_new_holder_alone_is_told: ["projects", "if (stored !== null) tell(draft, stored);", ""],
+  a_new_holder_alone_is_told: ["projects", "    tell(draft, stored);\n", ""],
   an_orchestrator_is_told_no_other_role: ["assignment", "inOrder(roles).filter(role => role !== ORCHESTRATOR)", "inOrder(roles).filter(role => !roles.includes(ORCHESTRATOR))"],
   // Who answers by what is stored, and has to ask
   mail_goes_by_what_is_stored: ["draft", 'if ("orchestratorOf" in target) return holderOf(state, target.orchestratorOf, ORCHESTRATOR);', 'if ("orchestratorOf" in target) return storedFor(state.projects.get(target.orchestratorOf), ORCHESTRATOR);'],
   a_prompt_goes_by_what_is_stored: ["agents", "holderOf(draft.next, project, ORCHESTRATOR) === agentId", "storedFor(draft.next.projects.get(project), ORCHESTRATOR) === agentId"],
   projects_get_shows_what_is_stored: ["queries", "project: shown(state, found)", "project: found"],
   // How long it is
-  a_role_is_given_without_room: ["projects", "const tooLong = checkRoom(project, role, targetId);", "const tooLong = undefined;"],
-  a_lead_is_given_without_room: ["projects", "checkRoom(project, ORCHESTRATOR, id) ?? checkFormer(project)", "checkFormer(project)"],
+  a_role_is_given_without_room: ["projects", ": checkRoom(project, role, targetId));", ": undefined);"],
+  a_lead_is_given_without_room: ["projects", "?? checkRoom(project, ORCHESTRATOR, id, lead) ?? checkFormer(project);", "?? checkFormer(project);"],
   a_text_grows_over_a_holder: ["projects", "if (roles.length < 2 || fitsFor(project, roles)) continue;", "continue;"],
   // The upgrade
   an_ended_holder_is_not_moved: ["upgrade", "  for (const [role, id] of held) if (hasEnded(id)) lastNow.set(role, id);\n", ""],
@@ -338,9 +338,9 @@ Object.assign(mutations, {
 
 Object.assign(mutations, {
   // custom-worker-roles.spock, `role_texts`: whether all that a session is told fits
-  texts_beside_another_role_are_not_checked: ["projects", "const tooLong = checkRoom(project, role, targetId);", "const tooLong = undefined;"],
-  the_leads_text_is_not_checked_beside_another: ["projects", "checkRoom(project, ORCHESTRATOR, id) ?? checkFormer(project)", "checkFormer(project)"],
-  the_former_orchestrator_is_not_checked: ["projects", "checkRoom(project, ORCHESTRATOR, id) ?? checkFormer(project)", "checkRoom(project, ORCHESTRATOR, id)"],
+  texts_beside_another_role_are_not_checked: ["projects", ": checkRoom(project, role, targetId));", ": undefined);"],
+  the_leads_text_is_not_checked_beside_another: ["projects", "?? checkRoom(project, ORCHESTRATOR, id, lead) ?? checkFormer(project);", "?? checkFormer(project);"],
+  the_former_orchestrator_is_not_checked: ["projects", "?? checkRoom(project, ORCHESTRATOR, id, lead) ?? checkFormer(project);", "?? checkRoom(project, ORCHESTRATOR, id, lead);"],
   a_longer_text_is_not_checked: ["projects", "if (roles.length < 2 || fitsFor(project, roles)) continue;", "continue;"],
   a_longer_text_overlooks_the_suspended: ["projects", "if (roles.length < 2 || fitsFor(project, roles)) continue;", "if (suspension(project, state.sessions.get(session)) !== null || roles.length < 2 || fitsFor(project, roles)) continue;"],
   a_restart_gives_all_of_three: ["restart", "  whatFits(project, rolesStoredFor(project, successor), rolesLastOf(project, old));", "  rolesLastOf(project, old);"],
