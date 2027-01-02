@@ -1946,6 +1946,44 @@ impl Cleans {
         }
     }
 
+    action newer_empty_record() -> Cleans {
+        Cleans { ..Cleans::empty_record(), is_newer: true }
+    }
+
+    // Store the naming line, then lose the memory before copying a line that repeats the secret.
+    action copies_after_a_restart(self) -> Self {
+        require self.record[RepeatsIt] == None;
+        if !self.up {
+            self.record_starts()
+        } else if self.job != Rests {
+            self.record_stores_one()
+        } else if self.files[NamesIt] == NotYet {
+            self.harness_writes(NamesIt)
+        } else if self.record[NamesIt] == None {
+            self.pass_reads()
+        } else if self.files[RepeatsIt] == NotYet {
+            if self.knows { self.ends() } else { self.harness_writes(RepeatsIt) }
+        } else {
+            self.pass_reads()
+        }
+    }
+
+    // Ask the writer to forget while it still knows the secret.
+    action forgets_while_it_knows(self) -> Self {
+        require !self.said_forgotten;
+        if self.has_tombstone {
+            self.record_answers()
+        } else if self.job != Rests {
+            self.record_stores_one()
+        } else if self.files[NamesIt] == NotYet {
+            self.harness_writes(NamesIt)
+        } else if self.record[NamesIt] == None {
+            self.pass_reads()
+        } else {
+            self.person_forgets()
+        }
+    }
+
     action next(self) -> Cleans {
         any {
             any s: Spot { self.harness_writes(s), self.pass_stores(s), self.indexes(s), },
@@ -2432,6 +2470,23 @@ impl Names {
             self.file_changes(Former, Absent),
             self.harness_repeats_it(),
             self.file_changes(Latter, Open),
+        }
+    }
+
+    // After a broken pass, remove the source that was read and leave its copy in place.
+    action reads_the_only_copy(self) -> Self {
+        require self.stored == [];
+        match self.path {
+            None => if self.files[Latter] == Absent { self.file_changes(Latter, Open) } else { self.pass() },
+            Some(n) => if self.repeats == 0 {
+                self.harness_repeats_it()
+            } else if self.knows {
+                self.pass_is_broken_off()
+            } else if self.files[Former] == Open && self.files[Latter] == Open {
+                self.file_changes(n, Absent)
+            } else {
+                self.pass()
+            },
         }
     }
 
@@ -3828,8 +3883,22 @@ test cleans_drive {
     expect = ok;
 }
 
-model record_gathers_only_from_new_lines {
+model copy_after_a_restart {
     ..cleans_record;
+    init = Cleans::newer_empty_record;
+    next = Cleans::copies_after_a_restart;
+    deadlock = false;
+}
+
+test copy_after_a_restart_drive {
+    ..cleans_drive;
+    model = copy_after_a_restart;
+    seeds = 1;
+    steps = 8;
+}
+
+model record_gathers_only_from_new_lines {
+    ..copy_after_a_restart;
     const GATHERS_FROM_THE_BEGINNING = false;
     invariants = [Cleans::what_is_named_is_in_no_other_line];
     step_properties = [];
@@ -3837,7 +3906,7 @@ model record_gathers_only_from_new_lines {
 }
 
 test shipped_gathers_only_from_new_lines {
-    ..cleans_drive;
+    ..copy_after_a_restart_drive;
     model = record_gathers_only_from_new_lines;
     runtime = node;
     entry = "crates/recalld/drive/mutant.mjs";
@@ -3962,8 +4031,22 @@ test shipped_removes_the_row_first {
     expect = invariant(Cleans::no_line_is_without_its_session);
 }
 
-model record_remembers_a_forgotten_name {
+model forgets_a_known_name {
     ..cleans_record;
+    init = Cleans::newer_empty_record;
+    next = Cleans::forgets_while_it_knows;
+    deadlock = false;
+}
+
+test forgets_a_known_name_drive {
+    ..cleans_drive;
+    model = forgets_a_known_name;
+    seeds = 1;
+    steps = 5;
+}
+
+model record_remembers_a_forgotten_name {
+    ..forgets_a_known_name;
     const FORGET_EMPTIES_THE_MEMORY = false;
     invariants = [Cleans::what_is_said_to_be_forgotten_is_gone];
     step_properties = [];
@@ -3971,7 +4054,7 @@ model record_remembers_a_forgotten_name {
 }
 
 test shipped_remembers_a_forgotten_name {
-    ..cleans_drive;
+    ..forgets_a_known_name_drive;
     model = record_remembers_a_forgotten_name;
     runtime = node;
     entry = "crates/recalld/drive/mutant.mjs";
@@ -4051,8 +4134,21 @@ test names_drive {
     expect = ok;
 }
 
-model record_passes_over_the_only_copy {
+model only_copy_after_a_broken_pass {
     ..names_record;
+    next = Names::reads_the_only_copy;
+    deadlock = false;
+}
+
+test only_copy_after_a_broken_pass_drive {
+    ..names_drive;
+    model = only_copy_after_a_broken_pass;
+    seeds = 1;
+    steps = 6;
+}
+
+model record_passes_over_the_only_copy {
+    ..only_copy_after_a_broken_pass;
     const FORGETS_COPIES_WITH_THE_NAMES = false;
     invariants = [Names::no_name_is_missed_that_is_there];
     step_properties = [];
@@ -4060,7 +4156,7 @@ model record_passes_over_the_only_copy {
 }
 
 test shipped_passes_over_the_only_copy {
-    ..names_drive;
+    ..only_copy_after_a_broken_pass_drive;
     model = record_passes_over_the_only_copy;
     runtime = node;
     entry = "crates/recalld/drive/mutant.mjs";
