@@ -547,6 +547,8 @@ struct Telling {
     waiting: Set<Line>,
     // The wake that is typed, as its text is.
     open: Set<Line>,
+    // Every line still due after giving up a wake must be retried unchanged.
+    retry_lines_unchanged: Bool,
     // History: all that was stored, all that the supervisor has read, what the worker last said in each turn and at all, and how turns really ended.
     stored: Set<Line>,
     read: Set<Line>,
@@ -580,7 +582,7 @@ impl Telling {
         Telling {
             wants_completions: completions, wants_failures: failures, turn: 0, phase: Idle, is_quiet: false, has_gone_on: false,
             rest_is_told: false, owes_a_rest: false, left_subagents: None, is_deleted: false, report: None, waiting: {}, open: {}, stored: {}, read: {},
-            last_of: {t -> None for t: Turn}, last: None, completed: {}, failed: {}, due: {},
+            retry_lines_unchanged: true, last_of: {t -> None for t: Turn}, last: None, completed: {}, failed: {}, due: {},
         }
     }
 

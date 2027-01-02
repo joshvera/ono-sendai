@@ -57,6 +57,7 @@ export function telling(seed = 0) {
   const sent = new Map();
   /** The wake that is typed: its key, and its lines as its text has them. */
   let wake = null;
+  let retryLinesUnchanged = true;
   let stored = [], read = [], due = [];
 
   const hear = (event, isForReports) => both.forEach(({ hears }) => hears(`e/${events}`, event, isForReports));
@@ -206,7 +207,7 @@ export function telling(seed = 0) {
         w.must({ type: "unresolved", key: next.key });
       }
       const again = new Set(next.lines.map(keyOf));
-      assert.ok(mine.every(line => again.has(keyOf(line))), "a line that is told again has changed");
+      retryLinesUnchanged &&= mine.every(line => again.has(keyOf(line)));
       w.must({ type: "settle", settle: { ...next.key, action: "release" } });
     },
     outcome_is_read(of) {
@@ -228,6 +229,7 @@ export function telling(seed = 0) {
       wants_completions: WANTS[at].completions, wants_failures: WANTS[at].failures, turn, phase, is_quiet: isQuiet, has_gone_on: hasGoneOn,
       rest_is_told: restIsTold, owes_a_rest: owesRest, left_subagents: some(left), is_deleted: isDeleted,
       report: some(reportOf(w.state.sessions.get(worker).report)), waiting: waiting(), open: wake?.lines ?? [], stored, read,
+      retry_lines_unchanged: retryLinesUnchanged,
       last_of: [1, 2].map(of => [of, some(lastOf[of])]), last: some(last), ...ended, due,
     }),
   };
