@@ -8,7 +8,7 @@ use crate::{
     delivery::Unrest,
     engine::{Action, CloseOf, HostCommand, Next, Question, Refused, Restarted, Told, new_id},
     ipc::{self, Candidate, Holder, Outcome, Recovery, Response, Targets},
-    restarted::{CANCELLED, RestartStep, Successor, close_for_restart, not_closed},
+    restarted::{CANCELLED, Reopening, RestartStep, Successor, close_for_restart, not_closed},
 };
 use ono_harnesses::event::HostReport;
 use std::{
@@ -335,76 +335,6 @@ fn follow_up(shared: &Shared, session: &str, outcome: &mut Outcome) -> io::Resul
     await_successor(shared, session, &successor, &mut pending)
 }
 
-/// Only the worker's explanation of the role is superseded by a later answer.
-/// A refusal to apply the restart and a failed last lookup are independent failures.
-struct Reopening<'a> {
-    outcome: &'a mut Outcome,
-    apply_error: Option<String>,
-    lookup_error: Option<String>,
-}
-
-impl<'a> Reopening<'a> {
-    fn new(outcome: &'a mut Outcome, mut said: Restarted) -> Self {
-        let apply_error = if said.apply_failed {
-            said.error.take()
-        } else {
-            None
-        };
-        outcome.successor = said.successor;
-        outcome.role = said.role;
-        outcome.recovery = said.recovery;
-        outcome.error = said.error;
-        Self {
-            outcome,
-            apply_error,
-            lookup_error: None,
-        }
-    }
-
-    /// False when the worker has dropped this successor or found a different one.
-    fn refresh(&mut self, answer: Result<Restarted, String>) -> bool {
-        let outcome = &mut self.outcome;
-        self.lookup_error = None;
-        match answer {
-            Err(why) => {
-                self.lookup_error = Some(why);
-                outcome.role = Holder::Unknown;
-                outcome.recovery = Recovery::Unverified;
-            }
-            Ok(said) if said.successor != outcome.successor => {
-                outcome.role = if said.successor.is_some() {
-                    Holder::Unknown
-                } else {
-                    said.role
-                };
-                outcome.recovery = Recovery::Unverified;
-                return false;
-            }
-            Ok(said) => {
-                outcome.role = said.role;
-                outcome.recovery = said.recovery;
-                if said.recovery != Recovery::Unverified || outcome.error.is_none() {
-                    outcome.error = said.error;
-                }
-            }
-        }
-        true
-    }
-
-    fn arrived(&mut self, state: Successor) {
-        self.outcome.arrived(state);
-        for why in [self.lookup_error.take(), self.apply_error.take()]
-            .into_iter()
-            .flatten()
-        {
-            self.outcome.error = Some(match self.outcome.error.take() {
-                Some(other) => format!("{why}. {other}"),
-                None => why,
-            });
-        }
-    }
-}
-
 /// Waits for the new tab. A failed open is the worker's to know: it drops the session, and the
 /// role with it.
 fn await_successor(
@@ -508,6 +438,13 @@ mod tests {
     }
 
     fn report(applied: Restarted, latest: Result<Restarted, String>) -> Outcome {
+        after_lookups(applied, [latest])
+    }
+
+    fn after_lookups(
+        applied: Restarted,
+        lookups: impl IntoIterator<Item = Result<Restarted, String>>,
+    ) -> Outcome {
         let mut outcome = Outcome {
             session: "old".into(),
             project_id: "p".into(),
@@ -520,7 +457,7 @@ mod tests {
             error: None,
         };
         let mut pending = Reopening::new(&mut outcome, applied);
-        let current = pending.refresh(latest);
+        let current = lookups.into_iter().all(|reply| pending.refresh(reply));
         pending.arrived(if current {
             Successor::Up
         } else {
@@ -545,6 +482,38 @@ mod tests {
             ..guided.clone()
         };
         assert_eq!(report(guided, Ok(restored)).error, None);
+    }
+
+    #[test]
+    fn an_older_worker_can_confirm_the_holder_without_authorizing_assignment() {
+        let restored = Restarted {
+            successor: Some("new".into()),
+            role: Holder::New,
+            recovery: Recovery::Unverified,
+            error: None,
+            apply_failed: false,
+        };
+        let other = Restarted {
+            role: Holder::Other,
+            error: Some("another session has it".into()),
+            ..restored.clone()
+        };
+        // Without an applyFailed tag, even the initial explanation can be superseded.
+        assert_eq!(report(other, Ok(restored.clone())).error, None);
+        let guided = answer(Recovery::WorkerGuided, "use projects_role");
+        let now = after_lookups(guided, [Err("timeout".into()), Ok(restored.clone())]);
+        assert_eq!(now.error, None);
+        assert_eq!(now.recovery, Recovery::Unverified);
+
+        let refused = Restarted {
+            error: Some("apply failed".into()),
+            apply_failed: true,
+            ..restored.clone()
+        };
+        let now = after_lookups(refused, [Ok(restored), Err("timeout".into())]);
+        let error = now.error.as_deref().unwrap();
+        assert!(error.contains("apply failed") && error.contains("timeout"));
+        assert_eq!(now.finish(), Finish::Nothing);
     }
 
     #[test]
@@ -588,12 +557,12 @@ mod tests {
             assert_eq!(now.successor, None);
             assert_eq!(now.finish(), Finish::Wake);
         }
-        for latest in [
-            Ok(answer(Recovery::Unverified, "older")),
-            Err("timeout".into()),
-        ] {
-            let now = report(legacy.clone(), latest);
-            assert_eq!(now.finish(), Finish::Nothing);
-        }
+        let older = answer(Recovery::Unverified, "older");
+        let now = report(legacy.clone(), Ok(older.clone()));
+        assert_eq!(now.error, older.error);
+        assert_eq!(now.finish(), Finish::Nothing);
+        let now = report(legacy, Err("timeout".into()));
+        assert_eq!(now.error.as_deref(), Some("timeout. vacant"));
+        assert_eq!(now.finish(), Finish::Nothing);
     }
 }

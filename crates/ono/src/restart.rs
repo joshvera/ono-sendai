@@ -311,11 +311,15 @@ mod tests {
         } else {
             reply.as_object_mut().unwrap().remove("recovery");
         }
+        render_reply(serde_json::from_value(reply).unwrap())
+    }
+
+    fn render_reply(reply: Outcome) -> String {
         let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
         ipc::send(
             &writer,
             &Response::Restarted {
-                outcome: serde_json::from_value(reply).unwrap(),
+                outcome: Box::new(reply),
             },
         )
         .unwrap();
@@ -323,6 +327,36 @@ mod tests {
             panic!("missing restart outcome");
         };
         describe(&outcome)
+    }
+
+    #[test]
+    fn an_older_workers_final_confirmation_reports_success_across_ipc() {
+        use onod::restarted::{Reopening, Restarted, Successor};
+
+        let restored = Restarted {
+            successor: Some("new".into()),
+            role: Holder::New,
+            error: None,
+            recovery: Recovery::Unverified,
+            apply_failed: false,
+        };
+        let other = Restarted {
+            role: Holder::Other,
+            error: Some("Another session has the role now.".into()),
+            ..restored.clone()
+        };
+        let mut reply = outcome(Holder::Same, true, None);
+        let mut pending = Reopening::new(&mut reply, restored.clone());
+        assert!(pending.refresh(Ok(other)));
+        assert!(pending.refresh(Ok(restored)));
+        pending.arrived(Successor::Up);
+        assert_eq!(reply.error, None);
+        let shown = render_reply(reply);
+        assert!(
+            shown.contains("restarted as new, which has the role again"),
+            "{shown}"
+        );
+        assert!(!shown.contains("Another session") && !shown.contains("projects_orchestrate"));
     }
 
     #[test]

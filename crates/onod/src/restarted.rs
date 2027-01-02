@@ -5,6 +5,7 @@ use crate::{
     ipc::{Holder, Outcome, Recovery},
 };
 use ono_harnesses::event::{BusyState, HostReport, HostResult};
+use serde::Deserialize;
 use std::{io, os::unix::net::UnixStream};
 
 /// How far the new tab has come.
@@ -107,6 +108,95 @@ fn without_the_role(role: Holder) -> Option<String> {
         Holder::Unknown => "the worker did not say who has the role",
     };
     Some(format!("the new tab is up, but {why}"))
+}
+
+/// What the worker says of a restart.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Restarted {
+    /// The session that resumes the conversation, once there is one.
+    #[serde(default)]
+    pub successor: Option<String>,
+    pub role: Holder,
+    #[serde(default)]
+    pub recovery: Recovery,
+    /// This error came from applying the restart, independent of who now has the role.
+    #[serde(default, rename = "applyFailed")]
+    pub apply_failed: bool,
+    /// Why it is not done, or cannot be.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Only the worker's explanation of the role is superseded by a later answer.
+/// A refusal to apply the restart and a failed last lookup are independent failures.
+pub struct Reopening<'a> {
+    pub(crate) outcome: &'a mut Outcome,
+    apply_error: Option<String>,
+    lookup_error: Option<String>,
+}
+
+impl<'a> Reopening<'a> {
+    pub fn new(outcome: &'a mut Outcome, mut said: Restarted) -> Self {
+        // Old peers cannot distinguish an apply failure from a role explanation.
+        // Only a tagged failure outlives a matching decision about this successor.
+        let apply_error = if said.apply_failed {
+            said.error.take()
+        } else {
+            None
+        };
+        outcome.successor = said.successor;
+        outcome.role = said.role;
+        outcome.recovery = said.recovery;
+        outcome.error = said.error;
+        Self {
+            outcome,
+            apply_error,
+            lookup_error: None,
+        }
+    }
+
+    /// False when the worker has dropped this successor or found a different one.
+    pub fn refresh(&mut self, answer: Result<Restarted, String>) -> bool {
+        let outcome = &mut self.outcome;
+        self.lookup_error = None;
+        match answer {
+            Err(why) => {
+                self.lookup_error = Some(why);
+                outcome.role = Holder::Unknown;
+                outcome.recovery = Recovery::Unverified;
+            }
+            Ok(said) if said.successor != outcome.successor => {
+                outcome.role = if said.successor.is_some() {
+                    Holder::Unknown
+                } else {
+                    said.role
+                };
+                outcome.recovery = Recovery::Unverified;
+                return false;
+            }
+            Ok(said) => {
+                outcome.role = said.role;
+                outcome.recovery = said.recovery;
+                // A matching answer settles the role even if the worker cannot
+                // authorize a recovery command.
+                outcome.error = said.error;
+            }
+        }
+        true
+    }
+
+    pub fn arrived(&mut self, state: Successor) {
+        self.outcome.arrived(state);
+        for why in [self.lookup_error.take(), self.apply_error.take()]
+            .into_iter()
+            .flatten()
+        {
+            self.outcome.error = Some(match self.outcome.error.take() {
+                Some(other) => format!("{why}. {other}"),
+                None => why,
+            });
+        }
+    }
 }
 
 /// Why a close that was answered at once closed nothing.

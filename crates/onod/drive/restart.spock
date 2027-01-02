@@ -38,6 +38,9 @@ struct Rest {
     // (3 not known), and what a person is left to do: 1 wake, 2 assign, 3 wake then assign.
     open: Bool,
     claims: Bool,
+    failed: Bool,
+    // The report includes an independent apply or lookup failure.
+    independent: Bool,
     holds: 0..=3,
     finish: 0..=3,
     // Whether the new session is still named, to settle or to give the role.
@@ -52,7 +55,7 @@ impl Rest {
             turn: false, job: false, asks: false, draft: false, prompted: false, held: false,
             moved: false, written: false, hooked: true,
             elsewhere: false, look: 0, refused: false, answer: 0, told: false,
-            left: false, kept: false, closed: false, said: 0, worker: 0, open: false, claims: false,
+            left: false, kept: false, closed: false, said: 0, worker: 0, open: false, claims: false, failed: false, independent: false,
             holds: 0, finish: 0, named: false, followed: false,
         }
     }
@@ -61,7 +64,7 @@ impl Rest {
     fn after(self) -> Rest {
         Self {
             ..self, look: 0, refused: false, answer: 0, told: false, kept: false, closed: false, said: 0,
-            open: false, claims: false, holds: 0, finish: 0,
+            open: false, claims: false, failed: false, independent: false, holds: 0, finish: 0,
             named: false,
         }
     }
@@ -272,9 +275,10 @@ impl Rest {
     }
 
     // A vacancy alone does not say to give the role to this successor.
-    fn told_of_an_open_tab(self) -> Rest {
+    fn told_of_an_open_tab(self, up: Bool) -> Rest {
         Self {
-            ..self.after(), open: true, claims: self.worker != 0, holds: if self.worker >= 2 { 2 } else { self.worker },
+            ..self.after(), open: true, claims: self.worker != 0, failed: !up || self.worker != 0,
+            holds: if self.worker >= 2 { 2 } else { self.worker },
             finish: if self.worker == 2 { 2 } else { 0 }, named: true,
         }
     }
@@ -282,19 +286,19 @@ impl Rest {
     // One that is not open is offered nothing, and the conversation is woken first.
     fn told_of_no_tab(self) -> Rest {
         let finish = if self.worker == 0 { 0 } else { if self.worker == 2 { 3 } else { 1 } };
-        Self { ..self.after(), holds: if self.worker >= 2 { 2 } else { self.worker }, finish, named: true }
+        Self { ..self.after(), failed: true, holds: if self.worker >= 2 { 2 } else { self.worker }, finish, named: true }
     }
 
-    action the_tab_is_up(self) -> Rest { self.told_of_an_open_tab() }
-    action the_tab_waits(self) -> Rest { self.told_of_an_open_tab() }
-    action nothing_is_heard_of_the_agent(self) -> Rest { self.told_of_an_open_tab() }
+    action the_tab_is_up(self) -> Rest { self.told_of_an_open_tab(true) }
+    action the_tab_waits(self) -> Rest { self.told_of_an_open_tab(false) }
+    action nothing_is_heard_of_the_agent(self) -> Rest { self.told_of_an_open_tab(false) }
     action rex_says_nothing_of_the_tab(self) -> Rest { self.told_of_no_tab() }
     action no_open_has_come(self) -> Rest { self.told_of_no_tab() }
 
     // An ended session holds nothing, whatever the worker still says.
     action the_tab_is_gone(self) -> Rest {
         if self.worker == 0 {
-            Self { ..self.after(), holds: 3, finish: 3 }
+            Self { ..self.after(), failed: true, holds: 3, finish: 3 }
         } else {
             Self { ..self.told_of_no_tab(), named: false }
         }
@@ -310,6 +314,41 @@ impl Rest {
         }
     }
 
+    // Each trace ends with the tab up. An older worker can confirm who holds the
+    // role, but cannot authorize assignment. A different successor invalidates this tab.
+    action older_worker_confirms_return(self) -> Rest {
+        // The same successor lost the role and got it back while the tab opened.
+        Self { ..self.after(), open: true, named: true }
+    }
+
+    action older_worker_supersedes_guidance(self) -> Rest {
+        Self { ..self.after(), open: true, named: true }
+    }
+
+    action older_worker_confirms_vacancy(self) -> Rest {
+        Self { ..self.after(), open: true, named: true, failed: true, claims: true, holds: 2 }
+    }
+
+    action worker_finds_a_replacement(self) -> Rest {
+        Self { ..self.after(), failed: true, holds: 3, finish: 1 }
+    }
+
+    action apply_failed_before_refresh(self) -> Rest {
+        Self { ..self.after(), open: true, named: true, failed: true, independent: true }
+    }
+
+    action last_lookup_failed(self) -> Rest {
+        Self { ..self.after(), open: true, named: true, failed: true, independent: true, claims: true, holds: 3 }
+    }
+
+    action refreshing(self) -> Rest {
+        any {
+            self.older_worker_confirms_return(), self.older_worker_supersedes_guidance(),
+            self.older_worker_confirms_vacancy(), self.worker_finds_a_replacement(),
+            self.apply_failed_before_refresh(), self.last_lookup_failed(),
+        }
+    }
+
     fn a_delivery_is_kept_back(self) -> Bool {
         self.answer == 1 ==> self.held
     }
@@ -322,6 +361,8 @@ model reopening { init = Rest::init; next = Rest::reopening; deadlock = false; }
 model agys { init = Rest::init; next = Rest::agys; deadlock = false; }
 
 model closing { init = Rest::init; next = Rest::closing; deadlock = false; }
+
+model refreshing { init = Rest::init; next = Rest::refreshing; deadlock = false; }
 
 model arriving { init = Rest::init; next = Rest::arriving; deadlock = false; }
 
@@ -424,6 +465,21 @@ test arriving_drive {
     ..restart_drive;
     model = arriving;
     coverage = partial;
+}
+
+test refresh_drive {
+    ..restart_drive;
+    model = refreshing;
+    seeds = 4;
+    steps = 24;
+}
+
+test refresh_keeps_stale_explanation {
+    ..refresh_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["restart", "refresh_keeps_stale_explanation"];
+    expect = diverges;
 }
 
 test worker_recovery_is_ignored {
