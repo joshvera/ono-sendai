@@ -8,6 +8,7 @@ import { dropOwnMail, forget, place, promptOf, releaseMisdirected } from "#otp/m
 import { finish } from "#otp/outcomes";
 import { endRuns } from "#otp/runs";
 import { aboutOf, format, isTrouble } from "#otp/signals";
+import * as silence from "#otp/silence";
 import * as stuck from "#otp/stuck";
 import { forgetComposer } from "#otp/tabs";
 
@@ -22,7 +23,10 @@ export function setProject(draft: Draft, project: Project): void {
   releaseMisdirected(draft);
   for (const { target, source, message } of draft.next.mailbox) {
     if ("leadOf" in target && target.leadOf === project.id && source.type === "signal"
-      && recipient(draft.next, target) === source.worker) forget(draft, message);
+      && recipient(draft.next, target) === source.worker) {
+      if (source.kind === "silent") silence.dropped(draft, source.worker, target);
+      forget(draft, message);
+    }
   }
 }
 
@@ -85,7 +89,9 @@ function untell(draft: Draft, project: string, worker: string, old: string | nul
   const waits = (target: Target) => reports.some(mail => sameTarget(mail.target, target));
   const role = { orchestratorOf: project };
   if (!waits(role)) return;
+  silence.dropped(draft, worker, role);
   const named = old === null || waits({ session: old }) ? null : { session: old };
+  if (named) silence.dropped(draft, worker, named);
   draft.next.supervisions = new Map([...draft.next.supervisions].map(([id, supervision]) => {
     const { toldSilence: _told, ...rest } = supervision;
     const isUntold = supervision.worker === worker
@@ -163,6 +169,10 @@ function projectLedBy(draft: Draft, session: Session | undefined): Project | und
     ? project : undefined;
 }
 
+export function leadTrouble(project: string): Listener {
+  return { derived: true, id: "lead-trouble." + project, target: { orchestratorOf: project } };
+}
+
 type Listener = Pick<Supervision, "id" | "target" | "delivery" | "once"> & { derived?: true };
 
 /** A failure and its explanation have the same audience, including the current orchestrator of a lead. */
@@ -173,7 +183,7 @@ export function listeners(draft: Draft, worker: Session, heard: Pick<Heard, "kin
     .filter(({ worker: id, on }) => id === worker.id && (isTrouble(heard.report) || (on ?? [kind]).includes(kind)));
   // This follows the lead, even after unsupervise. It never becomes a subscription.
   if (project && (kind === "blocked" || kind === "failed") && storedFor(project, ORCHESTRATOR) !== worker.id) {
-    interested.push({ derived: true, id: "lead-trouble." + project.id, target: { orchestratorOf: project.id } });
+    interested.push(leadTrouble(project.id));
   }
   return interested;
 }
@@ -249,6 +259,7 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
   });
   forgetComposer(draft, id);
 
+  silence.ended(draft, id);
   unsupervise(draft, other => other.worker === id);
   const home = (worker: string) => leadTarget(draft.next, draft.next.sessions.get(worker))
     ?? (project ? { orchestratorOf: project } : null);
@@ -284,6 +295,13 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
     draft.submission(mail, key
       ? { status: "unconfirmed", key } : { status: "cancelled" });
     const target = mail.source.type === "signal" ? home(mail.source.worker) : null;
+    if (mail.source.type === "signal" && mail.source.kind === "silent") {
+      // As with the supervision above, a lead already reports its own trouble.
+      // Only the named copy goes away, even if the role has since changed hands.
+      const worker = mail.source.worker;
+      if (projectLedBy(draft, draft.next.sessions.get(worker))) continue;
+      if (target && recipient(draft.next, target) !== worker) silence.inherited(draft, worker, target);
+    }
     place(draft, target ? { ...mail, target } : mail);
   }
   // onod answers nothing more for these attempts. The role's mail waits for its next holder.

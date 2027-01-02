@@ -1,5 +1,6 @@
 // A wake is typed like a prompt, but only names signals. They wait in the mailbox until their reader has it.
 import type { Run, State, Unresolved } from "./contract";
+import * as silence from "#otp/silence";
 import { preview } from "#otp/records";
 import { compose, type Item } from "#otp/compose";
 import { recipient, sameTarget, type Draft, type Pending, type Queued, type Sent } from "#otp/draft";
@@ -154,6 +155,7 @@ function settle(draft: Draft, session: string, events: readonly string[]): void 
   strike(draft, unit => {
     const isOver = recipient(draft.next, unit.mail.target) === session && unit.events.every(id => named.has(id));
     if (isOver) {
+      if (unit.kind === "silent") silence.read(draft, unit.worker, unit.mail.target, session);
       openWindow(draft, session, unit.mail);
       const done = draft.next.sessions.get(unit.worker)?.done;
       if (done && !done.quiet && done.turn === unit.plainTurn && !done.read) draft.session(unit.worker, { done: { ...done, read: true } });

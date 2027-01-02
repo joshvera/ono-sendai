@@ -4,6 +4,7 @@ import { invalid, notFound, type Draft, type Mail, type Refusal, type Target } f
 import { isLead, ORCHESTRATOR, storedFor, storedIn, withRoles } from "#otp/holders";
 import { teamDigest, teamPlan } from "#otp/queries";
 import { checkTeamRemoval } from "#otp/role-changes";
+import { distinct, includes } from "#otp/silence";
 import { leavesLead, setProject, superviseByRole, tell } from "#otp/roles";
 
 export function checkLead(project: Project, role: string, session: string): Refusal {
@@ -77,6 +78,7 @@ function removeTeam(draft: Draft, project: Project, team: NonNullable<Project["t
   const isRetargetedSelfSignal = ({ target, source }: Mail) => targetsLead(target, id)
     && source.type === "signal" && source.worker === held.get(ORCHESTRATOR);
 
+  removeLeadSilences(draft, id, team.orchestrator, held.get(ORCHESTRATOR));
   const { team: _team, ...legacy } = project;
   const lastOrchestrator = project.lastHolders?.[ORCHESTRATOR] ?? last.get(team.orchestrator);
   const restored = new Map(last);
@@ -94,10 +96,51 @@ function removeTeam(draft: Draft, project: Project, team: NonNullable<Project["t
     if (lead !== team.orchestrator && holder !== undefined) superviseByRole(draft, holder, id);
     if (holder !== undefined) tell(draft, holder);
   }
+  // Older readers consult the link. A merged link may name a different lead's
+  // prior read, or may have just been created for a former lead.
+  const links = new Map(next.supervisions);
+  for (const [key, link] of next.supervisions) {
+    if (!("orchestratorOf" in link.target) || link.target.orchestratorOf !== id) continue;
+    const silence = next.sessions.get(link.worker)?.silence;
+    if (!silence) continue;
+    const { toldSilence, ...rest } = link;
+    const told = includes(silence.told, orchestrator);
+    if (told !== (toldSilence === silence.since))
+      links.set(key, told ? { ...rest, toldSilence: silence.since } : rest);
+  }
+  next.supervisions = links;
   next.revision += 1;
   return undefined;
 }
 
+/** Only the orchestrator's lead carries its history across removal. Other
+ * leads' unread reports move there once, unless that role has already heard.
+ * A worker may have moved away, or have readers in more than one project. */
+function removeLeadSilences(draft: Draft, id: string, lead: string, holder: string | undefined): void {
+  const role = { orchestratorOf: id };
+  const previous = { leadOf: id, lead };
+  const moved = new Set<string>();
+  draft.next.mailbox = draft.next.mailbox.filter(({ target, source }) => {
+    if (!targetsLead(target, id) || source.type !== "signal" || source.kind !== "silent") return true;
+    const { worker } = source;
+    if (worker === holder) return false;
+    const silence = draft.next.sessions.get(worker)?.silence;
+    if (target.lead !== lead && (moved.has(worker) || includes(silence?.told, previous))) return false;
+    moved.add(worker);
+    return true;
+  });
+  const convert = (marks: readonly Target[]) => marks.flatMap(mark =>
+    !targetsLead(mark, id) ? [mark] : mark.lead === lead ? [role] : []);
+  for (const [worker, { silence }] of draft.next.sessions) {
+    if (!silence || (!moved.has(worker) && !silence.told?.some(mark => targetsLead(mark, id)))) continue;
+    const readRoles = convert(silence.readRoles ?? []);
+    const kept = convert(silence.told ?? []);
+    if (moved.has(worker)) kept.push(role);
+    const told = distinct(kept).filter(mark => worker !== holder || !("orchestratorOf" in mark)
+      || mark.orchestratorOf !== id || includes(readRoles, role));
+    draft.session(worker, { silence: { ...silence, told, readRoles } });
+  }
+}
 
 function retargetSupervisions(links: ReadonlyMap<string, Supervision>, project: string): ReadonlyMap<string, Supervision> {
   const result = new Map(links);

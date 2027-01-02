@@ -16,7 +16,7 @@ function deadline(state: State, now: number): number | null {
     ...state.retained.map(({ expiresAt }) => expiresAt),
     ...Array.from(state.windows.values(), ({ until }) => until),
     ...Array.from(state.timers.values(), ({ dueAt }) => dueAt),
-    ...Array.from(state.supervisions.values(), supervision => silence.dueAt(state, supervision)).filter(at => at !== null),
+    ...silence.deadlines(state),
     ...parking.deadlines(state, now),
     ...stuck.deadlines(state),
     ...waiting.deadlines(state, now),
