@@ -80,6 +80,19 @@ impl Tab {
         require self.slot >= 2;
         if self.frees && !self.text && self.agent != 1 { Self { ..self, slot: 0, frees: false } } else { self }
     }
+    action turn_before_retry(self) -> Tab {
+        // Finish a turn while the first Enter is still unsent. Only a turn
+        // after the second Enter could free the tab when onod gives up.
+        any {
+            self.paste_unsent(),
+            { require self.text && !self.frees; self.agent_works() },
+            self.turn_ends_with_done(),
+            { require self.frees; self.second_enter() },
+            self.onod_gives_up(),
+            self.onod_looks(),
+        }
+    }
+
     action next(self) -> Tab {
         any {
             self.paste(), self.paste_unsent(), self.paste_again(), self.agent_works(), self.agent_rests_beside_a_job(),
@@ -130,16 +143,25 @@ test giving_up_forgets_the_turn {
     expect = diverges;
 }
 
+model turn_before_retry {
+    ..freeing;
+    next = Tab::turn_before_retry;
+}
+
+test turn_before_retry_drive {
+    ..freeing_drive;
+    model = turn_before_retry;
+    seeds = 1;
+    steps = 6;
+    // The schedule restricts the order of otherwise legal actions.
+    disabled_every = 0;
+}
+
 test a_turn_before_the_last_enter_counts {
-    model = freeing;
-    mode = drive;
+    ..turn_before_retry_drive;
     runtime = node;
     entry = "drive/mutant.mjs";
     args = ["freeing", "a_turn_before_the_last_enter_counts"];
-    coverage = strict;
-    disabled_every = 4;
-    seeds = 64;
-    steps = 24;
     expect = diverges;
 }
 

@@ -71,6 +71,14 @@ impl AgyBanner {
         Self { ..self, unrest_composer: true }
     }
 
+    action sticky_refusal(self) -> AgyBanner {
+        // A sticky banner survives the second dismissal. The next tick must stop.
+        any {
+            self.deliver_dismiss_sticky(),
+            self.tend_refusal_tick(),
+        }
+    }
+
     action next(self) -> AgyBanner {
         any {
             self.deliver_dismiss_ok(),
@@ -115,16 +123,25 @@ test agy_banner_drive {
     expect = ok;
 }
 
+model sticky_refusal {
+    ..agy_banner;
+    next = AgyBanner::sticky_refusal;
+}
+
+test sticky_refusal_drive {
+    ..agy_banner_drive;
+    model = sticky_refusal;
+    seeds = 1;
+    steps = 3;
+    // The schedule restricts the order of otherwise legal actions.
+    disabled_every = 0;
+}
+
 test dismiss_loops_in_tend_refusal {
-    model = agy_banner;
-    mode = drive;
+    ..sticky_refusal_drive;
     runtime = node;
     entry = "drive/mutant.mjs";
     args = ["agy_banner", "dismiss_loops_in_tend_refusal"];
-    coverage = strict;
-    disabled_every = 4;
-    seeds = 32;
-    steps = 12;
     expect = diverges;
 }
 
