@@ -155,6 +155,16 @@ export function update(draft: Draft, args: Args<"projects_update">): Refusal {
   if (!old.archived && fields.archived) {
     const denied = checkRemoval(draft, old);
     if (denied) return denied;
+    // A reconnect can be the first time the host sees a parked worker's reopen.
+    // Its pending command names the stable worker separately from the new tab.
+    if (shared) {
+      for (const { worker, command, confirmed } of draft.next.pendingHostCommands.values()) {
+        if (confirmed || command.name !== "agents_wake" || worker === undefined) continue;
+        if (draft.next.sessions.get(worker)?.assignment.projectId === projectId) {
+          return { code: "unavailable", reason: "Wait for the host to finish reopening the worker before archiving this project." };
+        }
+      }
+    }
   }
   const patched = applyRolePatch(draft.next, { ...old, ...fields }, rolePatch);
   if ("code" in patched) return patched;

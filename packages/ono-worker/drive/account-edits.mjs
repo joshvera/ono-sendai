@@ -9,6 +9,8 @@ import { accessFor, bundled, eventually, tokenOf, Worker } from "../test/support
 
 const entry = "../../drive/account-edits-entry.mjs";
 const faults = {
+  archive_before_reply: ["ono-otp/src/projects.ts", "if (shared) {", "if (false) {"],
+  block_other_project: ["ono-otp/src/projects.ts", "draft.next.sessions.get(worker)?.assignment.projectId === projectId", "true"],
   direct_during_repair: ["ono-otp/src/mailbox.ts", " || dormant(draft.next, session)", ""],
   turn_during_repair: ["ono-otp/src/agents.ts", 'if (dormant(draft.next, agentId)) return { code: "archived" };', ""],
   retry_during_repair: ["ono-otp/src/mailbox.ts", ".filter(({ key }) => !dormant(draft.next, key.session))", ""],
@@ -491,8 +493,98 @@ async function parked(cloud) {
     && !host.heard.some(m => m.type === "host_command" || m.type === "deliver");
 }
 
-const actions = { dormant, immediate, attempts, parked, compete, fallback, atomic, forward: c => batch(c, edits), reverse: c => batch(c, reverse),
-  repair, history, activation, removal, inbox };
+// Drop the first command before the host opens anything. Only the Worker knows its request.
+async function lostOpen(cloud, mode = "ok") {
+  const a = Account.team();
+  const { projectId, worker, orchestrator } = a;
+  const other = a.project("Other");
+  a.offline();
+  a.state.sessions.get(worker).compute = "parked";
+  await load(cloud, mode === "legacy" ? a.state : { ...a.state, roles: new Map() });
+  const host = await cloud.host("h");
+  host.answers = false;
+  const opens = () => host.heard.filter(m => m.type === "host_command" && m.command.name === "agents_wake");
+  await cloud.tool("agents_prompt", prompt(worker, "reopen", "followUp"));
+  await barrier(host, orchestrator);
+  const [open] = opens();
+  assert.equal(opens().length, 1);
+  assert.equal(open.command.args.agentId, worker);
+  assert.notEqual(open.session, worker);
+  assert.equal(host.tabs.size, 0);
+  await cloud.disconnect(host);
+  if (!(await update(cloud, other, { archived: true })).project?.archived) return false;
+  const pending = await read(cloud);
+  const [mail] = pending.mailbox;
+  assert.equal(pending.pendingHostCommands.get(open.request).worker, worker);
+  assert.equal(pending.sessions.get(worker).compute, "resuming");
+  const result = await update(cloud, projectId, { archived: true, instructions: "Must be atomic" });
+  const attempted = await read(cloud);
+  await cloud.restart();
+  await cloud.connect(host);
+  await barrier(host, orchestrator);
+  assert.deepEqual(opens(), [open, open]);
+  const replayed = await read(cloud);
+  assert.deepEqual(replayed.pendingHostCommands, pending.pendingHostCommands);
+  if (mode === "disabled" || mode === "legacy") {
+    assert.ok(result.project.archived && replayed.projects.get(projectId).archived);
+    await cloud.disconnect(host);
+    return true;
+  }
+  if (replayed.projects.get(projectId).archived || result.code !== "unavailable" || !same(pending, attempted)) return false;
+
+  await cloud.disconnect(host);
+  await cloud.connect(host);
+  await barrier(host, orchestrator);
+  assert.deepEqual(opens(), [open, open, open]);
+  if (!await refused(cloud, "projects_update", { projectId, archived: true }, "viewer", "unavailable")) return false;
+  if (mode === "failed") host.refusal = "Cannot open this tab";
+  host.carryOut(open);
+  await barrier(host, orchestrator);
+  const settled = await read(cloud);
+  assert.ok(!settled.pendingHostCommands.has(open.request));
+  assert.ok((await update(cloud, projectId, { archived: true })).project.archived);
+  if (mode === "failed") {
+    assert.equal(settled.submissions.get(mail.message).status, "failed");
+    assert.equal(settled.sessions.get(worker).compute, "parked");
+    await cloud.tool("agents_prompt", prompt(worker, "replacement", "followUp"));
+  } else {
+    // The result settled the request before the new tab was ready.
+    assert.deepEqual(settled.mailbox, pending.mailbox);
+    host.tab(open.session).ready();
+  }
+  await barrier(host, orchestrator);
+  await cloud.disconnect(host);
+  await cloud.restart();
+  await cloud.connect(host);
+  await barrier(host, orchestrator);
+  if (opens().length !== 3 || deliveries(host).length) return false;
+  const asleep = await read(cloud);
+  assert.ok(asleep.projects.get(projectId).archived);
+  // On refusal the supervisor also has a failure signal waiting.
+  const prompts = asleep.mailbox.filter(m => m.source.type === "prompt");
+  assert.equal(prompts.length, 1);
+  assert.deepEqual(prompts[0].target, { session: worker });
+  assert.equal((await update(cloud, projectId, { archived: false })).project.archived, false);
+  await barrier(host, orchestrator);
+  if (mode === "failed") {
+    const replacement = opens()[3];
+    assert.notEqual(replacement.request, open.request);
+    host.refusal = null;
+    host.carryOut(replacement);
+    host.tab(replacement.session).ready();
+  }
+  await eventually(async () => (await read(cloud)).submissions.get(prompts[0].message)?.status === "delivered",
+    "only the queued prompt delivered after return");
+  await cloud.disconnect(host);
+  return opens().length === (mode === "failed" ? 4 : 3) && host.tabs.size === 1
+    && same(deliveries(host).map(d => d.text), [mode === "failed" ? "replacement" : "reopen"]);
+}
+
+const actions = {
+  dormant, immediate, attempts, parked, lost_open: c => lostOpen(c), refused_open: c => lostOpen(c, "failed"),
+  compete, fallback, atomic, forward: c => batch(c, edits), reverse: c => batch(c, reverse),
+  repair, history, activation, removal, inbox,
+};
 async function checkDisabled() {
   const cloud = await Worker.start({ after: fn => cleanup.push(fn) },
     { script: await bundled(entry), access: accessFor(["vera"], ["h"]) });
@@ -507,6 +599,7 @@ async function checkDisabled() {
   }
   assert.deepEqual(await read(cloud), before);
   await dormant(cloud, "disabled");
+  assert.ok(await lostOpen(cloud, "disabled"));
 }
 
 let cloud, state;
@@ -518,7 +611,10 @@ try {
     if (op === "reset") {
       for (const close of cleanup.splice(0)) await close();
       cloud = await Worker.start({ after: fn => cleanup.push(fn) }, { script, access: accessFor(["vera"], ["h"]) });
-      if (!fault) await dormant(cloud, "legacy");
+      if (!fault) {
+        await dormant(cloud, "legacy");
+        assert.ok(await lostOpen(cloud, "legacy"));
+      }
       state = Object.fromEntries(Object.keys(actions).map(name => [name, false]));
       console.log(JSON.stringify({ state }));
       continue;

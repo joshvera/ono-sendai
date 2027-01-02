@@ -3,14 +3,14 @@
 // Each later action seeds its own active account, with queued mail and an open task.
 struct AccountEdits {
     activation: Bool, compete: Bool, fallback: Bool, atomic: Bool, forward: Bool, reverse: Bool, repair: Bool, history: Bool, removal: Bool, inbox: Bool,
-    dormant: Bool, immediate: Bool, attempts: Bool, parked: Bool,
+    dormant: Bool, immediate: Bool, attempts: Bool, parked: Bool, lost_open: Bool, refused_open: Bool,
 }
 
 impl AccountEdits {
     action init() -> AccountEdits {
         AccountEdits { activation: false, compete: false, fallback: false, atomic: false, forward: false,
             reverse: false, repair: false, history: false, removal: false, inbox: false,
-            dormant: false, immediate: false, attempts: false, parked: false }
+            dormant: false, immediate: false, attempts: false, parked: false, lost_open: false, refused_open: false }
     }
     action check_activation(self) -> AccountEdits {
         require !self.activation;
@@ -68,12 +68,20 @@ impl AccountEdits {
         require self.attempts && !self.parked;
         AccountEdits { ..self, parked: true }
     }
+    action check_lost_open(self) -> AccountEdits {
+        require self.parked && !self.lost_open;
+        AccountEdits { ..self, lost_open: true }
+    }
+    action check_refused_open(self) -> AccountEdits {
+        require self.lost_open && !self.refused_open;
+        AccountEdits { ..self, refused_open: true }
+    }
     action next(self) -> AccountEdits {
         any {
             self.check_activation(), self.check_compete(), self.check_fallback(), self.check_atomic(),
             self.check_forward(), self.check_reverse(), self.check_repair(), self.check_history(),
             self.check_removal(), self.check_inbox(), self.check_dormant(), self.check_immediate(),
-            self.check_attempts(), self.check_parked()
+            self.check_attempts(), self.check_parked(), self.check_lost_open(), self.check_refused_open()
         }
     }
     fn repairs_do_not_trade_one_reader_for_another(self) -> Bool {
@@ -94,7 +102,7 @@ test account_edits_worker {
     runtime = node;
     entry = "drive/account-edits.mjs";
     seeds = 1;
-    steps = 14;
+    steps = 16;
     coverage = strict;
     shrink = false;
     expect = ok;
@@ -199,5 +207,17 @@ test account_edits_no_retry_on_return {
 test account_edits_resume_during_repair {
     ..account_edits_worker;
     args = ["resume_during_repair"];
+    expect = diverges;
+}
+
+test account_edits_archive_before_reply {
+    ..account_edits_worker;
+    args = ["archive_before_reply"];
+    expect = diverges;
+}
+
+test account_edits_block_other_project {
+    ..account_edits_worker;
+    args = ["block_other_project"];
     expect = diverges;
 }
