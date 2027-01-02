@@ -17,3 +17,6 @@ export async function withDigest<T extends Create | Prompt>(args: T): Promise<T 
   const digest = Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
   return { ...args, digest };
 }
+
+// RFD 0021 B. The Worker drive alone opens the account editing surface.
+export const ACCOUNT_ROLES: boolean = false;

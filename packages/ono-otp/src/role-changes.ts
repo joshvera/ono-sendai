@@ -15,6 +15,15 @@ function mayOrchestrate({ before, caller }: Draft, project: string | null, actor
   return caller === "viewer" || (actor !== undefined && holderOf(before, project, ORCHESTRATOR) === actor);
 }
 
+/** Project authority alone never conveys account authority. There is no stored account delegation yet. */
+export function checkAccountEdit({ caller }: Draft): Refusal {
+  if (caller !== "viewer") return { code: "forbidden", reason: "Only the account owner can edit account roles." };
+}
+
+export function checkProjectEdit(draft: Draft, project: string): Refusal {
+  if (!mayOrchestrate(draft, project, verifiedActor(draft))) return { code: "forbidden" };
+}
+
 export function checkTeamRemoval(draft: Draft, project: string): Refusal {
   if (mayOrchestrate(draft, project, verifiedActor(draft))) return undefined;
   return {

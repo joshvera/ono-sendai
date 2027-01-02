@@ -1,4 +1,5 @@
 import type { ProjectSnapshot, Session } from "ono-otp/contract";
+import { ACCOUNT_ROLES } from "ono-otp/request";
 import { teamPlan } from "ono-otp/queries";
 import { readBack, STATUSES } from "#src/account";
 import type { Account } from "#src/account";
@@ -76,7 +77,29 @@ function readProject(account: Account, projectId: string) {
   return readBack(async () => snapshot(await account.query("projects_get", { projectId })));
 }
 
+const accountTools = [
+  define({
+    name: "roles_list", family: "projects", effect: "read",
+    description: "Read account roles, their digests, local overrides, inbox holders and workers.",
+    input: object({}),
+    async run(account) { return account.query("roles_list", undefined); },
+  }),
+  define({
+    name: "roles_set", family: "projects", effect: "write",
+    description: "Set instructions shared across all projects, including public projects. Omit project details. Omit digest only to create.",
+    input: object({ role: roleName, text }, { digest: string({ min: 1 }) }),
+    async run(account, args) { return { role: await account.command("roles_set", args) }; },
+  }),
+  define({
+    name: "roles_remove", family: "projects", effect: "destroy",
+    description: "Remove an unused account role with its current digest from roles_list.",
+    input: object({ role: roleName, digest: string({ min: 1 }) }),
+    async run(account, args) { return account.command("roles_remove", args); },
+  }),
+];
+
 export const projectTools = [
+  ...(ACCOUNT_ROLES ? accountTools : []),
   define({
     name: "projects_list",
     description: "List all projects on this account with their instructions (shared, orchestrator-only and worker-only), orchestrator and member sessions (<host>:<sessionId>).",

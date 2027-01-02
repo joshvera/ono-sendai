@@ -59,6 +59,7 @@ export class AccountOtp implements Otp {
   }
 
   readonly #queries: Handlers<Queries> = {
+    roles_list: () => ok(queries.accountRoles(this.#state)),
     hosts_list: () => ok([...this.#state.hosts.values()]),
     projects_list: args => ok(queries.projects(this.#state, args)),
     projects_get: args => queries.project(this.#state, args),
@@ -80,6 +81,16 @@ export class AccountOtp implements Otp {
   };
 
   readonly #commands: Handlers<Commands> = {
+    roles_set: args => {
+      const applied = this.#run({ name: "roles_set", args });
+      if (!applied.ok) return applied;
+      const saved = queries.accountRoles(applied.value.state).roles.find(item => item.role === args.role);
+      return saved ? ok(saved) : no({ code: "unavailable", reason: "Missing role after edit." });
+    },
+    roles_remove: args => {
+      const applied = this.#run({ name: "roles_remove", args });
+      return applied.ok ? ok({ removed: args.role }) : applied;
+    },
     projects_create: args => {
       const applied = this.#run({ name: "projects_create", args });
       if (!applied.ok) return applied;

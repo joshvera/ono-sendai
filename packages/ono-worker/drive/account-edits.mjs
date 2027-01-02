@@ -1,0 +1,372 @@
+import assert from "node:assert/strict";
+import { createInterface } from "node:readline";
+import { isDeepStrictEqual as same } from "node:util";
+import { Account } from "../../ono-otp/test/helpers.mjs";
+import { decode, encode } from "../src/store.ts";
+import { patching } from "../test/support/breaking.mjs";
+import { accessFor, bundled, eventually, tokenOf, Worker } from "../test/support/worker.mjs";
+
+const entry = "../../drive/account-edits-entry.mjs";
+const faults = {
+  unchecked: ["ono-otp/src/role-changes.ts", 'if (caller !== "viewer")', "if (false)"],
+  stale: ["ono-otp/src/account-roles.ts", "digest !== roleDigest(existing.text)",
+    '(digest === undefined || command.name === "roles_remove") && digest !== roleDigest(existing.text)'],
+  stale_removal: ["ono-otp/src/account-roles.ts", "digest !== roleDigest(existing.text)",
+    'command.name === "roles_set" && digest !== roleDigest(existing.text)'],
+  one_limit: ["ono-otp/src/account-roles.ts", "problems.push(...roleProblems(before,",
+    "if (project === before.projects.values().next().value) problems.push(...roleProblems(before,"],
+  by_name: ["ono-otp/src/inbox.ts", "!addresses.held.has(write.home) && !addresses.last.has(write.home)", "false"],
+  one_project: ["ono-otp/src/account-roles.ts", "for (const id of recipients) tell(draft, id);",
+    "for (const id of recipients) tell(draft, id); break;"],
+  merged: ["ono-otp/src/holders.ts", "return workerRoles[role];",
+    'return workerRoles[role] + (roles?.get(role)?.text ?? "");'],
+  missing_worker: ["ono-otp/src/role-limits.ts", "rolesForText(rolesStoredFor(project, id), work)", "rolesStoredFor(project, id)"],
+  one_reader: ["ono-otp/src/role-limits.ts", "if (!names.some(changed)) continue;",
+    "if (mode === \"edit\" && project.archived && problems.length === 0 && size > was) continue; if (!names.some(changed)) continue;"],
+  no_partial: ["ono-otp/src/role-limits.ts", "project.archived && size < was", "false"],
+  awake: ["ono-otp/src/projects.ts", "if (shared && old.archived && patched.archived) return undefined;", ""],
+  history_grows: ["ono-otp/src/role-limits.ts", "historical ? size <= was", "historical ? true"],
+};
+const fault = process.argv[2];
+if (fault && !Object.hasOwn(faults, fault)) throw new Error("unknown fault " + fault);
+const enabled = ["ono-otp/src/request.ts", "ACCOUNT_ROLES: boolean = false", "ACCOUNT_ROLES: boolean = true"];
+const script = await bundled(entry, [patching("edits", fault ? [enabled, faults[fault]] : [enabled])]);
+const cleanup = [];
+const path = "/test/account-edits";
+const roles = texts => new Map(Object.entries(texts).map(([name, text]) => [name, { text }]));
+const digest = text => "role:v1:" + JSON.stringify(text);
+
+function fixture(archive = false, secondReader = false, ended = false) {
+  const a = Account.team();
+  const { projectId: atlas, orchestrator: boss, worker } = a;
+  const harbor = a.project("Harbor");
+  const holder = a.open(harbor);
+  const reader = a.open(harbor);
+  const bind = (projectId, role, session) => a.command({ name: "projects_role", args: { projectId, role, session } });
+  for (const projectId of [atlas, harbor]) a.command({ name: "projects_update", args: {
+    projectId, instructions: "Shared", workerRoles: { alpha: "Old", beta: "Review", gamma: "Local" },
+  } });
+  bind(atlas, "alpha", boss);
+  bind(atlas, "beta", boss);
+  bind(atlas, "gamma", worker);
+  bind(harbor, "alpha", holder);
+  a.must({ type: "inbox", call: { project: atlas, task: "rain", operation: "offer", digest: "a".repeat(64),
+    host: "h", tab: worker, first: worker, conversation: worker, write: { kind: "offer", as: "gamma", home: "alpha" } } });
+  a.ready(boss);
+  if (ended) a.end(reader);
+  a.offline();
+  assert.ok(a.prompt(boss, "pending-work"));
+  const projects = new Map(a.state.projects);
+  projects.set(atlas, { ...projects.get(atlas), archived: archive, workerRoles: archive ? {
+    alpha: "a".repeat(1700), beta: "b".repeat(1300), gamma: "c".repeat(1150),
+  } : { beta: "Review", gamma: "Local" } });
+  projects.set(harbor, { ...projects.get(harbor), workerRoles: { gamma: "Local" } });
+  const sessions = new Map(a.state.sessions);
+  for (const id of secondReader ? [worker, reader] : [reader]) sessions.set(id, { ...sessions.get(id), worksAs: "alpha" });
+  const definitions = archive ? { alpha: "A".repeat(2000), beta: "B".repeat(300) } : { alpha: "Old", beta: "Review" };
+  const state = { ...a.state, projects, sessions, roles: roles(definitions) };
+  return { state, atlas, harbor, boss, worker, holder, reader };
+}
+
+async function load(cloud, state) {
+  const seed = await cloud.fetch(path, { method: "POST", body: encode(state) });
+  assert.equal(seed.status, 200, await seed.text());
+  await cloud.restart();
+}
+async function read(cloud) {
+  const response = await cloud.fetch(path);
+  assert.equal(response.status, 200);
+  return decode(await response.text());
+}
+async function call(cloud, name, args, actor = "viewer") {
+  const { result, error } = await cloud.rpc("tools/call", { name, arguments: args }, tokenOf("vera", actor));
+  if (error) return error;
+  return result.structuredContent.error ?? result.structuredContent;
+}
+const edits = { alpha: null, beta: null };
+const reverse = { beta: null, alpha: null };
+
+// Compare all state at the refusal boundary, including revision, assignments, prompts and inbox.
+async function refused(cloud, name, args, actor, code = "invalid_argument") {
+  const before = await read(cloud);
+  const result = await call(cloud, name, args, actor);
+  return result.code === code && same(before, await read(cloud));
+}
+
+const update = (cloud, projectId, patch) => call(cloud, "projects_update", { projectId, ...patch });
+const replace = (cloud, role, text, from) => call(cloud, "roles_set", { role, text, digest: digest(from) });
+const sameMail = (a, b) => ["mailbox", "inbox", "inboxHints", "inFlight", "unresolved", "retained"]
+  .every(key => same(a[key], b[key]));
+
+async function compete(cloud) {
+  const { state, boss, holder, reader, worker, atlas, harbor } = fixture();
+  // The Harbor worker also holds a large role. Only that reader would exceed 3,000.
+  state.projects.get(harbor).workerRoles.extra = "z".repeat(2300);
+  state.projects.get(harbor).roleBindings.extra = reader;
+  await load(cloud, state);
+  const before = await read(cloud);
+  assert.equal(before.inbox.size, 1);
+  assert.equal(before.mailbox.length, 1);
+  const readRole = async () => (await cloud.tool("roles_list")).roles.find(r => r.role === "alpha");
+  const left = await readRole();
+  const right = await readRole();
+  const edit = { role: "alpha", digest: left.digest, text: 'New "instructions".' };
+  const allowed = await refused(cloud, "roles_set", edit, "mcp", "forbidden");
+  if (!allowed) return false;
+  if (!await refused(cloud, "roles_set", { ...edit, text: "N".repeat(800) })) return false;
+  const saved = await cloud.asViewer("roles_set", edit);
+  assert.equal(saved.role.text, edit.text);
+  const rejected = await refused(cloud, "roles_set", { ...edit, text: "second", digest: right.digest });
+  if (!rejected) return false;
+  await cloud.restart();
+  const next = await read(cloud);
+  const now = await readRole();
+  const local = (await cloud.tool("projects_get", { projectId: atlas })).project;
+  const got = id => next.sessions.get(id).assignment;
+  return same(now, saved.role) && now.digest !== left.digest && sameMail(next, before)
+    && now.projects.find(p => p.projectId === atlas)?.holder === "h:" + boss
+    && now.projects.find(p => p.projectId === harbor)?.workers.includes("h:" + reader)
+    && local.workerRoles.alpha === edit.text && local.roleBindings.alpha.id === "h:" + boss
+    && [boss, holder, reader].every(id => got(id).instructions.includes(edit.text)
+      && got(id).revision === before.sessions.get(id).assignment.revision + 1)
+    && same(got(worker), before.sessions.get(worker).assignment) && same(next.projects, before.projects);
+}
+
+async function fallback(cloud) {
+  const { state, atlas, boss, holder } = fixture();
+  state.projects.get(atlas).workerRoles.alpha = "Old";
+  await load(cloud, state);
+  const before = await read(cloud);
+  const saved = await replace(cloud, "alpha", "Account", "Old");
+  assert.ok(saved.role.projects.some(p => p.local && p.projectId === atlas));
+  const local = await read(cloud);
+  assert.equal(local.sessions.get(holder).assignment.instructions.includes("Account"), true);
+  assert.deepEqual(local.sessions.get(boss), before.sessions.get(boss));
+  const refreshed = await update(cloud, atlas, { instructions: "Changed" });
+  assert.ok(refreshed.project);
+  const text = (await read(cloud)).sessions.get(boss).assignment.instructions;
+  if (text.includes("Account") || !text.includes("Old")) return false;
+  const switched = await update(cloud, atlas, { workerRoles: { alpha: null } });
+  assert.equal(switched.project.roleBindings.alpha.id, "h:" + boss);
+  await cloud.restart();
+  const next = await read(cloud);
+  const after = next.sessions.get(boss).assignment.instructions;
+  return after.includes("Account") && !after.includes("Old") && sameMail(before, next)
+    && !("alpha" in next.projects.get(atlas).workerRoles);
+}
+
+async function atomic(cloud) {
+  const { state, atlas } = fixture(true, true);
+  await load(cloud, state);
+  const args = { projectId: atlas, workerRoles: edits };
+  if (!await refused(cloud, "projects_update", args, "mcp", "forbidden")) return false;
+  const before = await read(cloud);
+  const rejected = await refused(cloud, "projects_update", args);
+  await cloud.restart();
+  return rejected && same(before, await read(cloud));
+}
+
+async function batch(cloud, workerRoles) {
+  const { state, atlas } = fixture(true);
+  await load(cloud, state);
+  const before = await read(cloud);
+  assert.ok(await refused(cloud, "projects_update", { projectId: atlas, workerRoles: { alpha: null } }));
+  const saved = await update(cloud, atlas, { workerRoles });
+  await cloud.restart();
+  const after = await read(cloud);
+  const project = after.projects.get(atlas);
+  return saved.project?.archived === true && project.archived && same(after.sessions, before.sessions)
+    && sameMail(after, before) && same(project.roleBindings, before.projects.get(atlas).roleBindings)
+    && same(Object.keys(project.workerRoles), ["gamma"]);
+}
+
+async function repair(cloud) {
+  const { state, atlas, boss } = fixture(true);
+  const project = state.projects.get(atlas);
+  project.orchestratorInstructions = "q".repeat(7500);
+  await load(cloud, state);
+  const before = await read(cloud);
+  const change = fields => update(cloud, atlas, fields);
+  const deny = fields => refused(cloud, "projects_update", { projectId: atlas, ...fields });
+  assert.ok(await deny({ orchestratorInstructions: "x".repeat(6800), workerInstructions: "y".repeat(6200) }));
+  assert.ok(await deny({ workerRoles: { missing: "New" } }));
+  assert.ok(await deny({ workerRoles: { gamma: "not implicated" } }));
+  assert.ok(await deny({ archived: false, workerRoles: edits }));
+  const partial = await change({ orchestratorInstructions: "x".repeat(6800), workerRoles: { alpha: "a".repeat(1300) } });
+  if (!partial.project?.archived) return false;
+  const denied = await change({ archived: false });
+  assert.ok(denied.message.includes("orchestrator") && denied.message.includes(boss), denied.message);
+  const partialState = await read(cloud);
+  assert.ok(sameMail(before, partialState) && same(before.sessions, partialState.sessions));
+  const host = await cloud.host("h");
+  await eventually(() => host.heard.some(m => m.type === "hello"), "partial reconnect");
+  const connected = await read(cloud);
+  const fixed = await change({ orchestratorInstructions: "Fixed", workerRoles: { alpha: "Fixed", beta: "Fixed" } });
+  assert.ok(fixed.project.archived);
+  const repaired = await read(cloud);
+  assert.ok(sameMail(connected, repaired) && same(connected.sessions, repaired.sessions));
+  assert.ok(!host.heard.some(m => m.type === "deliver"));
+  await cloud.disconnect(host);
+  await cloud.restart();
+  const sleeping = await read(cloud);
+  assert.deepEqual(sleeping.mailbox, before.mailbox);
+  assert.deepEqual(sleeping.inbox, before.inbox);
+  assert.deepEqual(sleeping.projects.get(atlas), repaired.projects.get(atlas));
+  assert.ok(await refused(cloud, "projects_role", { projectId: atlas, role: "alpha", session: null }, "viewer", "archived"));
+  assert.ok(await refused(cloud, "agents_wake", { agentId: "h:" + boss }, "viewer", "archived"));
+  if (!await refused(cloud, "projects_move", { projectId: null, sessions: ["h:" + boss] }, "viewer", "archived")) return false;
+  const reconnected = await cloud.host("h");
+  await eventually(() => reconnected.heard.some(m => m.type === "hello"), "archive reconnect");
+  await cloud.asViewer("projects_get", { projectId: atlas });
+  assert.ok(!reconnected.heard.some(m => m.type === "deliver"));
+  const back = await change({ archived: false });
+  assert.equal(back.project.archived, false);
+  const mail = await eventually(() => reconnected.heard.find(m => m.type === "deliver"), "return delivers queued mail");
+  await cloud.disconnect(reconnected);
+  return mail.delivery.session === boss && mail.delivery.text.includes("pending-work");
+}
+
+// Simulate a failed open that left an ended predecessor with a historically oversized pair.
+async function history(cloud) {
+  const { state, reader, harbor } = fixture(false, false, true);
+  assert.ok(state.sessions.get(reader).ended);
+  const project = state.projects.get(harbor);
+  project.archived = true;
+  project.lastHolders = { audit: reader, review: reader };
+  state.roles.set("audit", { text: "a".repeat(2200) });
+  state.roles.set("review", { text: "r".repeat(2200) });
+  await load(cloud, state);
+  assert.ok((await replace(cloud, "audit", "b".repeat(1800), "a".repeat(2200))).role);
+  assert.ok((await replace(cloud, "audit", "c".repeat(1800), "b".repeat(1800))).role);
+  if (!await refused(cloud, "roles_set", { role: "audit", digest: digest("c".repeat(1800)), text: "d".repeat(1801) })) return false;
+  assert.equal((await update(cloud, harbor, { archived: false })).project.archived, false);
+  await cloud.restart();
+  assert.deepEqual((await read(cloud)).projects.get(harbor).lastHolders, project.lastHolders);
+  await cloud.asViewer("roles_remove", { role: "audit", digest: digest("c".repeat(1800)) });
+  await cloud.restart();
+  return same((await read(cloud)).projects.get(harbor).lastHolders, { review: reader });
+}
+
+async function activation(cloud) {
+  const { state, atlas, harbor, boss } = fixture();
+  delete state.roles;
+  const p = state.projects.get(atlas);
+  p.workerRoles.alpha = "a".repeat(1700);
+  p.workerInstructions = "w".repeat(6100);
+  state.projects.get(harbor).workerRoles.alpha = "Old";
+  for (const session of state.sessions.values()) delete session.worksAs;
+  state.sessions.get(boss).archived = true;
+  await load(cloud, state);
+  const legacy = await cloud.tool("roles_list");
+  assert.deepEqual(legacy.roles, []);
+  assert.ok(legacy.legacy?.some(row => row.projectId === atlas && row.roles.includes("gamma")));
+  const first = { role: "new", text: "First" };
+  const denied = await call(cloud, "roles_set", first);
+  if (!denied.message?.includes(boss) || !denied.message.includes("worker")) return false;
+  assert.equal((await read(cloud)).roles, undefined);
+  p.archived = true;
+  await load(cloud, state);
+  assert.ok(await refused(cloud, "roles_set", { ...first, text: '"'.repeat(1500) }));
+  const created = await cloud.asViewer("roles_set", first);
+  assert.ok(await refused(cloud, "roles_set", first));
+  const edited = await replace(cloud, "new", "Second", "First");
+  if (!await refused(cloud, "roles_remove", { role: "new", digest: created.role.digest })) return false;
+  await cloud.asViewer("roles_remove", { role: "new", digest: edited.role.digest });
+  await cloud.restart();
+  const name = "Exact";
+  const instructions = "w".repeat(6000 - JSON.stringify({ name, instructions: "" }).length);
+  assert.ok(await refused(cloud, "projects_create", { name, instructions: instructions + "x" }));
+  assert.ok((await cloud.asViewer("projects_create", { name, instructions })).project);
+  return (await read(cloud)).roles.size === 0
+    && await refused(cloud, "projects_create", { name: "No legacy", workerRoles: { local: "Old" } });
+}
+
+async function removal(cloud) {
+  const { state, atlas, harbor, reader } = fixture();
+  const p = state.projects.get(atlas);
+  const other = state.projects.get(harbor);
+  delete p.roleBindings.alpha;
+  delete other.roleBindings;
+  delete state.sessions.get(reader).worksAs;
+  await load(cloud, state);
+  const remove = { role: "alpha", digest: digest("Old") };
+  assert.ok(await refused(cloud, "roles_remove", remove));
+  p.workerRoles.alpha = "Kept";
+  p.team = { orchestrator: "alpha", leads: { alpha: { vacantSince: 1, toldVacant: false } } };
+  await load(cloud, state);
+  assert.ok(await refused(cloud, "roles_remove", remove));
+  delete p.team;
+  state.sessions.get(reader).worksAs = "alpha";
+  other.workerRoles.alpha = "Kept";
+  await load(cloud, state);
+  assert.ok(await refused(cloud, "roles_remove", remove));
+  delete state.sessions.get(reader).worksAs;
+  delete other.workerRoles.alpha;
+  await load(cloud, state);
+  const before = await read(cloud);
+  await cloud.asViewer("roles_remove", remove);
+  await cloud.restart();
+  const after = await read(cloud);
+  return !after.roles.has("alpha") && sameMail(before, after) &&
+    await refused(cloud, "projects_update", { projectId: atlas, workerRoles: { alpha: null } });
+}
+
+async function inbox(cloud) {
+  const { state, harbor, reader, holder } = fixture(false, false, true);
+  state.projects.get(harbor).lastHolders = { beta: reader };
+  state.roles.set("empty", { text: "Nobody" });
+  await load(cloud, state);
+  const host = await cloud.host("h");
+  await cloud.disconnect(host);
+  host.features += ",inbox";
+  await cloud.connect(host);
+  const offer = async home => {
+    const query = { kind: "commit", task: home, operation: "send-" + home, first: holder,
+      conversation: "topic", digest: "b".repeat(64), write: { kind: "offer", as: "alpha", home } };
+    host.say({ type: "inbox", request: home, session: holder, project: harbor, query });
+    const result = await eventually(() => host.heard.find(m => m.type === "inbox_result" && m.request === home), "inbox reply");
+    return result.answer;
+  };
+  const denied = await offer("empty");
+  const accepted = await offer("beta");
+  await cloud.disconnect(host);
+  return denied.kind === "refused" && accepted.kind === "written";
+}
+
+const actions = { compete, fallback, atomic, forward: c => batch(c, edits), reverse: c => batch(c, reverse),
+  repair, history, activation, removal, inbox };
+async function checkDisabled() {
+  const cloud = await Worker.start({ after: fn => cleanup.push(fn) },
+    { script: await bundled(entry), access: accessFor(["vera"], ["h"]) });
+  await load(cloud, fixture().state);
+  const before = await read(cloud);
+  const { result } = await cloud.rpc("tools/list", {}, tokenOf("vera", "viewer"));
+  assert.ok(!result.tools.some(tool => tool.name.startsWith("roles_")));
+  for (const name of ["roles_set", "roles_remove"]) {
+    const args = { role: "alpha", digest: digest("Old"), ...(name === "roles_set" && { text: "New" }) };
+    const result = await call(cloud, name, args);
+    assert.ok(result.code, JSON.stringify(result));
+  }
+  assert.deepEqual(await read(cloud), before);
+}
+
+let cloud, state;
+try {
+  if (!fault) await checkDisabled();
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { op, action } = JSON.parse(line);
+    if (op === "quit") break;
+    if (op === "reset") {
+      for (const close of cleanup.splice(0)) await close();
+      cloud = await Worker.start({ after: fn => cleanup.push(fn) }, { script, access: accessFor(["vera"], ["h"]) });
+      state = Object.fromEntries(Object.keys(actions).map(name => [name, false]));
+      console.log(JSON.stringify({ state }));
+      continue;
+    }
+    const name = action.split("::").pop().replace(/^check_/, "");
+    state[name] = await actions[name](cloud);
+    console.log(JSON.stringify({ outcome: "took", state }));
+  }
+} finally {
+  for (const close of cleanup) await close();
+}
