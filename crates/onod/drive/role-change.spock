@@ -422,7 +422,9 @@ test call_drive {
     runtime = exec;
     entry = "cargo";
     args = ["run", "-q", "--offline", "--locked", "-p", "onod", "--example", "role_change", "--", "call"];
-    seeds = 40;
+    // Keep complete cycles of the four starting states. On Spock 0.22.0
+    // seeds 44 and 54 nudge a posed call, and 58 cancels before hello.
+    seeds = 60;
     steps = 20;
     coverage = strict;
     disabled_every = 4;
