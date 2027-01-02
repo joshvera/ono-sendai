@@ -1023,6 +1023,7 @@ test role_account_mixed_forged_drive {
     model = driven_mixed_forged;
 }
 
+// This also covers the holder-only transfer fault for custom-worker-roles.spock.
 test account_holder_can_transfer {
     ..role_account_holders_drive;
     args = ["role_account", "account_holder_can_transfer"];

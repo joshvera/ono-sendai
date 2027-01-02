@@ -3380,12 +3380,6 @@ test holder_cannot_resign {
     expect = refused_enabled;
 }
 
-test holder_can_transfer {
-    ..from_above_drive;
-    args = ["from_above", "holder_can_transfer"];
-    expect = diverges;
-}
-
 test suspended_has_a_vote {
     ..from_above_drive;
     args = ["from_above", "suspended_has_a_vote"];

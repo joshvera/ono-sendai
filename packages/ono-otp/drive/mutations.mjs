@@ -10,7 +10,6 @@ export const mutations = {
   viewer_cannot_assign: ["role-changes", "if (mayOrchestrate(draft, project, actor)) return undefined;", 'if (draft.caller !== "viewer" && mayOrchestrate(draft, project, actor)) return undefined;'],
   orchestrator_cannot_assign: ["role-changes", "if (mayOrchestrate(draft, project, actor)) return undefined;", 'if (draft.caller === "viewer") return undefined;'],
   holder_cannot_resign: ["role-changes", "to === null && holderOf", "false && holderOf"],
-  holder_can_transfer: ["role-changes", "to === null && holderOf", "holderOf"],
   suspended_has_a_vote: ["role-changes", "holderOf(before, project, role)", "storedIn(before.projects.get(project)).held.get(role)"],
   suspended_is_unprotected: ["role-changes", "if (session !== undefined && session !== id)", "if ((held.has(role) && holderOf(draft.before, project.id, role) !== id) || (session !== undefined && session !== id))"],
   last_is_unprotected: ["role-changes", "[...held, ...last]", "[...held]"],
