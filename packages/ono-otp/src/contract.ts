@@ -131,7 +131,13 @@ export type Session = {
   // Since when an open turn has given no event, and until when a report about that has to wait. null once it is over.
   // Older states do not have it. Only then a reconnect fills it in. written is when the agent last wrote to its
   // transcript, if that was after since. It puts the report off, and is no event.
-  silence?: { since: number; notBefore: number; written?: number } | null;
+  silence?: {
+    since: number; notBefore: number; written?: number;
+    // One entry per logical reader. A pending report counts as told, not yet read.
+    // With a team the orchestrator is recorded as its lead, scoped to that project.
+    told?: readonly Target[];
+    readRoles?: readonly Target[];
+  } | null;
   // The last turn, if it failed and nobody knows why. eventId is what told of the failure, and run the failures that it
   // belongs to. null once the cause is known or another turn has begun. Older states do not have it.
   unexplained?: { turn: string; eventId: string; run: string; requestId?: string } | null;

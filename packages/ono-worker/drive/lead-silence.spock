@@ -1,0 +1,187 @@
+// RFD 0020 §§3,8 and leads-silences.spock at 1f40c21b. Each action replays
+// a fresh persisted trace. Count reports still waiting and deliveries attempted.
+// sound covers the deadline, targets, receipts, and told versus read across reloads.
+struct Silence {
+    phase: 0..=24,
+    waiting: 0..=2,
+    delivered: 0..=2,
+    sound: Bool,
+}
+
+impl Silence {
+    action init() -> Silence {
+        Silence { phase: 0, waiting: 0, delivered: 0, sound: true }
+    }
+    action derived_deadline(self) -> Silence {
+        require self.phase == 0;
+        Silence { ..self, phase: 1, waiting: 1, delivered: 0 }
+    }
+    action no_self(self) -> Silence {
+        require self.phase == 1;
+        Silence { ..self, phase: 2, waiting: 0, delivered: 0 }
+    }
+    action pending_on_restart(self) -> Silence {
+        require self.phase == 2;
+        Silence { ..self, phase: 3, waiting: 0, delivered: 1 }
+    }
+    action former_holder_receipt(self) -> Silence {
+        require self.phase == 3;
+        Silence { ..self, phase: 4, waiting: 0, delivered: 2 }
+    }
+    action handover_to_worker(self) -> Silence {
+        require self.phase == 4;
+        Silence { ..self, phase: 5, waiting: 0, delivered: 1 }
+    }
+    action coalesced_name(self) -> Silence {
+        require self.phase == 5;
+        Silence { ..self, phase: 6, waiting: 0, delivered: 1 }
+    }
+    action archived_and_back(self) -> Silence {
+        require self.phase == 6;
+        Silence { ..self, phase: 7, waiting: 0, delivered: 1 }
+    }
+    action drop_unread(self) -> Silence {
+        require self.phase == 7;
+        Silence { ..self, phase: 8, waiting: 1, delivered: 0 }
+    }
+    action drop_inherited_after_read(self) -> Silence {
+        require self.phase == 8;
+        Silence { ..self, phase: 9, waiting: 0, delivered: 1 }
+    }
+    action remove_and_renew(self) -> Silence {
+        require self.phase == 9;
+        Silence { ..self, phase: 10, waiting: 2, delivered: 2 }
+    }
+    action named_read_covers_role(self) -> Silence {
+        require self.phase == 10;
+        Silence { ..self, phase: 11, waiting: 0, delivered: 1 }
+    }
+    action named_read_during_archive(self) -> Silence {
+        require self.phase == 11;
+        Silence { ..self, phase: 12, waiting: 0, delivered: 1 }
+    }
+    action remove_unread_lead(self) -> Silence {
+        require self.phase == 12;
+        Silence { ..self, phase: 13, waiting: 0, delivered: 1 }
+    }
+    action remove_known_lead(self) -> Silence {
+        require self.phase == 13;
+        Silence { ..self, phase: 14, waiting: 0, delivered: 1 }
+    }
+    action remove_read_lead(self) -> Silence {
+        require self.phase == 14;
+        Silence { ..self, phase: 15, waiting: 1, delivered: 1 }
+    }
+    action foreign_asker_ends(self) -> Silence {
+        require self.phase == 15;
+        Silence { ..self, phase: 16, waiting: 2, delivered: 0 }
+    }
+    action legacy_row_and_mail(self) -> Silence {
+        require self.phase == 16;
+        Silence { ..self, phase: 17, waiting: 1, delivered: 0 }
+    }
+    action legacy_pending(self) -> Silence {
+        require self.phase == 17;
+        Silence { ..self, phase: 18, waiting: 2, delivered: 0 }
+    }
+    action legacy_backfill(self) -> Silence {
+        require self.phase == 18;
+        Silence { ..self, phase: 19, waiting: 0, delivered: 0 }
+    }
+    action remove_without_foreign_link(self) -> Silence {
+        require self.phase == 19;
+        Silence { ..self, phase: 20, waiting: 0, delivered: 2 }
+    }
+    action vacant(self) -> Silence {
+        require self.phase == 20;
+        Silence { ..self, phase: 21, waiting: 0, delivered: 1 }
+    }
+    action archived_self_inheritance(self) -> Silence {
+        require self.phase == 21;
+        Silence { ..self, phase: 22, waiting: 0, delivered: 0 }
+    }
+    action remove_while_away(self) -> Silence {
+        require self.phase == 22;
+        Silence { ..self, phase: 23, waiting: 0, delivered: 2 }
+    }
+    action muted_member(self) -> Silence {
+        require self.phase == 23;
+        Silence { ..self, phase: 24, waiting: 0, delivered: 0 }
+    }
+    action next(self) -> Silence {
+        any {
+            self.derived_deadline(), self.no_self(), self.pending_on_restart(),
+            self.former_holder_receipt(), self.handover_to_worker(), self.coalesced_name(),
+            self.archived_and_back(), self.drop_unread(), self.drop_inherited_after_read(),
+            self.remove_and_renew(), self.named_read_covers_role(), self.named_read_during_archive(),
+            self.remove_unread_lead(), self.remove_known_lead(), self.remove_read_lead(),
+            self.foreign_asker_ends(), self.legacy_row_and_mail(), self.legacy_pending(),
+            self.legacy_backfill(), self.remove_without_foreign_link(), self.vacant(),
+            self.archived_self_inheritance(), self.remove_while_away(), self.muted_member(),
+        }
+    }
+    fn consistent(self) -> Bool { self.sound }
+}
+
+model lead_silence {
+    init = Silence::init;
+    next = Silence::next;
+    invariants = [Silence::consistent];
+    deadlock = false;
+}
+
+test persisted_lead_silence {
+    model = lead_silence;
+    mode = drive;
+    runtime = node;
+    entry = "drive/lead-silence-driver.mjs";
+    seeds = 1;
+    steps = 24;
+    coverage = strict;
+    expect = ok;
+}
+test lead_silence_missing_deadline {
+    ..persisted_lead_silence;
+    args = ["missing_deadline"];
+    expect = diverges;
+}
+test lead_silence_repeat_on_handover {
+    ..persisted_lead_silence;
+    args = ["repeat_on_handover"];
+    expect = diverges;
+}
+test lead_silence_erase_prior_read {
+    ..persisted_lead_silence;
+    args = ["erase_prior_read"];
+    expect = diverges;
+}
+test lead_silence_pending_marked_read {
+    ..persisted_lead_silence;
+    args = ["pending_marked_read"];
+    expect = diverges;
+}
+test lead_silence_ignore_receipt {
+    ..persisted_lead_silence;
+    args = ["ignore_receipt"];
+    expect = diverges;
+}
+test lead_silence_forget_coalesced {
+    ..persisted_lead_silence;
+    args = ["forget_coalesced"];
+    expect = diverges;
+}
+test lead_silence_forget_foreign {
+    ..persisted_lead_silence;
+    args = ["forget_foreign"];
+    expect = diverges;
+}
+test lead_silence_forget_unread {
+    ..persisted_lead_silence;
+    args = ["forget_unread"];
+    expect = diverges;
+}
+test lead_silence_skip_legacy {
+    ..persisted_lead_silence;
+    args = ["skip_legacy"];
+    expect = diverges;
+}

@@ -1,6 +1,8 @@
 import type { Mail, Project, Session, State } from "./contract";
 import { assignmentFor, isToldAlready, whatFits } from "#otp/assignment";
 import { isDefined, rolesOf, storedIn, suspension, withRoles } from "#otp/holders";
+import { sameTarget, type Target } from "#otp/draft";
+import { canonical, distinct, includes, tracks } from "#otp/silence";
 import { tasks } from "#otp/inbox";
 import { currentDone, pendingResume, resumePlacement } from "#otp/parking";
 import { forgetComposer, hasTab, rootOf } from "#otp/tabs";
@@ -167,8 +169,51 @@ function withTabs(state: State): State {
   return next;
 }
 
+/** An older writer recorded only the silence on each supervision. Pending mail
+ * also proves notification, even when its subscription has since gone away. */
+function withSilenceHistory(state: State): State {
+  const pending = new Map<string, Target[]>();
+  const notified = new Map<string, Target[]>();
+  function add(index: Map<string, Target[]>, worker: string, target: Target) {
+    const marks = index.get(worker) ?? [];
+    marks.push(canonical(state, target));
+    index.set(worker, marks);
+  }
+  for (const { source, target } of state.mailbox) {
+    if (source.type !== "signal" || source.kind !== "silent") continue;
+    const { worker, eventId } = source;
+    const silence = state.sessions.get(worker)?.silence;
+    if (silence && eventId === worker + ".silent." + silence.since) add(pending, worker, target);
+  }
+  for (const { worker, target, toldSilence } of state.supervisions.values()) {
+    if (toldSilence !== undefined && toldSilence === state.sessions.get(worker)?.silence?.since)
+      add(notified, worker, target);
+  }
+  const sessions = each(state.sessions, session => {
+    const { id, silence } = session;
+    if (!silence) return session;
+    const waiting = pending.get(id) ?? [];
+    const previous = silence.told ?? [];
+    const told = distinct([...previous, ...notified.get(id) ?? [], ...waiting]);
+    if ((!told.length && !silence.readRoles?.length) || !tracks(state, session, told)) return session;
+    // A pending inherited role copy can coexist with a prior read. A named
+    // subscription may share the role's message, so never infer a new read
+    // just because a current writer stored no separate copy for the name.
+    const readRoles = told.filter(mark => {
+      if (includes(silence.readRoles, mark)) return !("session" in mark && includes(waiting, mark));
+      if (silence.readRoles && includes(previous, mark)) return false;
+      return !includes(waiting, mark);
+    });
+    const same = (a: readonly Target[], b: readonly Target[] | undefined) =>
+      b !== undefined && a.length === b.length && a.every((target, i) => b[i] && sameTarget(target, b[i]));
+    return same(told, silence.told) && same(readRoles, silence.readRoles)
+      ? session : { ...session, silence: { ...silence, told, readRoles } };
+  });
+  return sessions === state.sessions ? state : { ...state, sessions };
+}
+
 /** The same object if there is nothing to do. */
-export const upgrade = (state: Stored): State => withTabs(withRolesPutRight(withWakes(state)));
+export const upgrade = (state: Stored): State => withSilenceHistory(withTabs(withRolesPutRight(withWakes(state))));
 
 function withWakes(state: Stored): State {
   if (isCurrent(state)) return state;
