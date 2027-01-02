@@ -1,8 +1,8 @@
 // RFD 0020 §4. Bounded examples of Behind and Clocks at 1f40c21b.
-// Each action counts host deliveries on fresh SQLite storage. sound checks
+// Each action counts distinct host delivery attempts on fresh SQLite storage. sound checks
 // deadlines, reader and prompt identity, read credit, and the promotion count.
 struct Notices {
-    phase: 0..=6,
+    phase: 0..=8,
     deliveries: 0..=2,
     sound: Bool,
 }
@@ -33,10 +33,21 @@ impl Notices {
         require self.phase == 5;
         Notices { ..self, phase: 6, deliveries: 2 }
     }
+    // A receipt for the two original alerts settles the direct one. The
+    // successor still gets reported once, on either side of that receipt.
+    action grouped_late(self) -> Notices {
+        require self.phase == 6;
+        Notices { ..self, phase: 7, deliveries: 2 }
+    }
+    action grouped_early(self) -> Notices {
+        require self.phase == 7;
+        Notices { ..self, phase: 8, deliveries: 2 }
+    }
     action next(self) -> Notices {
         any {
             self.busy(), self.offline(), self.designated(),
             self.change_tab(), self.change_turn(), self.promotion(),
+            self.grouped_late(), self.grouped_early(),
         }
     }
     fn correct(self) -> Bool { self.sound }
@@ -55,7 +66,7 @@ test persisted_prompt_notices {
     runtime = node;
     entry = "drive/lead-prompt-notices-driver.mjs";
     seeds = 1;
-    steps = 6;
+    steps = 8;
     coverage = strict;
     expect = ok;
 }
@@ -97,5 +108,10 @@ test prompt_notices_all_leads {
 test prompt_notices_foreign {
     ..persisted_prompt_notices;
     args = ["foreign"];
+    expect = diverges;
+}
+test prompt_notices_reused_event {
+    ..persisted_prompt_notices;
+    args = ["reused_event"];
     expect = diverges;
 }

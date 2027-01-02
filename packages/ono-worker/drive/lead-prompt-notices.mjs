@@ -208,3 +208,66 @@ export function change_turn() {
     return deliveries.length;
   });
 }
+
+// A second, direct prompt keeps the grouped wake alive after the role changes tabs.
+function grouped(late) {
+  return fixture(({ projectId, boss, research, next, ready, apply, prompt, command, pass, reload, state, deliveries, ack }) => {
+    ready(boss);
+    apply({ type: "connection", host: { id: "lab", online: false } });
+    prompt(research, "role-prompt");
+    prompt(next, "direct-prompt");
+    const [role, direct] = state().mailbox;
+    assert.deepEqual(role.target, { leadOf: projectId, lead: "research" });
+    assert.deepEqual(direct.target, { session: next });
+    const notices = () => state().mailbox.filter(m => m.source.kind === "stuck").map(m => m.source);
+    pass(5 * minute);
+    reload();
+    const [original] = deliveries;
+    assert.equal(original.session, boss);
+    const { text, ...key } = original;
+    assert.match(text, /2 agents/);
+    const [first, companion] = notices();
+    assert.deepEqual([first.prompt, first.worker], [role.message, research]);
+    assert.deepEqual([companion.prompt, companion.worker], [direct.message, next]);
+    const pending = () => state().inFlight.find(p => p.key.attempt === key.attempt);
+    command("projects_role", { projectId, role: "research", session: next });
+    reload();
+    assert.deepEqual(notices(), [companion]);
+    assert.deepEqual(pending().key, key);
+    assert.deepEqual(new Set(pending().mail.source.events), new Set([first.eventId, companion.eventId]));
+    if (!late) ack(original);
+    reload();
+    pass(5 * minute - 1);
+    assert.deepEqual(notices(), late ? [companion] : []);
+    pass(1);
+    reload();
+    const successor = notices().find(n => n.prompt === role.message);
+    assert.equal(successor.worker, next);
+    if (late) ack(original);
+    reload();
+    assert.deepEqual(notices(), [successor], "the original receipt must settle only its unchanged companion");
+    assert.equal(pending(), undefined);
+    if (late) assert.notEqual(successor.eventId, first.eventId);
+    ready(boss);
+    // A retry during the second five minutes must still be the original wake.
+    for (const d of deliveries) if (d.attempt === key.attempt) assert.deepEqual(d, original);
+    const fresh = deliveries.filter(d => d.attempt !== key.attempt);
+    assert.equal(fresh.length, 1);
+    const [wake] = fresh;
+    assert.equal(wake.session, boss);
+    assert.match(wake.text, /^\[Supervision: stuck\]/);
+    assert.ok(wake.text.includes(next) && wake.text.includes("role-prompt"));
+    assert.ok(!wake.text.includes("direct-prompt"));
+    assert.deepEqual(state().inFlight.find(p => p.key.attempt === wake.attempt).mail.source.events, [successor.eventId]);
+    ack(wake);
+    reload();
+    ready(boss);
+    pass(6 * minute);
+    assert.deepEqual(notices(), []);
+    assert.deepEqual(deliveries.filter(d => d.attempt !== key.attempt), [wake]);
+    return new Set(deliveries.map(d => d.attempt)).size;
+  });
+}
+
+export const grouped_late = () => grouped(true);
+export const grouped_early = () => grouped(false);

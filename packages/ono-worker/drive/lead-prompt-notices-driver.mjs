@@ -8,6 +8,7 @@ const faults = {
   no_stuck: ["stuck", "promptWorker(state, target)", '"session" in target ? state.sessions.get(target.session) : undefined'],
   self_report: ["waiting", " || state.projects.get(target.leadOf)?.team?.orchestrator === target.lead", ""],
   old_tab: ["stuck", "previous?.worker === worker.id ? previous : undefined", "previous"],
+  reused_event: ["stuck", 'forLead ? draft.id("stuck") : ', ""],
   old_alert: ["stuck", "entry.worker !== source.worker || ", ""],
   alias_only: [view, '"leadOf" in target && target.leadOf === project.id && target.lead === team?.orchestrator', "false"],
   all_leads: [view, " && target.lead === team?.orchestrator", ""],

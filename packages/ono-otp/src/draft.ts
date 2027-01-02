@@ -100,7 +100,7 @@ export class Draft {
   }
 
   /** Same input ID, same IDs, so replaying an input after a crash allocates nothing new. */
-  id(kind: "session" | "project" | "supervision" | "attempt" | "request" | "wake" | "timer"): string {
+  id(kind: "session" | "project" | "supervision" | "attempt" | "request" | "wake" | "timer" | "stuck"): string {
     return `${this.inputId}.${kind}.${this.ids++}`;
   }
 
