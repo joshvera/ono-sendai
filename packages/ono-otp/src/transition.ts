@@ -17,6 +17,7 @@ import { waitsOn } from "#otp/queued";
 import * as stuck from "#otp/stuck";
 import { answerToOlder, fromHost, refusalTo, toHost } from "#otp/tabs";
 import * as timers from "#otp/timers";
+import { setTeam } from "#otp/teams";
 import * as waiting from "#otp/waiting";
 
 export const empty: State = {
@@ -46,6 +47,9 @@ export const transition: Transition = (state, input, context) => {
   const heard = fromHost(state, input);
   const error = heard ? apply(draft, heard) : undefined;
   if (error) return { ok: false, error: refusalTo(input, error) };
+  if (input.type === "command" && input.command.name === "projects_team_set" && draft.next.projects === state.projects) {
+    return { ok: true, value: { state, effects: [] } };
+  }
   // First of all, since it changes what waits, and for whom: a prompt opens a tab, or it fails and somebody is to be told.
   parking.resume(draft);
   // Before anything is sent, so that no alert is sent that is over. dispatch then gives up on attempts that are too old.
@@ -92,6 +96,7 @@ function run(draft: Draft, command: Command): Refusal {
   switch (command.name) {
     case "projects_create": return projects.create(draft, command.args);
     case "projects_update": return projects.update(draft, command.args);
+    case "projects_team_set": return setTeam(draft, command.args);
     case "projects_move": return projects.move(draft, command.args);
     case "projects_orchestrate": return projects.orchestrate(draft, command.args);
     case "projects_role": return projects.assignRole(draft, command.args);

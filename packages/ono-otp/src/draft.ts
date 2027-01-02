@@ -32,7 +32,8 @@ export const sameKey = (a: Unresolved, b: Unresolved) =>
 
 export const sameTarget = (a: Target, b: Target) =>
   "session" in a ? "session" in b && a.session === b.session
-    : "orchestratorOf" in b && a.orchestratorOf === b.orchestratorOf;
+    : "orchestratorOf" in a ? "orchestratorOf" in b && a.orchestratorOf === b.orchestratorOf
+    : "leadOf" in b && a.leadOf === b.leadOf && a.lead === b.lead;
 
 export const without = <K, V>(map: ReadonlyMap<K, V>, key: K): ReadonlyMap<K, V> => {
   const next = new Map(map);
@@ -43,6 +44,10 @@ export const without = <K, V>(map: ReadonlyMap<K, V>, key: K): ReadonlyMap<K, V>
 /** The live session a target means now, or null while nobody can take its mail. */
 export function recipient(state: Pick<State, "projects" | "sessions">, target: Target): string | null {
   if ("orchestratorOf" in target) return holderOf(state, target.orchestratorOf, ORCHESTRATOR);
+  if ("leadOf" in target) {
+    const team = state.projects.get(target.leadOf)?.team;
+    return team && Object.hasOwn(team.leads, target.lead) ? holderOf(state, target.leadOf, target.lead) : null;
+  }
   const session = state.sessions.get(target.session);
   return session && !session.ended ? session.id : null;
 }
@@ -52,9 +57,12 @@ export function recipient(state: Pick<State, "projects" | "sessions">, target: T
  * the project. If it went back to the mailbox, that session could get the same prompt twice, which only a person may decide.
  */
 export function addressee(state: Pick<State, "projects" | "sessions">, target: Target): string | null {
-  const project = "orchestratorOf" in target ? state.projects.get(target.orchestratorOf) : undefined;
+  if ("session" in target) return recipient(state, target);
+  const role = "leadOf" in target ? target.lead : ORCHESTRATOR;
+  const project = state.projects.get("leadOf" in target ? target.leadOf : target.orchestratorOf);
   if (!project?.archived) return recipient(state, target);
-  const session = storedFor(project, ORCHESTRATOR);
+  if ("leadOf" in target && (!project.team || !Object.hasOwn(project.team.leads, role))) return null;
+  const session = storedFor(project, role);
   return session === null ? null : recipient(state, { session });
 }
 

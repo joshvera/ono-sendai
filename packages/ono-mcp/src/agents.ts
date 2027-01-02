@@ -250,7 +250,8 @@ export async function supervisionOf(
 
 function sameTarget(left: Supervision["target"], right: Supervision["target"]): boolean {
   if ("session" in left) return "session" in right && left.session === right.session;
-  return "orchestratorOf" in right && left.orchestratorOf === right.orchestratorOf;
+  if ("orchestratorOf" in left) return "orchestratorOf" in right && left.orchestratorOf === right.orchestratorOf;
+  return "leadOf" in right && left.leadOf === right.leadOf && left.lead === right.lead;
 }
 
 export const extensionTools = [

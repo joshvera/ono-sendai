@@ -1,4 +1,5 @@
 import type { ProjectSnapshot, Session } from "ono-otp/contract";
+import { teamPlan } from "ono-otp/queries";
 import { readBack, STATUSES } from "#src/account";
 import type { Account } from "#src/account";
 import { invalid, ToolFailure } from "#src/errors";
@@ -66,7 +67,9 @@ function snapshot({ project, members, revision }: ProjectSnapshot) {
 }
 
 function withTimers(found: ProjectSnapshot) {
-  return { ...snapshot(found), timers: found.timers };
+  const { project, revision } = snapshot(found);
+  const team = teamPlan(found.project.team);
+  return { revision, project: { ...project, ...(team && { team }) }, teamDigest: found.teamDigest, timers: found.timers };
 }
 
 function readProject(account: Account, projectId: string) {
@@ -87,7 +90,7 @@ export const projectTools = [
   }),
   define({
     name: "projects_get",
-    description: "Fetch one project by projectId or case-insensitive name, including its current member sessions, orchestrator and timers. A timer is running, waiting (due, and not delivered yet) or unconfirmed (somebody may have it). A role is vacant once its session has ended, and while that is being deleted or the project is archived.",
+    description: "Fetch one project by projectId or case-insensitive name, including its current member sessions, orchestrator, timers and the teamDigest for projects_team_set. A timer is running, waiting (due, and not delivered yet) or unconfirmed (somebody may have it). A role is vacant once its session has ended, and while that is being deleted or the project is archived.",
     family: "projects",
     effect: "read",
     input: object({}, { projectId, name: describe(name, "Case-insensitive project name.") }),
@@ -134,6 +137,21 @@ export const projectTools = [
       if (Object.keys(changes).length === 0) throw invalid("", "must include at least one field to update");
       const project = await account.command("projects_update", args);
       return readProject(account, project.id);
+    },
+  }),
+  define({
+    name: "projects_team_set",
+    description: "Remove a project's team with team: null and the teamDigest from projects_get. A stale digest requires a new plan. Team creation and changes are disabled.",
+    family: "projects",
+    effect: "write",
+    input: object({
+      projectId,
+      digest: describe(string({ min: 1 }), "The unchanged teamDigest from projects_get."),
+      team: nullable(object({ orchestrator: roleName, leads: array(roleName) })),
+    }),
+    async run(account, args) {
+      await account.command("projects_team_set", args);
+      return readBack(async () => withTimers(await account.query("projects_get", { projectId: args.projectId })));
     },
   }),
   define({

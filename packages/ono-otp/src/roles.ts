@@ -33,6 +33,7 @@ export function tell(draft: Draft, id: string): void {
 export function strip(draft: Draft, projectId: string, session: string): void {
   const project = draft.next.projects.get(projectId);
   if (!project) return;
+  leavesLead(draft, session, projectId);
   const vacates = storedFor(project, ORCHESTRATOR) === session;
   setProject(draft, { ...stripped(project, session), ...(vacates && { vacancyReason: "moved" }) });
   if (vacates) releaseMisdirected(draft);
@@ -43,6 +44,7 @@ export function promote(draft: Draft, project: string, session: string): void {
   const found = draft.next.projects.get(project);
   if (!found) return;
   const old = storedFor(found, ORCHESTRATOR);
+  if (found.team) takesLead(draft, project, session);
   setProject(draft, given(found, [ORCHESTRATOR], session));
   tell(draft, session);
   if (old !== null) {
@@ -102,6 +104,19 @@ const isSupervised = (draft: Draft, worker: string, target: Target) =>
 export function superviseByRole(draft: Draft, worker: string, project: string): void {
   const target = { orchestratorOf: project };
   if (!isSupervised(draft, worker, target)) supervise(draft, worker, target, {});
+}
+
+export function leavesLead(draft: Draft, session: string, project: string): void {
+  const member = draft.next.sessions.get(session);
+  if (member?.belongs?.project !== project) return;
+  const { belongs: _belongs, ...rest } = member;
+  draft.next.sessions = new Map(draft.next.sessions).set(session, rest);
+}
+
+export function takesLead(draft: Draft, project: string, session: string): void {
+  leavesLead(draft, session, project);
+  unsupervise(draft, ({ worker, target }) => worker === session &&
+    ("orchestratorOf" in target ? target.orchestratorOf === project : "leadOf" in target && target.leadOf === project));
 }
 
 export function unsupervise(draft: Draft, matches: (supervision: Supervision) => boolean): void {

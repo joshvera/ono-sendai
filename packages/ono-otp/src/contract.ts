@@ -28,6 +28,13 @@ export type HostFeature = "effort" | "names" | "recovery" | "adopt" | "park" | "
 // lookups: `look_up`, what onod asks for an agent that reads the record of a task.
 export type OwnFeature = HostFeature | "causes" | "settle" | "activity" | "restart" | "continued" | "reports" | "lookups" | "role_changes";
 export type Host = { id: string; online: boolean; features?: readonly HostFeature[] };
+export type Team = {
+  orchestrator: string;
+  leads: Readonly<Record<string, { vacantSince: number | null; toldVacant: boolean }>>;
+};
+
+export type TeamPlan = { orchestrator: string; leads: readonly string[] };
+
 export type Project = {
   id: string;
   name: string;
@@ -41,6 +48,7 @@ export type Project = {
   // In the state, a binding and `orchestrator` say who was given the role, also while it is suspended: ask `holderOf`.
   workerRoles?: Readonly<Record<string, string>>;
   roleBindings?: Readonly<Record<string, string>>;
+  team?: Team;
   // By role, "orchestrator" among them: who had it when its session ended (RFD 0018). Only `ono restart` goes by it. Forgotten once
   // anybody is given the role or it is taken away. Older states do not have it, and an older ono-worker keeps it as it was.
   lastHolders?: Readonly<Record<string, string>>;
@@ -64,7 +72,7 @@ export type ProjectMembers = { project: ShownProject; members: readonly Session[
 /** Waiting: its message is in the mailbox. Unconfirmed: somebody may have it, so it can no longer be taken back. */
 export type TimerState = "running" | "waiting" | "unconfirmed";
 export type TimerEntry = { name: string; note: string; dueAt: number };
-export type ProjectSnapshot = ProjectMembers & { revision: number; timers: readonly (TimerEntry & { state: TimerState })[] };
+export type ProjectSnapshot = ProjectMembers & { revision: number; teamDigest: string; timers: readonly (TimerEntry & { state: TimerState })[] };
 
 // What was asked for, not what runs: the agent can fall back, and a person can switch in the tab.
 // null leaves it to the agent's own configuration.
@@ -75,6 +83,7 @@ export type Report = Said & { turn: string; at: number };
 export type Said = { state: ReportState; summary: string };
 
 export type Session = {
+  belongs?: { project: string; lead: string };
   createdAt: number;
   id: string;
   // The onod session of each of its tabs, oldest first. The last one is the current one, also once the worker has ended.
@@ -131,7 +140,7 @@ export type Session = {
   archived: boolean;
 };
 
-type Target = { session: string } | { orchestratorOf: string };
+type Target = { session: string } | { orchestratorOf: string } | { leadOf: string; lead: string };
 /** What a supervision can ask for. */
 export type Signal = "completed" | "failed" | "blocked" | "silent";
 /** What is stored for a wake to tell. What it says of prompts that wait behind a turn is not. */
@@ -398,6 +407,7 @@ export type Queries = {
 export type Commands = {
   projects_create: Operation<Revision & ProjectFields & { name: string; sessions?: readonly string[] }, ShownProject>;
   projects_update: Operation<Revision & ProjectId & ProjectFields & { archived?: boolean }, ShownProject>;
+  projects_team_set: Operation<ProjectId & { digest: string; team: TeamPlan | null }, ShownProject>;
   projects_move: Operation<Revision & { sessions: readonly string[]; projectId: string | null }, readonly Session[]>;
   projects_orchestrate: Operation<Revision & ProjectId & { session: string; mode?: "assign" | "promote" }, ShownProject>;
   // Assign, atomically transfer, or unassign (session: null) a project-defined worker role by stable session ID.

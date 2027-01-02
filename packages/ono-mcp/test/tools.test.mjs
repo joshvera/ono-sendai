@@ -39,7 +39,7 @@ test("serves exactly the tools the RFD keeps", () => {
     "agents_adopt", "agents_adoptable", "agents_cancel", "agents_configure", "agents_create", "agents_delete", "agents_get", "agents_history", "agents_list",
     "agents_models", "agents_prompt", "agents_submission", "agents_supervise", "agents_supervisions", "agents_unsupervise",
     "agents_update", "agents_wake", "elicitation_create", "hosts_list", "projects_create", "projects_get",
-    "projects_list", "projects_move", "projects_orchestrate", "projects_role", "projects_timer_cancel", "projects_timer_set",
+    "projects_list", "projects_move", "projects_orchestrate", "projects_role", "projects_team_set", "projects_timer_cancel", "projects_timer_set",
     "projects_update", "projects_usage",
   ]);
 });
@@ -392,8 +392,8 @@ test("a project has Axo's shape, with a vacant role spelled out", async () => {
   const empty = { id: "p2", name: "p2", icon: "folder", instructions: "", orchestratorInstructions: "", workerInstructions: "", workerRoles: {}, roleBindings: {}, pinned: false, archived: true, silentAfterMinutes: 30, orchestrator: "vacant", sessions: [] };
   assert.deepEqual(await ok(otp, "projects_list"), { revision: 0, projects: [ono, empty] });
   assert.deepEqual(await ok(otp, "projects_list", { includeArchived: false }), { revision: 0, projects: [ono] });
-  assert.deepEqual(await ok(otp, "projects_get", { name: " ono " }), { revision: 0, project: ono, timers: [] });
-  assert.deepEqual(await ok(otp, "projects_get", { projectId: "p1", name: "ONO" }), { revision: 0, project: ono, timers: [] });
+  assert.deepEqual(await ok(otp, "projects_get", { name: " ono " }), { revision: 0, project: ono, teamDigest: "team:v1:null", timers: [] });
+  assert.deepEqual(await ok(otp, "projects_get", { projectId: "p1", name: "ONO" }), { revision: 0, project: ono, teamDigest: "team:v1:null", timers: [] });
   assert.deepEqual(await refused(otp, "projects_get", { projectId: "p1", name: "other" }), ["not_found", "never"]);
 });
 
@@ -438,6 +438,25 @@ test("a project takes instructions for one role beside those for all, and shows 
       assert.deepEqual(await refused(otp, "projects_update", { projectId: made.project.id, [field]: wrong }), ["invalid_argument", "never"]);
     }
   }
+});
+
+test("projects_team_set takes the digest read by projects_get and removes an archived stored team", async () => {
+  const otp = account();
+  const teams = { orchestrator: "eng", leads: { eng: { vacantSince: null, toldVacant: false } } };
+  otp.project({ ...otp.projects.get("p1"), archived: true, team: teams,
+    workerRoles: { eng: "Review." }, roleBindings: { eng: "boss" } });
+  const found = await ok(otp, "projects_get", { projectId: "p1" });
+  assert.deepEqual(found.project.team, { orchestrator: "eng", leads: ["eng"] });
+  assert.deepEqual(await refused(otp, "projects_team_set", { projectId: "p1", digest: "stale", team: null }),
+    ["invalid_argument", "never"]);
+  const applied = await ok(otp, "projects_team_set", { projectId: "p1", digest: found.teamDigest, team: null });
+  assert.equal(applied.project.team, undefined);
+  assert.equal(applied.project.archived, true);
+  assert.deepEqual(applied.project.workerRoles, { eng: "Review." });
+  assert.equal(applied.teamDigest, "team:v1:null");
+  assert.deepEqual(await refused(otp, "projects_team_set", {
+    projectId: "p1", digest: applied.teamDigest, team: found.project.team,
+  }), ["invalid_argument", "never"]);
 });
 
 test("projects expose workerRoles and roleBindings, and projects_role resolves selectors and rejects foreign hosts", async () => {
