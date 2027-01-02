@@ -3,7 +3,8 @@
 // --drives-only and paths to run only those drive tests. For one spec, pass
 // --model-shard INDEX/COUNT before its path to check one 1-based partition.
 import { execFileSync, spawnSync } from "node:child_process";
-import { dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runGroup } from "../test-group.mjs";
 import { checkReports } from "./check-spock-reports.mjs";
@@ -40,19 +41,72 @@ if (!paths.length || drivesOnly) {
 const options = { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 };
 const parse = output => output.split("\n").filter(Boolean).map(line => JSON.parse(line));
 
-/** Every model in the file. Spock has no command for that, but it reports each one that it stops at this limit. */
+/** Read the reserved model declarations independently of the bounded check reports. */
+function declaredModels(spec) {
+  const source = readFileSync(resolve(root, spec), "utf8");
+  const trivia = /\/\/[^\n]*|\/\*|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'/g;
+  const commentMarks = /\/\*|\*\//g;
+  const code = [];
+  let from = 0;
+  for (let token; (token = trivia.exec(source)) !== null;) {
+    code.push(source.slice(from, token.index));
+    if (token[0] === "/*") {
+      // A block comment can nest. Inside it, only comment markers are special.
+      commentMarks.lastIndex = trivia.lastIndex;
+      let depth = 1;
+      while (depth > 0) {
+        const mark = commentMarks.exec(source);
+        if (!mark) throw new Error(`${spec}: unterminated block comment`);
+        depth += mark[0] === "/*" ? 1 : -1;
+      }
+      trivia.lastIndex = commentMarks.lastIndex;
+    }
+    from = trivia.lastIndex;
+  }
+  code.push(source.slice(from));
+  // A declaration is "model NAME {". Test blocks refer to models as "model = NAME".
+  const names = [...code.join(" ").matchAll(/\bmodel\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/g)].map(([, name]) => name);
+  const declared = new Set(names);
+  if (declared.size !== names.length) throw new Error(`${spec}: duplicate model declarations`);
+  return declared;
+}
+
+/** Spock emits discovery reports even when the one-state cap stops the checks. */
 function modelsIn(spec) {
-  const { stdout, stderr, error, signal } = spawnSync(spock, ["check", "--no-cache", "--json", "--max-distinct", "1", spec], options);
+  const { stdout, stderr, error, signal, status } = spawnSync(spock, ["check", "--no-cache", "--json", "--max-distinct", "1", spec], options);
   if (error) throw error;
   if (signal) throw new Error(`${spec}: model discovery terminated by ${signal}`);
-  const models = parse(stdout).map(({ model }) => model);
+  if (modelShard && status !== 0 && status !== 150) {
+    throw new Error(`${spec}: model discovery exited with status ${status}: ${stderr.trim()}`);
+  }
+  const reports = parse(stdout);
+  const models = reports.map(({ model }) => model);
   if (!models.length) throw new Error(`no models found in ${spec}: ${stderr}`);
   if (!modelShard) return models;
 
-  if (new Set(models).size !== models.length) throw new Error(`${spec}: duplicate model names`);
-  if (models.length < modelShard.count) throw new Error(`${spec}: fewer models than shards`);
-  // Every runner sees the same order even if discovery returns its rows in a different order.
-  return models.sort().filter((_, offset) => offset % modelShard.count === modelShard.index - 1);
+  const source = resolve(root, spec);
+  if (reports.some(report => typeof report.model !== "string" || typeof report.spec !== "string" || resolve(root, report.spec) !== source)) {
+    throw new Error(`${spec}: invalid model discovery row`);
+  }
+  const reported = new Set(models);
+  if (reported.size !== models.length) throw new Error(`${spec}: duplicate model names`);
+  const declared = declaredModels(spec);
+  const missing = [...declared.difference(reported)].sort();
+  const unknown = [...reported.difference(declared)].sort();
+  if (missing.length || unknown.length) {
+    throw new Error(`${spec}: model discovery mismatch (missing: ${missing.join(", ") || "none"}; unknown: ${unknown.join(", ") || "none"})`);
+  }
+  // 150 is Spock's error status. Only the bounded-search stop is expected here.
+  const capped = report => report.outcome?.kind === "error" &&
+    /^stopped after \d+ distinct states \(limit 1\)$/.test(report.outcome.message);
+  if (status === 150 && (!reports.some(capped) ||
+      reports.some(report => !capped(report) && (report.passed !== true || report.expectation_matched !== true)))) {
+    throw new Error(`${spec}: model discovery exit 150 was not a complete bounded result`);
+  }
+  if (declared.size < modelShard.count) throw new Error(`${spec}: fewer models than shards`);
+
+  // Partition the same declarations on every runner, regardless of report order.
+  return [...declared].sort().filter((_, offset) => offset % modelShard.count === modelShard.index - 1);
 }
 
 /** One at a time: side by side, the large models of delivery.spock and role-timer.spock need 17 GiB, and CI swaps. */
