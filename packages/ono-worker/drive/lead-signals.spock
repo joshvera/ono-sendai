@@ -273,6 +273,11 @@ test lead_signals_take_affiliated {
     args = ["take_affiliated"];
     expect = diverges;
 }
+test lead_signals_no_recovery {
+    ..persisted_lead_signals;
+    args = ["no_recovery"];
+    expect = diverges;
+}
 test lead_signals_lose_named {
     ..persisted_lead_signals;
     args = ["lose_named"];

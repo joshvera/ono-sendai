@@ -8,6 +8,7 @@ const faults = {
   stale_subscription: ["draft", '!("leadOf" in link.target)', '!("leadOf" in link.target) || link.target.leadOf !== old.assignment.projectId'],
   fresh_member: ["restart", "takesLead(draft, project.id, successor.id);", "void 0;"],
   take_affiliated: ["restart", "member && back.some", "false && back.some"],
+  no_recovery: ["restart", "Use projects_role to fill ${named(vacantLeads)}.", "Restart it once more."],
   lose_named: ["restart", "takesLead(draft, project.id, successor.id);",
     "{ takesLead(draft, project.id, successor.id); unsupervise(draft, link => link.worker === successor.id); }"],
   forget_manual: ["wakes", "message: key.attempt, session: key.session, events: mail.source.events, again: [], taken: true",

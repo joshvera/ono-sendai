@@ -117,7 +117,7 @@ const ended = { type: "ended", reason: "normal", stranded: false, evidence: null
 const blocked = { type: "blocked", record: null, on: "permission" };
 
 function restoredLead(awake) {
-  return fixture(({ worker, projectId, target, other, state, command, apply, reload, event, targets }) => {
+  return fixture(({ worker, projectId, target, other, replacement, state, command, apply, reload, event, targets }) => {
     const open = result => {
       const [{ request, session }] = state().pendingHostCommands.values();
       apply({ type: "host_result", request, session, result });
@@ -146,8 +146,10 @@ function restoredLead(awake) {
     assert.equal(project().lastHolders?.eng, awake ? worker : undefined);
     assert.deepEqual(session.belongs, awake ? { project: projectId, lead: "research" } : undefined);
     const answer = restored(state(), worker);
-    if (awake) assert.match(answer.error, /belongs to "research"/);
-    else assert.equal(answer.error, null);
+    if (awake) {
+      assert.match(answer.error, /belongs to "research"/);
+      assert.match(answer.error, /projects_role.*"eng"/);
+    } else assert.equal(answer.error, null);
     const listeners = [...state().supervisions.values()].filter(link => link.worker === successor);
     const expected = awake ? [target, { session: other }] : [];
     assert.deepEqual(listeners.map(link => link.target), expected);
@@ -155,6 +157,12 @@ function restoredLead(awake) {
     assert.deepEqual(targets(), expected);
     event(successor, blocked);
     assert.deepEqual(targets(), [...expected, ...expected]);
+    if (awake) {
+      command("projects_role", { projectId, role: "eng", session: replacement, expectedSession: null });
+      reload();
+      assert.equal(project().roleBindings.eng, replacement);
+      assert.deepEqual(state().sessions.get(successor).belongs, session.belongs);
+    }
   });
 }
 

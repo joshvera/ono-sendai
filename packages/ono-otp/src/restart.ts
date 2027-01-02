@@ -74,8 +74,9 @@ function whyNot(
       : "The new session is in no project, in another one, or being deleted, so it was reopened as a worker.";
   }
   const member = leadTarget(state, successor);
-  if (member && waiting.some(role => isLead(open, role))) {
-    return `The new session already belongs to "${member.lead}", so it cannot take a lead role.`;
+  const vacantLeads = waiting.filter(role => isLead(open, role));
+  if (member && vacantLeads.length > 0) {
+    return `The new session already belongs to "${member.lead}". Use projects_role to fill ${named(vacantLeads)}.`;
   }
   const back = givesBack(open, old.id, successor.id);
   const tooLong = waiting.filter(other => !back.includes(other));
