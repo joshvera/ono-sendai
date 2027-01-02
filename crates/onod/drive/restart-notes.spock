@@ -1,0 +1,157 @@
+// Passive onod storage projection of RFD 0020 §6 and the approved Note model.
+// This schedule tests disk publication and reload. It never starts a restart.
+
+struct Disk {
+    phase: Int,
+    origin_kept: Bool,
+    request_kept: Bool,
+    close_kept: Bool,
+    progress_kept: Bool,
+    credits_kept: Bool,
+    notice_only: Bool,
+    prior_kept: Bool,
+    write_failed: Bool,
+    origin_refused: Bool,
+    malformed_refused: Bool,
+    unknown_refused: Bool,
+    approval_untouched: Bool,
+}
+
+impl Disk {
+    action init() -> Disk {
+        Disk {
+            phase: 0,
+            origin_kept: false, request_kept: false, close_kept: false,
+            progress_kept: false, credits_kept: false, notice_only: false,
+            prior_kept: false, write_failed: false, origin_refused: false,
+            malformed_refused: false, unknown_refused: false, approval_untouched: true,
+        }
+    }
+
+    action persist(self) -> Disk {
+        require self.phase == 0;
+        Self {
+            ..self, phase: 1,
+            origin_kept: true, request_kept: true, close_kept: true,
+            progress_kept: true, credits_kept: true, notice_only: true,
+        }
+    }
+
+    action interrupt(self) -> Disk {
+        require self.phase == 1;
+        Self { ..self, phase: 2, prior_kept: true }
+    }
+
+    action warn(self) -> Disk {
+        require self.phase == 2;
+        Self { ..self, phase: 3 }
+    }
+
+    action record_retry(self) -> Disk {
+        require self.phase == 3;
+        Self { ..self, phase: 4 }
+    }
+
+    action record_progress(self) -> Disk {
+        require self.phase == 4;
+        Self { ..self, phase: 5 }
+    }
+
+    action write_failure(self) -> Disk {
+        require self.phase == 5;
+        Self { ..self, phase: 6, write_failed: true }
+    }
+
+    action refuse_origin_change(self) -> Disk {
+        require self.phase == 6;
+        Self { ..self, phase: 7, origin_refused: true }
+    }
+
+    action refuse_malformed(self) -> Disk {
+        require self.phase == 7;
+        Self { ..self, phase: 8, malformed_refused: true }
+    }
+
+    action refuse_unknown(self) -> Disk {
+        require self.phase == 8;
+        Self { ..self, phase: 9, unknown_refused: true }
+    }
+
+    action next(self) -> Disk {
+        any {
+            self.persist(), self.interrupt(), self.warn(), self.record_retry(),
+            self.record_progress(), self.write_failure(), self.refuse_origin_change(),
+            self.refuse_malformed(), self.refuse_unknown(),
+        }
+    }
+
+    fn restart_recovery_survives_publication(self) -> Bool {
+        self.phase == 0 || (
+            self.origin_kept && self.request_kept && self.close_kept && self.progress_kept
+            && self.credits_kept && self.notice_only && self.approval_untouched
+        )
+    }
+
+    fn an_interrupted_or_refused_write_preserves_state(self) -> Bool {
+        (self.phase < 2 || self.prior_kept)
+        && (self.phase < 6 || self.write_failed)
+        && (self.phase < 7 || self.origin_refused)
+        && (self.phase < 8 || self.malformed_refused)
+        && (self.phase < 9 || self.unknown_refused)
+    }
+}
+
+model restart_notes_disk {
+    init = Disk::init;
+    next = Disk::next;
+    invariants = [
+        Disk::restart_recovery_survives_publication,
+        Disk::an_interrupted_or_refused_write_preserves_state,
+    ];
+    deadlock = false;
+}
+
+test restart_notes_disk_drive {
+    model = restart_notes_disk;
+    mode = drive;
+    runtime = rust;
+    entry = "restart_notes";
+    coverage = strict;
+    disabled_every = 0;
+    seeds = 1;
+    steps = 9;
+    expect = ok;
+}
+
+test restart_note_memory_only {
+    ..restart_notes_disk_drive;
+    runtime = node;
+    entry = "drive/mutant.mjs";
+    args = ["restart_notes", "restart_note_memory_only"];
+    expect = diverges;
+}
+
+test restart_note_loses_origin {
+    ..restart_note_memory_only;
+    args = ["restart_notes", "restart_note_loses_origin"];
+}
+
+test restart_note_loses_request {
+    ..restart_note_memory_only;
+    args = ["restart_notes", "restart_note_loses_request"];
+}
+
+test restart_note_settles_pending {
+    ..restart_note_memory_only;
+    args = ["restart_notes", "restart_note_settles_pending"];
+}
+
+test restart_note_overwrites_before_commit {
+    ..restart_note_memory_only;
+    args = ["restart_notes", "restart_note_overwrites_before_commit"];
+}
+
+test restart_note_loses_project_credit {
+    ..restart_note_memory_only;
+    args = ["restart_notes", "restart_note_loses_project_credit"];
+}
