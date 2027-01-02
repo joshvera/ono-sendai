@@ -510,6 +510,8 @@ Object.assign(mutations, {
     `  for (const id of sessions) {
     const session = draft.next.sessions.get(id);
     if (!session) return notFound("session", id);
+    const needs = needsTab(session);
+    if (needs) return needs;
     const old = session.assignment.projectId;
     if (old === projectId) continue;
     if (old !== null) {
@@ -536,6 +538,8 @@ Object.assign(mutations, {
   for (const id of sessions) {
     const session = draft.next.sessions.get(id);
     if (!session) return notFound("session", id);
+    const needs = needsTab(session);
+    if (needs) return needs;
     const old = session.assignment.projectId;
     if (old === projectId) continue;
     if (old !== null) {
@@ -572,6 +576,8 @@ Object.assign(mutations, {
     `  for (const id of sessions) {
     const session = draft.next.sessions.get(id);
     if (!session) return notFound("session", id);
+    const needs = needsTab(session);
+    if (needs) return needs;
     const old = session.assignment.projectId;
     if (old === projectId) continue;
     if (old !== null) {
@@ -598,6 +604,8 @@ Object.assign(mutations, {
   for (const id of sessions) {
     const session = draft.next.sessions.get(id);
     if (!session) return notFound("session", id);
+    const needs = needsTab(session);
+    if (needs) return needs;
     const old = session.assignment.projectId;
     if (old === projectId) continue;
     if (old !== null) {
