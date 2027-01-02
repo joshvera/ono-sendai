@@ -226,7 +226,9 @@ impl State {
 
     fn reader(self, t: Target) -> Option<Who> {
         match t {
-            Role => self.holder,
+            // Archive suspends delivery but keeps the stored binding. A silent
+            // worker no longer reads its own role until the project returns.
+            Role => if self.archived { None } else { self.holder },
             Named => Some(First),
         }
     }
@@ -756,22 +758,26 @@ impl State {
         require to != Some(First) || !self.first_ended;
         require to != Some(Worker) || HAS_WORKER && self.known != Ended && !self.deleted;
         let gone = if TIMER_IS_THE_ROLES { ({}) } else { self.timers };
+        let now = State { ..self.with_reader(to), timers: self.timers - gone };
+        now.sweep().commit(self, false)
+    }
+
+    // Restoring an archived project also calls beginsToRead, with no old reader.
+    fn with_reader(self, to: Option<Who>) -> State {
         // The worker does not get the message about its own silence. If that waits, nobody has read it, and it does not count as told. It was also
         // for the other supervision of the old holder, if that has no message of its own.
         let unread = {
             t for t: Target if to == Some(Worker)
             && self.waits(Silent(self.since, Role))
-            && (t == Role || self.holder == Some(First) && !self.waits(Silent(self.since, Named)))
+            && (t == Role || self.reader(Role) == Some(First) && !self.waits(Silent(self.since, Named)))
         };
-        let now = State {
+        State {
             ..self,
             holder: to,
-            timers: self.timers - gone,
             told: if DROPPED_SILENCE_IS_UNTOLD { self.told - unread } else { self.told },
             tells: {t -> if t in unread { 0 } else { self.tells[t] } for t: Target},
             heard: self.heard - unread,
-        };
-        now.sweep().commit(self, false)
+        }
     }
 
     // Whenever the holder's tab is free. A busy one is this not happening.
@@ -940,9 +946,9 @@ impl State {
     action restore_project(self) -> State {
         require self.archived;
         State {
-            ..self,
+            ..self.with_reader(self.holder),
             archived: false,
-        }.commit(self, false)
+        }.sweep().commit(self, false)
     }
 
     // Asks for its own time only, whatever else is due, as `Machine.issue` does for a receipt.
@@ -1071,6 +1077,17 @@ impl State {
             any w in {w for w: Who if w == Second && self.sets > 0 && self.attempt == None} {
                 self.role_changes(Some(w))
             },
+        }
+    }
+
+    // Both links reach First. Drop the single unread role report on promotion
+    // before either link can read it, so both must be eligible again.
+    action coalesced_drop(self) -> State {
+        any {
+            { require self.phase == Idle; self.turn_starts() },
+            { require self.phase == Working && self.now == 0; self.time_passes() },
+            { require self.holder == Some(First); self.alarm_comes() },
+            { require self.waits(Silent(self.since, Role)); self.role_changes(Some(Worker)) },
         }
     }
 
@@ -1582,6 +1599,11 @@ model delivered_supervisions {
     const HORIZON = 2;
     const LIMIT = 1;
     next = State::driven_to_a_delivery;
+}
+
+model coalesced_drop {
+    ..delivered_supervisions;
+    next = State::coalesced_drop;
 }
 
 // ─── Negative controls: drop one rule, break the property it protects ────────
@@ -2194,8 +2216,17 @@ test a_dropped_silence_counts_as_told {
     expect = diverges;
 }
 
-test a_dropped_silence_was_only_the_roles {
+test drop_coalesced_silence {
     ..supervisions_delivery_drive;
+    model = coalesced_drop;
+    seeds = 1;
+    steps = 4;
+    // This route restricts the order of otherwise legal Worker inputs.
+    disabled_every = 0;
+}
+
+test a_dropped_silence_was_only_the_roles {
+    ..drop_coalesced_silence;
     args = ["delivered_supervisions", "a_dropped_silence_was_only_the_roles"];
     expect = diverges;
 }

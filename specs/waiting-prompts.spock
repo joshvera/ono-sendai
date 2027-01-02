@@ -550,10 +550,10 @@ impl State {
 
     action log_arrives(self) -> State {
         require self.up && self.late;
-        State {
-            ..self,
-            late: false,
-        }.hears(self)
+        // An empty log changes only the host cursor. Without a turn event
+        // there is no Worker input to settle an aged attempt.
+        let caught_up = State { ..self, late: false };
+        if self.over || self.known != self.turn { caught_up.hears(self) } else { caught_up }
     }
 
     // ─── The prompts ─────────────────────────────────────────────────────────
