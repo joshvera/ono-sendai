@@ -276,7 +276,10 @@ export function roleTimer({ horizon, limit, sets: maxSets, hasWorker, hasSecond,
       const to = readerOf(mails[0]);
       if (to === null || (to === "Worker" && (!isOnline() || log.length > 0 || phase !== "Idle"))) return false;
       const key = ready(to);
-      if (key) sent = { key, message, stage: "Sent" };
+      // The stored holder can be suspended. Report an offer only when
+      // readiness actually made the Worker issue a delivery.
+      if (!key) return false;
+      sent = { key, message, stage: "Sent" };
     },
     delivery_is_refused() {
       if (attempt()?.stage !== "Sent") return false;
@@ -287,9 +290,10 @@ export function roleTimer({ horizon, limit, sets: maxSets, hasWorker, hasSecond,
       const open = attempt();
       if (open?.stage !== "Refused") return false;
       if (open.to === "Worker" && (!isOnline() || log.length > 0 || phase !== "Idle")) return false;
-      // If it is another attempt, or none, that shows.
       const key = ready(open.to);
-      sent = { ...sent, stage: key?.attempt === sent.key.attempt ? "Sent" : "Refused" };
+      if (!key) return false;
+      // A different key is not a retry of this attempt. Keep that mismatch visible.
+      sent = { ...sent, stage: key.attempt === sent.key.attempt ? "Sent" : "Refused" };
     },
     delivery_is_given_up() {
       const open = attempt();

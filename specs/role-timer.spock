@@ -154,6 +154,8 @@ struct State {
     other: Option<Due>,
     mailbox: Set<Message>,
     attempt: Option<Attempt>,
+    // Taken wakes for the current role silence that still waits for a reader.
+    taken_by: Set<Who>,
     // The alarm: what the runtime has, and what `ono-worker` stored about it.
     alarm: Option<Due>,
     stored: Option<Due>,
@@ -203,6 +205,7 @@ impl State {
             sets: 0,
             other: None,
             mailbox: {},
+            taken_by: {},
             attempt: None,
             alarm: None,
             stored: None,
@@ -345,9 +348,17 @@ impl State {
     // After each input and before anything is sent: forget what is not worth telling any more, with its attempt. If that one has been typed, the
     // agent can still read it, as with a block that is over.
     fn sweep(self) -> State {
+        // wakes.tidy settles a taken event only for the session that took it.
+        // A report about the holder itself is withdrawn by with_reader instead.
+        let report = Silent(self.since, Role);
+        let received = report in self.mailbox
+        && self.stands(report)
+        && exists who in self.taken_by {
+            self.reader(Role) == Some(who)
+        };
         let kept = {
-            m for m in self.mailbox if self.stands(m)
-            || !State::is_timer(m) && !OLD_SILENCE_IS_WITHDRAWN
+            m for m in self.mailbox if !(received && m == report)
+            && (self.stands(m) || !State::is_timer(m) && !OLD_SILENCE_IS_WITHDRAWN)
         };
         let dropped = {
             m for m in self.open_message() if !self.stands(m) && SWEEP_REACHES_AN_ATTEMPT
@@ -355,6 +366,13 @@ impl State {
         State {
             ..self,
             mailbox: kept,
+            heard: if received { self.heard | {Role} } else { self.heard },
+            taken_by:
+                if report in kept || report in self.open_message() - dropped {
+                    self.taken_by
+                } else {
+                    ({})
+                },
             attempt: if dropped == {} { self.attempt } else { None },
             withdrawn: self.withdrawn | State::ids((self.mailbox - kept) | dropped),
         }
@@ -524,6 +542,7 @@ impl State {
             since: self.now,
             written: self.now,
             quiet_from: self.now,
+            taken_by: {},
             told: {},
             tells: {t -> 0 for t: Target},
             heard: {},
@@ -868,19 +887,36 @@ impl State {
             Self {
                 ..now,
                 attempt: None,
+                taken_by: if a.message == Silent(self.since, Role) { ({}) } else { self.taken_by },
                 heard: self.heard | {t for t: Target if a.message == Silent(self.since, t)},
                 settled: self.settled | State::ids({a.message}),
                 settled_unheard: self.settled_unheard || !is_reader,
             }
         } else {
-            now.put_back(a.message)
+            let back = now.put_back(a.message);
+            if a.message == Silent(self.since, Role) && a.message in back.mailbox {
+                State {
+                    ..back,
+                    taken_by: self.taken_by | {a.to},
+                }
+            } else {
+                back
+            }
         }
     }
 
-    // A person releases it, or somebody else is to have it by now.
+    // Only an unresolved attempt can be released by a person.
     action delivery_returns(self) -> State {
         require let Some(a) = self.attempt;
-        require a.stage == Undecided || self.reader_of(a.message) != Some(a.to);
+        require a.stage == Undecided;
+        self.put_back(a.message)
+    }
+
+    // The mailbox can also redirect an attempt. This is not a manual release
+    // and is not an input to the drive.
+    action delivery_is_redirected(self) -> State {
+        require let Some(a) = self.attempt;
+        require a.stage != Undecided && self.reader_of(a.message) != Some(a.to);
         self.put_back(a.message)
     }
 
@@ -993,6 +1029,7 @@ impl State {
             },
             self.delivery_lands(),
             self.delivery_returns(),
+            self.delivery_is_redirected(),
             self.delivery_is_refused(),
             self.delivery_is_repeated(),
             self.delivery_is_given_up(),
@@ -1077,6 +1114,64 @@ impl State {
             any w in {w for w: Who if w == Second && self.sets > 0 && self.attempt == None} {
                 self.role_changes(Some(w))
             },
+        }
+    }
+
+    // Both archive walks leave manual release in scope. Neither Sent nor
+    // Refused is a decision for a person, even when the reader is suspended.
+    action suspend_delivery(self) -> State {
+        any {
+            {
+                require self.phase == Idle;
+                self.turn_starts()
+            },
+            {
+                require self.phase == Working && self.now == 0;
+                self.time_passes()
+            },
+            self.alarm_comes(),
+            any m in self.mailbox {
+                self.delivery_starts(m)
+            },
+            {
+                require let Some(a) = self.attempt;
+                require a.stage == Sent;
+                self.archive_project()
+            },
+            self.delivery_returns(),
+        }
+    }
+
+    // First takes the wake while the role is suspended. Its receipt must
+    // survive until restoration, without consuming the waiting report early.
+    action archived_in_flight(self) -> State {
+        any {
+            self.suspend_delivery(),
+            {
+                require self.archived;
+                self.delivery_lands()
+            },
+            {
+                require self.archived && self.attempt == None;
+                self.restore_project()
+            },
+        }
+    }
+
+    // A busy tab took nothing. The same attempt can be retried on return.
+    action archived_and_busy(self) -> State {
+        any {
+            self.suspend_delivery(),
+            {
+                require self.archived;
+                self.delivery_is_refused()
+            },
+            {
+                require let Some(a) = self.attempt;
+                require a.stage == Refused;
+                self.restore_project()
+            },
+            self.delivery_is_repeated(),
         }
     }
 
@@ -1601,6 +1696,16 @@ model delivered_supervisions {
     next = State::driven_to_a_delivery;
 }
 
+model archived_in_flight {
+    ..driven_together;
+    next = State::archived_in_flight;
+}
+
+model archived_and_busy {
+    ..driven_together;
+    next = State::archived_and_busy;
+}
+
 model coalesced_drop {
     ..delivered_supervisions;
     next = State::coalesced_drop;
@@ -1991,6 +2096,27 @@ test together_drive {
     ..silence_drive;
     model = driven_together;
     args = ["driven_together"];
+}
+
+test archived_in_flight_drive {
+    ..together_drive;
+    model = archived_in_flight;
+    seeds = 1;
+    steps = 7;
+    // This schedule orders otherwise legal inputs.
+    disabled_every = 0;
+}
+
+test archived_and_busy_drive {
+    ..archived_in_flight_drive;
+    model = archived_and_busy;
+    steps = 8;
+}
+
+test a_taken_wake_is_offered_again_on_restore {
+    ..archived_in_flight_drive;
+    args = ["driven_together", "a_returning_holder_is_told_again"];
+    expect = diverges;
 }
 
 test supervisions_drive {
