@@ -5,7 +5,7 @@
 // No team write, silence clock, prompt or timer is driven here.
 
 struct Routing {
-    phase: 0..=32,
+    phase: 0..=33,
     lead: 0..=2,
     project: 0..=2,
     named: 0..=2,
@@ -146,6 +146,10 @@ impl Routing {
         require self.phase == 31;
         Routing { ..Routing::empty(), phase: 32 }
     }
+    action mixed_refusal(self) -> Routing {
+        require self.phase == 32;
+        Routing { ..Routing::empty(), phase: 33 }
+    }
     action next(self) -> Routing {
         any {
             self.vacancy(),
@@ -180,6 +184,7 @@ impl Routing {
             self.by_name(),
             self.no_substitute(),
             self.before_plain(),
+            self.mixed_refusal(),
         }
     }
     fn routed(self) -> Bool { self.sound }
@@ -199,7 +204,7 @@ test persisted_lead_signals {
     runtime = node;
     entry = "drive/lead-signals-driver.mjs";
     seeds = 1;
-    steps = 32;
+    steps = 33;
     coverage = strict;
     expect = ok;
 }
@@ -351,6 +356,11 @@ test lead_signals_false_success {
 test lead_signals_silent_refusal {
     ..persisted_lead_signals;
     args = ["silent_refusal"];
+    expect = diverges;
+}
+test lead_signals_hide_plain_error {
+    ..persisted_lead_signals;
+    args = ["hide_plain_error"];
     expect = diverges;
 }
 test lead_signals_wrong_priority {

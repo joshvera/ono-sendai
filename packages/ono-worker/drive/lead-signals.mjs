@@ -330,6 +330,42 @@ function explanation(late, named) {
 }
 
 export const cases = {
+  mixed_refusal() {
+    return fixture(({ orchestrator, projectId, state, event, command, open, bind, apply, reload }) => {
+      command("projects_role", { projectId, role: "audit", session: orchestrator });
+      event(orchestrator, ended);
+      reload();
+      command("agents_wake", { agentId: orchestrator });
+      const successor = open({ type: "ok" });
+      bind(successor);
+      reload();
+      const project = () => state().projects.get(projectId);
+      const restart = () => {
+        apply({ type: "restart", session: orchestrator });
+        reload();
+        const answer = restored(state(), orchestrator);
+        assert.equal(answer.successor, successor);
+        assert.equal(answer.role, "vacant");
+        assert.equal(project().orchestrator, "vacant");
+        assert.match(answer.error, /already holds the lead "research".*projects_role to fill "eng"\./);
+        return answer;
+      };
+      const before = state();
+      const refused = restart();
+      assert.deepEqual(project().roleBindings, { research: successor });
+      assert.deepEqual(project().lastHolders, { eng: orchestrator, audit: orchestrator });
+      assert.match(refused.error, /would not fit in 8000 characters with "audit" as well\. Shorten .*restart it once more/);
+      assert.deepEqual(state(), before);
+      assert.deepEqual(restart(), refused);
+      assert.deepEqual(state(), before);
+
+      command("projects_update", { projectId, workerRoles: { audit: "Short" } });
+      const recovered = restart();
+      assert.deepEqual(project().roleBindings, { research: successor, audit: successor });
+      assert.deepEqual(project().lastHolders, { eng: orchestrator });
+      assert.doesNotMatch(recovered.error, /audit|would not fit|Shorten/);
+    }, { texts: { research: "R".repeat(4_000), audit: "A".repeat(4_000) } });
+  },
   already_leads: () => alreadyLeads(false),
   also_plain: () => alreadyLeads(true),
   eng_first: () => severalLeads("design", "eng", "eng"),

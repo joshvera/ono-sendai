@@ -56,6 +56,8 @@ function teamRoles(project: Project, orchestrator: string, held: readonly string
 }
 
 const named = (roles: readonly string[]) => roles.map(role => `"${role}"`).join(", ");
+const fitError = (roles: readonly string[]) =>
+  `What the new session is told would not fit in ${ASSIGNMENT_LIMIT} characters with ${named(roles)} as well. Shorten a text or take another role away from it, then restart it once more.`;
 
 /** After an answer: how the step that restored it came out. */
 export function restored(state: State, id: string): RestartAnswer {
@@ -89,17 +91,16 @@ function whyNot(
   }
   const member = leadTarget(state, successor);
   const vacantLeads = waiting.filter(role => isLead(open, role));
+  const back = givesBack(open, old.id, successor.id);
+  const excluded = waiting.filter(other => !back.includes(other));
   if (vacantLeads.length > 0) {
     const held = rolesStoredFor(open, successor.id).find(role => isLead(open, role));
     const fill = `Use projects_role to fill ${named(vacantLeads)}.`;
-    if (held) return `The new session already holds the lead "${held}". ${fill}`;
+    const plain = excluded.filter(role => !isLead(open, role));
+    if (held) return `The new session already holds the lead "${held}". ${fill}${plain.length ? " " + fitError(plain) : ""}`;
     if (member) return `The new session already belongs to "${member.lead}". ${fill}`;
   }
-  const back = givesBack(open, old.id, successor.id);
-  const tooLong = waiting.filter(other => !back.includes(other));
-  if (tooLong.length > 0) {
-    return `What the new session is told would not fit in ${ASSIGNMENT_LIMIT} characters with ${named(tooLong)} as well. Shorten a text or take another role away from it, then restart it once more.`;
-  }
+  if (excluded.length > 0) return fitError(excluded);
   if (back.length > 0) return `It is still the last holder of ${named(back)}. Restart it once more.`;
   switch (role) {
     case "new": return null;

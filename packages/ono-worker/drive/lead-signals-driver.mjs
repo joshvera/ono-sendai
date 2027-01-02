@@ -11,6 +11,7 @@ const faults = {
     "if (held.some(role => isLead(project, role))) return [];"],
   false_success: ["restart", "waiting.includes(project?.team?.orchestrator ?? ORCHESTRATOR)", "waiting.includes(ORCHESTRATOR)"],
   silent_refusal: ["restart", "if (held) return", "if (false) return"],
+  hide_plain_error: ["restart", '${plain.length ? " " + fitError(plain) : ""}', ""],
   wrong_priority: ["restart", "waiting.includes(orchestrator) ? orchestrator : ", ""],
   last_by_name: ["restart", "waiting.find(role => isLead(project, role))", "waiting.findLast(role => isLead(project, role))"],
   substitute: ["restart", "if (!fitsFor(project, withLead)) return whatFits(project, held, plain);",
