@@ -1,6 +1,6 @@
 import { isValidRoleName } from "#otp/assignment";
 import type { Commands, Project, Supervision, TeamPlan } from "./contract";
-import { invalid, notFound, type Draft, type Mail, type Refusal, type Target } from "#otp/draft";
+import { invalid, notFound, type Draft, type Mail, type Pending, type Refusal, type Target } from "#otp/draft";
 import { isLead, ORCHESTRATOR, storedFor, storedIn, withRoles } from "#otp/holders";
 import { projectTimerRemoval } from "#otp/lead-timer-removal";
 import { teamDigest, teamPlan } from "#otp/queries";
@@ -47,11 +47,13 @@ function removeTeam(draft: Draft, project: Project, team: NonNullable<Project["t
   const { id } = project;
   const { held, last } = storedIn(project);
 
-  // Mail can be queued and have an outstanding attempt at the same time. Both copies must keep its reader.
+  // Choose once for every copy. A live decision belongs to its reader,
+  // even when another tab received a later send before the lead returned.
+  const forProject = ({ mail }: Pending) => mail.source.type === "prompt" && targetsLead(mail.target, id);
+  const bySend = (a: Pending, b: Pending) => (a.attemptOrder ?? a.startedAt) - (b.attemptOrder ?? b.startedAt);
+  const sends = next.inFlight.filter(forProject).sort(bySend);
   const attempts = new Map<string, string>();
-  const outstanding = [...next.inFlight, ...next.unresolved].filter(({ mail }) => mail.source.type === "prompt");
-  outstanding.sort((a, b) => (a.attemptOrder ?? a.startedAt) - (b.attemptOrder ?? b.startedAt));
-  for (const { key } of outstanding) {
+  for (const { key } of [...sends, ...next.unresolved.filter(forProject)]) {
     attempts.set(key.message, key.session);
   }
   const prompts = [...next.mailbox, ...next.retained.map(({ mail }) => mail)];

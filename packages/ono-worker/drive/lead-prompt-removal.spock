@@ -1,0 +1,117 @@
+// RFD 0020 §8. Bounded traces of leads-prompts and leads-attempts at
+// 1f40c21b. Each starts a fresh Worker. Count actual host pastes, including
+// the two before removal. Check keys, addresses and receipts across reloads.
+struct Removal {
+    phase: 0..=12,
+    pastes: 0..=3,
+    sound: Bool,
+}
+
+impl Removal {
+    action init() -> Removal { Removal { phase: 0, pastes: 0, sound: true } }
+    action resend(self) -> Removal {
+        require self.phase == 0;
+        Removal { ..self, phase: 1, pastes: 3 }
+    }
+    action released_first(self) -> Removal {
+        require self.phase == 1;
+        Removal { ..self, phase: 2, pastes: 3 }
+    }
+    action busy(self) -> Removal {
+        require self.phase == 2;
+        Removal { ..self, phase: 3, pastes: 2 }
+    }
+    action legacy(self) -> Removal {
+        require self.phase == 3;
+        Removal { ..self, phase: 4, pastes: 2 }
+    }
+    action read(self) -> Removal {
+        require self.phase == 4;
+        Removal { ..self, phase: 5, pastes: 2 }
+    }
+    action release(self) -> Removal {
+        require self.phase == 5;
+        Removal { ..self, phase: 6, pastes: 3 }
+    }
+    action abandon_other(self) -> Removal {
+        require self.phase == 6;
+        Removal { ..self, phase: 7, pastes: 2 }
+    }
+    action late_during_retry(self) -> Removal {
+        require self.phase == 7;
+        Removal { ..self, phase: 8, pastes: 3 }
+    }
+    action taken_current(self) -> Removal {
+        require self.phase == 8;
+        Removal { ..self, phase: 9, pastes: 2 }
+    }
+    action waiting(self) -> Removal {
+        require self.phase == 9;
+        Removal { ..self, phase: 10, pastes: 0 }
+    }
+    action addresses(self) -> Removal {
+        require self.phase == 10;
+        Removal { ..self, phase: 11, pastes: 2 }
+    }
+    action newer_decision(self) -> Removal {
+        require self.phase == 11;
+        Removal { ..self, phase: 12, pastes: 2 }
+    }
+    action next(self) -> Removal {
+        any {
+            self.resend(), self.released_first(), self.busy(), self.legacy(),
+            self.read(), self.release(), self.abandon_other(),
+            self.late_during_retry(), self.taken_current(),
+            self.waiting(), self.addresses(), self.newer_decision(),
+        }
+    }
+    fn correct(self) -> Bool { self.sound }
+}
+
+model lead_prompt_removal {
+    init = Removal::init;
+    next = Removal::next;
+    invariants = [Removal::correct];
+    deadlock = false;
+}
+
+test persisted_prompt_removal {
+    model = lead_prompt_removal;
+    mode = drive;
+    runtime = node;
+    entry = "drive/lead-prompt-removal-driver.mjs";
+    seeds = 1;
+    steps = 12;
+    coverage = strict;
+    expect = ok;
+}
+
+test prompt_removal_pooled_latest {
+    ..persisted_prompt_removal;
+    args = ["pooled_latest"];
+    expect = diverges;
+}
+
+test prompt_removal_split_copy {
+    ..persisted_prompt_removal;
+    args = ["split_copy"];
+    expect = diverges;
+}
+
+test prompt_removal_busy_clock {
+    ..persisted_prompt_removal;
+    args = ["busy_clock"];
+    expect = diverges;
+}
+
+test prompt_removal_wrong_reader {
+    ..persisted_prompt_removal;
+    args = ["wrong_reader"];
+    expect = diverges;
+}
+
+test prompt_removal_row_order {
+    ..persisted_prompt_removal;
+    args = ["row_order"];
+    expect = diverges;
+}
