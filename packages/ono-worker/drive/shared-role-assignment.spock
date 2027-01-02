@@ -1,0 +1,92 @@
+// RFD 0021 C. Two existing projects, an independent review address in Atlas,
+// and workers that can read the instructions without taking the address.
+// Each observation comes from the Worker, its SQLite rows, socket or Claude hook.
+struct Work {
+    phase: 0..=6,
+    readers: 0..=4,
+    bound: Bool,
+    delivered: Bool,
+    once: Bool,
+    exclusive: Bool,
+    fits: Bool,
+    protected: Bool,
+}
+
+impl Work {
+    action init() -> Work {
+        Work { phase: 0, readers: 0, bound: false, delivered: false, once: false, exclusive: false, fits: false, protected: false }
+    }
+    action share(self) -> Work {
+        require self.phase == 0;
+        Work { ..self, phase: 1, readers: 4, bound: true, delivered: true, once: true }
+    }
+    action reload(self) -> Work {
+        require self.phase == 1;
+        Work { ..self, phase: 2 }
+    }
+    action mail(self) -> Work {
+        require self.phase == 2;
+        Work { ..self, phase: 3, exclusive: true }
+    }
+    action clear(self) -> Work {
+        require self.phase == 3;
+        Work { ..self, phase: 4, readers: 2 }
+    }
+    action limits(self) -> Work {
+        require self.phase == 4;
+        Work { ..self, phase: 5, fits: true }
+    }
+    action inactive(self) -> Work {
+        require self.phase == 5;
+        Work { ..self, phase: 6, protected: true }
+    }
+    action next(self) -> Work { any { self.share(), self.reload(), self.mail(), self.clear(), self.limits(), self.inactive() } }
+
+    fn same_members_and_address(self) -> Bool { self.phase == 0 || self.bound }
+    fn work_does_not_receive_mail(self) -> Bool { self.phase < 3 || self.exclusive }
+    fn readers_hear_one_text(self) -> Bool { self.readers == 0 || (self.delivered && self.once) }
+    fn closed_to_changes(self) -> Bool { self.phase < 6 || self.protected }
+    fn roles_fit(self) -> Bool { self.phase < 5 || self.fits }
+}
+
+model plain_assignment {
+    init = Work::init;
+    next = Work::next;
+    invariants = [Work::same_members_and_address, Work::work_does_not_receive_mail, Work::readers_hear_one_text, Work::roles_fit, Work::closed_to_changes];
+    deadlock = false;
+}
+
+test plain_assignment_worker {
+    model = plain_assignment;
+    mode = drive;
+    runtime = node;
+    entry = "drive/shared-role-assignment.mjs";
+    seeds = 1;
+    steps = 6;
+    coverage = strict;
+    expect = ok;
+}
+
+test plain_assignment_lost_assignment {
+    ..plain_assignment_worker;
+    args = ["lost_assignment"];
+    expect = diverges;
+}
+
+test plain_assignment_duplicate_text {
+    ..plain_assignment_worker;
+    args = ["duplicate_text"];
+    expect = diverges;
+}
+
+test plain_assignment_inbox_taken {
+    ..plain_assignment_worker;
+    args = ["inbox_taken"];
+    expect = diverges;
+}
+
+test plain_assignment_unescaped {
+    ..plain_assignment_worker;
+    args = ["unescaped"];
+    expect = diverges;
+}

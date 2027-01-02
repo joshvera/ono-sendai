@@ -1,5 +1,8 @@
 import type { Commands } from "./contract";
 
+// RFD 0021 C. Only the assignment drive enables these inputs while the release is gated.
+export const ROLE_ASSIGNMENTS: boolean = false;
+
 type Create = Omit<Commands["agents_create"]["args"], "digest">;
 type Prompt = Omit<Commands["agents_prompt"]["args"], "digest">;
 

@@ -84,7 +84,7 @@ export type Said = { state: ReportState; summary: string };
 
 export type Session = {
   // A job, independent of inbox ownership or membership of a lead's team (RFD 0021).
-  worksAs?: string;
+  worksAs?: string | undefined;
   belongs?: { project: string; lead: string };
   createdAt: number;
   id: string;
@@ -423,6 +423,7 @@ export type Commands = {
   // Unconfirmed: somebody may get it, or has it.
   projects_timer_cancel: Operation<ProjectId & { name: string }, { status: "cancelled" | "unconfirmed" | "not_found" }>;
   agents_create: Operation<AgentFields & Supervised & {
+    role?: string;
     digest: string;
     idempotencyKey: string;
     harness?: Harness;
@@ -440,7 +441,7 @@ export type Commands = {
   agents_adopt: Operation<Agent & AgentFields & Supervised & {
     host: string; projectId?: string; orchestrator?: boolean;
   }, { session: Session; adopted: boolean }>;
-  agents_update: Operation<Agent & AgentFields, Session>;
+  agents_update: Operation<Agent & AgentFields & { role?: string | null }, Session>;
   agents_configure: Operation<Agent & { modelId?: string; provider?: string; thinkingLevel?: string }, Session>;
   agents_prompt: Operation<Agent & {
     digest: string; quiet?: boolean; requestId: string; text: string; delivery?: DeliveryMode;

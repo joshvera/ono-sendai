@@ -2,7 +2,8 @@ import { needsTab, reopen } from "#otp/parking";
 import type {
   Command, Commands, HostCommand, MonitorOptions, Opening, Placement, Project, Requested, Session, Signal,
 } from "./contract";
-import { assignmentFor } from "#otp/assignment";
+import { ROLE_ASSIGNMENTS } from "#otp/request";
+import { assignmentFor, fitsWork, isValidRoleName, rolesForText } from "#otp/assignment";
 import { holderOf, isLead, ORCHESTRATOR, rolesStoredFor, storedFor } from "#otp/holders";
 import { labelOf } from "#otp/label";
 import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Sent, type Target } from "#otp/draft";
@@ -40,7 +41,7 @@ export function placementOf(asked: Placement | null | undefined, project: Projec
   return asked ?? project?.placement ?? (project ? { group: project.name } : null);
 }
 
-type Plan = Pick<Session, "harness" | "workspace" | "name" | "emoji" | "placement" | "resumedFrom" | "requested">;
+type Plan = Pick<Session, "worksAs" | "harness" | "workspace" | "name" | "emoji" | "placement" | "resumedFrom" | "requested">;
 
 /** Its harness may have run with other settings than ono's own, and the conversation is only there. */
 const cannotResume = ({ adoption }: Session): Refusal => (adoption === null ? undefined
@@ -66,7 +67,9 @@ function open(draft: Draft, plan: Plan, project: Project | null, opening: Openin
     ...(plan.resumedFrom !== null && { resumeRoot: rootOf(draft.next, plan.resumedFrom) }),
     ...plan, id, host, createdAt: draft.now, sequence: 0, ready: false, activeTurn: null, awaitingSubagents: new Map(),
     blocks: new Map(), ended: null, archived: false, renamesTaken: 0, adoption: null,
-    assignment: { ...assignmentFor(project, []), revision: 0 },
+    assignment: plan.worksAs === undefined
+      ? { ...assignmentFor(project, []), revision: 0 }
+      : { ...assignmentFor(project, [plan.worksAs], draft.next.roles), revision: 0 },
   });
   draft.next.revision += 1;
   draft.assign(id, {});
@@ -77,6 +80,18 @@ function open(draft: Draft, plan: Plan, project: Project | null, opening: Openin
     label: labelOf(plan), role: "worker",
   });
   return id;
+}
+
+function checkWork(draft: Draft, project: Project | null | undefined, role: string | null, held: readonly string[]): Refusal {
+  if (!ROLE_ASSIGNMENTS) return invalid("role", "Role assignment is disabled.");
+  if (!project) return invalid("role", "The agent needs a project.");
+  if (project.archived) return { code: "archived" };
+  if (project.team) return invalid("role", "Team role assignment is disabled.");
+  if (role === null) return undefined;
+  if (!isValidRoleName(role) || !draft.next.roles?.has(role)) return invalid("role", "Expected an account role.");
+  if (!fitsWork(project, rolesForText(held, role), draft.next.roles)) {
+    return invalid("role", "These roles together exceed the 3000 character limit.");
+  }
 }
 
 export function create(draft: Draft, opening: Extract<Command, { name: "agents_create" }>): Refusal {
@@ -92,6 +107,11 @@ export function create(draft: Draft, opening: Extract<Command, { name: "agents_c
   const project = args.projectId === undefined ? null : draft.next.projects.get(args.projectId);
   if (project === undefined) return notFound("project", args.projectId ?? "");
   if (project?.archived) return { code: "archived" };
+  const { role, ...hostArgs } = args;
+  if (role !== undefined) {
+    const denied = checkWork(draft, project, role, []);
+    if (denied) return denied;
+  }
   // `ono ls` shows the names of tabs, also of older ones.
   const resumed = args.sessionId === undefined ? undefined : ownerOf(draft.next, args.sessionId);
   const refusal = resumed && cannotResume(resumed);
@@ -111,9 +131,10 @@ export function create(draft: Draft, opening: Extract<Command, { name: "agents_c
     if (needs) return needs;
   }
   const id = open(draft, {
+    ...(role !== undefined && { worksAs: role }),
     harness, workspace, name: args.name ?? "", emoji: args.emoji ?? "",
     placement: placementOf(args.placement, project), resumedFrom: resumed?.id ?? args.sessionId ?? null, requested,
-  }, project, opening);
+  }, project, { name: opening.name, args: hostArgs });
   if (typeof id !== "string") return id;
   draft.next.creations = new Map(draft.next.creations).set(args.idempotencyKey, { session: id, digest: args.digest });
   const session = draft.next.sessions.get(id);
@@ -148,9 +169,21 @@ export function wake(draft: Draft, opening: Extract<Command, { name: "agents_wak
   return undefined;
 }
 
-export function update(draft: Draft, { agentId, ...fields }: Args<"agents_update">): Refusal {
+export function update(draft: Draft, { agentId, role, ...fields }: Args<"agents_update">): Refusal {
   const session = draft.next.sessions.get(agentId);
   if (!session) return notFound("session", agentId);
+  if (role !== undefined) {
+    if (session.ended) return { code: "session_ended", session: agentId };
+    if (session.archived) return { code: "archived" };
+    const needs = needsTab(session);
+    if (needs) return needs;
+    const project = draft.next.projects.get(session.assignment.projectId ?? "");
+    const denied = checkWork(draft, project, role, rolesStoredFor(project, agentId));
+    if (denied) return denied;
+    draft.session(agentId, { worksAs: role ?? undefined });
+    tell(draft, agentId);
+  }
+  if (fields.name === undefined && fields.emoji === undefined) return undefined;
   draft.session(agentId, fields);
   // The tab of an agent that has ended keeps the label it had.
   if (!session.ended) draft.name(agentId);

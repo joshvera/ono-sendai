@@ -1,4 +1,4 @@
-import { withDigest } from "ono-otp/request";
+import { ROLE_ASSIGNMENTS, withDigest } from "ono-otp/request";
 import type { CancelResult, HistoryEntry, Placement, Supervision } from "ono-otp/contract";
 import { OPEN_STATUSES, optional, STATUSES } from "#src/account";
 import type { Account } from "#src/account";
@@ -16,6 +16,8 @@ const text = string({ min: 1, max: 100_000 });
 const name = string({ min: 1, max: 80 });
 const emoji = string({ min: 1, max: 16 });
 const harness = oneOf(HARNESSES);
+const work = describe(string({ min: 1, max: 32 }),
+  "Work as this account role in the agent's project. Gives instructions only, without its inbox.");
 const cursor = string({ min: 1 });
 
 const placement = describe(
@@ -94,6 +96,7 @@ export const agentTools = [
     input: object({ idempotencyKey: key }, {
       harness: describe(harness, "Omit to use the project's configured harness. Otherwise required."),
       name, emoji,
+      ...(ROLE_ASSIGNMENTS && { role: work }),
       sessionId: id,
       model: describe(string({ min: 1 }), "The harness's own name for a model. Omit to use the agent's own configuration."),
       effort: describe(oneOf(EFFORTS),
@@ -257,12 +260,19 @@ function sameTarget(left: Supervision["target"], right: Supervision["target"]): 
 export const extensionTools = [
   define({
     name: "agents_update",
-    description: "Update a managed agent's title (name) and/or emoji (<host>:<agentId>). Its tab in Rex gets the same name.",
+    description: ROLE_ASSIGNMENTS
+      ? "Change an agent's title, emoji or work role. A role changes instructions without changing membership or inbox rights."
+      : "Update a managed agent's title (name) and/or emoji (<host>:<agentId>). Its tab in Rex gets the same name.",
     family: "extension",
     effect: "write",
-    input: object({ agentId }, { name, emoji }),
+    input: object({ agentId }, {
+      name, emoji,
+      ...(ROLE_ASSIGNMENTS && { role: describe(nullable(work), "Work as this account role without its inbox, or null to stop.") }),
+    }),
     async run(account, args) {
-      if (args.name === undefined && args.emoji === undefined) throw invalid("name", "or emoji is required");
+      if (args.name === undefined && args.emoji === undefined && args.role === undefined) {
+        throw invalid("name", ROLE_ASSIGNMENTS ? "or emoji or role is required" : "or emoji is required");
+      }
       const { id: session } = await account.session(args.agentId);
       return { agent: wireAgent(await account.command("agents_update", { ...args, agentId: session })) };
     },
