@@ -5,6 +5,7 @@ import { recipient, sameTarget, type Draft, type Queued, type Sent } from "#otp/
 import { forget, place } from "#otp/mailbox";
 import { isInTurn } from "#otp/queries";
 import { aboutOf, format, stuck as words } from "#otp/signals";
+import { promptWorker } from "#otp/waiting";
 
 type Stuck = State["stuck"] extends ReadonlyMap<string, infer T> ? T : never;
 type Prompt = { worker: Session; requestId: string; isUndecided: boolean };
@@ -16,12 +17,12 @@ const WAIT = MINUTE;
 
 // ─── Why a prompt is stuck ───────────────────────────────────────────────────
 
-/** Those that nobody has taken, by message. A prompt to the role is not meant: its reader would hear of itself. */
+/** Those that nobody has taken, by message, including attempts awaiting a decision. */
 function open(state: State): ReadonlyMap<string, Prompt> {
   const prompts = new Map<string, Prompt>();
   const add = ({ message, source, target }: Queued | Sent, isUndecided: boolean) => {
-    if (source.type !== "prompt" || !("session" in target)) return;
-    const worker = state.sessions.get(target.session);
+    if (source.type !== "prompt") return;
+    const worker = promptWorker(state, target);
     if (worker && !worker.ended) prompts.set(message, { worker, requestId: source.requestId, isUndecided });
   };
   for (const mail of state.mailbox) add(mail, false);
@@ -44,8 +45,10 @@ function causeOf(state: State, { worker, isUndecided }: Prompt): StuckCause | nu
 // ─── The clock ───────────────────────────────────────────────────────────────
 
 /** The clock goes on from one cause to the next, and begins anew after there was none. */
-function follow(state: State, now: number, prompt: Prompt, old: Stuck | undefined): Stuck {
+function follow(state: State, now: number, prompt: Prompt, previous: Stuck | undefined): Stuck {
   const { worker } = prompt;
+  // A handover starts a new clock, even if both tabs have the same cause.
+  const old = previous?.worker === worker.id ? previous : undefined;
   const project = worker.assignment.projectId;
   const cause = causeOf(state, prompt);
   const goesOn = old !== undefined && (old.cause === null) === (cause === null);
@@ -74,7 +77,7 @@ export function sync(draft: Draft): void {
   if (!isSame) draft.next.stuck = entries;
   withdraw(draft, ({ source, target }) => {
     const entry = entries.get(source.prompt);
-    return !entry || entry.cause !== source.cause || !canBeTold(draft.next, entry)
+    return !entry || entry.cause !== source.cause || entry.worker !== source.worker || !canBeTold(draft.next, entry)
       || !sameTarget(target, { orchestratorOf: entry.project });
   });
 }

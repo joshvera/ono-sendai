@@ -161,11 +161,13 @@ export function view(state: State, questions: readonly Question[]): View {
     hosts: [...state.hosts.values()].map(({ id, online }) => ({ id, online })),
     projects: [...state.projects.values()].map(project => shown(state, project)).map(({
       orchestrator, silentAfterMinutes: _limit, orchestratorInstructions: _orchestrators, workerInstructions: _workers,
-      workerRoles: _workerRoles, roleBindings: _roleBindings, team: _team, ...project
+      workerRoles: _workerRoles, roleBindings: _roleBindings, team, ...project
     }) => ({
       ...project,
       orchestrator: orchestrator === "vacant" ? null : orchestrator.session,
-      waiting: state.mailbox.filter(({ target }) => "orchestratorOf" in target && target.orchestratorOf === project.id).length,
+      waiting: state.mailbox.filter(({ target }) => "orchestratorOf" in target
+        ? target.orchestratorOf === project.id
+        : "leadOf" in target && target.leadOf === project.id && target.lead === team?.orchestrator).length,
     })),
     sessions: sessions.map(session => ({
       id: session.id, agentId: address(session.id), host: session.host, name: session.name, emoji: session.emoji,
