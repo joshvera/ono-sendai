@@ -3412,6 +3412,8 @@ struct Family {
     is_done: Bool,
     // The file of a subagent went away before `recalld` had seen it, so nothing says whose the next one is.
     is_cut_off: Bool,
+    // What the pass that is on has still to come to. It has read whose they are, so it needs their files only to copy them.
+    listed: Set<Member>,
 }
 
 impl Family {
@@ -3424,6 +3426,7 @@ impl Family {
             is_asked: false,
             is_done: false,
             is_cut_off: false,
+            listed: {},
         }
     }
 
@@ -3454,10 +3457,23 @@ impl Family {
         }
     }
 
+    // Listed, and the parent is among these. Each gets a tombstone, also if its file is gone by now.
+    fn heirs(self, forgotten: Set<Member>) -> Set<Member> {
+        {m for m in self.listed if LOOKS_AT_THE_PARENTS_TOMBSTONE && !(m in self.record) && exists p in forgotten { Family::parent(m) == Some(p) }}
+    }
+
+    // Whether the pass that is on stores or buries one more.
+    fn leads_on(self) -> Bool {
+        exists m in self.listed {
+            !(m in self.record | self.tombstones) && (m in self.files || m in self.heirs(self.tombstones))
+        }
+    }
+
     // A file is looked at once it is known whether it has a parent. In `agy` that can take some lines. All that `recalld` knows
     // of a parent is in the record or among the tombstones.
     action pass_sees(self, m: Member) -> Family {
-        require m in self.files && !(m in self.record) && !(m in self.tombstones);
+        require !(m in self.record | self.tombstones);
+        require m in self.files || m in self.heirs(self.tombstones);
         match Family::parent(m) {
             Some(parent) => {
                 require !READS_THE_PARENT_FIRST
@@ -3498,6 +3514,7 @@ impl Family {
             ..self,
             is_asked: true,
             tombstones: self.tombstones | {First} | known,
+            listed: {},
         }
     }
 
@@ -3516,22 +3533,26 @@ impl Family {
     // A pass over all files that are there, until it has stored something. It chooses what comes first.
     action record_sees_one(self) -> Family {
         require !self.is_asked || self.is_done;
-        let m = one_of(self.files);
+        // It goes on with the pass that is on. Another begins only if that one comes to nothing more.
+        let m = one_of(self.files | self.listed);
+        require m in self.listed || !self.leads_on();
         let now = self.pass_sees(m);
-        Self { ..now }
+        let left = if m in self.listed { self.listed } else { self.files - self.record - self.tombstones };
+        Self { ..now, listed: left - {m} }
     }
 
     // A pass over files that are all in the record, or have a tombstone.
     action record_sees_nothing_new(self) -> Family {
         require !self.is_asked || self.is_done;
         require self.files <= self.record | self.tombstones;
-        self
+        let first = self.tombstones | self.heirs(self.tombstones);
+        Self { ..self, tombstones: first | self.heirs(first), listed: {} }
     }
 
     // It ends between the two transactions, and starts again.
     action record_starts_and_removes(self) -> Family {
         let now = self.removes();
-        Self { ..now }
+        Self { ..now, listed: {} }
     }
 
     action record_next(self) -> Family {

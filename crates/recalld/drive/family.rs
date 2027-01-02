@@ -132,6 +132,7 @@ impl Drive for Family {
     }
 
     fn history(&self) -> Json {
-        json!({"is_cut_off":false})
+        // A run starts before the writer has listed any files.
+        json!({"is_cut_off": false, "listed": []})
     }
 }
