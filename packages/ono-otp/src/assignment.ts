@@ -2,7 +2,7 @@
 // or for workers, and then those of each project-defined role that it holds, by name (RFD 0018).
 // Put together here, so onod gets one text and need not know the difference.
 import type { Assignment, Project, Role } from "./contract";
-import { inOrder, ORCHESTRATOR } from "#otp/holders";
+import { inOrder, ORCHESTRATOR, roleText } from "#otp/holders";
 
 // Claude Code takes at most 10,000 characters of hook context. The rest is for the framing
 // and the orchestrator's contract, which onod adds.
@@ -34,7 +34,7 @@ const joinCustom = (base: string, role: string, own: string) => `${base && `${ba
 const roleIn = (roles: readonly string[]): Role => roles.includes(ORCHESTRATOR) ? "orchestrator" : "worker";
 
 const customIn = (project: Texts, roles: readonly string[]) => inOrder(roles).filter(role => role !== ORCHESTRATOR)
-  .map(role => ({ role, own: new Map(Object.entries(project.workerRoles ?? {})).get(role) ?? "" }));
+  .map(role => ({ role, own: roleText(project, role) ?? "" }));
 
 /** Without a text for the role, the shared one as it is. The orchestrator is not told what is for workers. */
 export function instructionsFor(project: Texts, roles: readonly string[]): string {

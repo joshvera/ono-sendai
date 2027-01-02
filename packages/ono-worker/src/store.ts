@@ -35,8 +35,14 @@ const isPair = (value: unknown): value is [unknown, unknown] => Array.isArray(va
 
 type Rows = ReadonlyMap<string, unknown>;
 
+// An empty name is never a role. Only the empty map needs a marker, since no rows means
+// the account has never had roles. Keep each actual definition in its own row.
+const EMPTY_ROLES = "";
+
 /** Every field of State as ordered rows. A list's key is its index, a single value's is empty. */
-function rowsOf(field: unknown): Rows {
+function rowsOf(name: string, field: unknown): Rows {
+  if (name === "roles" && field instanceof Map && !field.size) return new Map([[EMPTY_ROLES, true]]);
+  if (field === undefined) return new Map();
   if (field instanceof Map) return field;
   if (field instanceof Set) return new Map([...field].map(entry => [String(entry), true]));
   if (Array.isArray(field)) return new Map(field.map((entry, index) => [String(index), entry]));
@@ -103,7 +109,9 @@ export class Store {
       found.set(field, entries.set(key, decode(value)));
     }
     // Only commit writes these rows, from a State. A field added to State later starts at its initial value.
-    const state = Object.fromEntries(Object.entries(empty).map(([field, initial]) =>
+    const initialState = found.has("roles") ? { ...empty, roles: new Map() } : empty;
+    found.get("roles")?.delete(EMPTY_ROLES);
+    const state = Object.fromEntries(Object.entries(initialState).map(([field, initial]) =>
       [field, fieldOf(initial, found.get(field) ?? new Map())])) as StoredState;
     const stored = { ...state, sessions: new Map([...state.sessions].map(([id, session]) => [id, current(session)])) };
     const next = upgrade(stored);
@@ -137,7 +145,7 @@ export class Store {
   #write(before: StoredState, next: State): void {
     const old = new Map<string, unknown>(Object.entries(before));
     for (const [field, value] of Object.entries(next)) {
-      if (value !== old.get(field)) this.#writeField(field, rowsOf(old.get(field)), rowsOf(value));
+      if (value !== old.get(field)) this.#writeField(field, rowsOf(field, old.get(field)), rowsOf(field, value));
     }
   }
 
