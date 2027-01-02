@@ -1123,6 +1123,74 @@ impl State {
         }
     }
 
+    // The order matters. Rest first to observe the missing timer. Ask first
+    // to observe the refusal to open the wake that is due immediately.
+    action resting_before_completion(self) -> State {
+        if self.idle == {} {
+            self.reader_rests(R1)
+        } else {
+            any w: Worker {
+                self.completes(w)
+            }
+        }
+    }
+
+    action waking_for_question(self) -> State {
+        if self.waiting == {} {
+            any w: Worker {
+                self.completes_and_asks(w)
+            }
+        } else {
+            self.wake_opens(R1, false)
+        }
+    }
+
+    // The named reader has the older completion. Let the new holder
+    // request its later deadline before the named reader becomes idle.
+    action competing_deadlines(self) -> State {
+        if self.waiting == {} {
+            any w in self.named {
+                self.completes(w)
+            }
+        } else if self.now == 0 {
+            self.time_passes()
+        } else if self.waiting.len() == 1 {
+            any w in {x for x: Worker if !(x in self.named)} {
+                self.completes(w)
+            }
+        } else if self.holder == Some(R1) {
+            self.role_moves(Some(R2))
+        } else if self.idle == {} {
+            self.reader_rests(R2)
+        } else {
+            self.reader_rests(R1)
+        }
+    }
+
+    // Hand the role to a busy reader. Its old alarm still rings at tick
+    // two, while the named reader needs another alarm at tick three.
+    action earlier_alarm(self) -> State {
+        if self.idle == {} {
+            self.reader_rests(R1)
+        } else if self.waiting == {} {
+            any w in {x for x: Worker if !(x in self.named)} {
+                self.completes(w)
+            }
+        } else if self.holder == Some(R1) {
+            self.role_moves(Some(R2))
+        } else if self.now == 0 {
+            self.time_passes()
+        } else if self.waiting.len() == 1 {
+            any w in self.named {
+                self.completes(w)
+            }
+        } else if self.now == 1 {
+            self.time_passes()
+        } else {
+            self.alarm_comes()
+        }
+    }
+
     // ─── Properties ──────────────────────────────────────────────────────────
 
     fn nothing_is_lost(self) -> Bool {
@@ -1622,6 +1690,26 @@ model completions_gather_for_two_readers {
     const HAS_HANDOVERS = true;
 }
 
+model resting_before_completion {
+    ..completions_gather;
+    next = State::resting_before_completion;
+}
+
+model waking_for_question {
+    ..completions_gather;
+    next = State::waking_for_question;
+}
+
+model competing_deadlines {
+    ..completions_gather_for_two_readers;
+    next = State::competing_deadlines;
+}
+
+model earlier_alarm {
+    ..completions_gather_for_two_readers;
+    next = State::earlier_alarm;
+}
+
 // If the holder stays, gets ready again and its answers arrive, everything is told in the end, also what was held.
 model everything_is_told {
     ..repeated_failures_of_two;
@@ -2106,6 +2194,44 @@ test completions_gather_with_reports_for_two_drive {
     args = ["completions_gather_with_reports_for_two"];
 }
 
+// Follow the enabled steps through the decision itself. The broader drives
+// above also probe disabled steps and other orderings.
+test resting_before_completion_drive {
+    ..completions_gather_drive;
+    model = resting_before_completion;
+    seeds = 2;
+    steps = 2;
+    disabled_every = 0;
+    coverage = strict;
+}
+
+test waking_for_question_drive {
+    ..completions_gather_drive;
+    model = waking_for_question;
+    seeds = 2;
+    steps = 2;
+    disabled_every = 0;
+    coverage = strict;
+}
+
+test competing_deadlines_drive {
+    ..completions_gather_for_two_readers_drive;
+    model = competing_deadlines;
+    seeds = 2;
+    steps = 6;
+    disabled_every = 0;
+    coverage = strict;
+}
+
+test earlier_alarm_drive {
+    ..completions_gather_for_two_readers_drive;
+    model = earlier_alarm;
+    seeds = 2;
+    steps = 7;
+    disabled_every = 0;
+    coverage = strict;
+}
+
 // Each of these breaks one rule in the shipped code as it loads (packages/ono-otp/drive/mutations.mjs).
 
 test workers_are_told_one_by_one {
@@ -2293,17 +2419,13 @@ test held_failures_wait_for_other_news {
 }
 
 test every_completion_wakes {
-    ..completions_gather_drive;
-    seeds = 1024;
-    disabled_every = 2;
+    ..resting_before_completion_drive;
     args = ["completions_gather", "every_completion_wakes"];
     expect = diverges;
 }
 
 test a_question_gathers {
-    ..completions_gather_drive;
-    seeds = 1024;
-    disabled_every = 2;
+    ..waking_for_question_drive;
     args = ["completions_gather", "a_question_gathers"];
     expect = refused_enabled;
 }
@@ -2357,18 +2479,14 @@ test a_held_failure_hides_a_young_completion {
 }
 
 test the_last_reader_sets_the_alarm {
-    ..completions_gather_for_two_readers_drive;
-    seeds = 2048;
-    disabled_every = 2;
+    ..competing_deadlines_drive;
     args = ["completions_gather_for_two_readers", "the_last_reader_sets_the_alarm"];
     expect = diverges;
 }
 
 test an_early_alarm_is_the_last {
-    ..completions_gather_drive;
-    seeds = 2048;
-    disabled_every = 2;
-    args = ["completions_gather", "an_early_alarm_is_the_last"];
+    ..earlier_alarm_drive;
+    args = ["completions_gather_for_two_readers", "an_early_alarm_is_the_last"];
     expect = diverges;
 }
 
