@@ -1,0 +1,100 @@
+// RFD 0020 §§4,7,8. Each step projects a fresh fixture and reads the
+// project's timers after a Worker reload. The drive checks names, notes,
+// targets and attempt keys before and after recovery in each step.
+struct Removal {
+    phase: 0..=6,
+    running: 0..=1,
+    waiting: 0..=2,
+    unconfirmed: 0..=1,
+    sound: Bool,
+}
+
+impl Removal {
+    action init() -> Removal {
+        Removal { phase: 0, running: 0, waiting: 0, unconfirmed: 0, sound: true }
+    }
+    action collision(self) -> Removal {
+        require self.phase == 0;
+        Removal { ..self, phase: 1, running: 1 }
+    }
+    action attempted_name(self) -> Removal {
+        require self.phase == 1;
+        Removal { ..self, phase: 2, waiting: 1 }
+    }
+    action latest_attempt(self) -> Removal {
+        require self.phase == 2;
+        Removal { ..self, phase: 3, running: 0, waiting: 0 }
+    }
+    action explicit_own_lead(self) -> Removal {
+        require self.phase == 3;
+        Removal { ..self, phase: 4, running: 1, waiting: 0, unconfirmed: 1 }
+    }
+    action running_origin(self) -> Removal {
+        require self.phase == 4;
+        Removal { ..self, phase: 5, running: 0, waiting: 2, unconfirmed: 0 }
+    }
+    action released_attempt(self) -> Removal {
+        require self.phase == 5;
+        Removal { ..self, phase: 6, waiting: 1 }
+    }
+    action next(self) -> Removal {
+        any {
+            self.collision(), self.attempted_name(), self.latest_attempt(),
+            self.explicit_own_lead(), self.running_origin(), self.released_attempt(),
+        }
+    }
+    fn recovered(self) -> Bool { self.sound }
+}
+
+model lead_timer_removal {
+    init = Removal::init;
+    next = Removal::next;
+    invariants = [Removal::recovered];
+    deadlock = false;
+}
+
+test persisted_timer_removal {
+    model = lead_timer_removal;
+    mode = drive;
+    runtime = node;
+    entry = "drive/lead-timer-removal-driver.mjs";
+    seeds = 1;
+    steps = 6;
+    coverage = strict;
+    expect = ok;
+}
+test timer_removal_ignores_attempt {
+    ..persisted_timer_removal;
+    args = ["ignore_attempted_name"];
+    expect = diverges;
+}
+test timer_removal_uses_retry_clock {
+    ..persisted_timer_removal;
+    args = ["retry_clock"];
+    expect = diverges;
+}
+test timer_removal_loses_running_lead {
+    ..persisted_timer_removal;
+    args = ["implicit_running"];
+    expect = diverges;
+}
+test timer_removal_loses_mail_lead {
+    ..persisted_timer_removal;
+    args = ["implicit_mail"];
+    expect = diverges;
+}
+test timer_removal_sends_own_to_session {
+    ..persisted_timer_removal;
+    args = ["own_to_session"];
+    expect = diverges;
+}
+test timer_removal_loses_former_holder {
+    ..persisted_timer_removal;
+    args = ["lose_session"];
+    expect = diverges;
+}
+test timer_removal_keeps_both_names {
+    ..persisted_timer_removal;
+    args = ["keep_duplicate"];
+    expect = diverges;
+}
