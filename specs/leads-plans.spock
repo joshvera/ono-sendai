@@ -852,3 +852,153 @@ test leads_l1_removal_changes_attempt_tab {
     expect = diverges;
 }
 
+
+// Replay the rollback checks separately so each guarantees an observed contract.
+struct TeamRollback {
+    phase: 0..=5,
+    authority: Bool,
+    newest_attempt: Bool,
+    no_self_signal: Bool,
+    event_union: Bool,
+    compatible_expiry: Bool,
+}
+
+impl TeamRollback {
+    action init() -> TeamRollback {
+        TeamRollback { phase: 0, authority: false, newest_attempt: false, no_self_signal: false, event_union: false, compatible_expiry: false }
+    }
+    action rollback_checks_current_authority(self) -> TeamRollback {
+        require self.phase == 0;
+        TeamRollback { ..self, phase: 1, authority: true }
+    }
+    action rollback_keeps_newest_attempt(self) -> TeamRollback {
+        require self.phase == 1;
+        TeamRollback { ..self, phase: 2, newest_attempt: true }
+    }
+    action rollback_drops_self_signal(self) -> TeamRollback {
+        require self.phase == 2;
+        TeamRollback { ..self, phase: 3, no_self_signal: true }
+    }
+    action rollback_coalesces_supervisions(self) -> TeamRollback {
+        require self.phase == 3;
+        TeamRollback { ..self, phase: 4, event_union: true }
+    }
+    action rollback_preserves_compatible_expiry(self) -> TeamRollback {
+        require self.phase == 4;
+        TeamRollback { ..self, phase: 5, compatible_expiry: true }
+    }
+    action next(self) -> TeamRollback {
+        any {
+            self.rollback_checks_current_authority(),
+            self.rollback_keeps_newest_attempt(),
+            self.rollback_drops_self_signal(),
+            self.rollback_coalesces_supervisions(),
+            self.rollback_preserves_compatible_expiry(),
+        }
+    }
+    fn verified_authority(self) -> Bool { self.phase < 1 || self.authority }
+    fn most_recent_attempt(self) -> Bool { self.phase < 2 || self.newest_attempt }
+    fn only_other_workers_signal(self) -> Bool { self.phase < 3 || self.no_self_signal }
+    fn keeps_future_completions(self) -> Bool { self.phase < 4 || self.event_union }
+    fn expires_only_together(self) -> Bool { self.phase < 5 || self.compatible_expiry }
+}
+
+model team_rollback_l1 {
+    ..applies;
+    symmetry = [];
+    step_properties = [];
+    init = TeamRollback::init;
+    next = TeamRollback::next;
+    invariants = [TeamRollback::verified_authority, TeamRollback::most_recent_attempt,
+        TeamRollback::only_other_workers_signal, TeamRollback::keeps_future_completions, TeamRollback::expires_only_together];
+    deadlock = false;
+}
+
+test leads_l1_rollback {
+    model = team_rollback_l1;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-otp/drive/team-plans-driver.mjs";
+    args = ["rollback"];
+    seeds = 1;
+    steps = 5;
+    coverage = strict;
+    expect = ok;
+}
+
+test leads_l1_rollback_skips_authority {
+    ..leads_l1_rollback;
+    args = ["rollback_skips_authority"];
+    expect = diverges;
+}
+test leads_l1_rollback_orders_by_busy {
+    ..leads_l1_rollback;
+    args = ["rollback_orders_by_busy"];
+    expect = diverges;
+}
+test leads_l1_rollback_keeps_self_signal {
+    ..leads_l1_rollback;
+    args = ["rollback_keeps_self_signal"];
+    expect = diverges;
+}
+test leads_l1_rollback_keeps_split_supervisions {
+    ..leads_l1_rollback;
+    args = ["rollback_keeps_split_supervisions"];
+    expect = diverges;
+}
+test leads_l1_rollback_expires_either_once {
+    ..leads_l1_rollback;
+    args = ["rollback_expires_either_once"];
+    expect = diverges;
+}
+
+// Run the same policy through MCP, viewer and the host WebSocket.
+struct TeamRemovalWorker {
+    phase: 0..=2,
+    token_and_viewer: Bool,
+    verified_tab: Bool,
+}
+
+impl TeamRemovalWorker {
+    action init() -> TeamRemovalWorker {
+        TeamRemovalWorker { phase: 0, token_and_viewer: false, verified_tab: false }
+    }
+    action token_and_viewer(self) -> TeamRemovalWorker {
+        require self.phase == 0;
+        TeamRemovalWorker { ..self, phase: 1, token_and_viewer: true }
+    }
+    action verified_tab(self) -> TeamRemovalWorker {
+        require self.phase == 1;
+        TeamRemovalWorker { ..self, phase: 2, verified_tab: true }
+    }
+    action next(self) -> TeamRemovalWorker { any { self.token_and_viewer(), self.verified_tab() } }
+    fn checks_mcp_authority(self) -> Bool { self.phase < 1 || self.token_and_viewer }
+    fn checks_current_tab(self) -> Bool { self.phase < 2 || self.verified_tab }
+}
+
+model team_removal_worker_l1 {
+    ..applies;
+    symmetry = [];
+    step_properties = [];
+    init = TeamRemovalWorker::init;
+    next = TeamRemovalWorker::next;
+    invariants = [TeamRemovalWorker::checks_mcp_authority, TeamRemovalWorker::checks_current_tab];
+    deadlock = false;
+}
+
+test leads_l1_worker_rollback {
+    model = team_removal_worker_l1;
+    mode = drive;
+    runtime = node;
+    entry = "packages/ono-worker/drive/team-removal.mjs";
+    seeds = 1;
+    steps = 2;
+    coverage = strict;
+    expect = ok;
+}
+
+test leads_l1_worker_missing_wire_route {
+    ..leads_l1_worker_rollback;
+    args = ["missing_wire_route"];
+    expect = diverges;
+}

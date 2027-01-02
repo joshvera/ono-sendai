@@ -217,7 +217,8 @@ export function busy(draft: Draft, key: Unresolved, stillTyping: boolean): Pendi
   const { typingSince = draft.now, refused: _refused, asked: _asked, ...rest } = pending;
   // If nothing was typed, the attempt is as good as new.
   const now: Pending = stillTyping ? { ...rest, typingSince }
-    : { ...rest, startedAt: draft.now, sequence: draft.next.sessions.get(key.session)?.sequence ?? 0, refused: true };
+    : { ...rest, attemptOrder: rest.attemptOrder ?? rest.startedAt, startedAt: draft.now,
+      sequence: draft.next.sessions.get(key.session)?.sequence ?? 0, refused: true };
   draft.next.inFlight = draft.next.inFlight.map(other => other === pending ? now : other);
   if (stillTyping) draft.wakeAt = draft.now + TYPING;
   else if (isWake(now) && now.mail.source.waits) wakes.writeAnew(draft, now);
@@ -247,9 +248,15 @@ export function promptOf(mail: Mail | Sent): (Mail & Sent) | null {
 export function deliver(draft: Draft, mail: Sent, session: string): void {
   let pending = draft.next.inFlight.find(({ key }) => key.message === mail.message && key.session === session);
   if (!pending) {
+    let attemptOrder = draft.now;
+    for (const prior of [...draft.next.inFlight, ...draft.next.unresolved]) {
+      if (prior.key.message === mail.message) {
+        attemptOrder = Math.max(attemptOrder, (prior.attemptOrder ?? prior.startedAt) + 1);
+      }
+    }
     pending = {
-      mail, turn: null, outcome: null, key: { message: mail.message, session, attempt: draft.id("attempt") }, startedAt: draft.now,
-      sequence: draft.next.sessions.get(session)?.sequence ?? 0,
+      mail, turn: null, outcome: null, key: { message: mail.message, session, attempt: draft.id("attempt") },
+      startedAt: draft.now, attemptOrder, sequence: draft.next.sessions.get(session)?.sequence ?? 0,
     };
     draft.next.inFlight = [...draft.next.inFlight, pending];
     // A lost reply, Busy or a human settlement says nothing about a later link.

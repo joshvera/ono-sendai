@@ -213,6 +213,8 @@ export type Sent = Letter & { source: Prompt | Timer | Wake };
 
 type Pending = {
   mail: Sent; key: Unresolved; startedAt: number; turn: string | null; outcome: TurnOutcome | null;
+  // Order among this message's attempts. Busy can reset startedAt without starting a new attempt.
+  attemptOrder?: number;
   // The session's last event when nothing of this attempt was typed yet. Older states do not have it.
   sequence?: number;
   // Since when onod has answered nothing but Busy(typing). It waits as long as the agent works or asks.

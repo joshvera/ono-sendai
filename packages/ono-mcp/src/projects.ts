@@ -141,7 +141,7 @@ export const projectTools = [
   }),
   define({
     name: "projects_team_set",
-    description: "Remove a project's team with team: null and the teamDigest from projects_get. A stale digest requires a new plan. Team creation and changes are disabled.",
+    description: "Remove a project's team with team: null and the teamDigest from projects_get. A stale digest requires a new plan. Removal requires the viewer or the project orchestrator through change_role. Team creation and changes are disabled.",
     family: "projects",
     effect: "write",
     input: object({

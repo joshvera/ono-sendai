@@ -5,15 +5,29 @@ import type { Draft, Refusal } from "#otp/draft";
 import { holderOf, ORCHESTRATOR, storedIn } from "#otp/holders";
 import { workerOf } from "#otp/tabs";
 
-export function checkChange({ before, caller }: Draft, project: string | null, role: string, to: string | null): Refusal {
-  if (caller === "viewer") return undefined;
-  if (caller && typeof caller === "object") {
-    const actor = workerOf(before, caller.tab);
-    if (actor && actor.host === caller.host && !actor.ended) {
-      if (holderOf(before, project, ORCHESTRATOR) === actor.id) return undefined;
-      if (to === null && holderOf(before, project, role) === actor.id) return undefined;
-    }
-  }
+function verifiedActor({ before, caller }: Draft): string | undefined {
+  if (!caller || typeof caller !== "object") return undefined;
+  const actor = workerOf(before, caller.tab);
+  return actor && actor.host === caller.host && !actor.ended ? actor.id : undefined;
+}
+
+function mayOrchestrate({ before, caller }: Draft, project: string | null, actor: string | undefined): boolean {
+  return caller === "viewer" || (actor !== undefined && holderOf(before, project, ORCHESTRATOR) === actor);
+}
+
+export function checkTeamRemoval(draft: Draft, project: string): Refusal {
+  if (mayOrchestrate(draft, project, verifiedActor(draft))) return undefined;
+  return {
+    code: "forbidden",
+    reason: "Only the viewer or this project's orchestrator can remove its team. Agents must use change_role through ono mcp handoff.",
+  };
+}
+
+export function checkChange(draft: Draft, project: string | null, role: string, to: string | null): Refusal {
+  const { before } = draft;
+  const actor = verifiedActor(draft);
+  if (mayOrchestrate(draft, project, actor)) return undefined;
+  if (actor !== undefined && to === null && holderOf(before, project, role) === actor) return undefined;
   return {
     code: "forbidden",
     reason: "Only the viewer or this project's orchestrator can change roles. A holder may give up its own role. Agents must use change_role through ono mcp handoff.",

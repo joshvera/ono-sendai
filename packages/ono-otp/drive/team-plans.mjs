@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { project } from "../src/queries.ts";
-import { Account } from "../test/helpers.mjs";
+import { Account, completed } from "../test/helpers.mjs";
 
 const proposed = { orchestrator: "eng", leads: ["research", "eng"] };
 
@@ -52,6 +52,21 @@ function queue(account, lead, attempted = false) {
     unresolved: account.state.unresolved.map(pending => ({ ...pending, mail: retarget(pending.mail) })) };
   return key;
 }
+
+function supervise(account, worker, links) {
+  const supervisions = new Map(account.state.supervisions);
+  for (const [id, target, options] of links) {
+    supervisions.set(id, { id, worker, target, createdAt: 0, updatedAt: 0, ...options });
+  }
+  account.state = { ...account.state, supervisions };
+}
+
+function linksToOrchestrator(account, worker) {
+  return [...account.state.supervisions.values()].filter(link =>
+    link.worker === worker && link.target.orchestratorOf === account.projectId);
+}
+
+const block = { type: "blocked", record: null, on: "permission" };
 
 export const cases = {
   digest_and_disabled() {
@@ -139,6 +154,117 @@ export const cases = {
       && !account.state.mailbox.some(({ message }) => message === attempt.message)
       && account.status("req") === "unconfirmed"
       && account.sent("deliver").length === 0 };
+  },
+  rollback_checks_current_authority() {
+    const denied = caller => {
+      const account = seeded();
+      account.caller = caller(account);
+      const removal = result(account, snapshot(account).teamDigest);
+      return !removal.ok && removal.unchanged && removal.error?.code === "forbidden";
+    };
+    const allowed = seeded();
+    allowed.caller = { host: "h", tab: allowed.orchestrator };
+    return {
+      token_refused: denied(() => "mcp"),
+      member_refused: denied(account => ({ host: "h", tab: account.worker })),
+      host_refused: denied(account => ({ host: "other", tab: account.orchestrator })),
+      orchestrator_removes: setTeam(allowed, snapshot(allowed).teamDigest)
+        && snapshot(allowed).project.team === undefined,
+    };
+  },
+  rollback_keeps_newest_attempt() {
+    const account = seeded();
+    const next = account.open(account.projectId);
+    queue(account, "research");
+    account.ready(account.worker);
+    const older = account.delivery().key;
+    account.run("projects_role", { projectId: account.projectId, role: "research", session: next });
+    account.ready(next);
+    const newer = account.delivery().key;
+    account.busy(older, "working");
+    const before = account.state.inFlight.find(({ key }) => isDeepStrictEqual(key, older));
+    const removed = setTeam(account, snapshot(account).teamDigest);
+    const queued = account.state.mailbox.find(({ message }) => message === newer.message);
+    const pending = account.state.inFlight.find(({ key }) => isDeepStrictEqual(key, newer));
+    const noResend = account.sent("deliver").length === 0;
+    account.must({ type: "taken", key: newer });
+    return {
+      late_busy_observed: older.message === newer.message && older.session !== newer.session
+        && before?.refused === true && before.startedAt > (pending?.startedAt ?? Infinity),
+      newest_reader: removed && queued?.target.session === next && pending?.mail.target.session === next,
+      newest_key_delivers: noResend && account.status("req") === "delivered",
+    };
+  },
+  rollback_drops_self_signal() {
+    const account = seeded();
+    const { orchestrator, projectId } = account;
+    const other = account.open(projectId);
+    const research = { leadOf: projectId, lead: "research" };
+    supervise(account, orchestrator, [["own-block", research, { on: ["blocked"] }]]);
+    supervise(account, other, [["other-block", research, { on: ["blocked"] }]]);
+    const ownEvent = account.tell(orchestrator, block);
+    const otherEvent = account.tell(other, block);
+    const waiting = event => account.state.mailbox.some(({ source }) => source.eventId === event);
+    const queuedBefore = waiting(ownEvent) && waiting(otherEvent);
+    const removed = setTeam(account, snapshot(account).teamDigest);
+    const dropped = !waiting(ownEvent);
+    const kept = waiting(otherEvent);
+    account.gather();
+    account.ready(orchestrator);
+    const { key } = account.delivery();
+    const wake = account.state.inFlight.find(item => isDeepStrictEqual(item.key, key));
+    return {
+      self_signal_removed: removed && queuedBefore && dropped,
+      only_other_signal_delivered: kept && key.session === orchestrator
+        && wake?.mail.source.events.includes(otherEvent) && !wake.mail.source.events.includes(ownEvent),
+    };
+  },
+  rollback_coalesces_supervisions() {
+    const account = seeded();
+    const { projectId } = account;
+    const worker = account.open(projectId);
+    const legacy = { orchestratorOf: projectId };
+    const [defaultLink] = linksToOrchestrator(account, worker);
+    supervise(account, worker, [
+      ["once-completed", { leadOf: projectId, lead: "research" }, { on: ["completed"], once: true }],
+      [defaultLink.id, legacy, { on: ["blocked"] }],
+    ]);
+    const removed = setTeam(account, snapshot(account).teamDigest);
+    const links = linksToOrchestrator(account, worker);
+    const heard = event => account.state.mailbox.some(({ target, source }) => target.orchestratorOf === projectId
+      && (source.eventId === event || source.lines?.some(({ eventId }) => eventId === event)));
+    const heardBlock = heard(account.tell(worker, block));
+    const first = account.tell(worker, completed("first"));
+    const second = account.tell(worker, completed("second"));
+    return {
+      merged_options: removed && links.length === 1 && links[0].id === defaultLink.id && !links[0].once
+        && isDeepStrictEqual(new Set(links[0].on), new Set(["blocked", "completed"])),
+      still_hears_future_turns: heardBlock && heard(first) && heard(second)
+        && linksToOrchestrator(account, worker).length === 1,
+    };
+  },
+  rollback_preserves_compatible_expiry() {
+    const exercise = on => {
+      const account = seeded();
+      const { projectId } = account;
+      const worker = account.open(projectId);
+      const [existing] = linksToOrchestrator(account, worker);
+      supervise(account, worker, [
+        [existing.id, existing.target, { on, once: true }],
+        ["once-completed", { leadOf: projectId, lead: "research" }, { on: ["completed"], once: true }],
+      ]);
+      if (!setTeam(account, snapshot(account).teamDigest)) throw new Error("rollback refused");
+      const merged = linksToOrchestrator(account, worker);
+      account.tell(worker, completed("after-rollback"));
+      return { merged, remains: linksToOrchestrator(account, worker).length };
+    };
+    const matching = exercise(undefined);
+    const different = exercise(["blocked"]);
+    return {
+      same_turn_expires: matching.merged.length === 1 && matching.merged[0].on === undefined
+        && matching.merged[0].once === true && matching.remains === 0,
+      different_turn_stays: different.merged.length === 1 && !different.merged[0].once && different.remains === 1,
+    };
   },
   role_api_obeys_stored_team() {
     const account = seeded();

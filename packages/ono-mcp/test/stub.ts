@@ -168,7 +168,7 @@ export class Stub implements Otp {
     },
     projects_team_set: args => {
       const updated = transition({ ...empty, projects: this.projects, sessions: this.sessions, revision: this.revision,
-        supervisions: this.supervisions }, { type: "command", command: { name: "projects_team_set", args } },
+        supervisions: this.supervisions }, { type: "command", caller: "viewer", command: { name: "projects_team_set", args } },
         { now: 1, inputId: "team-plan", mailboxLimit: 50 });
       if (!updated.ok) return updated;
       this.revision = updated.value.state.revision;

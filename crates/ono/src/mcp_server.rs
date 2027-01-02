@@ -236,12 +236,12 @@ fn role_tool() -> Value {
             Only the current orchestrator can give a role or hand over. A holder can give up its own \
             custom role. Use projects_role with projectId, role and session (host:id or null), or \
             projects_orchestrate with projectId and session. Use this also when moving or deleting \
-            holders, archiving the project or removing roles. Authority belongs to this tab.",
+            holders, archiving the project, removing roles or removing its team with projects_team_set. Authority belongs to this tab.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "enum": [ProjectsOrchestrate, ProjectsRole, ProjectsMove,
-                    ProjectsCreate, ProjectsUpdate, AgentsDelete]},
+                    ProjectsCreate, ProjectsUpdate, ProjectsTeamSet, AgentsDelete]},
                 "arguments": {"type": "object", "description": "The arguments of the named ono tool."},
             },
             "required": ["name", "arguments"],
@@ -740,6 +740,21 @@ fn answer(tools: Tools, method: &str, params: Value) -> Said {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn change_role_accepts_team_removal() {
+        let tool = role_tool();
+        let names = tool["inputSchema"]["properties"]["name"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(names.contains(&json!("projects_team_set")));
+        let request: ipc::RoleChange = arguments(json!({
+            "name": "projects_team_set",
+            "arguments": { "projectId": "project", "digest": "digest", "team": null }
+        }))
+        .unwrap();
+        assert_eq!(request.name, ipc::RoleTool::ProjectsTeamSet);
+    }
 
     #[test]
     fn eof_withdraws_even_a_call_whose_thread_has_not_woken_up() {

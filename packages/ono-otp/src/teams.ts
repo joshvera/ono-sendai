@@ -1,8 +1,9 @@
 import { isValidRoleName } from "#otp/assignment";
-import type { Commands, Project, TeamPlan } from "./contract";
-import { invalid, notFound, type Draft, type Refusal, type Target } from "#otp/draft";
+import type { Commands, Project, Supervision, TeamPlan } from "./contract";
+import { invalid, notFound, type Draft, type Mail, type Refusal, type Target } from "#otp/draft";
 import { isLead, ORCHESTRATOR, storedFor, storedIn, withRoles } from "#otp/holders";
 import { teamDigest, teamPlan } from "#otp/queries";
+import { checkTeamRemoval } from "#otp/role-changes";
 import { leavesLead, setProject, superviseByRole, tell } from "#otp/roles";
 
 export function checkLead(project: Project, role: string, session: string): Refusal {
@@ -34,6 +35,8 @@ export function setTeam(draft: Draft, args: Commands["projects_team_set"]["args"
     return samePlan(project.team, team) ? undefined : invalid("team", "Team creation and changes are disabled.");
   }
   if (!project.team) return undefined;
+  const denied = checkTeamRemoval(draft, projectId);
+  if (denied) return denied;
   return removeTeam(draft, project, project.team);
 }
 
@@ -44,7 +47,9 @@ function removeTeam(draft: Draft, project: Project, team: NonNullable<Project["t
 
   // Mail can be queued and have an outstanding attempt at the same time. Both copies must keep its reader.
   const attempts = new Map<string, string>();
-  for (const { key } of [...next.inFlight, ...next.unresolved].sort((a, b) => a.startedAt - b.startedAt)) {
+  const outstanding = [...next.inFlight, ...next.unresolved];
+  outstanding.sort((a, b) => (a.attemptOrder ?? a.startedAt) - (b.attemptOrder ?? b.startedAt));
+  for (const { key } of outstanding) {
     attempts.set(key.message, key.session);
   }
   const prompts = [...next.mailbox, ...next.retained.map(({ mail }) => mail)];
@@ -69,16 +74,20 @@ function removeTeam(draft: Draft, project: Project, team: NonNullable<Project["t
     return session === undefined ? retarget(mail) : { ...mail, target: { session } };
   }
 
+  const isRetargetedSelfSignal = ({ target, source }: Mail) => targetsLead(target, id)
+    && source.type === "signal" && source.worker === held.get(ORCHESTRATOR);
+
   const { team: _team, ...legacy } = project;
   const lastOrchestrator = project.lastHolders?.[ORCHESTRATOR] ?? last.get(team.orchestrator);
   const restored = new Map(last);
   if (!held.has(ORCHESTRATOR) && lastOrchestrator !== undefined) restored.set(ORCHESTRATOR, lastOrchestrator);
   setProject(draft, withRoles(legacy, { held, last: restored }));
-  next.mailbox = next.mailbox.map(retargetMail);
+  next.mailbox = next.mailbox.filter(mail => !isRetargetedSelfSignal(mail)).map(retargetMail);
   next.inFlight = next.inFlight.map(pending => ({ ...pending, mail: retargetMail(pending.mail) }));
   next.unresolved = next.unresolved.map(pending => ({ ...pending, mail: retargetMail(pending.mail) }));
-  next.retained = next.retained.map(item => ({ ...item, mail: retargetMail(item.mail) }));
-  next.supervisions = new Map([...next.supervisions].map(([key, link]) => [key, retarget(link)]));
+  next.retained = next.retained.filter(({ mail }) => !isRetargetedSelfSignal(mail))
+    .map(item => ({ ...item, mail: retargetMail(item.mail) }));
+  next.supervisions = retargetSupervisions(next.supervisions, id);
   for (const [session] of next.sessions) leavesLead(draft, session, id);
   for (const lead of Object.keys(team.leads)) {
     const holder = held.get(lead);
@@ -89,3 +98,35 @@ function removeTeam(draft: Draft, project: Project, team: NonNullable<Project["t
   return undefined;
 }
 
+
+function retargetSupervisions(links: ReadonlyMap<string, Supervision>, project: string): ReadonlyMap<string, Supervision> {
+  const result = new Map(links);
+  const byWorker = new Map<string, Supervision[]>();
+  for (const link of links.values()) {
+    if (targetsLead(link.target, project)) {
+      const group = byWorker.get(link.worker) ?? [];
+      group.push(link);
+      byWorker.set(link.worker, group);
+    }
+  }
+  if (!byWorker.size) return links;
+
+  // Keep the orchestrator link's identity and delivery options if it was already there.
+  for (const link of links.values()) {
+    if ("orchestratorOf" in link.target && link.target.orchestratorOf === project) {
+      byWorker.get(link.worker)?.unshift(link);
+    }
+  }
+  for (const group of byWorker.values()) {
+    const [first, ...rest] = group;
+    if (first === undefined) continue;
+    for (const link of rest) result.delete(link.id);
+    const on = group.every(link => link.on !== undefined)
+      ? [...new Set(group.flatMap(link => link.on ?? []))] : undefined;
+    const hearsCompletion = (link: Supervision) => link.on?.includes("completed") ?? true;
+    const once = group.every(link => link.once && hearsCompletion(link) === hearsCompletion(first));
+    const { on: _on, once: _once, ...link } = first;
+    result.set(first.id, { ...link, target: { orchestratorOf: project }, ...(on && { on }), ...(once && { once }) });
+  }
+  return result;
+}
