@@ -1,0 +1,107 @@
+// RFD 0020 §§3–4. Bounded traces of leads-{prompts,moves,attempts,deliveries}
+// at 1f40c21b, each against fresh SQLite storage. Count queued prompt addresses
+// or actual pastes at the tab in question. sound checks intermediate addresses,
+// issued keys, submission status and stops across handover and restart.
+struct Prompts {
+    phase: 0..=8,
+    queued: 0..=3,
+    pasted: 0..=2,
+    sound: Bool,
+}
+
+impl Prompts {
+    action init() -> Prompts { Prompts::empty() }
+    fn empty() -> Prompts { Prompts { phase: 0, queued: 0, pasted: 0, sound: true } }
+    action handover(self) -> Prompts {
+        require self.phase == 0;
+        Prompts { ..Prompts::empty(), phase: 1, pasted: 1 }
+    }
+    action addresses(self) -> Prompts {
+        require self.phase == 1;
+        Prompts { ..Prompts::empty(), phase: 2, queued: 3 }
+    }
+    action immediate(self) -> Prompts {
+        require self.phase == 2;
+        Prompts { ..Prompts::empty(), phase: 3 }
+    }
+    action stale(self) -> Prompts {
+        require self.phase == 3;
+        Prompts { ..Prompts::empty(), phase: 4, pasted: 2 }
+    }
+    action attempts(self) -> Prompts {
+        require self.phase == 4;
+        Prompts { ..Prompts::empty(), phase: 5, pasted: 2 }
+    }
+    action later(self) -> Prompts {
+        require self.phase == 5;
+        Prompts { ..Prompts::empty(), phase: 6, pasted: 1 }
+    }
+    action interrupt(self) -> Prompts {
+        require self.phase == 6;
+        Prompts { ..Prompts::empty(), phase: 7, pasted: 2 }
+    }
+    action legacy(self) -> Prompts {
+        require self.phase == 7;
+        Prompts { ..Prompts::empty(), phase: 8, queued: 2 }
+    }
+    action next(self) -> Prompts {
+        any {
+            self.handover(), self.addresses(), self.immediate(), self.stale(),
+            self.attempts(), self.later(), self.interrupt(), self.legacy(),
+        }
+    }
+    fn addressed(self) -> Bool { self.sound }
+}
+
+model lead_prompts {
+    init = Prompts::init;
+    next = Prompts::next;
+    invariants = [Prompts::addressed];
+    deadlock = false;
+}
+
+test persisted_lead_prompts {
+    model = lead_prompts;
+    mode = drive;
+    runtime = node;
+    entry = "drive/lead-prompts.mjs";
+    seeds = 1;
+    steps = 8;
+    coverage = strict;
+    expect = ok;
+}
+test lead_prompts_session_only {
+    ..persisted_lead_prompts;
+    args = ["session_only"];
+    expect = diverges;
+}
+test lead_prompts_alias {
+    ..persisted_lead_prompts;
+    args = ["alias"];
+    expect = diverges;
+}
+test lead_prompts_name_only {
+    ..persisted_lead_prompts;
+    args = ["name_only"];
+    expect = diverges;
+}
+test lead_prompts_turn_follows {
+    ..persisted_lead_prompts;
+    args = ["turn_follows"];
+    expect = diverges;
+}
+test lead_prompts_stale_clear {
+    ..persisted_lead_prompts;
+    args = ["stale_clear"];
+    expect = diverges;
+}
+test lead_prompts_former_takes {
+    ..persisted_lead_prompts;
+    args = ["former_takes"];
+    expect = diverges;
+}
+test lead_prompts_late_stop {
+    ..persisted_lead_prompts;
+    args = ["late_stop"];
+    expect = diverges;
+}

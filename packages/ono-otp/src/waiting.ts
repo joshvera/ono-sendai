@@ -5,7 +5,7 @@
 // to be taken back when it is over. Only what the role has read is remembered.
 import type { Session, State, WaitsBehind } from "./contract";
 import type { Item } from "#otp/compose";
-import { recipient, without, type Draft, type Queued, type Sent } from "#otp/draft";
+import { addressee, recipient, without, type Draft, type Queued, type Sent, type Target } from "#otp/draft";
 import { isInTurn, tabStatus } from "#otp/queries";
 import { aboutOf, address, turnName, waiting as words } from "#otp/signals";
 
@@ -57,13 +57,18 @@ type Unread = { event: string; reader: string | null; project: string; worker: S
 const open = ({ mailbox, unresolved }: State): readonly Letter[] =>
   promptsIn([...mailbox, ...unresolved.map(({ mail }) => mail)]);
 
-/**
- * The prompts to workers of which their project's role has not read, whether or not they wait behind a turn just now. One to
- * the role is not meant: its reader would hear of itself. An archived project or worker is quiet.
- */
+/** A prompt for another lead is about its current holder. Neither address of the orchestrator reports to itself. */
+export function promptWorker(state: State, target: Target): Session | undefined {
+  if ("session" in target) return state.sessions.get(target.session);
+  if ("orchestratorOf" in target || state.projects.get(target.leadOf)?.team?.orchestrator === target.lead) return undefined;
+  const worker = addressee(state, target);
+  return worker === null ? undefined : state.sessions.get(worker);
+}
+
+/** Unread whether or not the prompt waits behind a turn just now. An archived project or worker is quiet. */
 export function unread(state: State): readonly Unread[] {
   return open(state).flatMap(mail => {
-    const worker = "session" in mail.target ? state.sessions.get(mail.target.session) : undefined;
+    const worker = promptWorker(state, mail.target);
     const project = worker?.assignment.projectId ?? null;
     if (!worker || worker.ended || worker.archived || project === null) return [];
     if (state.projects.get(project)?.archived !== false || state.toldWaits.get(mail.message) === project) return [];

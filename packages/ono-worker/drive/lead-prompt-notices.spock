@@ -1,0 +1,117 @@
+// RFD 0020 §4. Bounded examples of Behind and Clocks at 1f40c21b.
+// Each action counts distinct host delivery attempts on fresh SQLite storage. sound checks
+// deadlines, reader and prompt identity, read credit, and the promotion count.
+struct Notices {
+    phase: 0..=8,
+    deliveries: 0..=2,
+    sound: Bool,
+}
+
+impl Notices {
+    action init() -> Notices { Notices { phase: 0, deliveries: 0, sound: true } }
+    action busy(self) -> Notices {
+        require self.phase == 0;
+        Notices { ..self, phase: 1, deliveries: 1 }
+    }
+    action offline(self) -> Notices {
+        require self.phase == 1;
+        Notices { ..self, phase: 2, deliveries: 1 }
+    }
+    action designated(self) -> Notices {
+        require self.phase == 2;
+        Notices { ..self, phase: 3, deliveries: 0 }
+    }
+    action change_tab(self) -> Notices {
+        require self.phase == 3;
+        Notices { ..self, phase: 4, deliveries: 1 }
+    }
+    action change_turn(self) -> Notices {
+        require self.phase == 4;
+        Notices { ..self, phase: 5, deliveries: 1 }
+    }
+    action promotion(self) -> Notices {
+        require self.phase == 5;
+        Notices { ..self, phase: 6, deliveries: 2 }
+    }
+    // A receipt for the two original alerts settles the direct one. The
+    // successor still gets reported once, on either side of that receipt.
+    action grouped_late(self) -> Notices {
+        require self.phase == 6;
+        Notices { ..self, phase: 7, deliveries: 2 }
+    }
+    action grouped_early(self) -> Notices {
+        require self.phase == 7;
+        Notices { ..self, phase: 8, deliveries: 2 }
+    }
+    action next(self) -> Notices {
+        any {
+            self.busy(), self.offline(), self.designated(),
+            self.change_tab(), self.change_turn(), self.promotion(),
+            self.grouped_late(), self.grouped_early(),
+        }
+    }
+    fn correct(self) -> Bool { self.sound }
+}
+
+model prompt_notices {
+    init = Notices::init;
+    next = Notices::next;
+    invariants = [Notices::correct];
+    deadlock = false;
+}
+
+test persisted_prompt_notices {
+    model = prompt_notices;
+    mode = drive;
+    runtime = node;
+    entry = "drive/lead-prompt-notices-driver.mjs";
+    seeds = 1;
+    steps = 8;
+    coverage = strict;
+    expect = ok;
+}
+test prompt_notices_no_wait {
+    ..persisted_prompt_notices;
+    args = ["no_wait"];
+    expect = diverges;
+}
+test prompt_notices_no_stuck {
+    ..persisted_prompt_notices;
+    args = ["no_stuck"];
+    expect = diverges;
+}
+test prompt_notices_self_report {
+    ..persisted_prompt_notices;
+    args = ["self_report"];
+    expect = diverges;
+}
+test prompt_notices_old_tab {
+    ..persisted_prompt_notices;
+    args = ["old_tab"];
+    expect = diverges;
+}
+test prompt_notices_old_alert {
+    ..persisted_prompt_notices;
+    args = ["old_alert"];
+    expect = diverges;
+}
+test prompt_notices_alias_only {
+    ..persisted_prompt_notices;
+    args = ["alias_only"];
+    expect = diverges;
+}
+test prompt_notices_all_leads {
+    ..persisted_prompt_notices;
+    args = ["all_leads"];
+    expect = diverges;
+}
+test prompt_notices_foreign {
+    ..persisted_prompt_notices;
+    args = ["foreign"];
+    expect = diverges;
+}
+test prompt_notices_reused_event {
+    ..persisted_prompt_notices;
+    args = ["reused_event"];
+    expect = diverges;
+}
