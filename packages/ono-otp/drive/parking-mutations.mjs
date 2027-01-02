@@ -40,7 +40,7 @@ export const parkingRules = {
   a_park_ends_the_supervisions: ["parking", 'draft.session(id, { compute: "parked",', 'draft.next.supervisions = new Map([...draft.next.supervisions].filter(([, s]) => s.worker !== id)); draft.session(id, { compute: "parked",'],
   a_change_during_a_park_is_kept_back: ["draft", 'if (session.ended || session.compute === "parked")', 'if (session.ended || session.compute === "parking" || session.compute === "parked")'],
   a_change_during_a_resume_is_kept_back: ["draft", 'if (session.ended || session.compute === "parked")', 'if (session.ended || session.compute === "resuming" || session.compute === "parked")'],
-  a_new_tab_has_no_assignment: ["parking", 'draft.send(id, { type: "assign", session: id, assignment });', ""],
+  a_new_tab_has_no_assignment: ["parking", "draft.send(id, draft.assignmentEffect(id, assignment));", ""],
   a_tab_that_never_was_is_resumed: ["host", "dropTab(draft, worker, session);", ""],
   // Carry the whole proof of completion across the change of tabs.
   a_woken_worker_is_parked_again: ["tabs", "...kept, tabs:", "...kept, lastTurn: old.lastTurn, done: old.done && { ...old.done, through: 0 }, tabs:"],
@@ -80,7 +80,8 @@ export const parkingRules = {
   a_failed_resume_erases_the_worker: ["host", "parking.failed(draft, target, request, result.reason);", "neverThere(draft, worker);"],
   no_answer_to_an_old_event: ["tabs", 'return [{ type: "ack_event", session: input.event.session, id: input.event.id }];', "return [];"],
   holds_name_the_worker: ["tabs", "holds: all(input.holds, keyed)", "holds: input.holds"],
-  replay_opens_another_tab: ["host", "understands(host, command.command)) draft.effects.push(command);", 'understands(host, command.command)) draft.effects.push({ ...command, session: _worker ?? command.session });'],
+  replay_opens_another_tab: ["host", "if (pending.host === host.id) replay(draft, pending);",
+    "if (pending.host === host.id) replay(draft, { ...pending, session: pending.worker ?? pending.session });"],
 };
 
 const reopensLast = [
