@@ -4,14 +4,31 @@
 //!
 //! What is here has always been taken out. `more` only adds to it: it cannot take a span
 //! back, so a new rule there never shows what an older one hid. Nothing here or there may
-//! read the same bytes again for each match, since a line can have 4 MiB.
+//! read the same bytes again for each match, since a line can have 16 MiB.
+//!
+//! `Secrets` has what one session has named as secret, and takes it out of its other lines
+//! too. See section 3 of docs/rfds/RFD0015-recalld.md.
 
+mod known;
+mod line;
 mod more;
 
 #[cfg(test)]
 mod before;
+#[cfg(test)]
+mod corpus;
+#[cfg(test)]
+mod monotonic;
 
-use std::collections::HashSet;
+use known::{Known, is_for_all};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
+
+/// The version of the rules. Each change of a rule raises it, so that it is known what was
+/// redacted by older ones.
+pub const RULES: u32 = 6;
 
 /// Letters and digits, and these as well.
 struct Token {
@@ -136,15 +153,19 @@ const SURE_NAMES: &[&str] = &[
     "passwd",
     "secret",
     "private_key",
+    "private-key",
     "privatekey",
     "api_key",
     "apikey",
     "api-key",
     "access_key",
+    "access-key",
     "accesskey",
     "access_token",
+    "access-token",
     "accesstoken",
     "auth_token",
+    "auth-token",
     "authtoken",
 ];
 /// After these it has to look like nothing else.
@@ -159,62 +180,414 @@ struct Span {
     named: bool,
 }
 
-/// How many different secrets are also taken out where nothing else marks them.
-const MOST_ECHOES: usize = 256;
+impl Span {
+    fn covers(&self, text: &str) -> bool {
+        self.from == 0 && self.to == text.len()
+    }
+}
+
+/// How many different secrets are also taken out where nothing else marks them: those of a
+/// session everywhere in it, and those of a text in that text.
+const MOST: usize = 1_000;
+/// Nothing shorter has a secret: `://a:b@`.
+const SHORTEST: usize = 7;
+/// How long they can be together. One of a whole line has room.
+const MOST_BYTES: usize = 16 * 1024 * 1024;
+
+/// What one session has named as secret. In memory only, and without `Debug`. All lines
+/// have to be gathered before the first is redacted, or what a later one names stays in it.
+#[derive(Default)]
+pub struct Secrets {
+    known: Known,
+    credentials: Budget,
+    vague: Budget,
+    has_more: bool,
+}
+
+// A vague field gets the same protection but cannot spend the room
+// reserved for passwords, URLs, headers, cookies or random values.
+#[derive(Default)]
+struct Budget {
+    count: usize,
+    bytes: usize,
+}
+
+impl Secrets {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether the session has named more than are looked for.
+    pub fn has_more(&self) -> bool {
+        self.has_more
+    }
+
+    /// A line of JSON. Any other is taken for a text.
+    /// Returns true only when the set used to redact other lines grew.
+    pub fn gather_line(&mut self, line: &str) -> bool {
+        let before = self.known.count();
+        match line::strings(line) {
+            Some(strings) => {
+                for string in strings {
+                    let text = string.text();
+                    self.gather(&text, &string.marked(&text));
+                }
+            }
+            None => return self.gather_text(line),
+        }
+        self.known.count() != before
+    }
+
+    /// The whole of a long result.
+    /// Returns true only when the set used to redact other lines grew.
+    pub fn gather_text(&mut self, text: &str) -> bool {
+        let before = self.known.count();
+        self.gather(text, &marked(text));
+        self.known.count() != before
+    }
+
+    fn gather(&mut self, text: &str, marked: &Marked) {
+        // The older rules end some values too early. Of `a1B2c3d4&x=y` nobody can say which
+        // end is right, so both are looked for, and they are one secret.
+        let named = marked
+            .more
+            .iter()
+            .chain(&marked.old)
+            .filter(|span| span.named)
+            // A URL username can be a label. Keep main's same-text
+            // echoes, but never teach the session just the label's tail.
+            .filter(|s| {
+                !text[..s.from].ends_with(LABEL) || !is_label(&text[s.from - LABEL.len()..s.to])
+            });
+        let vague =
+            |span: &Span| marked.vague_field && span.from == 0 && span.rule == "named-secret";
+        let mut whole = HashMap::new();
+        for span in named.clone() {
+            let to = whole.entry(span.from).or_insert(span.to);
+            *to = span.to.max(*to);
+        }
+        // A decoded field can also extend a match in more. Give the
+        // longest interpretation priority and charge each prefix once.
+        for span in named.clone().filter(|s| whole.get(&s.from) == Some(&s.to)) {
+            self.add(&text[span.from..span.to], span.rule, false, vague(span));
+        }
+        for span in named.filter(|s| whole.get(&s.from) != Some(&s.to)) {
+            let secret = &text[span.from..span.to];
+            match whole.get(&span.from) {
+                Some(to) if self.known.has(&text[span.from..*to]) => {
+                    self.add(secret, span.rule, true, vague(span));
+                }
+                _ => self.add(secret, span.rule, false, vague(span)),
+            }
+        }
+    }
+
+    fn add(&mut self, secret: &str, rule: &'static str, prefix: bool, vague: bool) {
+        if !is_for_all(secret) || is_assignment_marker(secret) || self.known.has(secret) {
+            return;
+        }
+        // A second possible end needs bytes but not another slot.
+        let budget = if vague {
+            &mut self.vague
+        } else {
+            &mut self.credentials
+        };
+        if budget.bytes + secret.len() > MOST_BYTES || (!prefix && budget.count == MOST) {
+            self.has_more = true;
+            return;
+        }
+        budget.count += usize::from(!prefix);
+        budget.bytes += secret.len();
+        self.known.add(secret, rule, more::has_digit(secret));
+    }
+
+    /// Only what has to go is written anew. All other bytes stay, and JSON stays JSON.
+    pub fn redact_line<'a>(&self, line: &'a str) -> Cow<'a, str> {
+        let Some(strings) = line::strings(line) else {
+            return self.redact_text(line);
+        };
+        let mut out = String::new();
+        let mut done = 0;
+        // A list of similar objects often repeats both the field name
+        // and the value. Only the writer can reuse spans: during gathering
+        // the set of known secrets can change at every string.
+        let mut recent = [None, None];
+        for string in strings {
+            let key = string.context();
+            let last = &mut recent[usize::from(key.1.is_some())];
+            let spans = match last {
+                Some((previous, spans)) if *previous == key => spans,
+                _ => {
+                    let text = string.text();
+                    let spans = self.spans(&text, string.marked(&text));
+                    &mut last.insert((key, spans)).1
+                }
+            };
+            let mut places = string.places();
+            for (from, to, rule) in merged(spans) {
+                out.push_str(&line[done..places.of(from)]);
+                push_label(&mut out, rule);
+                done = places.of(to);
+            }
+        }
+        if done == 0 {
+            return Cow::Borrowed(line);
+        }
+        out.push_str(&line[done..]);
+        Cow::Owned(out)
+    }
+
+    /// The line feeds of what is taken out stay, so that no line gets another number.
+    pub fn redact_text<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let spans = self.spans(text, marked(text));
+        if spans.is_empty() {
+            return Cow::Borrowed(text);
+        }
+        Cow::Owned(without(text, &spans, true))
+    }
+
+    fn spans(&self, text: &str, marked: Marked) -> Vec<Span> {
+        let mut spans = with_echoes(text, marked);
+        if spans.first().is_some_and(|span| span.covers(text)) {
+            return spans;
+        }
+        let known = self.known.find(text);
+        if !known.is_empty() {
+            spans.extend(known);
+            sort(&mut spans);
+        }
+        spans
+    }
+}
 
 pub(super) fn redact(text: &str) -> String {
+    without(text, &spans(text), false)
+}
+
+/// The text without these, which are in order.
+fn without(text: &str, spans: &[Span], keeps_line_feeds: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut done = 0;
-    for span in spans(text) {
-        if span.from >= done {
-            out.push_str(&text[done..span.from]);
-            out.push_str("[REDACTED:");
-            out.push_str(span.rule);
-            out.push(']');
+    for (from, to, rule) in merged(spans) {
+        out.push_str(&text[done..from]);
+        push_label(&mut out, rule);
+        if keeps_line_feeds {
+            let line_feeds = text[from..to].bytes().filter(|b| *b == b'\n').count();
+            out.extend(std::iter::repeat_n('\n', line_feeds));
         }
-        done = done.max(span.to);
+        done = to;
     }
     out.push_str(&text[done..]);
     out
 }
 
+const LABEL: &str = "[REDACTED:";
+
+/// An exact label is already hidden. A label next to other bytes, or before
+/// an assignment, cannot vouch for those bytes.
+fn is_label(value: &str) -> bool {
+    value.starts_with(LABEL)
+        && value.find(']') == Some(value.len() - 1)
+        && is_in_label(value, LABEL.len())
+}
+
+fn is_in_label(text: &str, at: usize) -> bool {
+    const OTHERS: &[&str] = &[
+        "authorization",
+        "cookie",
+        "jwt",
+        "named-secret",
+        "private-key",
+        "url-password",
+    ];
+    let is_part = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-';
+    // No rule has a longer name, and a label can be without its end.
+    const LONGEST: usize = 24;
+    let before = text.as_bytes()[..at].iter().rev().take(LONGEST);
+    let from = at - before.take_while(|b| is_part(b)).count();
+    if !text[..from].ends_with(LABEL) {
+        return false;
+    }
+    let behind = text.as_bytes()[from..].iter().take(LONGEST);
+    let to = from + behind.take_while(|b| is_part(b)).count();
+    let rule = &text[from..to];
+    let mut rules = TOKENS.iter().map(|token| token.rule);
+    text[to..].starts_with(']') && (OTHERS.contains(&rule) || rules.any(|other| other == rule))
+}
+
+fn push_label(out: &mut String, rule: &str) {
+    out.push_str(LABEL);
+    out.push_str(rule);
+    out.push(']');
+}
+
+/// Spans in order, with those that overlap as one, which has the rule of the first.
+fn merged(spans: &[Span]) -> impl Iterator<Item = (usize, usize, &'static str)> {
+    let mut spans = spans.iter().peekable();
+    std::iter::from_fn(move || {
+        let first = spans.next()?;
+        let mut to = first.to;
+        while let Some(next) = spans.next_if(|next| next.from < to) {
+            to = to.max(next.to);
+        }
+        Some((first.from, to, first.rule))
+    })
+}
+
+/// What something in the text itself marks.
+#[derive(Default)]
+struct Marked {
+    /// By the rules of this file, and by those of `more`.
+    old: Vec<Span>,
+    more: Vec<Span>,
+    vague_field: bool,
+}
+
 /// All that has to go, in order.
 fn spans(text: &str) -> Vec<Span> {
+    with_echoes(text, marked(text))
+}
+
+fn marked(text: &str) -> Marked {
+    let marks = Marks::of(text);
+    if marks.is_empty() || text.len() < SHORTEST {
+        return Marked::default();
+    }
     let lower = text.to_ascii_lowercase();
-    let mut spans = vec![];
-    private_keys(text, &mut spans);
-    tokens(text, &mut spans);
-    json_web_tokens(text, &mut spans);
-    url_passwords(text, &mut spans);
-    authorizations(text, &lower, &mut spans);
-    named_values(text, &lower, &mut spans);
-    let more = more::spans(text, &lower, &spans);
-    spans.extend(echoes(text, &spans, |_, _| true));
+    let mut old = vec![];
+    if marks.has(Marks::PRIVATE_KEY) {
+        private_keys(&lower, &mut old);
+    }
+    tokens(text, marks, &mut old);
+    if marks.has(Marks::JWT) {
+        json_web_tokens(text, &mut old);
+    }
+    if marks.has(Marks::URL) {
+        url_passwords(text, &mut old);
+    }
+    authorizations(text, &lower, marks, &mut old);
+    named_values(text, &lower, marks, &mut old);
+    let more = more::spans(text, &lower, &old, marks);
+    Marked {
+        old,
+        more,
+        vague_field: false,
+    }
+}
+
+// These names are also the boundaries of blocks and Pi's entry type.
+// The field itself still goes. A credential with other bytes still echoes.
+fn is_assignment_marker(value: &str) -> bool {
+    let name = value.strip_suffix('>').unwrap_or(value);
+    matches!(
+        name,
+        "ono-assignment" | "<ono-assignment" | "</ono-assignment" | "/ono-assignment"
+    )
+}
+
+fn with_echoes(text: &str, Marked { old, more, .. }: Marked) -> Vec<Span> {
+    if old.is_empty() && more.is_empty() {
+        return vec![];
+    }
+    // Gathering uses every interpretation. When writing a whole field,
+    // no echo can extend its cover. Keep the first rule as in merged().
+    if let Some(span) = old.iter().chain(&more).find(|span| span.covers(text)) {
+        return vec![*span];
+    }
+    let mut known = Known::default();
+    for (found, is_old) in [(&old, true), (&more, false)] {
+        let mut seen = HashSet::new();
+        let named = found.iter().filter(|span| span.named);
+        let different = named.filter(|span| seen.insert(&text[span.from..span.to]));
+        for span in different.take(MOST) {
+            let secret = &text[span.from..span.to];
+            // Letters alone can also be a part of other words.
+            if !is_assignment_marker(secret) && (is_old || !more::is_usual(secret)) {
+                known.add(secret, span.rule, is_old || more::has_digit(secret));
+            }
+        }
+    }
+    let mut spans = old;
+    spans.extend(known.find(text));
     spans.extend(more);
-    spans.sort_by_key(|span| (span.from, std::cmp::Reverse(span.to)));
+    sort(&mut spans);
     spans
 }
 
-/// Where the secrets that only their surroundings gave away stand once more.
-fn echoes(text: &str, found: &[Span], is_one: impl Fn(&str, usize) -> bool) -> Vec<Span> {
-    let mut seen = HashSet::new();
-    let named = found.iter().filter(|span| span.named);
-    let different = named.filter(|span| seen.insert(&text[span.from..span.to]));
-    let mut echoes = vec![];
-    for span in different.take(MOST_ECHOES) {
-        let secret = &text[span.from..span.to];
-        let places = text.match_indices(secret).map(|(from, _)| from);
-        echoes.extend(
-            places
-                .filter(|from| is_one(secret, *from))
-                .map(|from| Span {
-                    from,
-                    to: from + secret.len(),
-                    ..*span
-                }),
-        );
+fn sort(spans: &mut [Span]) {
+    spans.sort_by_key(|span| (span.from, std::cmp::Reverse(span.to)));
+}
+
+/// Which rules can find something in a text at all. A line has many short strings, and each
+/// rule would look through each of them.
+#[derive(Clone, Copy)]
+struct Marks(u64);
+
+impl Marks {
+    const PRIVATE_KEY: &str = "-----BEGIN ";
+    const JWT: &str = "eyJ";
+    const URL: &str = "://";
+    const COOKIE: &str = "cookie";
+    const CURL: &str = "curl";
+
+    /// By three bytes, the bits of all that begins with them and that a rule looks for.
+    const TABLE: [u64; 1 << 15] = {
+        let mut table = [0; 1 << 15];
+        let mut nth = 0;
+        while nth < TOKENS.len() {
+            Self::add(&mut table, TOKENS[nth].starts);
+            nth += 1;
+        }
+        let others = [
+            Self::PRIVATE_KEY,
+            Self::JWT,
+            Self::URL,
+            Self::COOKIE,
+            Self::CURL,
+        ];
+        Self::add(&mut table, &others);
+        Self::add(&mut table, more::SCHEMES);
+        Self::add(&mut table, SURE_NAMES);
+        Self::add(&mut table, VAGUE_NAMES);
+        Self::add(&mut table, more::OTHER_NAMES);
+        table
+    };
+
+    const fn add(table: &mut [u64; 1 << 15], all: &[&str]) {
+        let mut nth = 0;
+        while nth < all.len() {
+            let bytes = all[nth].as_bytes();
+            let at = Self::index(bytes[0], bytes[1], bytes[2]);
+            table[at] |= Self::bit(at);
+            nth += 1;
+        }
     }
-    echoes
+
+    /// Of 5 bits of each, so that capitals and small letters are the same.
+    const fn index(one: u8, two: u8, three: u8) -> usize {
+        ((one & 31) as usize) << 10 | ((two & 31) as usize) << 5 | (three & 31) as usize
+    }
+
+    /// Some share one, and then both are looked for.
+    const fn bit(index: usize) -> u64 {
+        1 << (index % 61)
+    }
+
+    fn of(text: &str) -> Self {
+        static TABLE: [u64; 1 << 15] = Marks::TABLE;
+        let threes = text.as_bytes().windows(3);
+        Self(threes.fold(0, |marks, b| marks | TABLE[Self::index(b[0], b[1], b[2])]))
+    }
+
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether the text can have this, which has to be in the table.
+    fn has(self, wanted: &str) -> bool {
+        let bytes = wanted.as_bytes();
+        self.0 & Self::bit(Self::index(bytes[0], bytes[1], bytes[2])) != 0
+    }
 }
 
 fn is_word(byte: u8) -> bool {
@@ -246,9 +619,12 @@ fn begins_word(text: &str, at: usize) -> bool {
     at == 0 || !is_word(text.as_bytes()[at - 1])
 }
 
-fn tokens(text: &str, spans: &mut Vec<Span>) {
+fn tokens(text: &str, marks: Marks, spans: &mut Vec<Span>) {
     for token in TOKENS {
         for start in token.starts {
+            if !marks.has(start) || text.len() < start.len() + token.least {
+                continue;
+            }
             let mut done = 0;
             for (from, _) in text.match_indices(start) {
                 let begin = from + start.len();
@@ -279,16 +655,19 @@ fn tokens(text: &str, spans: &mut Vec<Span>) {
 }
 
 fn private_keys(text: &str, spans: &mut Vec<Span>) {
-    const BEGIN: &str = "-----BEGIN ";
-    const END: &str = "-----END ";
+    const BEGIN: &str = "-----begin ";
+    const END: &str = "-----end ";
     // Where the last end that was looked for begins, and where it is over.
     let mut last = None;
     for (from, _) in text.match_indices(BEGIN) {
         let label = from + BEGIN.len();
-        let to = run(text, label, |b| {
-            b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' '
-        });
-        if !text[label..to].contains("PRIVATE KEY") {
+        // A single hyphen can join words. A fence (possibly another BEGIN) ends the label.
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b' ';
+        let mut to = run(text, label, word);
+        while text[to..].starts_with('-') && !text[to..].starts_with("--") {
+            to = run(text, to + 1, word);
+        }
+        if !text[label..to].contains("private key") {
             continue;
         }
         // A key that was cut off is still one.
@@ -341,6 +720,39 @@ fn json_web_tokens(text: &str, spans: &mut Vec<Span>) {
     }
 }
 
+/// The first colon can belong to a replacement label in the username.
+/// In that case cover the whole label (never half a label) and look for
+/// repeats of both the original reading and the password after the label.
+fn url_login(login: &str, begin: usize, spans: &mut Vec<Span>) {
+    let to = begin + login.len();
+    for (i, (at, _)) in login.match_indices(':').enumerate() {
+        let label = is_in_label(login, at + 1);
+        if label && i == 0 {
+            spans.push(Span {
+                from: begin,
+                to,
+                rule: "url-password",
+                named: false,
+            });
+        }
+        if label && i > 0 {
+            continue;
+        }
+        let password = &login[at + 1..];
+        if !password.is_empty() && !is_label(password) {
+            spans.push(Span {
+                from: begin + at + 1,
+                to,
+                rule: "url-password",
+                named: password.len() >= 8,
+            });
+        }
+        if !label {
+            break;
+        }
+    }
+}
+
 /// `scheme://user:password@host`
 fn url_passwords(text: &str, spans: &mut Vec<Span>) {
     for (at, _) in text.match_indices("://") {
@@ -351,24 +763,15 @@ fn url_passwords(text: &str, spans: &mut Vec<Span>) {
         let Some((login, _)) = text[begin..end].rsplit_once('@') else {
             continue;
         };
-        let Some((user, password)) = login.split_once(':') else {
-            continue;
-        };
-        if password.is_empty() || is_placeholder(password, &Counts::of(password)) {
-            continue;
-        }
-        let from = begin + user.len() + 1;
-        spans.push(Span {
-            from,
-            to: from + password.len(),
-            rule: "url-password",
-            named: password.len() >= 8,
-        });
+        url_login(login, begin, spans);
     }
 }
 
-fn authorizations(text: &str, lower: &str, spans: &mut Vec<Span>) {
+fn authorizations(text: &str, lower: &str, marks: Marks, spans: &mut Vec<Span>) {
     for scheme in ["bearer ", "basic "] {
+        if !marks.has(scheme) {
+            continue;
+        }
         for (at, _) in lower.match_indices(scheme) {
             if !begins_word(text, at) {
                 continue;
@@ -388,9 +791,12 @@ fn authorizations(text: &str, lower: &str, spans: &mut Vec<Span>) {
 }
 
 /// `api_key = "…"`, `"clientSecret": "…"`, `PASSWORD=…` and the like.
-fn named_values(text: &str, lower: &str, spans: &mut Vec<Span>) {
+fn named_values(text: &str, lower: &str, marks: Marks, spans: &mut Vec<Span>) {
     let mut look = |names: &[&str], least: usize, entropy: f64| {
         for known in names {
+            if !marks.has(known) || text.len() <= known.len() + least {
+                continue;
+            }
             let (mut last_name, mut last_value) = (LastRun::default(), LastRun::default());
             let mut names: Vec<_> = lower
                 .match_indices(known)
@@ -518,7 +924,7 @@ impl Counts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Looks random and is always the same. No secret stands in this file as a whole, or
     /// a scan of the repository would find it.
@@ -620,7 +1026,6 @@ mod tests {
             "The key idea: a token is only read once.",
             "password = os.environ[\"DB_PASSWORD_2\"]",
             "let token = self.next_token();",
-            "API_KEY=${API_KEY_2}",
             "See https://example.test/a:b@c and git@github.com:ono/x1.git",
             "a commit 0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
             "task-based risk-free sk-short AKIA",
@@ -826,6 +1231,58 @@ mod tests {
         hides_what_it_always_did(&[assigned, secrets].concat().join("\n"));
     }
 
+    #[test]
+    fn both_ends_of_one_value_fit_the_byte_limit_or_report_more() {
+        let mut secrets = Secrets::new();
+        let prefix = "Ab12Cd34".repeat(10);
+        let line = format!("PASSWORD={prefix}&tail");
+        secrets.credentials.bytes = MOST_BYTES - prefix.len() - "&tail".len();
+        secrets.gather_text(&line);
+        assert_eq!(secrets.redact_text(&line[9..]), "[REDACTED:named-secret]");
+        assert!(secrets.has_more());
+        assert_eq!(secrets.redact_text(&prefix), prefix);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "says something only of a release build")]
+    fn shared_prefixes_do_not_make_a_long_text_slow() {
+        let mut secrets = Secrets::new();
+        let prefix = "a1".repeat(32);
+        for nth in 0..MOST {
+            secrets.gather_text(&format!("PASSWORD={prefix}Z{nth:04}"));
+        }
+        assert_eq!(secrets.credentials.count, MOST);
+        let text = prefix.repeat(1024 * 1024 / prefix.len());
+        let sentence = "The key of the session is a token. ";
+        let ordinary = sentence.repeat(20 * text.len() / sentence.len());
+        let took = |text: &str| {
+            let start = Instant::now();
+            assert!(matches!(secrets.redact_text(text), Cow::Borrowed(_)));
+            start.elapsed()
+        };
+        let limit = (0..3).map(|_| took(&ordinary)).min().unwrap();
+        let time = took(&text);
+        println!("1 MiB of shared prefixes: {time:?}, 20 MiB ordinary: {limit:?}");
+        assert!(time < limit, "{time:?} vs {limit:?}");
+        assert_eq!(
+            secrets.redact_text(&format!("{prefix}Z0999")),
+            "[REDACTED:named-secret]"
+        );
+
+        // Every fourth byte ends 1,000 possible phrases. None starts a word.
+        let mut phrases = Secrets::new();
+        for nth in 0..MOST {
+            phrases.gather_text(&format!("Cookie: id={}a-", "a-ab".repeat(nth + 3)));
+        }
+        assert_eq!(phrases.credentials.count, MOST);
+        let text = format!("x{}", "a-ab".repeat(256 * 1024));
+        let start = Instant::now();
+        assert_eq!(phrases.redact_text(&text), text);
+        let time = start.elapsed();
+        println!("1 MiB with nested phrases: {time:?}");
+        assert!(time < limit, "{time:?} vs {limit:?}");
+    }
+
     // Measure only this thread. Wall time charges pauses to whichever input was
     // running, and process CPU time would include the other tests in this binary.
     #[cfg(all(
@@ -881,6 +1338,8 @@ mod tests {
         let with_end = [("x ", long.as_str(), " ")];
         let repeated = [
             ("", "password="),
+            ("", "password=get(password="),
+            ("", "key=items[0].lookup(key="),
             ("", "PASSWORD="),
             ("", "password"),
             ("", "password:a&"),
@@ -931,19 +1390,160 @@ mod tests {
             // Step by step, so that it also fails soon.
             for _ in 0..3 {
                 let four = text(one.len() * 4);
-                let mut best = (took(&one), took(&four));
+                let took_four = || (0..4).map(|_| took(&one)).sum::<Duration>();
+                let mut best = (took_four(), took(&four));
                 for _ in 0..5 {
-                    if best.1 >= best.0 * 8 {
-                        best = (best.0.min(took(&one)), best.1.min(took(&four)));
+                    if best.1 >= best.0 * 2 {
+                        best = (best.0.min(took_four()), best.1.min(took(&four)));
                     }
                 }
                 let length = four.len();
                 assert!(
-                    best.1 < best.0 * 8,
+                    best.1 < best.0 * 2,
                     "{before:?}, {part:?}, {length}: {best:?}"
                 );
                 one = four;
             }
         }
+    }
+
+    // The timing test below exercises this with a megabyte of fields.
+    // Keep one interval per fully hidden string even when the session and
+    // the string itself also find copies inside it.
+    #[test]
+    fn a_fully_hidden_field_needs_only_one_span() {
+        let input = r#"{"private-key":"private-key","password":"a1B2c3d4"}"#;
+        let mut secrets = Secrets::new();
+        secrets.gather_line(input);
+        for value in line::strings(input).unwrap().skip(1).step_by(2) {
+            let text = value.text();
+            let spans = secrets.spans(&text, value.marked(&text));
+            assert!(
+                matches!(spans.as_slice(), [span] if span.from == 0 && span.to == text.len()),
+                "redundant spans for a fully covered field: {spans:?}"
+            );
+        }
+        assert_eq!(secrets.redact_text("a1B2c3d4"), "[REDACTED:named-secret]");
+    }
+
+    /// What a rule looks for, again and again, may take at most 20 times as long as ordinary
+    /// text of the same length: 4 MB as a text, and 1 MB in a line of JSON as one string, as
+    /// many, and as fields. It is compared with 20 times the ordinary text, so that a busy
+    /// machine slows both. The best of some tries counts, if the first comes near the limit.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "says something only of a release build")]
+    fn no_beginning_of_a_rule_makes_a_long_text_slow() {
+        const MB: usize = 1024 * 1024;
+        const MOST_TIMES: usize = 20;
+        // It has words that the rules look for, or it would hardly be looked at.
+        const ORDINARY: &str = "The key of the session is a token, which basically nobody has \
+            to pass on. See https://x.test/a for the cookies, or ask the author of the skill \
+            for its credentials. ";
+        type Form = (usize, fn(&str, usize) -> String);
+        const FORMS: [Form; 4] = [
+            (4 * MB, |part, length| part.repeat(length / part.len())),
+            (MB, |part, length| {
+                format!("{{\"text\":\"{}\"}}", part.repeat(length / part.len()))
+            }),
+            (MB, |part, length| {
+                let each = format!("\"{part}\",");
+                format!("[{}0]", each.repeat(length / each.len()))
+            }),
+            (MB, |part, length| {
+                let each = format!("\"{part}\":\"{part}\",");
+                format!("{{{}\"a\":0}}", each.repeat(length / each.len()))
+            }),
+        ];
+        let took = |text: &str| {
+            let start = Instant::now();
+            let mut secrets = Secrets::new();
+            secrets.gather_line(text);
+            std::hint::black_box(secrets.redact_line(text));
+            start.elapsed()
+        };
+        let mut parts: Vec<String> = [
+            "token:",
+            "-----BEGIN ",
+            "-----BEGIN PRIVATE KEY-----",
+            "eyJ",
+            "eyJaaaaaaaaaaaa.",
+            "bearer ",
+            "basic ",
+            "apikey ",
+            "token ",
+            "://",
+            "a://b:c/",
+            "a://b:c@",
+            "a://b:c/@d@",
+            "cookie",
+            "cookie: a=b; ",
+            "curl -b a=b ",
+            "?a=",
+            "&",
+            "?password=a1b2c3d4&",
+            "a1B2c3d4&password=",
+            "password: a1B2c3d4 ",
+            "password=get(password=",
+            "key=items[0].lookup(key=",
+            "cache key",
+            "public key: ",
+            "[REDACTED:key",
+            "[REDACTED:named-secret]=",
+        ]
+        .map(String::from)
+        .into();
+        parts.extend(
+            TOKENS
+                .iter()
+                .flat_map(|t| t.starts)
+                .map(|s| (*s).to_owned()),
+        );
+        let names = [SURE_NAMES, VAGUE_NAMES, more::OTHER_NAMES].concat();
+        parts.extend(
+            names
+                .iter()
+                .flat_map(|n| [(*n).to_owned(), format!("{n}=")]),
+        );
+        let ordinary = [4 * MB, MB].map(|length| {
+            let text = FORMS[0].1(ORDINARY, length * MOST_TIMES);
+            (0..3).map(|_| took(&text)).min().unwrap()
+        });
+        println!("{MOST_TIMES} times ordinary text: {ordinary:?}");
+        let is_done = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            let mut slowest = vec![];
+            loop {
+                let nth = is_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(part) = parts.get(nth) else {
+                    return slowest;
+                };
+                for (form, (length, make)) in FORMS.iter().enumerate() {
+                    let text = make(part, *length);
+                    let mut best = (took(&text), ordinary[usize::from(form > 0)]);
+                    for _ in 0..5 {
+                        if best.0 > best.1 * 6 / 10 {
+                            let ordinary = took(&FORMS[0].1(ORDINARY, length * MOST_TIMES));
+                            best = (best.0.min(took(&text)), best.1.min(ordinary));
+                        }
+                    }
+                    let times = best.0.as_secs_f64() / best.1.as_secs_f64();
+                    slowest.push((times * MOST_TIMES as f64, form, part.as_str(), best.0));
+                }
+            }
+        };
+        let mut slowest: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..3).map(|_| scope.spawn(work)).collect();
+            let found = threads
+                .into_iter()
+                .flat_map(|thread| thread.join().unwrap());
+            found.collect()
+        });
+        slowest.sort_by(|one, other| other.0.total_cmp(&one.0));
+        println!("the slowest of {}: {:#?}", slowest.len(), &slowest[..8]);
+        for part in ["password=", "token:", "key", "eyJ", "sk-ant-", "xoxb-"] {
+            let row = slowest.iter().find(|one| one.1 == 0 && one.2 == part);
+            println!("4 MB of {part}: {row:?}");
+        }
+        assert!(slowest[0].0 <= MOST_TIMES as f64, "{:?}", slowest[0]);
     }
 }

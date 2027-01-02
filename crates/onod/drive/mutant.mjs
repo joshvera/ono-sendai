@@ -120,6 +120,9 @@ const rules = {
   unknown_is_refusal: ["mcp", "            Ok(Some(Response::Error { message })) if changing || writing => Err(message),", "            Ok(Some(Response::Error { message })) if writing => Err(message),"],
   hangup_is_refusal: ["mcp", "            _ if changing => Err(ipc::ROLE_UNCERTAIN.into()),", "            Ok(Some(_)) if changing => Err(ipc::ROLE_UNCERTAIN.into()),"],
   retries_after_hangup: ["mcp", "        let answer = exchange();", "        let mut answer = exchange();\n        if changing && matches!(answer, Ok(None) | Err(_)) {\n            if let Ok(retry) = UnixStream::connect(&self.socket) {\n                let _ = ipc::send(&retry, request);\n                answer = Receiver::new(&retry).receive();\n            }\n        }"],
+  // Receipt replay on tab-ready requests.
+  a_paste_never_repeats_ready: ["mod", "s.gate && !s.held_for_restart", "!r.typed && s.gate"],
+  a_held_tab_repeats_ready: ["mod", "s.gate && !s.held_for_restart", "true"],
   // RFD 0016 §9. Host commitments, recovery and launch.
   waits_for_features: ["inboxCalls","wait_for_hello(shared, waiting)? && waiting()","waiting()"],
   keeps_offline_sign: ["inboxCalls","Ok(_) if !engine.records_available() => {","Ok(_) if !engine.records_available() => { let _ = engine.writer(caller, sign)?;"],
@@ -369,6 +372,21 @@ const rules = {
   asks_in_the_millisecond_of_the_record: ["handoffProject", "    wait_until_after(after, ono);\n", ""],
   notes_the_time_after_it_has_asked: ["handoffProject", "    let asked_at = ono.now();\n    let fact = adapter.ask(question)?;\n", "    let fact = adapter.ask(question)?;\n    let asked_at = ono.now();\n"],
   notes_the_time_before_the_answer: ["handoffProject", "    let fact = adapter.ask(question)?;\n    let answered_at = ono.now();\n", "    let answered_at = ono.now();\n    let fact = adapter.ask(question)?;\n"],
+  // Which hooks belong to a nested agent, from specs/nested-hooks.spock.
+  an_update_hides_the_outer_agent: ["caller", "if stamp.is_some_and(", "if false && stamp.is_some_and("],
+  only_the_inner_name_changes: ["caller", "nesting_name(outer) == agent", "outer == agent"],
+  only_the_outer_name_changes: ["caller", "let agent = nesting_name(first);", "let agent = first;"],
+  two_old_copies_differ: ["caller", "nesting_name(outer) == agent", "nesting_name(outer) == agent && !(agent == \"agy\" && first != \"agy\" && outer != \"agy\")"],
+  digits_must_fit_a_number: ["caller", "s.bytes().all(|b| b.is_ascii_digit())", "s.parse::<u64>().is_ok()"],
+  the_stamp_can_be_empty: ["caller", "!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())", "s.bytes().all(|b| b.is_ascii_digit())"],
+  the_stamp_can_be_text: ["caller", "s.bytes().all(|b| b.is_ascii_digit())", "true"],
+  other_numerals_count: ["caller", "s.bytes().all(|b| b.is_ascii_digit())", "s.chars().all(char::is_numeric)"],
+  a_prefix_is_enough: ["caller", ".strip_prefix(\"agy.\")", ".strip_prefix(\"agy\").and_then(|s| s.split_once('.').map(|(_, rest)| rest))"],
+  the_ending_is_optional: ["caller", "s.strip_suffix(\".old\")", "s.split_once(\".old\").map(|(digits, _)| digits)"],
+  all_programs_update_like_agy: ["caller", "fn nesting_name(file: &str) -> &str {", "fn nesting_name(file: &str) -> &str {\n    if let Some((base, suffix)) = file.split_once('.') && let Some(s) = suffix.strip_suffix(\".old\") && !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) { return base; }"],
+  node_is_pi: ["caller", "fn nesting_name(file: &str) -> &str {", "fn nesting_name(file: &str) -> &str {\n    if file == \"node\" { return \"pi\"; }"],
+  a_lookalike_is_the_shared_codex: ["caller", "Some(\"codex\") => Refusal::OtherCodex", "Some(s) if s.starts_with(\"codex\") => Refusal::OtherCodex"],
+  only_named_harnesses_can_nest: ["caller", "nesting_name(outer) == agent", "nesting_name(outer) == agent && matches!(agent, \"agy\" | \"claude\" | \"codex\" | \"pi\")"],
   // What an agent reports of its turn, from RFD 0013. The last eight, and `a_blocked_turn_takes_no_report`, are not in its list of mutants: rules that it only states.
   any_process_in_the_tab_reports: ["saying", "caller::started_by(caller, roots)", "caller::session_of(caller, roots)"],
   a_report_goes_by_the_pid_alone: ["caller", "|(_, root)| **root == a.process", "|(_, root)| root.pid == a.process.pid"],
@@ -856,8 +874,10 @@ if (isOfOno) {
   copy("crates/onod/tests/common/records.rs");
 } else if (model === "inbox_link") {
   copy("crates/onod/examples/inbox_link.rs", "crates/onod/examples/" + example + ".rs");
-} else if (model === "handoff_callers") {
-  copy("crates/onod/examples/handoff_callers.rs", "crates/onod/examples/" + example + ".rs");
+} else if (model === "handoff_callers" || model === "nested_hooks") {
+  copy("crates/onod/examples/" + model + ".rs", "crates/onod/examples/" + example + ".rs");
+} else if (model === "receipt_replay") {
+  copy("crates/onod/examples/receipt_replay.rs", "crates/onod/examples/" + example + ".rs");
 } else if (model === "assignment_rewind" || model === "agy") {
   copy("crates/onod/examples/assignment_rewind.rs", "crates/onod/examples/" + example + ".rs");
 } else if (model === "handoff_line") {
