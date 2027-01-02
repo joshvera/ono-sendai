@@ -600,6 +600,15 @@ impl World {
     }
 
     // For drive tests that have to come far.
+    // Leave the replacement missing through both looks by a waiting caller.
+    action next_without_script(self) -> World {
+        any {
+            any c: Call { self.call(c, Command), self.open_script(c), self.look(c), },
+            self.drain(),
+            self.lose_script(),
+        }
+    }
+
     action next_around_a_mishap(self) -> World {
         any {
             any c: Call { self.call(c, Command), self.open_script(c), self.interrupt(c), self.look(c), },
@@ -853,6 +862,11 @@ model the_script_stays_away {
 }
 
 // Smaller ones, for the drive tests.
+model without_script {
+    ..switch_and_back;
+    next = World::next_without_script;
+}
+
 model a_mishap {
     ..switch_and_back;
     next = World::next_around_a_mishap;
@@ -1015,6 +1029,12 @@ test a_mishap_drive {
     coverage = strict;
 }
 
+test without_script_drive {
+    ..a_mishap_drive;
+    model = without_script;
+    seeds = 12;
+}
+
 test closing_drive {
     ..switch_drive;
     model = closing;
@@ -1101,7 +1121,7 @@ test takes_another_drain_for_the_switch_drive {
 }
 
 test takes_what_nobody_may_run_drive {
-    ..a_mishap_drive;
+    ..without_script_drive;
     args = ["takes_what_nobody_may_run"];
     coverage = partial;
     shrink = false;
@@ -1109,7 +1129,7 @@ test takes_what_nobody_may_run_drive {
 }
 
 test waits_for_a_script_for_ever_drive {
-    ..a_mishap_drive;
+    ..without_script_drive;
     args = ["waits_for_a_script_for_ever"];
     coverage = partial;
     shrink = false;

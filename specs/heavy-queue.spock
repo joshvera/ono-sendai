@@ -84,6 +84,22 @@ fn cores_of(need: Map<Job, Need>, jobs: Set<Job>) -> Int {
 impl Queue {
     action init() -> Queue {
         let need = one_of(maps({j for j: Job}, NEEDS));
+        Queue::empty(need)
+    }
+
+    // The fixture admits two small jobs before memory runs low.
+    action pressure_init() -> Queue {
+        let need = one_of(maps({j for j: Job}, NEEDS));
+        let running = one_of({pair for pair in {j for j: Job}.subsets() if pair.len() == JOBS});
+        Queue {
+            ..Queue::empty(need),
+            reserved: running,
+            alive: running,
+            low: true,
+        }
+    }
+
+    fn empty(need: Map<Job, Need>) -> Queue {
         Queue {
             need,
             memory: MEMORY,
@@ -388,7 +404,16 @@ impl Queue {
         any { any j: Job { self.ask(j), self.start(j), self.end(j), self.release(j), }, }
     }
 
-    // For a drive test that has to come far.
+    // Keep both slots occupied so disabled probes try to start the third waiter.
+    action next_at_capacity(self) -> Queue {
+        any j: Job { self.ask(j), self.start(j), }
+    }
+
+    // Keep the victim alive. This distinguishes a second concurrent stop from skipping the pause after release.
+    action next_while_stopping(self) -> Queue {
+        any j: Job { self.stop_for_memory(j), self.does_not_die(j), }
+    }
+
     action next_for_low_memory(self) -> Queue {
         any {
             any j: Job {
@@ -720,6 +745,21 @@ model low_memory {
     next = Queue::next_for_low_memory;
 }
 
+model at_capacity {
+    ..small_jobs;
+    next = Queue::next_at_capacity;
+}
+
+model at_pressure {
+    ..low_memory;
+    init = Queue::pressure_init;
+}
+
+model while_stopping {
+    ..at_pressure;
+    next = Queue::next_while_stopping;
+}
+
 // The real code, in tools/heavy.
 test queue_drive {
     model = driven;
@@ -759,6 +799,34 @@ test low_memory_drive {
     model = low_memory;
     coverage = strict;
     disabled_every = 2;
+}
+
+test capacity_drive {
+    ..low_memory_drive;
+    model = at_capacity;
+}
+
+test pressure_drive {
+    ..low_memory_drive;
+    model = at_pressure;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "heavy",
+        "--example",
+        "drive_queue",
+        "--",
+        "0",
+        "pressure"
+    ];
+}
+
+test while_stopping_drive {
+    ..pressure_drive;
+    model = while_stopping;
+    seeds = 32;
 }
 
 // And with one rule of the code broken.
@@ -853,17 +921,17 @@ test a_released_job_counts {
 }
 
 test low_waits_for_ever {
-    ..queue_drive;
+    ..pressure_drive;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
-    args = ["drive_queue", "low_waits_for_ever"];
+    args = ["drive_queue", "low_waits_for_ever", "0", "pressure"];
     coverage = partial;
     shrink = false;
     expect = refused_enabled;
 }
 
 test forgets_the_number_of_jobs {
-    ..queue_drive_of_small_jobs;
+    ..capacity_drive;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
     args = ["drive_queue", "forgets_the_number_of_jobs", "0"];
@@ -873,10 +941,10 @@ test forgets_the_number_of_jobs {
 }
 
 test low_stops_several_at_a_time {
-    ..low_memory_drive;
+    ..while_stopping_drive;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
-    args = ["drive_queue", "low_stops_several_at_a_time", "0"];
+    args = ["drive_queue", "low_stops_several_at_a_time", "0", "pressure"];
     coverage = partial;
     shrink = false;
     expect = diverges;
@@ -893,30 +961,30 @@ test forgets_the_cores {
 }
 
 test low_leaves_no_pause {
-    ..low_memory_drive;
+    ..pressure_drive;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
-    args = ["drive_queue", "low_leaves_no_pause", "0"];
+    args = ["drive_queue", "low_leaves_no_pause", "0", "pressure"];
     coverage = partial;
     shrink = false;
     expect = diverges;
 }
 
 test low_counts_the_time_of_sleep {
-    ..low_memory_drive;
+    ..pressure_drive;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
-    args = ["drive_queue", "low_counts_the_time_of_sleep", "0"];
+    args = ["drive_queue", "low_counts_the_time_of_sleep", "0", "pressure"];
     coverage = partial;
     shrink = false;
     expect = diverges;
 }
 
 test low_forgets_one_between_two_guards {
-    ..low_memory_drive;
+    ..pressure_drive;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
-    args = ["drive_queue", "low_forgets_one_between_two_guards", "0"];
+    args = ["drive_queue", "low_forgets_one_between_two_guards", "0", "pressure"];
     coverage = partial;
     shrink = false;
     expect = diverges;

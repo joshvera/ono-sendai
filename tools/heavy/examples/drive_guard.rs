@@ -42,7 +42,7 @@ const ROUNDS: usize = 20;
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Request {
-    Reset,
+    Reset { seed: usize },
     Step { action: String, args: Vec<Value> },
     Quit,
 }
@@ -864,7 +864,8 @@ impl Driver {
     }
 
     fn front_leaves_the_rest(&mut self) {
-        if self.front_has_begun() && !self.view.front_can_look {
+        // After release only front_reports can collect the result.
+        if self.view.reserved && self.front_has_begun() && !self.view.front_can_look {
             self.give_up();
             for _ in 0..3 {
                 self.step_front();
@@ -1235,18 +1236,29 @@ fn main() {
         Some("openly") => Plays::Openly,
         Some("silently") => Plays::Silently,
         Some("without_mark") => Plays::WithoutMark,
-        _ => panic!("drive_guard openly|silently|without_mark [hits [quiet]]"),
+        _ => panic!("drive_guard openly|silently|without_mark [hits [quiet|startup]]"),
     };
     let most_hits = std::env::args()
         .nth(2)
         .map_or(3, |hits| hits.parse().unwrap());
-    let is_quiet = std::env::args().nth(3).is_some_and(|word| word == "quiet");
+    let mode = std::env::args().nth(3);
+    let is_quiet = mode.as_deref() == Some("quiet");
     let root = std::env::temp_dir().join(format!("heavy-drive-guard-{}", std::process::id()));
     let mut driver = Driver::new(root.clone(), plays, most_hits, is_quiet);
     for line in io::stdin().lock().lines() {
         let answer = match serde_json::from_str(&line.unwrap()).unwrap() {
-            Request::Reset => {
+            Request::Reset { seed } => {
                 driver = Driver::new(root.clone(), plays, most_hits, is_quiet);
+                // Rotate through admission, acknowledgement and command start. Every
+                // prefix takes real steps so the files and clocks match the observed view.
+                if mode.as_deref() == Some("startup") && !seed.is_multiple_of(3) {
+                    assert_eq!(driver.step("start_guard", &[]), "took");
+                    assert_eq!(driver.step("prepare_job", &[]), "took");
+                    assert_eq!(driver.step("find", &[Value::from("Main")]), "took");
+                    if seed % 3 == 2 {
+                        assert_eq!(driver.step("start_job", &[]), "took");
+                    }
+                }
                 serde_json::json!({ "state": driver.view })
             }
             Request::Step { action, args } => {

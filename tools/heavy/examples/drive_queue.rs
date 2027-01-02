@@ -550,11 +550,22 @@ fn main() {
         Some(some) => some.split(',').map(|at| at.parse().unwrap()).collect(),
         None => (0..NEEDS.len()).collect(),
     };
+    let pressure = std::env::args()
+        .nth(2)
+        .is_some_and(|word| word == "pressure");
     let mut driver = Driver::new(root.clone(), 0, &kinds);
     for line in io::stdin().lock().lines() {
         let answer = match serde_json::from_str(&line.unwrap()).unwrap() {
             Request::Reset { seed } => {
                 driver = Driver::new(root.clone(), seed, &kinds);
+                if pressure {
+                    for job in ["a", "b"] {
+                        let args = [job.to_owned()];
+                        assert_eq!(driver.step("ask", &args), "took");
+                        assert_eq!(driver.step("start", &args), "took");
+                    }
+                    assert_eq!(driver.step("memory_runs_low", &[]), "took");
+                }
                 serde_json::json!({ "state": driver.view })
             }
             Request::Step { action, args } => {

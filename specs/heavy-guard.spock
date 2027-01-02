@@ -108,6 +108,32 @@ struct Job {
 impl Job {
     // It has been let in: its file is there.
     action init() -> Job {
+        Job::admitted()
+    }
+
+    // Some drives replay the startup prefix in the fixture before random scheduling.
+    action drive_init() -> Job {
+        let job = Job::admitted();
+        let ready = Job {
+            ..job,
+            guard: Watches,
+            main: Waits,
+            noted: {Main},
+        };
+        let start = one_of(
+            {
+                job,
+                ready,
+                Job {
+                    ..ready,
+                    main: Runs,
+                },
+            }
+        );
+        start
+    }
+
+    fn admitted() -> Job {
         Job {
             reserved: true,
             front: Present,
@@ -1087,12 +1113,34 @@ model a_bad_folder {
 }
 
 // The real code, in tools/heavy.
+model guard_from_startup {
+    ..guard;
+    init = Job::drive_init;
+}
+
+model mark_from_startup {
+    ..finds_them_by_their_mark;
+    init = Job::drive_init;
+}
+
 test guard_drive {
-    model = guard;
+    model = guard_from_startup;
     mode = drive;
     runtime = exec;
     entry = "cargo";
-    args = ["run", "-q", "--locked", "-p", "heavy", "--example", "drive_guard", "--", "openly"];
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "heavy",
+        "--example",
+        "drive_guard",
+        "--",
+        "openly",
+        "3",
+        "startup"
+    ];
     coverage = strict;
     disabled_every = 4;
     seeds = 512;
@@ -1102,8 +1150,20 @@ test guard_drive {
 
 test guard_drive_by_the_mark {
     ..guard_drive;
-    model = finds_them_by_their_mark;
-    args = ["run", "-q", "--locked", "-p", "heavy", "--example", "drive_guard", "--", "silently"];
+    model = mark_from_startup;
+    args = [
+        "run",
+        "-q",
+        "--locked",
+        "-p",
+        "heavy",
+        "--example",
+        "drive_guard",
+        "--",
+        "silently",
+        "3",
+        "startup"
+    ];
 }
 
 test guard_drive_by_who_started_them {
@@ -1225,6 +1285,7 @@ test a_bad_folder_drive {
 // And with one rule of the code broken.
 test starts_the_job_before_the_guard_knows_it {
     ..guard_drive;
+    model = guard;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
     args = ["drive_guard", "starts_the_job_before_the_guard_knows_it", "openly"];
@@ -1246,6 +1307,7 @@ test a_dead_guard_is_not_replaced {
 
 test a_stuck_guard_is_not_replaced {
     ..guard_drive;
+    model = guard;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
     args = ["drive_guard", "a_stuck_guard_is_not_replaced", "openly"];
@@ -1256,6 +1318,7 @@ test a_stuck_guard_is_not_replaced {
 
 test goes_on_although_no_guard_lives {
     ..guard_drive;
+    model = guard;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
     args = ["drive_guard", "goes_on_although_no_guard_lives", "openly"];
@@ -1266,6 +1329,7 @@ test goes_on_although_no_guard_lives {
 
 test a_front_that_cannot_look_releases {
     ..guard_drive;
+    model = guard;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
     args = ["drive_guard", "a_front_that_cannot_look_releases", "openly"];
@@ -1276,6 +1340,7 @@ test a_front_that_cannot_look_releases {
 
 test a_halted_front_is_left_alone {
     ..guard_drive;
+    model = guard;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
     args = ["drive_guard", "a_halted_front_is_left_alone", "openly"];
@@ -1286,6 +1351,7 @@ test a_halted_front_is_left_alone {
 
 test nobody_takes_over {
     ..guard_drive;
+    model = guard;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
     args = ["drive_guard", "nobody_takes_over", "openly"];
@@ -1298,7 +1364,7 @@ test runs_on_without_a_front {
     ..guard_drive;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
-    args = ["drive_guard", "runs_on_without_a_front", "openly"];
+    args = ["drive_guard", "runs_on_without_a_front", "openly", "3", "startup"];
     coverage = partial;
     shrink = false;
     expect = refused_enabled;
@@ -1326,6 +1392,7 @@ test stops_it_and_then_says_why {
 
 test frees_it_with_its_guards {
     ..guard_drive;
+    model = guard;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
     args = ["drive_guard", "frees_it_with_its_guards", "openly"];
@@ -1338,7 +1405,7 @@ test forgets_the_mark {
     ..guard_drive_by_the_mark;
     runtime = node;
     entry = "tools/heavy/drive/mutant.mjs";
-    args = ["drive_guard", "forgets_the_mark", "silently"];
+    args = ["drive_guard", "forgets_the_mark", "silently", "3", "startup"];
     coverage = partial;
     shrink = false;
     expect = refused_enabled;
