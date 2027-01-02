@@ -2,8 +2,9 @@
 // Everything but the elicitation messages, `adopt` with its answer, and `refused` is ono-otp's own Input and Effect.
 import type {
   ActiveHold, AttemptKey, AttemptState, BusyState, Clear, Commands, ContractError, DeliveryResult, Effect, Event, FailureCause,
-  FoundAgent, Harness, HoldKey, HostFeature, HostReport, HostResult, Input, Lifecycle, ReportState, RestartAnswer, StopResult, Unresolved, Written,
+  FoundAgent, Harness, HoldKey, HostFeature, HostReport, HostResult, Input, Lifecycle, ReportState, StopResult, Unresolved, Written,
 } from "ono-otp/contract";
+import type { RestartResult } from "ono-otp/restart";
 import { atMost, count, flag, integer, isRecord, json, list, Malformed, nullable, object, oneOf, optional, record, text } from "#worker/parse";
 import type { Parse } from "#worker/parse";
 import { query, type InboxMessage } from "#worker/inbox";
@@ -11,6 +12,9 @@ import type { InboxAnswer } from "ono-otp/contract";
 import type { UnresolvedView } from "#worker/view";
 
 export type Answer = Commands["elicitation_create"]["value"];
+
+/** If applying failed, error is that failure, independent of later role updates. */
+export type RestartReply = RestartResult & { applyFailed?: true };
 
 /** `ono adopt`. It names no project and no role, because an agent can run `ono` too. null is not given. */
 export type Adopt = { type: "adopt"; request: string; session: string; name: string | null; emoji: string | null };
@@ -67,7 +71,7 @@ export type WorkerMessage =
   // null: this host has no such session.
   | { type: "unresolved_list"; request: string; prompts: readonly UnresolvedView[] | null }
   | { type: "decide_result"; request: string; error: string | null }
-  | { type: "restart_result"; request: string } & RestartAnswer
+  | { type: "restart_result"; request: string } & RestartReply
   // One for each question, or null: the session is not in that project.
   | { type: "look_up_result"; request: string; answers: readonly Record<string, unknown>[] | null }
   // This event was not stored. After sequence_gap, send again from `expected`. After not_found the

@@ -8,7 +8,7 @@ use ono_rex::{RecordId, Status};
 use onod::{
     config::{Config, HarnessConfig},
     delivery::Unrest,
-    ipc::{Holder, Outcome},
+    ipc::{Holder, Outcome, Recovery},
     process::ProcessIdentity,
     restarted::{Closing, Finish, Successor, close_for_restart, not_closed},
 };
@@ -108,6 +108,7 @@ fn told(view: &View, how: Successor) -> View {
     let (role, error) = match view.worker {
         1 => (Holder::Other, Some("reopened as a worker")),
         2 => (Holder::Vacant, Some("reopened as a worker")),
+        3 | 4 => (Holder::Vacant, Some("Use projects_role to fill eng.")),
         _ => (Holder::New, None),
     };
     let mut outcome = Outcome {
@@ -118,6 +119,11 @@ fn told(view: &View, how: Successor) -> View {
         closed: true,
         opened: false,
         role,
+        recovery: match view.worker {
+            3 => Recovery::WorkerGuided,
+            4 => Recovery::Unverified,
+            _ => Recovery::Orchestrator,
+        },
         error: error.map(str::to_owned),
     };
     outcome.arrived(how);
@@ -125,7 +131,7 @@ fn told(view: &View, how: Successor) -> View {
     View {
         open: outcome.opened,
         named: outcome.successor.is_some(),
-        claims: error.contains("reopened"),
+        claims: error.contains("reopened") || error.contains("projects_role"),
         holds: match outcome.role {
             Holder::New => 0,
             Holder::Other => 1,
@@ -260,6 +266,8 @@ impl Driver {
             "the_worker_says_it_has_the_role" => next.worker = 0,
             "the_worker_says_another_has" => next.worker = 1,
             "the_worker_says_nobody_has" => next.worker = 2,
+            "the_worker_guides_recovery" => next.worker = 3,
+            "recovery_is_not_confirmed" => next.worker = 4,
             "the_tab_is_up" => next = told(&next, Successor::Up),
             "the_tab_waits" => next = told(&next, Successor::Waits(BusyState::Starting)),
             "nothing_is_heard_of_the_agent" => next = told(&next, Successor::Unheard),

@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { mock } from "node:test";
-import { restored } from "ono-otp/restart";
+import { restartable, restored } from "ono-otp/restart";
 import { empty } from "ono-otp/transition";
 import { Account, completed } from "../../ono-otp/test/helpers.mjs";
 import { Machine } from "../src/machine.ts";
 import { Store } from "../src/store.ts";
 
 // Only the Durable Object storage API is adapted. A reload discards both Machine and Store.
-function fixture(run, { stale = false, legacy = false, foreign = false, texts = {}, ...options } = {}) {
+function fixture(run, { noTeam = false, stale = false, legacy = false, foreign = false, texts = {}, ...options } = {}) {
   const db = new DatabaseSync(":memory:");
   const storage = {
     sql: { exec(query, ...args) {
@@ -61,7 +61,7 @@ function fixture(run, { stale = false, legacy = false, foreign = false, texts = 
   };
   mock.timers.enable({ apis: ["Date"], now: a.clock });
   try {
-    new Store(storage).commit(empty, seed, { fired: false, asked: [] });
+    new Store(storage).commit(empty, noTeam ? a.state : seed, { fired: false, asked: [] });
     let machine;
     const reload = () => { machine = new Machine(new Store(storage)); };
     reload();
@@ -329,7 +329,59 @@ function explanation(late, named) {
   });
 }
 
+// Both old tabs pass the CLI's orchestrator preflight. Between close and handback,
+// either a sibling wake inherits its ancestor's affiliation or another holder comes and goes.
+function restartAdvice(team) {
+  return fixture(({ projectId, worker, orchestrator, other, state, command, event, open, apply, reload }) => {
+    const wake = () => {
+      command("agents_wake", { agentId: worker });
+      return open({ type: "ok" });
+    };
+    let old = orchestrator;
+    if (team) {
+      event(worker, ended);
+      old = wake();
+      command("projects_orchestrate", { projectId, session: old, mode: "promote" });
+      reload();
+    }
+    assert.equal(state().sessions.get(old).assignment.role, "orchestrator");
+    assert.equal(restartable(state(), old).error, null);
+    event(old, ended);
+    let successor;
+    if (team) successor = wake();
+    else {
+      command("projects_orchestrate", { projectId, session: other, mode: "assign" });
+      event(other, ended);
+    }
+    reload();
+    apply({ type: "restart", session: old });
+    const answer = restored(state(), old);
+    if (!team) successor = open({ type: "ok" });
+    reload();
+    assert.deepEqual(restored(state(), old), answer);
+    assert.equal(answer.successor, successor);
+    assert.equal(answer.role, "vacant");
+    const project = () => state().projects.get(projectId);
+    assert.equal(project().orchestrator, "vacant");
+    if (team) {
+      assert.equal(project().lastHolders.eng, old);
+      assert.deepEqual(state().sessions.get(successor).belongs, { project: projectId, lead: "research" });
+      assert.match(answer.error, /belongs to "research".*projects_role.*"eng"/);
+      assert.equal(answer.recovery, "worker_guided");
+    } else {
+      assert.equal(project().team, undefined);
+      assert.match(answer.error, /Nobody has the role/);
+      assert.equal(answer.recovery, "orchestrator");
+      command("projects_orchestrate", { projectId, session: successor, mode: "assign" });
+      reload();
+      assert.deepEqual(project().orchestrator, { session: successor });
+    }
+  }, { noTeam: !team });
+}
+
 export const cases = {
+  guided_recovery: () => restartAdvice(true),
+  legacy_recovery: () => restartAdvice(false),
   mixed_refusal() {
     return fixture(({ orchestrator, projectId, state, event, command, open, bind, apply, reload }) => {
       command("projects_role", { projectId, role: "audit", session: orchestrator });

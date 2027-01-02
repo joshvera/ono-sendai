@@ -581,6 +581,8 @@ const rules = {
   the_close_ignores_cancellation: ["report", "if crate::daemon::gone(stream) {", "if false {"],
   a_lost_rex_is_told_as_an_end: ["report", "} => reason.clone(),", "} if reason.is_empty() => reason.clone(),"],
   the_workers_claim_is_kept: ["report", "(_, failed) if !self.opened => failed,", "(_, failed) if false => failed,"],
+  worker_recovery_is_ignored: ["report", "self.recovery != Recovery::Orchestrator", "self.recovery == Recovery::Unverified"],
+  orchestrator_recovery_is_suppressed: ["report", "self.recovery != Recovery::Orchestrator", "true"],
   a_followed_session_is_restarted: ["rest", "(self.goes_on_elsewhere() || self.copy().is_some()).then(|| {", "false.then(|| {"],
   a_dead_successor_is_kept: ["report", "            self.successor = None;\n", ""],
   a_dead_session_holds_the_role: ["report", "self.role = Holder::Unknown;", ""],

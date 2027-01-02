@@ -3,7 +3,7 @@
 use crate::{Outcome as Run, admin, args::Args, client::Client, config::State, settle::prompt};
 use onod::{
     decision::{MAX_WAIT_S, RESTART_WITHIN_MS, RestartApproval, Restarts},
-    ipc::{Candidate, Holder, Outcome, Request, Response, Targets},
+    ipc::{Candidate, Holder, Outcome, Recovery, Request, Response, Targets},
     restarted::Finish,
 };
 use std::{
@@ -218,6 +218,7 @@ fn unheard(candidate: &Candidate) -> Outcome {
         closed: true,
         opened: false,
         role: Holder::Unknown,
+        recovery: Recovery::Unverified,
         error: Some("it is not known how this ended. If its tab is closed, finish by hand".into()),
     }
 }
@@ -297,8 +298,59 @@ mod tests {
             closed,
             opened: successor.is_some(),
             role,
+            recovery: Recovery::Orchestrator,
             error: Some("why".into()),
         }
+    }
+
+    fn through_ipc(recovery: Option<&str>, why: &str) -> String {
+        let mut reply = serde_json::to_value(outcome(Holder::Vacant, true, Some("new"))).unwrap();
+        reply["error"] = why.into();
+        if let Some(advice) = recovery {
+            reply["recovery"] = advice.into();
+        } else {
+            reply.as_object_mut().unwrap().remove("recovery");
+        }
+        let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        ipc::send(
+            &writer,
+            &Response::Restarted {
+                outcome: serde_json::from_value(reply).unwrap(),
+            },
+        )
+        .unwrap();
+        let Some(Response::Restarted { outcome }) = Receiver::new(reader).receive().unwrap() else {
+            panic!("missing restart outcome");
+        };
+        describe(&outcome)
+    }
+
+    #[test]
+    fn restart_recovery_respects_the_workers_advice_across_ipc() {
+        let why =
+            r#"The new session already belongs to "research". Use projects_role to fill "eng"."#;
+        let guided = through_ipc(Some("worker_guided"), why);
+        assert!(
+            guided.contains(why) && guided.contains("VACANT"),
+            "{guided}"
+        );
+        assert!(
+            !guided.contains("projects_orchestrate") && !guided.contains("agents_wake"),
+            "{guided}"
+        );
+        let legacy = through_ipc(Some("orchestrator"), "Nobody has the role now.");
+        assert!(
+            legacy.contains(
+                r#"projects_orchestrate {"projectId": "p", "session": "new", "mode": "assign"}"#
+            ),
+            "{legacy}"
+        );
+        assert!(!legacy.contains("agents_wake"));
+        let older = through_ipc(None, why);
+        assert!(
+            older.contains(why) && !older.contains("projects_orchestrate"),
+            "{older}"
+        );
     }
 
     #[test]
@@ -346,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn of_one_that_onod_did_not_report_on_the_commands_to_finish_are_told() {
+    fn a_lost_outcome_only_offers_to_wake_the_conversation() {
         let candidate = Candidate {
             session: "old".into(),
             project_id: "p".into(),
@@ -354,9 +406,10 @@ mod tests {
             refusal: None,
         };
         let said = describe(&unheard(&candidate));
-        for part in ["not known", "agents_wake", "projects_orchestrate"] {
+        for part in ["not known", "agents_wake"] {
             assert!(said.contains(part), "{said}");
         }
+        assert!(!said.contains("projects_orchestrate"), "{said}");
     }
 
     #[test]

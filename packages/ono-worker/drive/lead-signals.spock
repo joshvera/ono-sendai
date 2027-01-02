@@ -5,7 +5,7 @@
 // No team write, silence clock, prompt or timer is driven here.
 
 struct Routing {
-    phase: 0..=34,
+    phase: 0..=36,
     lead: 0..=2,
     project: 0..=2,
     named: 0..=2,
@@ -154,6 +154,14 @@ impl Routing {
         require self.phase == 33;
         Routing { ..Routing::empty(), phase: 34 }
     }
+    action guided_recovery(self) -> Routing {
+        require self.phase == 34;
+        Routing { ..Routing::empty(), phase: 35 }
+    }
+    action legacy_recovery(self) -> Routing {
+        require self.phase == 35;
+        Routing { ..Routing::empty(), phase: 36 }
+    }
     action next(self) -> Routing {
         any {
             self.vacancy(),
@@ -190,6 +198,8 @@ impl Routing {
             self.before_plain(),
             self.mixed_refusal(),
             self.member_refusal(),
+            self.guided_recovery(),
+            self.legacy_recovery(),
         }
     }
     fn routed(self) -> Bool { self.sound }
@@ -209,7 +219,7 @@ test persisted_lead_signals {
     runtime = node;
     entry = "drive/lead-signals-driver.mjs";
     seeds = 1;
-    steps = 34;
+    steps = 36;
     coverage = strict;
     expect = ok;
 }
@@ -376,6 +386,16 @@ test lead_signals_hide_member_error {
 test lead_signals_count_refused_lead {
     ..persisted_lead_signals;
     args = ["count_refused_lead"];
+    expect = diverges;
+}
+test lead_signals_omit_recovery {
+    ..persisted_lead_signals;
+    args = ["omit_recovery"];
+    expect = diverges;
+}
+test lead_signals_always_guided {
+    ..persisted_lead_signals;
+    args = ["always_guided"];
     expect = diverges;
 }
 test lead_signals_wrong_priority {

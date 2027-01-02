@@ -3,8 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { DurableObjectState, WebSocket } from "@cloudflare/workers-types";
 import { adoptionIssue, callTool, explainAdoption } from "ono-mcp";
 import type {
-  Command, ContractError, Effect, HistoryPage, HistoryProblem, HistoryReader, HistoryRequest, HostFeature, Input, Queries, Result, RestartAnswer,
-  Session,
+  Command, ContractError, Effect, HistoryPage, HistoryProblem, HistoryReader, HistoryRequest, HostFeature, Input, Queries, Result, Session,
 } from "ono-otp/contract";
 import { introduced, RECHECK_HEADER } from "#worker/access";
 import type { Principal } from "#worker/access";
@@ -18,7 +17,7 @@ import { AccountOtp } from "#worker/otp";
 import { json, Malformed } from "#worker/parse";
 import { answerInbox } from "#worker/inbox";
 import { answer, clear, CLOSE, decision, FEATURES_HEADER, featuresOf, parseHostMessage, sessionsOf, SILENCE_MS } from "#worker/protocol";
-import type { Adopt, Answer, Decision, HostMessage, LookUp, RoleChange, WorkerMessage } from "#worker/protocol";
+import type { Adopt, Answer, Decision, HostMessage, LookUp, RestartReply, RoleChange, WorkerMessage } from "#worker/protocol";
 import { Questions } from "#worker/questions";
 import type { Question } from "#worker/questions";
 import { Store } from "#worker/store";
@@ -371,11 +370,11 @@ export class Account extends DurableObject {
   }
 
   /** For `ono restart`. A host restarts only its own sessions, and an `mcp` token has no way here. */
-  #restart(host: string, tab: string, apply: boolean): RestartAnswer {
+  #restart(host: string, tab: string, apply: boolean): RestartReply {
     const worker = this.#workerOn(host, tab);
     if (!worker) return { successor: null, role: "unknown", error: "There is no such session on this machine." };
     const { id, ended } = worker;
-    const said = (answer: RestartAnswer): RestartAnswer =>
+    const said = (answer: RestartReply): RestartReply =>
       ({ ...answer, successor: answer.successor === null ? null : tabFor(this.#machine.state, answer.successor) });
     // Once it has ended, what onod asks is what has become of it.
     if (!apply) return said((ended ? restored : restartable)(this.#machine.state, id));
@@ -384,7 +383,7 @@ export class Account extends DurableObject {
     if (result.ok) return answer;
     const { error } = result;
     const why = "reason" in error && typeof error.reason === "string" ? error.reason : `The worker refused: ${error.code}.`;
-    return { ...answer, error: why };
+    return { ...answer, error: why, applyFailed: true };
   }
 
   /** The worker whose current tab the host names. Of an older tab it hears the same as of one that is not there. */

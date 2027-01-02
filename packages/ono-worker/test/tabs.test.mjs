@@ -262,6 +262,9 @@ test("ono restart names a tab, and so does its answer", async t => {
   const { onod, boss } = all;
   const tab = await goesOn(all, boss, "second");
   assert.deepEqual(await restart(onod, "second", false), { successor: null, role: "same", error: null });
+  const denied = await restart(onod, "second", true);
+  assert.equal(denied.applyFailed, true);
+  assert.match(denied.error, /ended/);
   assert.match((await restart(onod, boss.session, false)).error, /no such session/, "that is its first tab");
   tab.end("normal", false);
   await acknowledged(onod);
@@ -269,7 +272,7 @@ test("ono restart names a tab, and so does its answer", async t => {
   const { successor, role, error } = await restart(onod, "second", true);
   assert.deepEqual([role, error], ["new", null]);
   assert.deepEqual(await restart(onod, "second", false), {
-    successor, role: "new", error: null, roles: [{ role: "orchestrator", holder: "new", waits: false }],
+    successor, role: "new", error: null, recovery: "orchestrator", roles: [{ role: "orchestrator", holder: "new", waits: false }],
   });
   const next = await eventually(() => onod.tabs.get(successor), "its tab");
   next.ready();

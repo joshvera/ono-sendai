@@ -2,7 +2,7 @@
 //! afterwards. They are apart from the daemon so that the drive can replay them.
 use crate::{
     delivery::Unrest,
-    ipc::{Holder, Outcome},
+    ipc::{Holder, Outcome, Recovery},
 };
 use ono_harnesses::event::{BusyState, HostReport, HostResult};
 use std::{io, os::unix::net::UnixStream};
@@ -82,6 +82,12 @@ impl Outcome {
             return Finish::Nothing;
         }
         let open = self.successor.as_deref().filter(|_| self.opened);
+        if self.recovery != Recovery::Orchestrator {
+            return match (self.role, open) {
+                (Holder::Vacant | Holder::Unknown | Holder::Other, None) => Finish::Wake,
+                _ => Finish::Nothing,
+            };
+        }
         match (self.role, open) {
             (Holder::Vacant | Holder::Unknown, Some(successor)) => Finish::Assign(successor),
             (Holder::Vacant | Holder::Unknown, None) => Finish::WakeThenAssign,
@@ -179,6 +185,7 @@ mod tests {
             closed: true,
             opened: false,
             role,
+            recovery: Recovery::Orchestrator,
             error: said.map(str::to_owned),
         };
         outcome.arrived(how);

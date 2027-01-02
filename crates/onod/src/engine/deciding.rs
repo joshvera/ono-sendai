@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     decision::{Decision, Undecided},
     handoff::Wanted,
-    ipc::Holder,
+    ipc::{Holder, Recovery},
 };
 use ono_handoff::names::ProjectId;
 use serde::Deserialize;
@@ -57,6 +57,11 @@ pub(crate) struct Restarted {
     #[serde(default)]
     pub successor: Option<String>,
     pub role: Holder,
+    #[serde(default)]
+    pub recovery: Recovery,
+    /// This error came from applying the restart, independent of who now has the role.
+    #[serde(default, rename = "applyFailed")]
+    pub apply_failed: bool,
     /// Why it is not done, or cannot be.
     #[serde(default)]
     pub error: Option<String>,

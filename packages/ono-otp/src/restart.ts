@@ -59,8 +59,11 @@ const named = (roles: readonly string[]) => roles.map(role => `"${role}"`).join(
 const fitError = (roles: readonly string[]) =>
   `What the new session is told would not fit in ${ASSIGNMENT_LIMIT} characters with ${named(roles)} as well. Shorten a text or take another role away from it, then restart it once more.`;
 
+/** Only an identified, no-team orchestrator may be recovered with projects_orchestrate. */
+export type RestartResult = RestartAnswer & { recovery?: "worker_guided" | "orchestrator" };
+
 /** After an answer: how the step that restored it came out. */
-export function restored(state: State, id: string): RestartAnswer {
+export function restored(state: State, id: string): RestartResult {
   const old = state.sessions.get(id);
   if (!old) return { successor: null, role: "unknown", error: "There is no such session." };
   const project = projectOf(state, old);
@@ -76,7 +79,9 @@ export function restored(state: State, id: string): RestartAnswer {
   const isOrchestrators = old.assignment.role === "orchestrator" || holds.includes(ORCHESTRATOR)
     || waiting.includes(project?.team?.orchestrator ?? ORCHESTRATOR);
   const role = isOrchestrators ? roles[0]?.holder ?? "vacant" : holds.length > 0 ? "new" : waiting.length > 0 ? "vacant" : "other";
-  return { successor: successor?.id ?? null, role, error: whyNot(state, old, successor, role, waiting), ...(project && { roles }) };
+  const recovery = isOrchestrators && successor && givesRoles(project, successor) && !project?.team
+    ? "orchestrator" : "worker_guided";
+  return { successor: successor?.id ?? null, role, error: whyNot(state, old, successor, role, waiting), recovery, ...(project && { roles }) };
 }
 
 function whyNot(
