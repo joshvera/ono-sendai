@@ -60,6 +60,7 @@ const designOnly = new Set([
   "specs/late-hook.spock",
   "specs/leads-prompts.spock",
   "specs/leads-rollback.spock",
+  "specs/leads-timer-decision.spock",
   "specs/leads.spock",
   "specs/many-closed.spock",
   "specs/memories-erasing.spock",

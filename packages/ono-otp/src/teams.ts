@@ -2,6 +2,7 @@ import { isValidRoleName } from "#otp/assignment";
 import type { Commands, Project, Supervision, TeamPlan } from "./contract";
 import { invalid, notFound, type Draft, type Mail, type Refusal, type Target } from "#otp/draft";
 import { isLead, ORCHESTRATOR, storedFor, storedIn, withRoles } from "#otp/holders";
+import { projectTimerRemoval } from "#otp/lead-timer-removal";
 import { teamDigest, teamPlan } from "#otp/queries";
 import { checkTeamRemoval } from "#otp/role-changes";
 import { distinct, includes } from "#otp/silence";
@@ -48,7 +49,7 @@ function removeTeam(draft: Draft, project: Project, team: NonNullable<Project["t
 
   // Mail can be queued and have an outstanding attempt at the same time. Both copies must keep its reader.
   const attempts = new Map<string, string>();
-  const outstanding = [...next.inFlight, ...next.unresolved];
+  const outstanding = [...next.inFlight, ...next.unresolved].filter(({ mail }) => mail.source.type === "prompt");
   outstanding.sort((a, b) => (a.attemptOrder ?? a.startedAt) - (b.attemptOrder ?? b.startedAt));
   for (const { key } of outstanding) {
     attempts.set(key.message, key.session);
@@ -61,6 +62,8 @@ function removeTeam(draft: Draft, project: Project, team: NonNullable<Project["t
   }
   if (vacant.size > 0) return invalid("team", "Cancel the waiting prompts or fill these vacant leads first: " + [...vacant].sort().join(", ") + ".");
 
+  // Use intact addresses and attempt keys. Silence cleanup below must see the projected mailbox.
+  Object.assign(next, projectTimerRemoval(next, id, team.orchestrator));
   const orchestrator = { orchestratorOf: id };
   function retarget<T extends { target: Target }>(mail: T): T {
     return targetsLead(mail.target, id) ? { ...mail, target: orchestrator } : mail;
@@ -70,8 +73,7 @@ function removeTeam(draft: Draft, project: Project, team: NonNullable<Project["t
     if (!targetsLead(mail.target, id)) return mail;
     if (mail.target.lead === team.orchestrator) return retarget(mail);
     const attempted = attempts.get(mail.message);
-    const session = mail.source.type === "prompt" ? attempted ?? held.get(mail.target.lead)
-      : mail.source.type === "timer" ? attempted : undefined;
+    const session = mail.source.type === "prompt" ? attempted ?? held.get(mail.target.lead) : undefined;
     return session === undefined ? retarget(mail) : { ...mail, target: { session } };
   }
 

@@ -4,15 +4,17 @@ import { projectTimerRemoval } from "#otp/lead-timer-removal";
 import { Account } from "./helpers.mjs";
 
 function project(fields) {
-  const input = { projectId: "p", orchestrator: "eng", running: [], mailbox: [], inFlight: [], unresolved: [], ...fields };
+  const { projectId = "p", running = [], ...mail } = fields;
+  const timers = new Map(running.map(timer => [timer.id, timer]));
+  const input = { timers, mailbox: [], inFlight: [], unresolved: [], ...mail };
   const before = structuredClone(input);
-  const result = projectTimerRemoval(input);
+  const result = projectTimerRemoval(input, projectId, "eng");
   assert.deepEqual(input, before, "the projection must not write into its input");
   return result;
 }
 
 function running(id, name, lead, projectId = "p") {
-  return { lead, timer: { id, projectId, name, note: id, setAt: 1, dueAt: 60001 } };
+  return { id, projectId, name, note: id, setAt: 1, dueAt: 60001, ...(lead && { lead }) };
 }
 
 test("free names take priority over generated suffixes, including NFC and case aliases", () => {
@@ -39,7 +41,7 @@ test("64 code points include the suffix even when it needs a second digit", () =
     return running(String(i), "🕰".repeat(64 - suffix.length) + suffix, null);
   });
   const { timers } = project({ running: [running("a", name, lead), ...occupied, running("b", name, null)] });
-  assert.deepEqual(timers.get("a"), { ...running("a", name, lead).timer,
+  assert.deepEqual(timers.get("a"), { ...running("a", name, null),
     name: "🕰".repeat(26) + " (" + lead + " 10)", note: "[Lead: " + lead + "] a" });
   assert.equal([...timers.get("a").name].length, 64);
   assert.equal(timers.get("b").name, name);
@@ -65,18 +67,29 @@ function oldAttempt(mail, session, startedAt) {
   return { mail, key: { message: mail.message, attempt: "try-" + session, session }, startedAt, turn: null, outcome: null };
 }
 
-test("legacy attempts use startedAt across both collections, regardless of array order", () => {
+test("legacy in-flight sends use original startedAt regardless of array order", () => {
   const { projectId, mail } = fired();
   const newest = oldAttempt(mail, "former", 200);
   const older = oldAttempt(mail, "older", 100);
-  const state = project({ projectId, inFlight: [newest], unresolved: [older] });
+  const state = project({ projectId, inFlight: [newest, older] });
   for (const attempt of [...state.inFlight, ...state.unresolved]) {
     assert.deepEqual(attempt.mail.target, { session: "former" });
     assert.equal(attempt.mail.source.note, "[Lead: research] line 1\nline 2");
     assert.equal(attempt.mail.text, mail.text.replace("line 1", "[Lead: research] line 1"));
   }
   assert.deepEqual(state.inFlight[0].key, newest.key);
-  assert.deepEqual(state.unresolved[0].key, older.key);
+  assert.deepEqual(state.inFlight[1].key, older.key);
+});
+
+test("a live timer decision outranks a newer send even without attemptOrder", () => {
+  const { projectId, mail } = fired();
+  const newer = oldAttempt(mail, "other", 200);
+  const asked = oldAttempt(mail, "asked", 100);
+  const state = project({ projectId, inFlight: [newer], unresolved: [asked] });
+  assert.deepEqual(state.inFlight[0].mail.target, { session: "asked" });
+  assert.deepEqual(state.unresolved[0].mail.target, { session: "asked" });
+  assert.deepEqual(state.inFlight[0].key, newer.key);
+  assert.deepEqual(state.unresolved[0].key, asked.key);
 });
 
 test("a second project's message with the same ID neither reserves a name nor lends an attempt", () => {

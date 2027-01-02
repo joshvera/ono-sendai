@@ -30,7 +30,7 @@ const forRole = (who: string) => describe(text,
   `Instructions that only ${who} given, after the shared ones. Any agent can read them with projects_get, so put no secrets here. An empty string removes them. The name, the shared instructions and those for one role must fit in 8000 characters together.`);
 const orchestratorInstructions = forRole("the session with the orchestrator role is");
 const workerInstructions = forRole("the project's workers are");
-const roleName = describe(string({ min: 1, max: 32, pattern: "^[a-z][a-z0-9_-]{0,31}$" }),
+export const roleName = describe(string({ min: 1, max: 32, pattern: "^[a-z][a-z0-9_-]{0,31}$" }),
   "Custom worker role slug (lowercase letters, digits, '-' or '_', cannot be 'orchestrator' or 'worker').");
 const workerRoles = describe(dict(nullable(text)),
   "Patch of project-defined worker role instructions keyed by slug. A string sets/updates the role; null or empty string deletes it (refused while a session has it, also if the role is only suspended). Each role must fit in 8000 characters together with name, shared, and worker instructions, and so must all roles that one session has.");

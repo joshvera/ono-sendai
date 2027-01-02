@@ -1,0 +1,367 @@
+// RFD 0020 §8. One fired timer, non-orchestrator lead, active project.
+// A and B identify the two original keys as well as their sessions. The
+// last step can issue one fresh key. Gates allow it. We observe Worker
+// effects, not whether an earlier paste physically reached a tab.
+// The larger leads-prompts model covers handovers and other targets.
+const DECISION_FIRST: Bool;
+
+type Reader =
+    | A
+    | B
+
+type Stage =
+    | Fired
+    | SentA
+    | AtB
+    | SentB
+    | BackAtA
+    | Removed
+
+type Answer =
+    | Read
+    | Resend
+    | Release
+
+struct Timer {
+    stage: Stage,
+    target: Reader,
+    out: Set<Reader>,
+    asked: Bool,
+    queued: Bool,
+    // Observations. A delivered submission is final even if a faulty
+    // Worker still exposes another key to a human.
+    delivered: Bool,
+    chose_with_question: Bool,
+    b_reported: Bool,
+    answer: Option<Answer>,
+    issued: Option<Reader>,
+    replay: Bool,
+}
+
+impl Timer {
+    action init() -> Timer {
+        Timer {
+            stage: Fired,
+            target: A,
+            out: {},
+            asked: false,
+            queued: true,
+            delivered: false,
+            chose_with_question: false,
+            b_reported: false,
+            answer: None,
+            issued: None,
+            replay: false,
+        }
+    }
+
+    action send_a_74000(self) -> Timer {
+        require self.stage == Fired;
+        Timer {
+            ..self,
+            stage: SentA,
+            out: {A},
+        }
+    }
+
+    action give_to_b(self) -> Timer {
+        require self.stage == SentA;
+        Timer {
+            ..self,
+            stage: AtB,
+            target: B,
+        }
+    }
+
+    action send_b_76000(self) -> Timer {
+        require self.stage == AtB;
+        Timer {
+            ..self,
+            stage: SentB,
+            out: {A, B},
+        }
+    }
+
+    action return_to_a(self) -> Timer {
+        require self.stage == SentB;
+        Timer {
+            ..self,
+            stage: BackAtA,
+            target: A,
+        }
+    }
+
+    action a_is_unconfirmed(self) -> Timer {
+        require self.stage == BackAtA && A in self.out;
+        Timer {
+            ..self,
+            asked: true,
+            out: self.out - {A},
+            queued: false,
+        }
+    }
+
+    // Original B is newer than original A. Restrict the cut to the two
+    // contested cases (or a completed message, to check non-revival).
+    action remove_team(self) -> Timer {
+        require self.stage == BackAtA && (B in self.out || self.delivered);
+        let choose_a = DECISION_FIRST && self.asked;
+        Timer {
+            ..self,
+            stage: Removed,
+            target: if choose_a { A } else { B },
+            chose_with_question: self.asked,
+            b_reported: false,
+        }
+    }
+
+    // A non-current receipt may attach a link. It is never a delivery.
+    // As in mailbox.delivered, forgetting queued and in-flight rows does
+    // not consume an independent decision key for a different session.
+    action b_taken(self) -> Timer {
+        require B in self.out && !self.b_reported;
+        if self.target == B {
+            Timer {
+                ..self,
+                delivered: true,
+                out: {},
+                queued: false,
+                b_reported: true,
+            }
+        } else {
+            Timer {
+                ..self,
+                b_reported: true,
+            }
+        }
+    }
+
+    action b_abandoned(self) -> Timer {
+        require B in self.out && self.target == A && self.stage == Removed;
+        Timer {
+            ..self,
+            out: self.out - {B},
+        }
+    }
+
+    action a_taken_even_late(self) -> Timer {
+        require self.stage == BackAtA || self.stage == Removed;
+        require A in self.out || self.asked || self.queued || self.issued != None;
+        if self.target == A {
+            Timer {
+                ..self,
+                delivered: true,
+                queued: false,
+                asked: false,
+                out: {},
+            }
+        } else {
+            self
+        }
+    }
+
+    action settle(self, how: Answer) -> Timer {
+        require self.asked;
+        if how == Read {
+            Timer {
+                ..self,
+                asked: false,
+                delivered: true,
+                out: {},
+                answer: Some(how),
+            }
+        } else {
+            Timer {
+                ..self,
+                asked: false,
+                queued: true,
+                answer: Some(how),
+            }
+        }
+    }
+
+    action ready(self, reader: Reader) -> Timer {
+        require self.stage == Removed
+        && self.queued
+        && self.target == reader
+        && !(reader in self.out);
+        Timer {
+            ..self,
+            queued: false,
+            issued: Some(reader),
+            replay: self.delivered,
+        }
+    }
+
+    action next(self) -> Timer {
+        any {
+            self.send_a_74000(),
+            self.give_to_b(),
+            self.send_b_76000(),
+            self.return_to_a(),
+            self.a_is_unconfirmed(),
+            self.remove_team(),
+            self.b_taken(),
+            self.b_abandoned(),
+            self.a_taken_even_late(),
+            any how: Answer {
+                self.settle(how)
+            },
+            any reader: Reader {
+                self.ready(reader)
+            },
+        }
+    }
+
+    fn release_never_replays(self) -> Bool {
+        self.answer == Some(Release) ==> !self.replay
+    }
+
+    fn no_replay(self) -> Bool {
+        !self.replay
+    }
+
+    fn delivered_is_final(self) -> Bool {
+        self.delivered ==> !self.asked && !self.queued && self.out == {}
+    }
+
+    fn right_reader(self) -> Bool {
+        self.stage == Removed && !self.delivered ==> (self.target == A) == self.chose_with_question
+    }
+
+    fn removal_keeps_keys_and_decision(self, next: Timer) -> Bool {
+        self.stage == BackAtA
+        && next.stage == Removed
+        ==> next.asked == self.asked
+        && next.out == self.out
+        && next.queued == self.queued
+        && next.delivered == self.delivered
+        && next.issued == self.issued
+        && (self.delivered || (next.target == A) == self.asked)
+    }
+
+    fn no_delivery_by_b_with_question(self, next: Timer) -> Bool {
+        self.stage == Removed
+        && self.asked
+        && !self.b_reported
+        && next.b_reported
+        ==> next.asked && !next.delivered && !next.queued
+    }
+
+    fn no_early_b(self) -> Bool {
+        !(self.stage == SentB && self.delivered)
+    }
+
+    fn no_mixed_case(self) -> Bool {
+        !(self.chose_with_question && self.asked && self.b_reported && B in self.out)
+    }
+
+    fn no_resend_to_a(self) -> Bool {
+        !(
+            self.chose_with_question && self.b_reported && self.answer == Some(Resend)
+            && self.issued == Some(A)
+        )
+    }
+
+    fn no_release_to_a(self) -> Bool {
+        !(
+            self.chose_with_question && self.b_reported && self.answer == Some(Release)
+            && self.issued == Some(A)
+        )
+    }
+
+    fn no_read(self) -> Bool {
+        !(
+            self.chose_with_question && self.b_reported && self.answer == Some(Read)
+            && self.delivered
+        )
+    }
+
+    fn no_late_a(self) -> Bool {
+        !(self.issued == Some(A) && self.delivered && !self.replay)
+    }
+
+    fn no_b_after_prior_resolution(self) -> Bool {
+        !(
+            self.stage == Removed
+            && self.answer == Some(Resend)
+            && !self.chose_with_question
+            && self.b_reported
+            && self.delivered
+        )
+    }
+}
+
+model timer_decision {
+    const DECISION_FIRST = true;
+    init = Timer::init;
+    next = Timer::next;
+    invariants = [
+        Timer::no_replay,
+        Timer::delivered_is_final,
+        Timer::right_reader,
+    ];
+    step_properties = [
+        Timer::no_delivery_by_b_with_question,
+        Timer::removal_keeps_keys_and_decision,
+    ];
+    deadlock = false;
+    expect = ok;
+}
+
+// Observe a fresh effect after delivery, independently of the target oracle.
+model pooled_order_replays_a_delivered_timer {
+    ..timer_decision;
+    const DECISION_FIRST = false;
+    step_properties = [];
+    invariants = [Timer::no_replay];
+    expect = invariant(Timer::no_replay);
+}
+
+model early_b_finishes {
+    ..timer_decision;
+    invariants = [Timer::no_early_b];
+    expect = invariant(Timer::no_early_b);
+}
+
+model a_decides_despite_b_receipt {
+    ..timer_decision;
+    invariants = [Timer::no_mixed_case];
+    expect = invariant(Timer::no_mixed_case);
+}
+
+model resend_to_a {
+    ..timer_decision;
+    invariants = [Timer::no_resend_to_a];
+    expect = invariant(Timer::no_resend_to_a);
+}
+
+model release_to_a {
+    ..timer_decision;
+    invariants = [Timer::no_release_to_a];
+    expect = invariant(Timer::no_release_to_a);
+}
+
+model read_finishes {
+    ..timer_decision;
+    invariants = [Timer::no_read];
+    expect = invariant(Timer::no_read);
+}
+
+model late_a_finishes_after_retry {
+    ..timer_decision;
+    invariants = [Timer::no_late_a];
+    expect = invariant(Timer::no_late_a);
+}
+
+model prior_settlement_leaves_b_latest {
+    ..timer_decision;
+    invariants = [Timer::no_b_after_prior_resolution];
+    expect = invariant(Timer::no_b_after_prior_resolution);
+}
+
+model pooled_order_also_replays_on_release {
+    ..pooled_order_replays_a_delivered_timer;
+    invariants = [Timer::release_never_replays];
+    expect = invariant(Timer::release_never_replays);
+}
