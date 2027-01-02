@@ -5,10 +5,10 @@
 // No team write, silence clock, prompt or timer is driven here.
 
 struct Routing {
-    phase: 0..=15,
+    phase: 0..=26,
     lead: 0..=2,
     project: 0..=2,
-    named: 0..=1,
+    named: 0..=2,
     delivered: 0..=3,
     sound: Bool,
 }
@@ -78,6 +78,50 @@ impl Routing {
         require self.phase == 14;
         Routing { ..Routing::empty(), phase: 15 }
     }
+    action fresh_lead(self) -> Routing {
+        require self.phase == 15;
+        Routing { ..Routing::empty(), phase: 16 }
+    }
+    action awake_member(self) -> Routing {
+        require self.phase == 16;
+        Routing { ..Routing::empty(), phase: 17, lead: 2, named: 2 }
+    }
+    action awake_unaffiliated(self) -> Routing {
+        require self.phase == 17;
+        Routing { ..Routing::empty(), phase: 18, named: 1 }
+    }
+    action manual_read(self) -> Routing {
+        require self.phase == 18;
+        Routing { ..Routing::empty(), phase: 19, delivered: 2 }
+    }
+    action different_reader(self) -> Routing {
+        require self.phase == 19;
+        Routing { ..Routing::empty(), phase: 20, delivered: 3 }
+    }
+    action partial_read(self) -> Routing {
+        require self.phase == 20;
+        Routing { ..Routing::empty(), phase: 21, delivered: 3 }
+    }
+    action late_receipt(self) -> Routing {
+        require self.phase == 21;
+        Routing { ..Routing::empty(), phase: 22, delivered: 2 }
+    }
+    action return_move(self) -> Routing {
+        require self.phase == 22;
+        Routing { ..Routing::empty(), phase: 23, project: 2, named: 1 }
+    }
+    action early_cause(self) -> Routing {
+        require self.phase == 23;
+        Routing { ..Routing::empty(), phase: 24, delivered: 1 }
+    }
+    action late_cause(self) -> Routing {
+        require self.phase == 24;
+        Routing { ..Routing::empty(), phase: 25, delivered: 2 }
+    }
+    action named_cause(self) -> Routing {
+        require self.phase == 25;
+        Routing { ..Routing::empty(), phase: 26, delivered: 2 }
+    }
     action next(self) -> Routing {
         any {
             self.vacancy(),
@@ -95,6 +139,17 @@ impl Routing {
             self.ended_observer(),
             self.failed_wake(),
             self.old_default(),
+            self.fresh_lead(),
+            self.awake_member(),
+            self.awake_unaffiliated(),
+            self.manual_read(),
+            self.different_reader(),
+            self.partial_read(),
+            self.late_receipt(),
+            self.return_move(),
+            self.early_cause(),
+            self.late_cause(),
+            self.named_cause(),
         }
     }
     fn routed(self) -> Bool { self.sound }
@@ -114,7 +169,7 @@ test persisted_lead_signals {
     runtime = node;
     entry = "drive/lead-signals-driver.mjs";
     seeds = 1;
-    steps = 15;
+    steps = 26;
     coverage = strict;
     expect = ok;
 }
@@ -191,5 +246,55 @@ test lead_signals_lost_wake {
 test lead_signals_stale_default {
     ..persisted_lead_signals;
     args = ["stale_default"];
+    expect = diverges;
+}
+test lead_signals_replay_unacked {
+    ..persisted_lead_signals;
+    args = ["replay_unacked"];
+    expect = diverges;
+}
+test lead_signals_stale_member {
+    ..persisted_lead_signals;
+    args = ["stale_member"];
+    expect = diverges;
+}
+test lead_signals_stale_subscription {
+    ..persisted_lead_signals;
+    args = ["stale_subscription"];
+    expect = diverges;
+}
+test lead_signals_fresh_member {
+    ..persisted_lead_signals;
+    args = ["fresh_member"];
+    expect = diverges;
+}
+test lead_signals_take_affiliated {
+    ..persisted_lead_signals;
+    args = ["take_affiliated"];
+    expect = diverges;
+}
+test lead_signals_lose_named {
+    ..persisted_lead_signals;
+    args = ["lose_named"];
+    expect = diverges;
+}
+test lead_signals_forget_manual {
+    ..persisted_lead_signals;
+    args = ["forget_manual"];
+    expect = diverges;
+}
+test lead_signals_overwrite_wake {
+    ..persisted_lead_signals;
+    args = ["overwrite_wake"];
+    expect = diverges;
+}
+test lead_signals_read_whole_wake {
+    ..persisted_lead_signals;
+    args = ["read_whole_wake"];
+    expect = diverges;
+}
+test lead_signals_miss_cause {
+    ..persisted_lead_signals;
+    args = ["miss_cause"];
     expect = diverges;
 }

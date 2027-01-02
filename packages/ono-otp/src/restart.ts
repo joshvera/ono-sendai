@@ -2,9 +2,9 @@
 import type { Project, RestartAnswer, RestartedRole, Session, State } from "./contract";
 import { ASSIGNMENT_LIMIT, whatFits } from "#otp/assignment";
 import { wake } from "#otp/agents";
-import { invalid, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
-import { given, holderOf, inOrder, ORCHESTRATOR, rolesLastOf, rolesOf, rolesStoredFor } from "#otp/holders";
-import { promote, setProject, tell, unsupervise } from "#otp/roles";
+import { invalid, leadTarget, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
+import { given, holderOf, inOrder, isLead, ORCHESTRATOR, rolesLastOf, rolesOf, rolesStoredFor } from "#otp/holders";
+import { promote, setProject, takesLead, tell, unsupervise } from "#otp/roles";
 import { conversationOwner } from "#otp/tabs";
 
 const projectOf = ({ projects }: Pick<State, "projects">, { assignment: { projectId } }: Session): Project | undefined =>
@@ -60,17 +60,22 @@ export function restored(state: State, id: string): RestartAnswer {
   // What it was told last says so, unless it ended while its role was suspended.
   const isOrchestrators = old.assignment.role === "orchestrator" || [...waiting, ...holds].includes(ORCHESTRATOR);
   const role = isOrchestrators ? roles[0]?.holder ?? "vacant" : holds.length > 0 ? "new" : waiting.length > 0 ? "vacant" : "other";
-  return { successor: successor?.id ?? null, role, error: whyNot(project, old, successor, role, waiting), ...(project && { roles }) };
+  return { successor: successor?.id ?? null, role, error: whyNot(state, old, successor, role, waiting), ...(project && { roles }) };
 }
 
 function whyNot(
-  project: Project | undefined, old: Session, successor: Session | undefined, role: RestartAnswer["role"], waiting: readonly string[],
+  state: State, old: Session, successor: Session | undefined, role: RestartAnswer["role"], waiting: readonly string[],
 ): string | null {
   if (!successor) return "The conversation was not opened again.";
+  const project = projectOf(state, old);
   const open = givesRoles(project, successor);
   if (!open) {
     return project?.archived ? "Its project is archived, so it was reopened as a worker. Restart it once more when the project is back."
       : "The new session is in no project, in another one, or being deleted, so it was reopened as a worker.";
+  }
+  const member = leadTarget(state, successor);
+  if (member && waiting.some(role => isLead(open, role))) {
+    return `The new session already belongs to "${member.lead}", so it cannot take a lead role.`;
   }
   const back = givesBack(open, old.id, successor.id);
   const tooLong = waiting.filter(other => !back.includes(other));
@@ -100,6 +105,7 @@ export function restart(draft: Draft, id: string): Refusal {
   if (!old.ended) return invalid("session", "Only a session that has ended can be restored.");
   let successor = conversationOwner(draft.next, id, id);
   if (successor?.compute) return invalid("session", "This worker has no available tab. Wake it first.");
+  const member = leadTarget(draft.next, successor);
   if (!successor) {
     const refusal = wake(draft, { name: "agents_wake", args: { agentId: id } });
     if (refusal) return refusal;
@@ -109,8 +115,14 @@ export function restart(draft: Draft, id: string): Refusal {
   if (!successor || !project) return undefined;
   const back = givesBack(project, id, successor.id);
   if (back.length === 0) return undefined;
-  setProject(draft, given(project, back.filter(role => role !== ORCHESTRATOR), successor.id));
-  if (back.includes(ORCHESTRATOR)) {
+  // A fresh wake can relinquish the affiliation it just inherited. An existing member keeps it.
+  const roles = member && back.some(role => isLead(project, role))
+    ? whatFits(project, rolesStoredFor(project, successor.id), rolesLastOf(project, id).filter(role => !isLead(project, role)))
+    : back;
+  if (roles.length === 0) return undefined;
+  if (roles.some(role => isLead(project, role))) takesLead(draft, project.id, successor.id);
+  setProject(draft, given(project, roles.filter(role => role !== ORCHESTRATOR), successor.id));
+  if (roles.includes(ORCHESTRATOR)) {
     // A wake supervises for the role, which this session is about to hold itself.
     const role = { orchestratorOf: project.id };
     unsupervise(draft, ({ worker, target }) => worker === successor.id && sameTarget(target, role));

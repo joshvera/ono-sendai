@@ -238,6 +238,9 @@ function untell(draft: Draft, session: string, events: readonly string[]): void 
 
 export function read(draft: Draft, { key, mail }: WakePending): void {
   settle(draft, key.session, mail.source.events);
+  // A decision can cover fewer events than the original wake after a handover. Keep its receipt
+  // by attempt so a late host answer can still confirm everything in the original message.
+  remember(draft, { message: key.attempt, session: key.session, events: mail.source.events, again: [], taken: true });
 }
 
 export function release(draft: Draft, { key, mail }: WakePending): void {

@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { mock } from "node:test";
+import { restored } from "ono-otp/restart";
 import { empty } from "ono-otp/transition";
 import { Account, completed } from "../../ono-otp/test/helpers.mjs";
 import { Machine } from "../src/machine.ts";
 import { Store } from "../src/store.ts";
 
 // Only the Durable Object storage API is adapted. A reload discards both Machine and Store.
-function fixture(run, { stale = false, legacy = false, ...options } = {}) {
+function fixture(run, { stale = false, legacy = false, foreign = false, ...options } = {}) {
   const db = new DatabaseSync(":memory:");
   const storage = {
     sql: { exec(query, ...args) {
@@ -47,6 +48,8 @@ function fixture(run, { stale = false, legacy = false, ...options } = {}) {
   if (legacy) links.set("default", {
     id: "default", worker, target: { orchestratorOf: projectId }, createdAt: 0, updatedAt: 0,
   });
+  const observer = foreign && { orchestratorOf: a.project("Observer") };
+  if (observer) links.set("foreign", { id: "foreign", worker, target: observer, createdAt: 0, updatedAt: 0 });
   const seed = {
     ...a.state,
     projects: new Map(a.state.projects).set(projectId, project),
@@ -63,8 +66,13 @@ function fixture(run, { stale = false, legacy = false, ...options } = {}) {
     reload();
     const state = () => machine.state;
     const deliveries = [];
+    const inputs = new Map();
     function apply(input) {
       const result = machine.apply(input, ({ effects }) => {
+        if (input.type === "event") {
+          const { session, id } = input.event;
+          assert.deepEqual(effects.filter(e => e.type === "ack_event"), [{ type: "ack_event", session, id }]);
+        }
         for (const effect of effects) if (effect.type === "deliver") deliveries.push(effect.delivery);
       });
       if (!result.ok) throw new Error(JSON.stringify({ input, error: result.error }));
@@ -74,14 +82,24 @@ function fixture(run, { stale = false, legacy = false, ...options } = {}) {
     const event = (session, event) => {
       const sequence = state().sessions.get(session).sequence + 1;
       const id = session + "." + sequence;
-      apply({ type: "event", event: { id, session, sequence, event } });
+      inputs.set(id, { type: "event", event: { id, session, sequence, event } });
+      apply(inputs.get(id));
       return id;
     };
     const ready = session => event(session, { type: "ready" });
+    function giveUp(session, events) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        ready(session);
+        const [{ key, mail }] = state().inFlight;
+        assert.deepEqual(mail.source.events, events);
+        apply({ type: "unresolved", key });
+      }
+      assert.equal(state().unresolved.length, 1);
+    }
     const ack = key => apply({ type: "reply", key, result: { type: "delivered" } });
     const targets = () => state().mailbox.filter(m => m.source.type === "signal").map(m => m.target);
     run({ elsewhere, projectId, orchestrator, worker, replacement, other, target, state, reload, deliveries, apply, command,
-      bind, event, ready, ack, targets });
+      bind, event, ready, ack, targets, observer, giveUp, replay: id => apply(inputs.get(id)) });
     const waiting = targets();
     return {
       lead: waiting.filter(t => "leadOf" in t).length,
@@ -98,13 +116,169 @@ function fixture(run, { stale = false, legacy = false, ...options } = {}) {
 const ended = { type: "ended", reason: "normal", stranded: false, evidence: null };
 const blocked = { type: "blocked", record: null, on: "permission" };
 
+function restoredLead(awake) {
+  return fixture(({ worker, projectId, target, other, state, command, apply, reload, event, targets }) => {
+    const open = result => {
+      const [{ request, session }] = state().pendingHostCommands.values();
+      apply({ type: "host_result", request, session, result });
+      reload();
+      return session;
+    };
+    event(worker, ended);
+    command("agents_wake", { agentId: worker });
+    const [first] = state().pendingHostCommands.values();
+    command("projects_role", { projectId, role: "eng", session: first.session });
+    open({ type: "failed", reason: "no" });
+    const project = () => state().projects.get(projectId);
+    assert.equal(project().lastHolders.eng, worker);
+    let successor;
+    if (awake) {
+      command("agents_wake", { agentId: worker });
+      successor = open({ type: "ok" });
+      command("agents_supervise", { worker: successor, supervisor: other });
+    }
+    apply({ type: "restart", session: worker });
+    if (!awake) successor = open({ type: "ok" });
+    reload();
+    const session = state().sessions.get(successor);
+    assert.equal(project().roleBindings?.eng, awake ? undefined : successor);
+    assert.deepEqual(project().orchestrator, awake ? "vacant" : { session: successor });
+    assert.equal(project().lastHolders?.eng, awake ? worker : undefined);
+    assert.deepEqual(session.belongs, awake ? { project: projectId, lead: "research" } : undefined);
+    const answer = restored(state(), worker);
+    if (awake) assert.match(answer.error, /belongs to "research"/);
+    else assert.equal(answer.error, null);
+    const listeners = [...state().supervisions.values()].filter(link => link.worker === successor);
+    const expected = awake ? [target, { session: other }] : [];
+    assert.deepEqual(listeners.map(link => link.target), expected);
+    event(successor, completed("restored"));
+    assert.deepEqual(targets(), expected);
+    event(successor, blocked);
+    assert.deepEqual(targets(), [...expected, ...expected]);
+  });
+}
+
+function manualRead(same) {
+  return fixture(({ worker, other, replacement, target, state, apply, command, event, bind, ready, ack, reload, deliveries, targets, giveUp }) => {
+    command("agents_supervise", { worker, supervisor: other });
+    const id = event(worker, blocked);
+    giveUp(other, [id]);
+    apply({ type: "settle", settle: { ...state().unresolved[0].key, action: "read" } });
+    reload();
+    assert.deepEqual(targets(), [target]);
+    const reader = same ? other : replacement;
+    bind(reader);
+    ready(reader);
+    assert.deepEqual(deliveries.map(d => d.session), same ? [other, other] : [other, other, replacement]);
+    if (!same) {
+      const [{ key, mail }] = state().inFlight;
+      assert.deepEqual(mail.source.events, [id]);
+      ack(key);
+    }
+    reload();
+    assert.deepEqual(targets(), []);
+  });
+}
+
+// Only the named signal is still in the decision after the role moves. A late host
+// answer, unlike the manual read, confirms both signals from the original wake.
+function partialRead(late) {
+  return fixture(({ worker, other, replacement, target, state, apply, command, event, bind, ready, ack, reload, deliveries, targets, giveUp }) => {
+    bind(other);
+    command("agents_supervise", { worker: replacement, supervisor: other });
+    const role = event(worker, blocked);
+    const named = event(replacement, blocked);
+    giveUp(other, [role, named]);
+    bind(replacement);
+    const [{ key, mail }] = state().unresolved;
+    assert.deepEqual(mail.source.events, [named]);
+    apply({ type: "settle", settle: { ...key, action: "read" } });
+    reload();
+    if (late) ack(key);
+    assert.deepEqual(targets(), [target]);
+    bind(other);
+    ready(other);
+    assert.equal(deliveries.length, late ? 2 : 3);
+    if (!late) {
+      assert.deepEqual(state().inFlight[0].mail.source.events, [role]);
+      ack(state().inFlight[0].key);
+    }
+    assert.deepEqual(targets(), []);
+  });
+}
+
+function explanation(late, named) {
+  return fixture(({ orchestrator, projectId, replacement, bind, command, state, event, ready, ack, reload, deliveries, targets }) => {
+    bind(replacement);
+    if (named) command("agents_supervise", { worker: replacement, supervisor: orchestrator });
+    if (late) ready(orchestrator);
+    const failure = event(replacement, { ...completed("error"), outcome: "errored" });
+    assert.deepEqual(targets(), [{ orchestratorOf: projectId }]);
+    if (late) {
+      assert.deepEqual(state().inFlight[0].mail.source.events, [failure]);
+      ack(state().inFlight[0].key);
+    }
+    reload();
+    const cause = event(replacement, { type: "failure_explained", turn: "error",
+      cause: { type: "usage_limit", resets_at: 1_798_138_528 } });
+    reload();
+    assert.deepEqual(targets(), [{ orchestratorOf: projectId }]);
+    ready(orchestrator);
+    assert.deepEqual(deliveries.map(d => d.session), late ? [orchestrator, orchestrator] : [orchestrator]);
+    assert.match(deliveries.at(-1).text, /usage limit/);
+    const [{ key, mail }] = state().inFlight;
+    assert.deepEqual(mail.source.events, [late ? cause : failure]);
+    ack(key);
+    reload();
+    assert.deepEqual(targets(), []);
+  });
+}
+
 export const cases = {
+  fresh_lead: () => restoredLead(false),
+  awake_member: () => restoredLead(true),
+  partial_read: () => partialRead(false),
+  late_receipt: () => partialRead(true),
+  manual_read: () => manualRead(true),
+  different_reader: () => manualRead(false),
+  late_cause: () => explanation(true, false),
+  named_cause: () => explanation(true, true),
+  early_cause: () => explanation(false, false),
+  awake_unaffiliated() {
+    return fixture(({ orchestrator, other, projectId, command, state, event, apply, reload, targets }) => {
+      event(orchestrator, ended);
+      command("agents_wake", { agentId: orchestrator });
+      const [{ request, session }] = state().pendingHostCommands.values();
+      apply({ type: "host_result", request, session, result: { type: "ok" } });
+      command("agents_supervise", { worker: session, supervisor: other });
+      reload();
+      apply({ type: "restart", session: orchestrator });
+      reload();
+      assert.equal(state().projects.get(projectId).roleBindings.eng, session);
+      const watchers = [...state().supervisions.values()].filter(link => link.worker === session);
+      assert.deepEqual(watchers.map(link => link.target), [{ session: other }]);
+      event(session, completed("back"));
+      assert.deepEqual(targets(), [{ session: other }]);
+    });
+  },
+  return_move() {
+    return fixture(({ worker, projectId, observer, other, command, state, event, reload, targets }) => {
+      command("agents_supervise", { worker, supervisor: other });
+      command("projects_move", { sessions: [worker], projectId });
+      reload();
+      event(worker, blocked);
+      assert.deepEqual(targets(), [observer, { orchestratorOf: projectId }, { session: other }]);
+      assert.equal(state().sessions.get(worker).belongs, undefined);
+      assert.equal(state().supervisions.has("link"), false);
+    }, { stale: true, foreign: true });
+  },
   vacancy() {
-    return fixture(({ worker, orchestrator, replacement, other, target, state, reload, deliveries, apply, bind, event, ready, ack, targets }) => {
+    return fixture(({ worker, orchestrator, replacement, other, target, state, reload, deliveries, apply, bind, event, ready, ack, targets, replay }) => {
       ready(orchestrator);
       const id = event(worker, completed("finished"));
       mock.timers.tick(60_000);
       reload();
+      replay(id);
       apply({ type: "alarm" });
       ready(replacement);
       assert.deepEqual(targets(), [target]);
@@ -115,6 +289,9 @@ export const cases = {
       assert.deepEqual(mail.source.events, [id]);
       ack(key);
       reload();
+      assert.deepEqual(targets(), []);
+      assert.equal(state().sessions.get(worker).done.read, true);
+      replay(id);
       assert.deepEqual(targets(), []);
       assert.equal(state().sessions.get(worker).done.read, true);
       ack(key); // Replay of a host reply after a lost confirmation.
@@ -238,14 +415,10 @@ export const cases = {
     }, { stale: true });
   },
   handover() {
-    return fixture(({ worker, other, replacement, target, bind, event, ready, apply, state, targets, reload, ack, deliveries }) => {
+    return fixture(({ worker, other, replacement, target, bind, event, ready, giveUp, state, targets, reload, ack, deliveries }) => {
       bind(other);
       const id = event(worker, blocked);
-      for (let attempt = 0; attempt < 2; attempt++) {
-        ready(other);
-        apply({ type: "unresolved", key: state().inFlight[0].key });
-      }
-      assert.equal(state().unresolved.length, 1);
+      giveUp(other, [id]);
       bind(replacement);
       reload();
       assert.equal(state().unresolved.length, 0);

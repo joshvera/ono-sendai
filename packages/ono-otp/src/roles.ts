@@ -42,9 +42,6 @@ export function tell(draft: Draft, id: string): void {
 export function strip(draft: Draft, projectId: string, session: string): void {
   const project = draft.next.projects.get(projectId);
   if (!project) return;
-  leavesLead(draft, session, projectId);
-  if (project.team) unsupervise(draft, link => link.worker === session
-    && "leadOf" in link.target && link.target.leadOf === projectId);
   const vacates = storedFor(project, ORCHESTRATOR) === session;
   setProject(draft, { ...stripped(project, session), ...(vacates && { vacancyReason: "moved" }) });
   if (vacates) releaseMisdirected(draft);
@@ -164,8 +161,8 @@ function projectLedBy(draft: Draft, session: Session | undefined): Project | und
 
 type Listener = Pick<Supervision, "id" | "target" | "delivery" | "once"> & { derived?: true };
 
-/** Store one event's signal for everyone who asked for it. Nobody can ask not to hear of trouble. */
-export function signal(draft: Draft, worker: Session, heard: Heard): void {
+/** A failure and its explanation have the same audience, including the current orchestrator of a lead. */
+export function listeners(draft: Draft, worker: Session, heard: Pick<Heard, "kind" | "report">): Listener[] {
   const { kind } = heard;
   const project = projectLedBy(draft, worker);
   const interested: Listener[] = [...draft.next.supervisions.values()]
@@ -174,6 +171,12 @@ export function signal(draft: Draft, worker: Session, heard: Heard): void {
   if (project && (kind === "blocked" || kind === "failed") && storedFor(project, ORCHESTRATOR) !== worker.id) {
     interested.push({ derived: true, id: "lead-trouble." + project.id, target: { orchestratorOf: project.id } });
   }
+  return interested;
+}
+
+/** Store one event's signal for everyone who asked for it. Nobody can ask not to hear of trouble. */
+export function signal(draft: Draft, worker: Session, heard: Heard): void {
+  const interested = listeners(draft, worker, heard);
   store(draft, worker, heard, interested);
 }
 

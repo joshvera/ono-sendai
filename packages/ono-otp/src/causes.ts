@@ -1,7 +1,7 @@
 // Why a turn failed, if onod finds out only after it has told of the failure (RFD 0008).
 import type { FailureCause, Lifecycle, Run, Session } from "./contract";
 import { recipient, sameTarget, type Draft, type Queued } from "#otp/draft";
-import { store } from "#otp/roles";
+import { listeners, store } from "#otp/roles";
 import { joined } from "#otp/runs";
 import { describe, failure, turnName } from "#otp/signals";
 import { isOutcome, withLines } from "#otp/units";
@@ -32,10 +32,10 @@ export function explain(draft: Draft, worker: Session, id: string, event: Explai
   if (!late) return;
   const readers = new Set(changed.map(({ target }) => recipient(draft.next, target)).filter(reader => reader !== null));
   const ids = new Set(changed.map(({ source }) => isOutcome(source) ? source.supervision : undefined));
-  const others = [...draft.next.supervisions.values()].filter(({ id: supervision, worker: about, on, target }) => {
+  const others = listeners(draft, worker, late).filter(({ id: supervision, target }) => {
     const reader = recipient(draft.next, target);
     // After its supervisor has ended, a signal waits for the role under the ID of the supervision that is gone.
-    return about === worker.id && (on ?? ["failed"]).includes("failed") && !ids.has(supervision)
+    return !ids.has(supervision)
       && !changed.some(mail => sameTarget(mail.target, target))
       && !(reader !== null && readers.has(reader));
   });

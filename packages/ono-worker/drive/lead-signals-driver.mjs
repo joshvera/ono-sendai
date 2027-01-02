@@ -3,6 +3,19 @@ import { createInterface } from "node:readline";
 import { patch } from "../../ono-otp/drive/mutations.mjs";
 
 const faults = {
+  replay_unacked: ["events", "if (draft.next.seenEvents.has(event.id)) {\n    ack();", "if (draft.next.seenEvents.has(event.id)) {"],
+  stale_member: ["draft", "delete updated.belongs;", "if (updated.belongs?.project === old.assignment.projectId) delete updated.belongs;"],
+  stale_subscription: ["draft", '!("leadOf" in link.target)', '!("leadOf" in link.target) || link.target.leadOf !== old.assignment.projectId'],
+  fresh_member: ["restart", "takesLead(draft, project.id, successor.id);", "void 0;"],
+  take_affiliated: ["restart", "member && back.some", "false && back.some"],
+  lose_named: ["restart", "takesLead(draft, project.id, successor.id);",
+    "{ takesLead(draft, project.id, successor.id); unsupervise(draft, link => link.worker === successor.id); }"],
+  forget_manual: ["wakes", "message: key.attempt, session: key.session, events: mail.source.events, again: [], taken: true",
+    "message: key.attempt, session: key.session, events: mail.source.events, again: [], taken: false"],
+  overwrite_wake: ["wakes", "message: key.attempt, session: key.session", "message: key.message, session: key.session"],
+  read_whole_wake: ["wakes", "message: key.attempt, session: key.session, events: mail.source.events",
+    "message: key.attempt, session: key.session, events: eventsOf(draft.next, key) ?? mail.source.events"],
+  miss_cause: ["causes", "listeners(draft, worker, late)", "listeners(draft, worker, late).filter(link => !link.derived)"],
   fallback: ["draft", "? holderOf(state, target.leadOf, target.lead) : null",
     "? holderOf(state, target.leadOf, target.lead) ?? holderOf(state, target.leadOf, ORCHESTRATOR) : null"],
   stale_default: ["roles", "leadTarget(draft.next, worker) || projectLedBy", "projectLedBy"],
@@ -13,7 +26,7 @@ const faults = {
   forget_read: ["wakes", "next.past.filter(({ taken }) => taken)", "[]"],
   unmute: ["roles", "  store(draft, worker, heard, interested);",
     '  const role = leadTarget(draft.next, worker); if (role && !interested.length) interested.push({id:"extra",target:role});\n  store(draft, worker, heard, interested);'],
-  old_link: ["roles", "if (project.team) unsupervise(draft, link", "if (false) unsupervise(draft, link"],
+  old_link: ["draft", 'link.worker !== id || !("leadOf" in link.target)', "true"],
   cross_project: ["roles", "worker.assignment.projectId !== project.id || ", ""],
   unresolved: ["roles", "  releaseMisdirected(draft);\n  for (const { target, source, message }", "  for (const { target, source, message }"],
   lost_mail: ["roles", "place(draft, target ? { ...mail, target } : mail);", "place(draft, mail);"],

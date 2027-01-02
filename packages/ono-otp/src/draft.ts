@@ -111,6 +111,12 @@ export class Draft {
       this.next.revision = this.before.revision + 1;
     }
     const updated = { ...old, ...patch };
+    // A move ends membership, including stale marks and lead links that would become live on return.
+    if (updated.assignment.projectId !== old.assignment.projectId) {
+      delete updated.belongs;
+      this.next.supervisions = new Map([...this.next.supervisions].filter(([, link]) =>
+        link.worker !== id || !("leadOf" in link.target)));
+    }
     // Clearing an optional field must leave it absent, as it will be after a reload from JSON.
     for (const [field, value] of Object.entries(patch)) {
       if (value === undefined) Reflect.deleteProperty(updated, field);
