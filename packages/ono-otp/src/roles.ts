@@ -1,8 +1,8 @@
 import type { Lifecycle, MonitorOptions, Project, Run, Said, Session, Signal, Supervision } from "./contract";
 import { preview } from "#otp/records";
 import { assignmentFor, isToldAlready } from "#otp/assignment";
-import { recipient, sameTarget, without, type Draft, type Mail, type Target } from "#otp/draft";
-import { given, lost, ORCHESTRATOR, rolesOf, rolesStoredFor, storedFor, stripped } from "#otp/holders";
+import { leadTarget, recipient, sameTarget, without, type Draft, type Mail, type Target } from "#otp/draft";
+import { given, isLead, lost, ORCHESTRATOR, rolesOf, rolesStoredFor, storedFor, stripped } from "#otp/holders";
 import { dropOwnMail, forget, place, promptOf, releaseMisdirected } from "#otp/mailbox";
 import { finish } from "#otp/outcomes";
 import { endRuns } from "#otp/runs";
@@ -13,7 +13,16 @@ import { forgetComposer } from "#otp/tabs";
 // ─── The roles of a project (RFD 0018) ────────────────────────────────────────
 
 export function setProject(draft: Draft, project: Project): void {
+  const before = draft.next.projects.get(project.id);
   draft.next.projects = new Map(draft.next.projects).set(project.id, project);
+  if (!project.team || !Object.keys(project.team.leads).some(role =>
+    before?.roleBindings?.[role] !== project.roleBindings?.[role])) return;
+  // A lead can change hands without a promotion, including on restart.
+  releaseMisdirected(draft);
+  for (const { target, source, message } of draft.next.mailbox) {
+    if ("leadOf" in target && target.leadOf === project.id && source.type === "signal"
+      && recipient(draft.next, target) === source.worker) forget(draft, message);
+  }
 }
 
 /** Tells a session what it is to do now, unless that is what it was told last: it is not to read its own text again. */
@@ -34,6 +43,8 @@ export function strip(draft: Draft, projectId: string, session: string): void {
   const project = draft.next.projects.get(projectId);
   if (!project) return;
   leavesLead(draft, session, projectId);
+  if (project.team) unsupervise(draft, link => link.worker === session
+    && "leadOf" in link.target && link.target.leadOf === projectId);
   const vacates = storedFor(project, ORCHESTRATOR) === session;
   setProject(draft, { ...stripped(project, session), ...(vacates && { vacancyReason: "moved" }) });
   if (vacates) releaseMisdirected(draft);
@@ -102,7 +113,13 @@ const isSupervised = (draft: Draft, worker: string, target: Target) =>
   [...draft.next.supervisions.values()].some(other => other.worker === worker && sameTarget(other.target, target));
 
 export function superviseByRole(draft: Draft, worker: string, project: string): void {
-  const target = { orchestratorOf: project };
+  // A fresh wake inherits the affiliation. A move or a former holder does not.
+  const session = draft.next.sessions.get(worker);
+  const previous = session?.resumedFrom && !draft.before.sessions.has(worker)
+    ? draft.next.sessions.get(session.resumedFrom) : undefined;
+  const lead = leadTarget(draft.next, previous);
+  const target = lead?.leadOf === project ? lead : { orchestratorOf: project };
+  if ("leadOf" in target) draft.session(worker, { belongs: { project, lead: target.lead } });
   if (!isSupervised(draft, worker, target)) supervise(draft, worker, target, {});
 }
 
@@ -137,20 +154,45 @@ type Heard = {
   report?: Said;
 };
 
+/** Stored roles count even while the project is archived. */
+function projectLedBy(draft: Draft, session: Session | undefined): Project | undefined {
+  const id = session?.assignment.projectId;
+  const project = id ? draft.next.projects.get(id) : undefined;
+  return project?.team && session && rolesStoredFor(project, session.id).some(role => isLead(project, role))
+    ? project : undefined;
+}
+
+type Listener = Pick<Supervision, "id" | "target" | "delivery" | "once"> & { derived?: true };
+
 /** Store one event's signal for everyone who asked for it. Nobody can ask not to hear of trouble. */
 export function signal(draft: Draft, worker: Session, heard: Heard): void {
   const { kind } = heard;
-  store(draft, worker, heard, [...draft.next.supervisions.values()]
-    .filter(({ worker: id, on }) => id === worker.id && (isTrouble(heard.report) || (on ?? [kind]).includes(kind))));
+  const project = projectLedBy(draft, worker);
+  const interested: Listener[] = [...draft.next.supervisions.values()]
+    .filter(({ worker: id, on }) => id === worker.id && (isTrouble(heard.report) || (on ?? [kind]).includes(kind)));
+  // This follows the lead, even after unsupervise. It never becomes a subscription.
+  if (project && (kind === "blocked" || kind === "failed") && storedFor(project, ORCHESTRATOR) !== worker.id) {
+    interested.push({ derived: true, id: "lead-trouble." + project.id, target: { orchestratorOf: project.id } });
+  }
+  store(draft, worker, heard, interested);
 }
 
 /** Once per reader, for the role if there is a choice. */
-export function store(draft: Draft, worker: Session, heard: Heard, interested: readonly Supervision[]): void {
+export function store(draft: Draft, worker: Session, heard: Heard, interested: readonly Listener[]): void {
   const { eventId, kind, detail, record, plainTurn, run, counts, report } = heard;
   const about = aboutOf(worker);
   const readers = new Set<string>();
   const roleFirst = [...interested].sort((a, b) => Number("session" in a.target) - Number("session" in b.target));
-  for (const { id, target, delivery, once } of roleFirst) {
+  for (const { id, target, delivery, once, derived } of roleFirst) {
+    // An old local default must not revive a muted subscription, even for a late failure explanation.
+    if ("orchestratorOf" in target && !derived && target.orchestratorOf === worker.assignment.projectId
+      && (leadTarget(draft.next, worker) || projectLedBy(draft, worker))) continue;
+    if ("session" in target && target.session === worker.id) continue;
+    if ("leadOf" in target) {
+      const project = draft.next.projects.get(target.leadOf);
+      if (!project || worker.assignment.projectId !== project.id || !isLead(project, target.lead)
+        || storedFor(project, target.lead) === worker.id) continue;
+    }
     const reader = recipient(draft.next, target);
     const base = { type: "signal" as const, worker: worker.id, eventId, about };
     const mail: Mail = {
@@ -170,6 +212,22 @@ export function store(draft: Draft, worker: Session, heard: Heard, interested: r
 
 // ─── The end of a session ────────────────────────────────────────────────────
 
+/** Combine the two subscriptions only for teams. A once-only block never expires on a completion. */
+function inherit(draft: Draft, worker: string, role: Target, options: MonitorOptions): void {
+  const current = [...draft.next.supervisions.values()].find(link => link.worker === worker && sameTarget(link.target, role));
+  if (!current) {
+    supervise(draft, worker, role, options);
+    return;
+  }
+  if ("orchestratorOf" in role && !draft.next.projects.get(role.orchestratorOf)?.team) return;
+  const on = current.on && options.on && [...new Set([...current.on, ...options.on])];
+  const once = current.once && options.once
+    && (current.on?.includes("completed") ?? true) === (options.on?.includes("completed") ?? true);
+  supervise(draft, worker, role, {
+    ...(on && { on }), ...(once && { once }), ...(current.delivery && { delivery: current.delivery }),
+  });
+}
+
 /** Its signals are stored before this. Final: nothing opens the session again. */
 export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: "ended" }>): void {
   const session = draft.next.sessions.get(id);
@@ -185,12 +243,16 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
   forgetComposer(draft, id);
 
   unsupervise(draft, other => other.worker === id);
-  const role = project ? { orchestratorOf: project } : null;
+  const home = (worker: string) => leadTarget(draft.next, draft.next.sessions.get(worker))
+    ?? (project ? { orchestratorOf: project } : null);
   // The role has not been told of a silence that this session was told of.
   for (const { id: supervision, target, worker, toldSilence: _told, ...options } of draft.next.supervisions.values()) {
-    if (!role || !("session" in target) || target.session !== id) continue;
+    if (!("session" in target) || target.session !== id) continue;
+    const role = home(worker);
+    const held = projectLedBy(draft, draft.next.sessions.get(worker));
+    if (!role && !held) continue;
     draft.next.supervisions = without(draft.next.supervisions, supervision);
-    if (!isSupervised(draft, worker, role)) supervise(draft, worker, role, options);
+    if (role && !held) inherit(draft, worker, role, options);
   }
 
   const found = project === null ? undefined : draft.next.projects.get(project);
@@ -214,7 +276,8 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
     forget(draft, mail.message);
     draft.submission(mail, key
       ? { status: "unconfirmed", key } : { status: "cancelled" });
-    place(draft, mail);
+    const target = mail.source.type === "signal" ? home(mail.source.worker) : null;
+    place(draft, target ? { ...mail, target } : mail);
   }
   // onod answers nothing more for these attempts. The role's mail waits for its next holder.
   draft.next.inFlight = draft.next.inFlight.filter(({ key }) => key.session !== id);

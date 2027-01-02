@@ -1,5 +1,5 @@
 import type { Caller, ContractError, Effect, HostFeature, Project, Session, SettleAction, State, SubmissionStatus, CommandResponse, Unresolved } from "./contract";
-import { holderOf, ORCHESTRATOR, storedFor } from "#otp/holders";
+import { holderOf, isLead, ORCHESTRATOR, storedFor } from "#otp/holders";
 import { labelOf } from "#otp/label";
 
 export type Pending = State["inFlight"][number];
@@ -41,12 +41,20 @@ export const without = <K, V>(map: ReadonlyMap<K, V>, key: K): ReadonlyMap<K, V>
   return next;
 };
 
+/** Membership survives a vacancy, but never follows a name to another project. */
+export function leadTarget(state: Pick<State, "projects">, session: Session | undefined) {
+  const member = session?.belongs;
+  if (!member || member.project !== session.assignment.projectId) return null;
+  const project = state.projects.get(member.project);
+  return project && isLead(project, member.lead) ? { leadOf: member.project, lead: member.lead } : null;
+}
+
 /** The live session a target means now, or null while nobody can take its mail. */
 export function recipient(state: Pick<State, "projects" | "sessions">, target: Target): string | null {
   if ("orchestratorOf" in target) return holderOf(state, target.orchestratorOf, ORCHESTRATOR);
   if ("leadOf" in target) {
-    const team = state.projects.get(target.leadOf)?.team;
-    return team && Object.hasOwn(team.leads, target.lead) ? holderOf(state, target.leadOf, target.lead) : null;
+    const project = state.projects.get(target.leadOf);
+    return project && isLead(project, target.lead) ? holderOf(state, target.leadOf, target.lead) : null;
   }
   const session = state.sessions.get(target.session);
   return session && !session.ended ? session.id : null;
