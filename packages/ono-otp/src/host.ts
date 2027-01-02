@@ -481,7 +481,7 @@ export function connect(draft: Draft, host: Host): Refusal {
     const { id, assignment, ended } = session;
     if (!here(id) || ended || session.compute === "parked") continue;
     silence.reconnect(draft, session);
-    draft.effects.push({ type: "assign", session: id, assignment });
+    draft.effects.push(draft.assignmentEffect(id, assignment));
     draft.name(id);
     draft.retries.add(id);
   }

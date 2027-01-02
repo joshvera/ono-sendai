@@ -17,7 +17,7 @@ export type Placement =
 // adopt: it tells which agents a person has started, and can hand one over.
 // recovery: `seen` in a delivery and `state` in a clear, which one from before that refuses.
 // park: it can close the tab of a finished worker (`agents_park`). An older one would never answer.
-export type HostFeature = "effort" | "names" | "recovery" | "adopt" | "park" | "inbox" | "records";
+export type HostFeature = "effort" | "names" | "recovery" | "adopt" | "park" | "inbox" | "records" | "leads";
 // What ono-otp says that it knows. onod keeps the rest back, or an older ono-worker would close the connection.
 // causes: `failure_explained`.
 // settle: a person's decisions about unresolved prompts, which it takes from onod too.

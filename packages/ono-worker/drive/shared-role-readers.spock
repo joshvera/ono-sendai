@@ -1,0 +1,89 @@
+// RFD 0021 §3 and RFD 0020 §6. Each step observes the stored reader and
+// delivered assignments on the same account. The hook consumes socket frames.
+struct Readers { phase: 0..=5, correct: Bool }
+
+impl Readers {
+    action init() -> Readers { Readers { phase: 0, correct: true } }
+    action acquire(self) -> Readers {
+        require self.phase == 0;
+        Readers { ..self, phase: 1 }
+    }
+    action replay(self) -> Readers {
+        require self.phase == 1;
+        Readers { ..self, phase: 2 }
+    }
+    action remove(self) -> Readers {
+        require self.phase == 2;
+        Readers { ..self, phase: 3 }
+    }
+    action limits(self) -> Readers {
+        require self.phase == 3;
+        Readers { ..self, phase: 4 }
+    }
+    action parked(self) -> Readers {
+        require self.phase == 4;
+        Readers { ..self, phase: 5 }
+    }
+    action next(self) -> Readers { any { self.acquire(), self.replay(), self.remove(), self.limits(), self.parked() } }
+    fn stored_and_delivered(self) -> Bool { self.correct }
+}
+
+model team_readers {
+    init = Readers::init;
+    next = Readers::next;
+    invariants = [Readers::stored_and_delivered];
+    deadlock = false;
+}
+
+test readers_worker {
+    model = team_readers;
+    mode = drive;
+    runtime = node;
+    entry = "drive/shared-role-readers.mjs";
+    seeds = 1;
+    steps = 5;
+    coverage = strict;
+    shrink = false;
+    expect = ok;
+}
+
+test readers_worker_leak {
+    ..readers_worker;
+    args = ["leak"];
+    expect = diverges;
+}
+
+test readers_worker_no_list {
+    ..readers_worker;
+    args = ["no_list"];
+    expect = diverges;
+}
+
+test readers_worker_uncharged_list {
+    ..readers_worker;
+    args = ["uncharged_list"];
+    expect = diverges;
+}
+
+test readers_worker_no_reserve {
+    ..readers_worker;
+    args = ["no_reserve"];
+    expect = diverges;
+}
+
+test readers_worker_downgrade {
+    ..readers_worker;
+    args = ["downgrade"];
+    expect = diverges;
+}
+
+test readers_worker_stale {
+    ..readers_worker;
+    args = ["stale"];
+    expect = diverges;
+}
+
+test readers_hook {
+    ..readers_worker;
+    args = ["hook"];
+}

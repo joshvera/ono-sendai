@@ -77,13 +77,13 @@ test("an empty map is active and a populated map keeps its actual definition for
   ] }]);
 });
 
-test("a team still needs lead rendering even if the candidate defines its lead", () => {
+test("a vacant lead still needs an account definition and room for its list and contract", () => {
   const a = Account.team();
   const team = { orchestrator: "review", leads: { review: { vacantSince: 1, toldVacant: false } } };
   const project = { ...a.state.projects.get(a.projectId), orchestrator: "vacant", team };
   const state = { ...a.state, projects: new Map([[project.id, project]]) };
-  assert.deepEqual(rolePreflight(state, definition).activation, ["Ono needs lead rendering for review"]);
-  assert.deepEqual(rolePreflight(state, { role: "other", text: "Other" }).activation, [
-    "Ono needs account role review", "Ono needs lead rendering for review",
-  ]);
+  assert.deepEqual(rolePreflight(state, definition).activation, []);
+  assert.deepEqual(rolePreflight(state, { role: "other", text: "Other" }).activation, ["Ono needs account role review"]);
+  const tooLong = { role: "review", text: sized("review", 1600) };
+  assert.match(rolePreflight(state, tooLong).activation[0], /lead review exceeds 3000 by [1-9]/);
 });

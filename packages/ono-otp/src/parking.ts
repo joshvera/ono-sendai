@@ -205,11 +205,12 @@ export function reopen(draft: Draft, session: Session): { code: "unsupported" | 
   const tab = draft.id("session");
   addTab(draft, id, tab);
   draft.session(id, { compute: "resuming" });
-  draft.send(id, { type: "assign", session: id, assignment });
+  draft.send(id, draft.assignmentEffect(id, assignment));
   command(draft, id, {
     type: "host_command", request, host, session: tab, command: opening, harness, workspace,
     placement: resumePlacement(draft.next, session),
-    resumedFrom: tabOf(session), label: labelOf(session), role: assignment.role,
+    // Replayed unchanged to older peers. The preceding assignment carries the negotiated reader.
+    resumedFrom: tabOf(session), label: labelOf(session), role: assignment.role === "lead" ? "worker" : assignment.role,
   });
 }
 

@@ -1,7 +1,7 @@
 // What a session is told of its project (RFD 0001, "Project context"): the instructions for everybody, then those for the orchestrator
-// or for workers, then the roles it holds or works as, once each by name (RFD 0018 and 0021).
+// or for workers (neither for a named lead), the team list for leads, then each applicable role text once.
 // Put together here, so onod gets one text and need not know the difference.
-import type { Assignment, Project, Role, State } from "./contract";
+import type { Assignment, Project, Role, State, Team } from "./contract";
 import { inOrder, ORCHESTRATOR, roleText } from "#otp/holders";
 
 // Claude Code takes at most 10,000 characters of hook context. The rest is for the framing
@@ -18,37 +18,61 @@ export function isValidRoleName(name: string): boolean {
 const HEADING = {
   orchestrator: "For this project's orchestrator only:",
   worker: "For this project's workers only:",
-} as const satisfies Record<Role, string>;
+} as const satisfies Record<Exclude<Role, "lead">, string>;
 
 const customHeading = (role: string) => `For the ${role} role only:`;
 
-type Texts = Pick<Project, "name" | "instructions" | "orchestratorInstructions" | "workerInstructions" | "workerRoles">;
+type Texts = Pick<Project, "name" | "instructions" | "orchestratorInstructions" | "workerInstructions" | "workerRoles" | "team">;
 
 const ownOf = ({ orchestratorInstructions, workerInstructions }: Texts, role: Role) =>
-  (role === "orchestrator" ? orchestratorInstructions : workerInstructions) ?? "";
+  role === "lead" ? "" : (role === "orchestrator" ? orchestratorInstructions : workerInstructions) ?? "";
 
-const join = (shared: string, role: Role, own: string) => `${shared && `${shared}\n\n`}${HEADING[role]}\n${own}`;
+const join = (shared: string, role: keyof typeof HEADING, own: string) => `${shared && `${shared}\n\n`}${HEADING[role]}\n${own}`;
 
 const joinCustom = (base: string, role: string, own: string) => `${base && `${base}\n\n`}${customHeading(role)}\n${own}`;
 
-const roleIn = (roles: readonly string[]): Role => roles.includes(ORCHESTRATOR) ? "orchestrator" : "worker";
+// A job contributes text, never the reader's authority. Only an address can make a lead.
+function leadOf(team: Team | undefined, held: readonly string[]) {
+  if (!team) return undefined;
+  if (held.includes(ORCHESTRATOR)) return team.orchestrator;
+  return held.find(name => Object.hasOwn(team.leads, name));
+}
+
+function readerOf(team: Team | undefined, held: readonly string[]): Role {
+  const lead = leadOf(team, held);
+  if (held.includes(ORCHESTRATOR) || (lead && lead === team?.orchestrator)) return "orchestrator";
+  return lead ? "lead" : "worker";
+}
+
+// Step 1 teams have no spawned roles. Render from the stored plan, never the current vacancies.
+function teamList(team: Team | undefined, held: readonly string[]): string {
+  const lead = leadOf(team, held);
+  if (!team || !lead) return "";
+  const others = inOrder(Object.keys(team.leads).filter(name => name !== lead));
+  return "Your lead role: " + lead + ". Other leads: " + (others.join(", ") || "none") + ".\n"
+    + "Name role or lead with each start. Delete an agent when nothing can come back to it. "
+    + "For an executor, wait until its commit has landed.";
+}
 
 const customIn = (project: Pick<Project, "workerRoles">, roles: readonly string[], account?: State["roles"]) => inOrder(roles).filter(role => role !== ORCHESTRATOR)
   .map(role => ({ role, own: roleText(project, role, account) ?? "" }));
 
-/** Without a text for the role, the shared one as it is. The orchestrator is not told what is for workers. */
-export function instructionsFor(project: Texts, roles: readonly string[], account?: State["roles"]): string {
+/** The held addresses choose the reader, even when the job adds another text. */
+export function instructionsFor(project: Texts, roles: readonly string[], account?: State["roles"], held = roles): string {
   const { instructions: shared } = project;
-  const own = ownOf(project, roleIn(roles));
-  const base = own.trim() ? join(shared.trim() && shared, roleIn(roles), own) : shared;
+  const reader = readerOf(project.team, held);
+  const own = ownOf(project, reader);
+  const instructions = reader !== "lead" && own.trim() ? join(shared.trim() && shared, reader, own) : shared;
+  const list = teamList(project.team, held);
+  const base = list ? (instructions.trim() ? instructions + "\n\n" : "") + list : instructions;
   return customIn(project, roles, account).filter(({ own }) => own.trim())
     .reduce((text, { role, own }) => joinCustom(text.trim() && text, role, own), base);
 }
 
 /** For a session with these roles, or as a plain worker with none. */
-export function assignmentFor(project: Project | null, roles: readonly string[], account?: State["roles"]): Omit<Assignment, "revision"> {
+export function assignmentFor(project: Project | null, roles: readonly string[], account?: State["roles"], held = roles): Omit<Assignment, "revision"> {
   return project
-    ? { role: roleIn(roles), projectId: project.id, projectName: project.name, instructions: instructionsFor(project, roles, account) }
+    ? { role: readerOf(project.team, held), projectId: project.id, projectName: project.name, instructions: instructionsFor(project, roles, account, held) }
     : { role: "worker", projectId: null, projectName: null, instructions: "" };
 }
 
@@ -58,9 +82,11 @@ export const rolesForText = (held: readonly string[], work?: string) =>
 
 /** Account roles have a separate allowance. Reserve each separator even with no project text,
  * so that adding project instructions later cannot make the role bundle too large. */
-export function roleSize(project: Pick<Project, "workerRoles">, roles: readonly string[], account: State["roles"]): number {
-  const contract = roles.includes(ORCHESTRATOR) ? 1_400 : 0;
-  const text = customIn(project, roles, account).map(({ role, own }) => "\n\n" + joinCustom("", role, own)).join("");
+export function roleSize(project: Pick<Project, "workerRoles" | "team">, roles: readonly string[], account: State["roles"], held = roles): number {
+  const list = teamList(project.team, held);
+  const contract = list || held.includes(ORCHESTRATOR) ? 1_400 : 0;
+  const text = (list ? "\n\n" + list : "") + customIn(project, roles, account)
+    .map(({ role, own }) => "\n\n" + joinCustom("", role, own)).join("");
   // The instructions are a single JSON string. Its outer quotes already count with the project.
   return contract + JSON.stringify(text).length - 2;
 }
@@ -70,7 +96,7 @@ export const fitsWork = (project: Project, roles: readonly string[], account: St
 
 export function projectSize(project: Project, reader: Role): number {
   const own = ownOf(project, reader);
-  const instructions = own ? join(project.instructions, reader, own) : project.instructions;
+  const instructions = reader !== "lead" && own ? join(project.instructions, reader, own) : project.instructions;
   return JSON.stringify({ name: project.name, instructions }).length;
 }
 
@@ -87,8 +113,9 @@ const fits = (name: string, instructions: string) => JSON.stringify({ name, inst
  */
 export function fitsFor(project: Texts, roles: readonly string[]): boolean {
   const { name, instructions: shared } = project;
-  const own = ownOf(project, roleIn(roles));
-  const base = own ? join(shared, roleIn(roles), own) : shared;
+  const reader = roles.includes(ORCHESTRATOR) ? "orchestrator" : "worker";
+  const own = ownOf(project, reader);
+  const base = own ? join(shared, reader, own) : shared;
   return fits(name, customIn(project, roles).filter(({ own }) => own).reduce((text, { role, own }) => joinCustom(text, role, own), base));
 }
 

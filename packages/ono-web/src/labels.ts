@@ -9,7 +9,7 @@ export const STATUS: Record<SessionStatus, string> = {
 };
 
 export const HARNESS: Record<Harness, string> = { claude: "Claude Code", codex: "Codex", agy: "agy", pi: "Pi" };
-export const ROLE: Record<Role, string> = { orchestrator: "Orchestrator", worker: "Worker" };
+export const ROLE: Record<Role, string> = { orchestrator: "Orchestrator", worker: "Worker", lead: "Lead" };
 
 export const END: Record<EndReason, string> = {
   normal: "closed", crashed: "crashed", host_rebooted: "lost when its machine restarted",

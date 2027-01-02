@@ -324,6 +324,7 @@ pub struct Assignment {
 pub enum Role {
     Orchestrator,
     Worker,
+    Lead,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

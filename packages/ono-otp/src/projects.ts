@@ -1,8 +1,8 @@
 import { needsTab } from "#otp/parking";
 import type { Commands, Project, State } from "./contract";
 import { ACCOUNT_ROLES } from "#otp/request";
-import { projectProblems, roleProblems } from "#otp/role-limits";
-import { ASSIGNMENT_LIMIT, assignmentFor, fitsFor, fitsShared, fitsWork, isValidRoleName, rolesForText } from "#otp/assignment";
+import { projectProblems, ROLE, roleProblems } from "#otp/role-limits";
+import { ASSIGNMENT_LIMIT, assignmentFor, fitsFor, fitsShared, isValidRoleName, roleSize, rolesForText } from "#otp/assignment";
 import { invalid, nameKey, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
 import { cleared, given, holderOf, isDefined, isLead, ORCHESTRATOR, rolesStoredFor, storedFor, storedIn, suspension } from "#otp/holders";
 import { releaseMisdirected } from "#otp/mailbox";
@@ -29,7 +29,7 @@ function checkText(state: State, project: Project, old?: Project): Refusal {
   const taken = [...state.projects.values()]
     .some(other => other.id !== project.id && nameKey(other.name) === nameKey(project.name));
   if (taken) return { code: "already_exists" };
-  if (ACCOUNT_ROLES && state.roles) {
+  if ((ACCOUNT_ROLES || project.team) && state.roles) {
     const mode = old?.archived && !project.archived ? "return" : "edit";
     const problems = [...projectProblems(project, old), ...roleProblems(state, old ?? project, project, state.roles, mode)];
     return problems.length ? invalid("instructions", problems.join(". ")) : undefined;
@@ -245,10 +245,13 @@ function refile(draft: Draft, sessions: readonly string[], projectId: string | n
 }
 
 function checkGrant(draft: Draft, project: Project, id: string, role: string): Refusal {
-  if (project.team) return invalid("role", "Team grants need lead rendering.");
-  const held = [...rolesStoredFor(project, id), role];
+  const name = role === ORCHESTRATOR ? project.team?.orchestrator ?? role : role;
+  const denied = checkLead(project, name, id);
+  if (denied) return denied;
+  const held = [...rolesStoredFor(project, id), name];
   const names = rolesForText(held, draft.next.sessions.get(id)?.worksAs);
-  if (!fitsWork(project, names, draft.next.roles)) return invalid("role", "Session " + id + " exceeds 3000 characters.");
+  const size = roleSize(project, names, draft.next.roles, held);
+  if (size > ROLE) return invalid("role", "Session " + id + " exceeds " + ROLE + " characters by " + (size - ROLE) + ".");
 }
 
 export function orchestrate(draft: Draft, args: Args<"projects_orchestrate">): Refusal {
@@ -273,7 +276,7 @@ export function orchestrate(draft: Draft, args: Args<"projects_orchestrate">): R
   if (member !== projectId && mode === "promote") return { code: "not_a_member" };
   if (member !== projectId && member !== null) return { code: "session_in_other_project" };
   const lead = project.team?.orchestrator;
-  const tooLong = ACCOUNT_ROLES && draft.next.roles
+  const tooLong = (ACCOUNT_ROLES || project.team) && draft.next.roles
     ? checkGrant(draft, project, id, ORCHESTRATOR)
     : (lead === undefined ? undefined : checkLead(project, lead, id))
     ?? checkRoom(project, ORCHESTRATOR, id, lead) ?? checkFormer(project);
@@ -300,7 +303,7 @@ export function assignRole(draft: Draft, args: Args<"projects_role">): Refusal {
     return invalid("role",
       `Role "${role}" must match /^[a-z][a-z0-9_-]{0,31}$/ and cannot be "orchestrator" or "worker".`);
   }
-  if (!isDefined(project, role) && !(ACCOUNT_ROLES && draft.next.roles?.has(role))) {
+  if (!isDefined(project, role) && !((ACCOUNT_ROLES || project.team) && draft.next.roles?.has(role))) {
     return invalid("role", `Project "${project.name}" has no custom worker role "${role}".`);
   }
   const current = holderOf(draft.next, projectId, role);
@@ -325,7 +328,7 @@ export function assignRole(draft: Draft, args: Args<"projects_role">): Refusal {
     if (session.ended || session.archived) return { code: "session_ended", session: targetId };
     if (session.assignment.projectId !== projectId) return { code: "not_a_member" };
     if (current === targetId) return undefined;
-    const tooLong = ACCOUNT_ROLES && draft.next.roles
+    const tooLong = (ACCOUNT_ROLES || project.team) && draft.next.roles
       ? checkGrant(draft, project, targetId, role)
       : checkLead(project, role, targetId)
       ?? (runsProject ? checkRoom(project, ORCHESTRATOR, targetId, role) ?? checkFormer(project) : checkRoom(project, role, targetId));

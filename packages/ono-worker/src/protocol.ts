@@ -92,7 +92,7 @@ export const SILENCE_MS = 90_000;
 
 /** The header of the handshake in which onod lists what it knows, by comma. Without it, nothing. */
 export const FEATURES_HEADER = "ono-features";
-const FEATURES: readonly HostFeature[] = ["effort", "names", "recovery", "adopt", "park", "inbox", "records"];
+const FEATURES: readonly HostFeature[] = ["effort", "names", "recovery", "adopt", "park", "inbox", "records", "leads"];
 
 /** Names from a newer onod are ignored. */
 export function featuresOf(header: string | null): readonly HostFeature[] {

@@ -149,6 +149,12 @@ export class Draft {
     return host !== undefined && this.next.hosts.get(host)?.features?.includes(feature) === true;
   }
 
+  /** The reader is durable. Only this delivery depends on the current host. */
+  assignmentEffect(id: string, assignment: Session["assignment"]): Effect {
+    const fallback = assignment.role === "lead" && !this.knows(id, "leads");
+    return { type: "assign", session: id, assignment: fallback ? { ...assignment, role: "worker" } : assignment };
+  }
+
   /** Dropped while the host is offline. Reconnecting sends everything still pending. */
   send(session: string, effect: Effect): void {
     if (this.online(session)) this.effects.push(effect);
@@ -179,7 +185,7 @@ export class Draft {
     const assignment = { ...session.assignment, ...patch, revision };
     this.session(id, { assignment });
     if (session.ended || session.compute === "parked") return;
-    const effect: Effect = { type: "assign", session: id, assignment };
+    const effect = this.assignmentEffect(id, assignment);
     const earlier = this.effects.findIndex(sent => sent.type === "assign" && sent.session === id);
     if (earlier < 0) this.send(id, effect);
     else this.effects[earlier] = effect;

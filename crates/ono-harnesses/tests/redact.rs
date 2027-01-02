@@ -1108,6 +1108,7 @@ fn block_without_nonce(assignment: &Assignment) -> String {
     let role = match assignment.role {
         Role::Orchestrator => "orchestrator",
         Role::Worker => "worker",
+        Role::Lead => "lead",
     };
     format!(
         "<ono-assignment revision=\"{}\">\n\
@@ -1131,6 +1132,7 @@ fn assert_block_stays(block: &str, assignment: &Assignment, heading: &str, marks
     let role = match assignment.role {
         Role::Orchestrator => "Role: orchestrator",
         Role::Worker => "Role: worker",
+        Role::Lead => "Role: lead",
     };
     for line in [project.as_str(), role, heading] {
         assert!(clean.lines().any(|l| l == line), "{line:?} in {clean}");

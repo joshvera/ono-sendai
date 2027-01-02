@@ -7,7 +7,7 @@ const PROJECT = 6_000;
 export const ROLE = 3_000;
 const encoded = (text: string) => JSON.stringify(text).length;
 
-type Reader = { label: string; names: readonly string[]; historical: boolean };
+type Reader = { label: string; names: readonly string[]; held?: readonly string[]; historical: boolean };
 
 function readers(state: State, project: Project): Reader[] {
   const { held, last } = storedIn(project);
@@ -18,7 +18,8 @@ function readers(state: State, project: Project): Reader[] {
   const result: Reader[] = [];
   for (const id of live) {
     const work = state.sessions.get(id)?.worksAs;
-    result.push({ label: "session " + id, names: rolesForText(rolesStoredFor(project, id), work), historical: false });
+    result.push({ label: "session " + id, names: rolesForText(rolesStoredFor(project, id), work),
+      held: rolesStoredFor(project, id), historical: false });
   }
   for (const id of new Set(last.values())) {
     result.push({ label: "last holder " + id, names: rolesLastOf(project, id), historical: true });
@@ -33,7 +34,8 @@ function excess(project: Project, reader: string, amount: number, limit: number)
 export function projectProblems(project: Project, old?: Project): string[] {
   const problems: string[] = [];
   const kinds = ["worker", "orchestrator"] as const;
-  const over = kinds.filter(kind => projectSize(project, kind) > PROJECT);
+  const readers = project.team ? [...kinds, "lead"] as const : kinds;
+  const over = readers.filter(kind => projectSize(project, kind) > PROJECT);
   if (!over.length) return problems;
   if (!old?.archived || !project.archived) {
     return over.map(kind => excess(project, kind, projectSize(project, kind), PROJECT));
@@ -63,8 +65,8 @@ export function roleProblems(state: State, old: Project, project: Project, roles
   const changed = (name: string) => roleText(old, name, state.roles) !== roleText(project, name, roles);
   for (const reader of readers(state, project)) {
     const { names, historical, label } = reader;
-    const was = roleSize(old, names, state.roles);
-    const size = roleSize(project, names, roles);
+    const was = roleSize(old, names, state.roles, reader.held);
+    const size = roleSize(project, names, roles, reader.held);
     if (was > ROLE) for (const name of names) implicated.add(name);
     if (size <= ROLE || (mode === "return" && historical)) continue;
     if (mode === "edit" || mode === "account") {
@@ -86,11 +88,16 @@ export function roleProblems(state: State, old: Project, project: Project, roles
       problems.push(excess(project, "role " + name, size, ROLE));
     }
   }
-  // Team creation remains off. Never expose a lead fallback without the team-list renderer.
+  // A vacant lead must fit its list and contract too. Local texts were checked above.
   for (const name of Object.keys(project.team?.leads ?? {})) {
     if (mode === "account" && !changed(name)) continue;
     if (!roles?.has(name)) problems.push(project.name + " needs account role " + name);
-    if (mode !== "edit" || changed(name)) problems.push(project.name + " needs lead rendering for " + name);
+    if (Object.hasOwn(project.workerRoles ?? {}, name) || (mode === "edit" && !changed(name))) continue;
+    const size = roleSize(project, [name], roles);
+    // Removing a legacy definition may uncover a shorter, still oversized
+    // account text. Allow progress in the archive, never on return.
+    if (mode === "edit" && old.archived && project.archived && size < roleSize(old, [name], state.roles)) continue;
+    if (size > ROLE) problems.push(excess(project, "lead " + name, size, ROLE));
   }
   return problems;
 }

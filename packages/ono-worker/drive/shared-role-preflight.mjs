@@ -80,7 +80,7 @@ function fixture(kind) {
   if (mixed) state.sessions = new Map(state.sessions).set(worker, { ...state.sessions.get(worker), worksAs: "review" });
   if (kind === "team") {
     const project = state.projects.get(other);
-    state.projects = new Map(state.projects).set(other, { ...project, archived: true,
+    state.projects = new Map(state.projects).set(other, { ...project, archived: true, workerRoles: { review: sized("review", 3600) },
       team: { orchestrator: "review", leads: { review: { vacantSince: 1, toldVacant: false } } } });
   }
   const size = kind === "oversized" ? 3001 : 3000;
@@ -177,7 +177,16 @@ async function compare(kind) {
       assert.deepEqual(returned.lastHolders, dormant.lastHolders);
       assert.equal(Object.keys(returned.lastHolders).length, 2);
     } else if (kind === "team") {
-      assert.equal(refusal, "instructions: Boundary needs lead rendering for review");
+      assert.ok(returned.archived);
+      assert.match(refusal, /^instructions: Boundary .*role review exceeds 3000 by [1-9]/);
+      // A shorter shared fallback is a valid partial repair, even while the
+      // vacant lead still needs space for its list and contract before return.
+      await cloud.asViewer("projects_update", { projectId: dormant.id, workerRoles: { review: null } });
+      await cloud.restart();
+      const partial = (await snapshot(cloud)).state.projects.get(dormant.id);
+      assert.ok(partial.archived && !partial.workerRoles?.review);
+      const again = await attempt(cloud, "projects_update", { projectId: dormant.id, archived: false });
+      assert.match(again, /^instructions: Boundary .*lead review exceeds 3000 by [1-9]/);
     } else {
       assert.ok(returned.archived && refusal.includes("orchestrator exceeds 6000") && refusal.includes("role big exceeds 3000 by 4"));
     }
