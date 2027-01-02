@@ -51,7 +51,8 @@ jobs:
     needs: discover
     runs-on: ubuntu-latest
     # The inbox can take about 16 minutes on a slower runner.
-    timeout-minutes: ${{ matrix.shard.name == 'handoff-inbox' && 30 || 20 }}
+    # Shared roles alone took about 27 minutes on Boat with the previous pin.
+    timeout-minutes: ${{ matrix.shard.name == 'shared-roles' && 45 || matrix.shard.name == 'handoff-inbox' && 30 || 20 }}
     strategy:
       fail-fast: false
       matrix:

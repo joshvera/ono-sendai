@@ -115,6 +115,7 @@ const largeSpecs = [
   "specs/ono-otp.spock",
   "specs/pr-bundles.spock",
   "specs/role-timer.spock",
+  "specs/shared-roles.spock",
   "specs/waiting-prompts.spock",
 ];
 

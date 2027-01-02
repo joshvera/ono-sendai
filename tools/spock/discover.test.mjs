@@ -38,4 +38,8 @@ test("CI runs each drive and each spec once, and settle has a drive job of its o
   assert.deepEqual(filesIn("specs"), [...specs].sort());
   for (const name of ["drives", "specs"]) assert.equal(new Set(shards[name].map(shard => shard.name)).size, shards[name].length);
   assert.deepEqual(shards.drives.filter(({ files }) => files.includes("specs/settle.spock")), [{ name: "settle", files: "specs/settle.spock" }]);
+  const shared = "specs/shared-roles.spock";
+  const containsShared = ({ files }) => files.split(" ").includes(shared);
+  assert.deepEqual(shards.specs.filter(containsShared), [{ name: "shared-roles", files: shared }]);
+  assert.deepEqual(shards.drives.filter(containsShared).map(({ name }) => name), ["rest"]);
 });
