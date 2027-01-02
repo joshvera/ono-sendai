@@ -72,7 +72,7 @@ function fixture(run, seed = state => state) {
     const command = (name, args) => apply({ type: "command", caller: "viewer", command: { name, args } });
     const start = (id = worker) => event(id, { type: "working" });
     const alarm = () => apply({ type: "alarm" });
-    const advance = () => mock.timers.tick(60_000);
+    const advance = (minutes = 1) => mock.timers.tick(minutes * 60_000);
     const pending = () => state().mailbox.filter(m => m.source.kind === "silent");
     const targets = () => pending().map(m => m.target);
     const role = { orchestratorOf: projectId };
@@ -86,6 +86,7 @@ function fixture(run, seed = state => state) {
       projectId, digest: teamDigest(state().projects.get(projectId).team), team: null,
     });
     const ring = () => { start(); advance(); alarm(); reload(); };
+    const end = session => event(session, { type: "ended", reason: "normal", stranded: false, evidence: null });
     const ready = session => event(session, { type: "ready" });
     function attempt(session) {
       const find = () => state().inFlight.find(p => p.key.session === session && p.mail.source.type === "wake");
@@ -101,7 +102,7 @@ function fixture(run, seed = state => state) {
       reload();
     }
     run({ projectId, worker, orchestrator, other, backup, away, alarms, state, reload, apply, event, command, start,
-      alarm, advance, pending, targets, role, eng, remote, current, bind, subscribe, archive, remove, ring, ready,
+      alarm, advance, pending, targets, role, eng, remote, current, bind, subscribe, archive, remove, ring, ready, end,
       attempt, ack, deliveries, legacy });
     return { waiting: pending().length, delivered: deliveries.length };
   } finally {
@@ -126,6 +127,88 @@ function member(state, { projectId, worker, other }) {
     sessions: new Map(state.sessions).set(worker, { ...state.sessions.get(worker), belongs: { project: projectId, lead: "research" } }),
     supervisions: new Map([link("local", worker, target)]),
   };
+}
+
+// No team history on the watched worker when the named wake first goes out.
+// Only the role actually held at receipt time gets credit for that wake.
+function awayReceipt({ returnFirst = false, handover = "none" } = {}) {
+  return fixture(({ worker, command, projectId, remote, orchestrator, backup, subscribe, state, bind, start,
+    advance, alarm, reload, current, targets, role, eng, attempt, ack, ready, deliveries }) => {
+    const move = projectId => command("projects_move", { sessions: [worker], projectId });
+    const named = { session: orchestrator };
+    const subscription = () => [...state().supervisions.values()].find(link =>
+      link.worker === worker && link.target.session === orchestrator);
+    bind("research", null);
+    command("agents_unsupervise", { worker });
+    subscribe(orchestrator);
+    move(remote.orchestratorOf);
+    start();
+    advance(30);
+    alarm();
+    reload();
+    const since = current().since;
+    assert.equal(subscription().toldSilence, since);
+    assert.deepEqual(targets(), [named]);
+    const key = attempt(orchestrator);
+    if (returnFirst) move(projectId);
+    if (handover === "before") bind("eng", backup);
+    reload();
+    assert.deepEqual(targets(), [named]);
+    assert.deepEqual(current().readRoles ?? [], []);
+    ack(key);
+    reload();
+    const credited = current().readRoles ?? [];
+    assert.equal(subscription().toldSilence, since);
+    assert.deepEqual(targets(), []);
+    if (handover === "after") bind("eng", backup);
+    if (!returnFirst) move(projectId);
+    reload();
+    bind("research", worker);
+    reload();
+    alarm();
+    if (handover === "before") {
+      assert.deepEqual(targets(), [role]);
+      ack(attempt(backup));
+    } else {
+      ready(handover === "after" ? backup : orchestrator);
+    }
+    reload();
+    assert.equal(current().since, since);
+    assert.deepEqual(deliveries.map(d => d.session), handover === "before" ? [orchestrator, backup] : [orchestrator]);
+    assert.deepEqual(new Set(credited), new Set(handover === "before" ? [] : [named, eng]));
+    assert.deepEqual(new Set(current().readRoles), new Set([named, eng]));
+    assert.deepEqual(targets(), []);
+  });
+}
+
+function endAfterRead({ ordinary = false, replace = "before" } = {}) {
+  return fixture(({ bind, subscribe, ring, orchestrator, other, backup, attempt, ack, reload, end, alarm,
+    ready, deliveries, targets, current, eng, role }) => {
+    if (ordinary) bind("research", null);
+    subscribe(other);
+    ring();
+    ack(attempt(orchestrator));
+    reload();
+    assert.deepEqual(current().readRoles, [eng]);
+    assert.deepEqual(targets(), [{ session: other }]);
+    if (replace === "before") bind("eng", backup);
+    end(other);
+    reload();
+    if (replace === "after") bind("eng", backup);
+    alarm();
+    const inherited = ordinary && replace === "before";
+    if (inherited) {
+      assert.deepEqual(targets(), [role]);
+      ack(attempt(backup));
+    } else {
+      ready(replace === "none" ? orchestrator : backup);
+    }
+    reload();
+    assert.deepEqual(deliveries.map(d => d.session), inherited ? [orchestrator, backup] : [orchestrator]);
+    assert.deepEqual(targets(), []);
+    assert.deepEqual(current().told, [eng]);
+    assert.deepEqual(current().readRoles, [eng]);
+  });
 }
 
 export const cases = {
@@ -353,15 +436,17 @@ export const cases = {
     }, member);
   },
   foreign_asker_ends() {
-    return fixture(({ subscribe, ring, away, remote, role, event, reload, targets, current, eng, alarm }) => {
+    return fixture(({ subscribe, ring, away, role, end, reload, targets, current, eng, alarm, state }) => {
       subscribe(away);
       ring();
-      event(away, { type: "ended", reason: "normal", stranded: false, evidence: null });
+      assert.deepEqual(new Set(targets()), new Set([role, { session: away }]));
+      end(away);
       reload();
       alarm();
-      assert.deepEqual(new Set(targets()), new Set([role, remote]));
-      assert.deepEqual(new Set(current().told), new Set([eng, remote]));
+      assert.deepEqual(targets(), [role]);
+      assert.deepEqual(current().told, [eng]);
       assert.deepEqual(current().readRoles, []);
+      assert.equal(state().supervisions.size, 0);
     });
   },
   legacy_row_and_mail() {
@@ -474,6 +559,108 @@ export const cases = {
         ["local", { ...local, on: ["completed"] }],
         link("stale", ids.worker, { orchestratorOf: ids.projectId }),
       ]) };
+    });
+  },
+  named_ack_away() { return awayReceipt(); },
+  named_ack_home() { return awayReceipt({ returnFirst: true }); },
+  replace_after_away_ack() { return awayReceipt({ handover: "after" }); },
+  replace_before_away_ack() { return awayReceipt({ handover: "before" }); },
+  lead_read_then_replace() { return endAfterRead(); },
+  lead_read_then_end() { return endAfterRead({ replace: "after" }); },
+  ordinary_inherited_copy() { return endAfterRead({ ordinary: true }); },
+  ordinary_same_reader() { return endAfterRead({ ordinary: true, replace: "none" }); },
+  unread_lead_replaced() {
+    return fixture(({ worker, bind, subscribe, ring, other, backup, orchestrator, end, attempt, ack, ready, reload, alarm,
+      current, eng, role, targets, deliveries, state }) => {
+      subscribe(other);
+      ring();
+      bind("eng", backup);
+      end(other);
+      reload();
+      assert.deepEqual(targets(), [role]);
+      assert.deepEqual(current().readRoles, []);
+      assert.equal([...state().supervisions.values()].some(link => link.worker === worker), false);
+      ack(attempt(backup));
+      reload();
+      alarm();
+      ready(orchestrator);
+      assert.deepEqual(targets(), []);
+      assert.deepEqual(current().readRoles, [eng]);
+      assert.deepEqual(deliveries.map(d => d.session), [backup]);
+    });
+  },
+  ordinary_foreign_asker_ends() {
+    return fixture(({ bind, subscribe, ring, away, remote, role, end, reload, targets, current, eng, alarm, state }) => {
+      bind("research", null);
+      subscribe(away);
+      ring();
+      end(away);
+      reload();
+      alarm();
+      assert.deepEqual(new Set(targets()), new Set([role, remote]));
+      assert.deepEqual(new Set(current().told), new Set([eng, remote]));
+      assert.deepEqual(current().readRoles, []);
+      assert.deepEqual(new Set([...state().supervisions.values()].map(link => link.target)), new Set([role, remote]));
+    });
+  },
+  ordinary_member_inherits() {
+    return fixture(({ worker, command, projectId, subscribe, ring, away, other, end, reload, targets, current,
+      attempt, ack, state }) => {
+      command("agents_unsupervise", { worker });
+      subscribe(away);
+      ring();
+      assert.deepEqual(targets(), [{ session: away }]);
+      end(away);
+      reload();
+      const lead = { leadOf: projectId, lead: "research" };
+      assert.deepEqual(targets(), [lead]);
+      assert.deepEqual([...state().supervisions.values()].map(link => link.target), [lead]);
+      assert.deepEqual(current().told, [lead]);
+      assert.deepEqual(current().readRoles, []);
+      ack(attempt(other));
+      reload();
+      assert.deepEqual(current().readRoles, [lead]);
+      assert.deepEqual(targets(), []);
+    }, member);
+  },
+  other_audiences_stay() {
+    return fixture(({ subscribe, other, backup, ring, end, reload, targets, role, remote, eng, current, state,
+      attempt, ack }) => {
+      subscribe(other);
+      subscribe(backup);
+      ring();
+      end(other);
+      reload();
+      const remaining = { session: backup };
+      assert.deepEqual(new Set(targets()), new Set([role, remote, remaining]));
+      assert.deepEqual(new Set([...state().supervisions.values()].map(link => link.target)), new Set([remote, remaining]));
+      assert.deepEqual(new Set(current().told), new Set([eng, remote, remaining]));
+      ack(attempt(backup));
+      reload();
+      assert.deepEqual(current().readRoles, [remaining]);
+      assert.deepEqual(new Set(targets()), new Set([role, remote]));
+    }, withForeign);
+  },
+  away_non_orchestrator_reader() {
+    return fixture(({ worker, command, projectId, remote, other, subscribe, bind, start, advance, alarm, reload,
+      attempt, ack, current, targets, role }) => {
+      bind("research", other);
+      command("agents_unsupervise", { worker });
+      subscribe(other);
+      command("projects_move", { sessions: [worker], projectId: remote.orchestratorOf });
+      start();
+      advance(30);
+      alarm();
+      reload();
+      ack(attempt(other));
+      reload();
+      const research = { leadOf: projectId, lead: "research" };
+      assert.deepEqual(new Set(current().readRoles), new Set([{ session: other }, research]));
+      command("projects_move", { sessions: [worker], projectId });
+      bind("research", worker);
+      reload();
+      alarm();
+      assert.deepEqual(targets(), [role]);
     });
   },
 };

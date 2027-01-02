@@ -2,7 +2,15 @@ import { AssertionError } from "node:assert";
 import { createInterface } from "node:readline";
 import { patch } from "../../ono-otp/drive/mutations.mjs";
 
+const leadHolds = "if (projectLedBy(draft, draft.next.sessions.get(worker))) continue;";
 const faults = {
+  skip_away_credit: ["silence", "if (!watched?.silence) return;", "if (!watched?.silence || !tracks(next, watched, marks)) return;"],
+  always_inherit: ["roles", leadHolds, ""],
+  inherit_after_read: ["roles", leadHolds,
+    "if (projectLedBy(draft, draft.next.sessions.get(worker)) && !draft.next.sessions.get(worker)?.silence?.readRoles?.length) continue;"],
+  never_inherit: ["roles", leadHolds, "continue;"],
+  ignore_worker_lead: ["roles", "const target = mail.source.type === \"signal\" ? home(mail.source.worker) : null;",
+    "const target = mail.source.type === \"signal\" && project ? { orchestratorOf: project } : null;"],
   missing_deadline: ["silence", "for (const listener of audience(state)) {", "for (const listener of state.supervisions.values()) {"],
   repeat_on_handover: ["silence", "includes(session.silence.told, canonical(state, target))",
     "listener.derived && includes(session.silence.told, canonical(state, target))"],

@@ -105,7 +105,7 @@ export function read(draft: Draft, worker: string, target: Target, session: stri
   const { next } = draft;
   const watched = next.sessions.get(worker);
   const marks = [canonical(next, target)];
-  if (!watched?.silence || !tracks(next, watched, marks)) return;
+  if (!watched?.silence) return;
   const { silence } = watched;
   if (includes(silence.told, { session })) marks.push({ session });
   const id = next.sessions.get(session)?.assignment.projectId;
@@ -121,6 +121,9 @@ export function read(draft: Draft, worker: string, target: Target, session: stri
       }
     }
   }
+  // A named reader can still hold a team role after the worker moves away.
+  // Decide whether this silence involves a team at the time of the receipt.
+  if (!tracks(next, watched, marks)) return;
   draft.session(worker, { silence: { ...silence,
     told: distinct([...silence.told ?? [], ...marks]), readRoles: distinct([...silence.readRoles ?? [], ...marks]),
   } });

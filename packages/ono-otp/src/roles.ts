@@ -295,14 +295,12 @@ export function end(draft: Draft, id: string, ended: Extract<Lifecycle, { type: 
     draft.submission(mail, key
       ? { status: "unconfirmed", key } : { status: "cancelled" });
     const target = mail.source.type === "signal" ? home(mail.source.worker) : null;
-    if (target && mail.source.type === "signal" && mail.source.kind === "silent") {
-      // Even while archived, a team role cannot inherit a report about its own holder.
-      const mark = silence.canonical(draft.next, target);
-      if ("leadOf" in mark) {
-        const team = draft.next.projects.get(mark.leadOf);
-        if (team && storedFor(team, mark.lead) === mail.source.worker) continue;
-      }
-      if (recipient(draft.next, target) !== mail.source.worker) silence.inherited(draft, mail.source.worker, target);
+    if (mail.source.type === "signal" && mail.source.kind === "silent") {
+      // As with the supervision above, a lead already reports its own trouble.
+      // Only the named copy goes away, even if the role has since changed hands.
+      const worker = mail.source.worker;
+      if (projectLedBy(draft, draft.next.sessions.get(worker))) continue;
+      if (target && recipient(draft.next, target) !== worker) silence.inherited(draft, worker, target);
     }
     place(draft, target ? { ...mail, target } : mail);
   }

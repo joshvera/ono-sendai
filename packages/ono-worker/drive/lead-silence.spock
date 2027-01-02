@@ -1,8 +1,8 @@
-// RFD 0020 §§3,8 and leads-silences.spock at 1f40c21b. Each action replays
+// RFD 0020 §§3,4,8 and leads-silences.spock at 1f40c21b. Each action replays
 // a fresh persisted trace. Count reports still waiting and deliveries attempted.
 // sound covers the deadline, targets, receipts, and told versus read across reloads.
 struct Silence {
-    phase: 0..=24,
+    phase: 0..=37,
     waiting: 0..=2,
     delivered: 0..=2,
     sound: Bool,
@@ -74,7 +74,7 @@ impl Silence {
     }
     action foreign_asker_ends(self) -> Silence {
         require self.phase == 15;
-        Silence { ..self, phase: 16, waiting: 2, delivered: 0 }
+        Silence { ..self, phase: 16, waiting: 1, delivered: 0 }
     }
     action legacy_row_and_mail(self) -> Silence {
         require self.phase == 16;
@@ -108,6 +108,58 @@ impl Silence {
         require self.phase == 23;
         Silence { ..self, phase: 24, waiting: 0, delivered: 0 }
     }
+    action named_ack_away(self) -> Silence {
+        require self.phase == 24;
+        Silence { ..self, phase: 25, waiting: 0, delivered: 1 }
+    }
+    action named_ack_home(self) -> Silence {
+        require self.phase == 25;
+        Silence { ..self, phase: 26, waiting: 0, delivered: 1 }
+    }
+    action replace_after_away_ack(self) -> Silence {
+        require self.phase == 26;
+        Silence { ..self, phase: 27, waiting: 0, delivered: 1 }
+    }
+    action replace_before_away_ack(self) -> Silence {
+        require self.phase == 27;
+        Silence { ..self, phase: 28, waiting: 0, delivered: 2 }
+    }
+    action lead_read_then_replace(self) -> Silence {
+        require self.phase == 28;
+        Silence { ..self, phase: 29, waiting: 0, delivered: 1 }
+    }
+    action lead_read_then_end(self) -> Silence {
+        require self.phase == 29;
+        Silence { ..self, phase: 30, waiting: 0, delivered: 1 }
+    }
+    action ordinary_inherited_copy(self) -> Silence {
+        require self.phase == 30;
+        Silence { ..self, phase: 31, waiting: 0, delivered: 2 }
+    }
+    action ordinary_same_reader(self) -> Silence {
+        require self.phase == 31;
+        Silence { ..self, phase: 32, waiting: 0, delivered: 1 }
+    }
+    action unread_lead_replaced(self) -> Silence {
+        require self.phase == 32;
+        Silence { ..self, phase: 33, waiting: 0, delivered: 1 }
+    }
+    action ordinary_foreign_asker_ends(self) -> Silence {
+        require self.phase == 33;
+        Silence { ..self, phase: 34, waiting: 2, delivered: 0 }
+    }
+    action ordinary_member_inherits(self) -> Silence {
+        require self.phase == 34;
+        Silence { ..self, phase: 35, waiting: 0, delivered: 1 }
+    }
+    action other_audiences_stay(self) -> Silence {
+        require self.phase == 35;
+        Silence { ..self, phase: 36, waiting: 2, delivered: 1 }
+    }
+    action away_non_orchestrator_reader(self) -> Silence {
+        require self.phase == 36;
+        Silence { ..self, phase: 37, waiting: 1, delivered: 1 }
+    }
     action next(self) -> Silence {
         any {
             self.derived_deadline(), self.no_self(), self.pending_on_restart(),
@@ -118,6 +170,11 @@ impl Silence {
             self.foreign_asker_ends(), self.legacy_row_and_mail(), self.legacy_pending(),
             self.legacy_backfill(), self.remove_without_foreign_link(), self.vacant(),
             self.archived_self_inheritance(), self.remove_while_away(), self.muted_member(),
+            self.named_ack_away(), self.named_ack_home(), self.replace_after_away_ack(),
+            self.replace_before_away_ack(), self.lead_read_then_replace(), self.lead_read_then_end(),
+            self.ordinary_inherited_copy(), self.ordinary_same_reader(), self.unread_lead_replaced(),
+            self.ordinary_foreign_asker_ends(), self.ordinary_member_inherits(), self.other_audiences_stay(),
+            self.away_non_orchestrator_reader(),
         }
     }
     fn consistent(self) -> Bool { self.sound }
@@ -136,7 +193,7 @@ test persisted_lead_silence {
     runtime = node;
     entry = "drive/lead-silence-driver.mjs";
     seeds = 1;
-    steps = 24;
+    steps = 37;
     coverage = strict;
     expect = ok;
 }
@@ -183,5 +240,30 @@ test lead_silence_forget_unread {
 test lead_silence_skip_legacy {
     ..persisted_lead_silence;
     args = ["skip_legacy"];
+    expect = diverges;
+}
+test lead_silence_skip_away_credit {
+    ..persisted_lead_silence;
+    args = ["skip_away_credit"];
+    expect = diverges;
+}
+test lead_silence_always_inherit {
+    ..persisted_lead_silence;
+    args = ["always_inherit"];
+    expect = diverges;
+}
+test lead_silence_inherit_after_read {
+    ..persisted_lead_silence;
+    args = ["inherit_after_read"];
+    expect = diverges;
+}
+test lead_silence_never_inherit {
+    ..persisted_lead_silence;
+    args = ["never_inherit"];
+    expect = diverges;
+}
+test lead_silence_ignore_worker_lead {
+    ..persisted_lead_silence;
+    args = ["ignore_worker_lead"];
     expect = diverges;
 }
