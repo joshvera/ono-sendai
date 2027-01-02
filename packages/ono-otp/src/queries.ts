@@ -2,13 +2,15 @@ import type {
   Adoptable, CancelResult, ProjectSnapshot, Queries, Result, Session, State, Stop, Submission, Supervision,
 } from "./contract";
 import { submissionKey, invalid, nameKey, notFound, recipient } from "#otp/draft";
-import { shown } from "#otp/holders";
+import { roleText, shown } from "#otp/holders";
+import { roleInventory } from "#otp/upgrade";
+import { ACCOUNT_ROLES } from "#otp/request";
 import { timersOf } from "#otp/timers";
 import { waiting } from "#otp/units";
 
 type Lookup<T> = Result<T>;
 
-type Directory = Pick<State, "revision" | "sessions" | "projects">;
+type Directory = Pick<State, "revision" | "sessions" | "projects" | "roles">;
 type Schedule = Pick<State, "timers" | "mailbox" | "inFlight" | "unresolved">;
 
 export function projects(state: Directory, { includeArchived = true }: Queries["projects_list"]["args"]) {
@@ -34,12 +36,50 @@ export const teamDigest = (team: ProjectSnapshot["project"]["team"]): string => 
   return "team:v1:" + JSON.stringify(plan === null ? null : [plan.orchestrator, plan.leads]);
 };
 
+// Like teamDigest, a comparison token over the exact text, independent of directory edits.
+export const roleDigest = (text: string) => "role:v1:" + JSON.stringify(text);
+
+export function accountRoles(state: State): Queries["roles_list"]["value"] {
+  const inventory = [...state.projects.values()].map(project => ({ project, uses: roleInventory(state, project) }));
+  const address = (id: string) => {
+    const session = state.sessions.get(id);
+    return session ? session.host + ":" + session.id : id;
+  };
+  const roles = [...state.roles ?? []].map(([role, { text }]) => ({
+    role, text, digest: roleDigest(text),
+    projects: inventory.flatMap(({ project, uses }) => {
+      const use = uses.get(role);
+      const local = Object.hasOwn(project.workerRoles ?? {}, role);
+      if (!use && !local) return [];
+      return [{ projectId: project.id, name: project.name, archived: project.archived, local,
+        holder: use?.holder ? address(use.holder) : null, suspended: use?.suspended ?? false,
+        workers: (use?.workers ?? []).map(address) }];
+    }),
+  }));
+  // Migration starts with a directory of old texts, even before the first account definition.
+  const legacy = inventory.flatMap(({ project }) => {
+    const names = Object.keys(project.workerRoles ?? {});
+    return names.length ? [{ projectId: project.id, name: project.name, archived: project.archived, roles: names }] : [];
+  });
+  return { roles, legacy };
+}
+
 export function project(state: Directory & Schedule, by: { projectId: string } | { name: string }): Lookup<ProjectSnapshot> {
   const found = "projectId" in by ? state.projects.get(by.projectId)
     : [...state.projects.values()].find(({ name }) => nameKey(name) === nameKey(by.name));
   if (!found) return { ok: false, error: notFound("project", "projectId" in by ? by.projectId : by.name) };
   const members = [...state.sessions.values()].filter(s => !s.archived && s.assignment.projectId === found.id);
-  return { ok: true, value: { revision: state.revision, teamDigest: teamDigest(found.team), project: shown(state, found), members, timers: timersOf(state, found.id) } };
+  const snapshot = { revision: state.revision, teamDigest: teamDigest(found.team), project: shown(state, found), members, timers: timersOf(state, found.id) };
+  const { project } = snapshot;
+  if (ACCOUNT_ROLES && state.roles && project.roleBindings) {
+    const texts = { ...project.workerRoles };
+    for (const role of Object.keys(project.roleBindings)) {
+      const text = roleText(project, role, state.roles);
+      if (text !== undefined) texts[role] = text;
+    }
+    snapshot.project = { ...project, workerRoles: texts };
+  }
+  return { ok: true, value: snapshot };
 }
 
 /**

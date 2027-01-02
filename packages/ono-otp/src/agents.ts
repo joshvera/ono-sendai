@@ -7,7 +7,7 @@ import { holderOf, isLead, ORCHESTRATOR, rolesStoredFor, storedFor } from "#otp/
 import { labelOf } from "#otp/label";
 import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Sent, type Target } from "#otp/draft";
 import { archiveEnded, erase, requestStop, settleDeletes, understands } from "#otp/host";
-import { deliver, forget, isFull, place } from "#otp/mailbox";
+import { deliver, dormant, forget, isFull, place } from "#otp/mailbox";
 import { rests } from "#otp/queries";
 import { checkRemoval } from "#otp/role-changes";
 import { end, supervise, superviseByRole, tell, unsupervise } from "#otp/roles";
@@ -238,6 +238,7 @@ export function prompt(draft: Draft, args: Args<"agents_prompt">): Refusal {
     source: { type: "prompt", quiet: args.quiet ?? false, agentId, requestId, digest: args.digest },
   };
   if (delivery === "turn") {
+    if (dormant(draft.next, agentId)) return { code: "archived" };
     if (session.compute) {
       const why = session.compute === "parking" ? "being parked" : session.compute === "parked" ? "parked" : "being reopened";
       return { code: "unavailable", reason: `This worker is ${why}.` };
@@ -248,7 +249,7 @@ export function prompt(draft: Draft, args: Args<"agents_prompt">): Refusal {
     return undefined;
   }
   if (isFull(draft, target)) return { code: "mailbox_full", target };
-  if (delivery === "interrupt" && session.activeTurn !== null && !session.ready) {
+  if (delivery === "interrupt" && session.activeTurn !== null && !session.ready && !dormant(draft.next, agentId)) {
     requestStop(draft, { session: agentId, turn: session.activeTurn });
   }
   place(draft, mail);

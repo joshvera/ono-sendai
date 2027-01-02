@@ -101,6 +101,7 @@ export class Stub implements Otp {
 
   readonly #queries: Handlers<Queries> = {
     hosts_list: () => ok(this.hosts),
+    roles_list: () => ok({ roles: [], legacy: [] }),
     projects_list: args => ok(projects(this, args)),
     projects_get: args => project(this, args),
     projects_usage: ({ projectId, sessions }) => {
@@ -134,6 +135,8 @@ export class Stub implements Otp {
   };
 
   readonly #commands: Handlers<Commands> = {
+    roles_set: () => no({ code: "forbidden" }),
+    roles_remove: () => no({ code: "forbidden" }),
     projects_create: ({ revision, sessions = [], workerRoles, ...fields }) => {
       const stale = this.#stale(revision);
       if (stale) return stale;

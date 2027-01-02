@@ -1,0 +1,223 @@
+// RFD 0021 §§4–5. The account model in specs/shared-roles.spock explores interleavings.
+// Replay the boundaries on a persisted Worker. Activation starts with no roles map.
+// Each later action seeds its own active account, with queued mail and an open task.
+struct AccountEdits {
+    activation: Bool, compete: Bool, fallback: Bool, atomic: Bool, forward: Bool, reverse: Bool, repair: Bool, history: Bool, removal: Bool, inbox: Bool,
+    dormant: Bool, immediate: Bool, attempts: Bool, parked: Bool, lost_open: Bool, refused_open: Bool,
+}
+
+impl AccountEdits {
+    action init() -> AccountEdits {
+        AccountEdits { activation: false, compete: false, fallback: false, atomic: false, forward: false,
+            reverse: false, repair: false, history: false, removal: false, inbox: false,
+            dormant: false, immediate: false, attempts: false, parked: false, lost_open: false, refused_open: false }
+    }
+    action check_activation(self) -> AccountEdits {
+        require !self.activation;
+        AccountEdits { ..self, activation: true }
+    }
+    action check_compete(self) -> AccountEdits {
+        require self.activation && !self.compete;
+        AccountEdits { ..self, compete: true }
+    }
+    action check_fallback(self) -> AccountEdits {
+        require self.compete && !self.fallback;
+        AccountEdits { ..self, fallback: true }
+    }
+    action check_atomic(self) -> AccountEdits {
+        require self.fallback && !self.atomic;
+        AccountEdits { ..self, atomic: true }
+    }
+    action check_forward(self) -> AccountEdits {
+        require self.atomic && !self.forward;
+        AccountEdits { ..self, forward: true }
+    }
+    action check_reverse(self) -> AccountEdits {
+        require self.forward && !self.reverse;
+        AccountEdits { ..self, reverse: true }
+    }
+    action check_repair(self) -> AccountEdits {
+        require self.reverse && !self.repair;
+        AccountEdits { ..self, repair: true }
+    }
+    action check_history(self) -> AccountEdits {
+        require self.repair && !self.history;
+        AccountEdits { ..self, history: true }
+    }
+    action check_removal(self) -> AccountEdits {
+        require self.history && !self.removal;
+        AccountEdits { ..self, removal: true }
+    }
+    action check_inbox(self) -> AccountEdits {
+        require self.removal && !self.inbox;
+        AccountEdits { ..self, inbox: true }
+    }
+    action check_dormant(self) -> AccountEdits {
+        require self.inbox && !self.dormant;
+        AccountEdits { ..self, dormant: true }
+    }
+    action check_immediate(self) -> AccountEdits {
+        require self.dormant && !self.immediate;
+        AccountEdits { ..self, immediate: true }
+    }
+    action check_attempts(self) -> AccountEdits {
+        require self.immediate && !self.attempts;
+        AccountEdits { ..self, attempts: true }
+    }
+    action check_parked(self) -> AccountEdits {
+        require self.attempts && !self.parked;
+        AccountEdits { ..self, parked: true }
+    }
+    action check_lost_open(self) -> AccountEdits {
+        require self.parked && !self.lost_open;
+        AccountEdits { ..self, lost_open: true }
+    }
+    action check_refused_open(self) -> AccountEdits {
+        require self.lost_open && !self.refused_open;
+        AccountEdits { ..self, refused_open: true }
+    }
+    action next(self) -> AccountEdits {
+        any {
+            self.check_activation(), self.check_compete(), self.check_fallback(), self.check_atomic(),
+            self.check_forward(), self.check_reverse(), self.check_repair(), self.check_history(),
+            self.check_removal(), self.check_inbox(), self.check_dormant(), self.check_immediate(),
+            self.check_attempts(), self.check_parked(), self.check_lost_open(), self.check_refused_open()
+        }
+    }
+    fn repairs_do_not_trade_one_reader_for_another(self) -> Bool {
+        !self.repair || (self.atomic && self.forward && self.reverse)
+    }
+}
+
+model account_edits {
+    init = AccountEdits::init;
+    next = AccountEdits::next;
+    invariants = [AccountEdits::repairs_do_not_trade_one_reader_for_another];
+    deadlock = false;
+}
+
+test account_edits_worker {
+    model = account_edits;
+    mode = drive;
+    runtime = node;
+    entry = "drive/account-edits.mjs";
+    seeds = 1;
+    steps = 16;
+    coverage = strict;
+    shrink = false;
+    expect = ok;
+}
+
+test account_edits_unchecked {
+    ..account_edits_worker;
+    args = ["unchecked"];
+    expect = diverges;
+}
+
+test account_edits_stale {
+    ..account_edits_worker;
+    args = ["stale"];
+    expect = diverges;
+}
+
+test account_edits_stale_removal {
+    ..account_edits_worker;
+    args = ["stale_removal"];
+    expect = diverges;
+}
+
+test account_edits_by_name {
+    ..account_edits_worker;
+    args = ["by_name"];
+    expect = diverges;
+}
+
+test account_edits_one_project {
+    ..account_edits_worker;
+    args = ["one_project"];
+    expect = diverges;
+}
+
+test account_edits_merged {
+    ..account_edits_worker;
+    args = ["merged"];
+    expect = diverges;
+}
+
+test account_edits_missing_worker {
+    ..account_edits_worker;
+    args = ["missing_worker"];
+    expect = diverges;
+}
+
+test account_edits_no_partial {
+    ..account_edits_worker;
+    args = ["no_partial"];
+    expect = diverges;
+}
+
+test account_edits_awake {
+    ..account_edits_worker;
+    args = ["awake"];
+    expect = diverges;
+}
+
+test account_edits_history_grows {
+    ..account_edits_worker;
+    args = ["history_grows"];
+    expect = diverges;
+}
+
+test account_edits_one_limit {
+    ..account_edits_worker;
+    args = ["one_limit"];
+    expect = diverges;
+}
+
+test account_edits_one_reader {
+    ..account_edits_worker;
+    args = ["one_reader"];
+    expect = diverges;
+}
+
+test account_edits_direct_during_repair {
+    ..account_edits_worker;
+    args = ["direct_during_repair"];
+    expect = diverges;
+}
+
+test account_edits_turn_during_repair {
+    ..account_edits_worker;
+    args = ["turn_during_repair"];
+    expect = diverges;
+}
+
+test account_edits_retry_during_repair {
+    ..account_edits_worker;
+    args = ["retry_during_repair"];
+    expect = diverges;
+}
+
+test account_edits_no_retry_on_return {
+    ..account_edits_worker;
+    args = ["no_retry_on_return"];
+    expect = diverges;
+}
+
+test account_edits_resume_during_repair {
+    ..account_edits_worker;
+    args = ["resume_during_repair"];
+    expect = diverges;
+}
+
+test account_edits_archive_before_reply {
+    ..account_edits_worker;
+    args = ["archive_before_reply"];
+    expect = diverges;
+}
+
+test account_edits_block_other_project {
+    ..account_edits_worker;
+    args = ["block_other_project"];
+    expect = diverges;
+}

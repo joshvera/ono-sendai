@@ -1,3 +1,4 @@
+import { ACCOUNT_ROLES } from "#otp/request";
 import { linkedOutcome } from "#otp/outcomes";
 import type { SettleAction, State, Unresolved } from "./contract";
 import {
@@ -236,6 +237,13 @@ export function forgetAsked(draft: Draft, host: string): void {
 
 // ─── Dispatch ────────────────────────────────────────────────────────────────
 
+/** Suspension prevents starting work. It never changes whose receipt can settle an issued attempt. */
+export function dormant(state: State, id: string): boolean {
+  if (!ACCOUNT_ROLES || state.roles === undefined) return false;
+  const project = state.sessions.get(id)?.assignment.projectId;
+  return !!project && state.projects.get(project)?.archived === true;
+}
+
 const expired = (draft: Draft, { startedAt }: Pending) => startedAt + DAY <= draft.now;
 
 /** What is typed as it is: a prompt, or the message of a timer. A signal is only named, by a wake. */
@@ -320,7 +328,7 @@ export function dispatch(draft: Draft): void {
   const sent = new Set<string>();
   for (const session of new Set(readers)) {
     if (session === null || !draft.next.sessions.get(session)?.ready || !draft.online(session)) continue;
-    if (draft.next.sessions.get(session)?.compute) continue;
+    if (draft.next.sessions.get(session)?.compute || dormant(draft.next, session)) continue;
     const mail = nextFor(draft, session);
     if (!mail) {
       wakes.awaitDue(draft, session, draft.next.mailbox.filter(({ target }) => recipient(draft.next, target) === session));
@@ -332,6 +340,7 @@ export function dispatch(draft: Draft): void {
   const unanswered = draft.next.inFlight
     .filter(pending => draft.retries.has(pending.key.session) && isCurrent(draft.next, pending))
     .filter(({ key }) => draft.online(key.session) && !sent.has(key.message))
+    .filter(({ key }) => !dormant(draft.next, key.session))
     // Nor is one that was refused sent again before the turn has its answer. One that may have been typed is asked about.
     .filter(({ key, asked, refused }) => !asked && !(refused && held.has(key.session)))
     // Nor is anything typed for a role that is suspended. Whoever has it again is asked then.

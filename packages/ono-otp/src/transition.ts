@@ -12,6 +12,8 @@ import { dispatch } from "#otp/mailbox";
 import { pruneTurns } from "#otp/outcomes";
 import { restart } from "#otp/restart";
 import { submission } from "#otp/queries";
+import { ACCOUNT_ROLES } from "#otp/request";
+import { editRole } from "#otp/account-roles";
 import * as projects from "#otp/projects";
 import { waitsOn } from "#otp/queued";
 import * as stuck from "#otp/stuck";
@@ -43,12 +45,25 @@ export const transition: Transition = (state, input, context) => {
       state: fresh.next, effects: fresh.effects.map(effect => toHost(fresh, effect)), response: written.value.response,
     } };
   }
+  if (ACCOUNT_ROLES && state.roles) {
+    const id = input.type === "restart" ? input.session
+      : input.type === "command" && input.command.name === "agents_wake" ? input.command.args.agentId : undefined;
+    const project = id && state.sessions.get(id)?.assignment.projectId;
+    if (project && state.projects.get(project)?.archived) return { ok: false, error: { code: "archived" } };
+  }
   const draft = new Draft(state, context, input.type === "command" ? input.caller : undefined);
   const heard = fromHost(state, input);
   const error = heard ? apply(draft, heard) : undefined;
   if (error) return { ok: false, error: refusalTo(input, error) };
   if (input.type === "command" && input.command.name === "projects_team_set" && draft.next.projects === state.projects) {
     return { ok: true, value: { state, effects: [] } };
+  }
+  // Repair edits on a dormant project are storage-only. Do not drain unrelated queues or arrange a wake.
+  if (ACCOUNT_ROLES && state.roles && input.type === "command" && input.command.name === "projects_update") {
+    const id = input.command.args.projectId;
+    if (state.projects.get(id)?.archived && draft.next.projects.get(id)?.archived) {
+      return { ok: true, value: { state: draft.next, effects: [] } };
+    }
   }
   // First of all, since it changes what waits, and for whom: a prompt opens a tab, or it fails and somebody is to be told.
   parking.resume(draft);
@@ -94,6 +109,8 @@ function apply(draft: Draft, input: Exclude<Input, { type: "inbox" | "record" }>
 
 function run(draft: Draft, command: Command): Refusal {
   switch (command.name) {
+    case "roles_set":
+    case "roles_remove": return editRole(draft, command);
     case "projects_create": return projects.create(draft, command.args);
     case "projects_update": return projects.update(draft, command.args);
     case "projects_team_set": return setTeam(draft, command.args);

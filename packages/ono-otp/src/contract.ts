@@ -393,7 +393,21 @@ type Operation<Args, Value> = { args: Args; value: Value };
 
 export type Adoptable = { host: string; agents: readonly FoundAgent[] };
 
+export type RoleReadback = {
+  role: string;
+  text: string;
+  digest: string;
+  projects: {
+    projectId: string; name: string; archived: boolean; local: boolean;
+    holder: string | null; suspended: boolean; workers: string[];
+  }[];
+};
+
 export type Queries = {
+  roles_list: Operation<void, {
+    roles: RoleReadback[];
+    legacy: { projectId: string; name: string; archived: boolean; roles: string[] }[];
+  }>;
   hosts_list: Operation<void, readonly Host[]>;
   projects_list: Operation<{ includeArchived?: boolean }, { revision: number; projects: readonly ProjectMembers[] }>;
   projects_get: Operation<ProjectId | { name: string }, ProjectSnapshot>;
@@ -411,6 +425,8 @@ export type Queries = {
 };
 
 export type Commands = {
+  roles_set: Operation<{ role: string; text: string; digest?: string }, RoleReadback>;
+  roles_remove: Operation<{ role: string; digest: string }, { removed: string }>;
   projects_create: Operation<Revision & ProjectFields & { name: string; sessions?: readonly string[] }, ShownProject>;
   projects_update: Operation<Revision & ProjectId & ProjectFields & { archived?: boolean }, ShownProject>;
   projects_team_set: Operation<ProjectId & { digest: string; team: TeamPlan | null }, ShownProject>;

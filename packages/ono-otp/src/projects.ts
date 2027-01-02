@@ -1,11 +1,13 @@
 import { needsTab } from "#otp/parking";
 import type { Commands, Project, State } from "./contract";
-import { ASSIGNMENT_LIMIT, assignmentFor, fitsFor, fitsShared, isValidRoleName } from "#otp/assignment";
+import { ACCOUNT_ROLES } from "#otp/request";
+import { projectProblems, roleProblems } from "#otp/role-limits";
+import { ASSIGNMENT_LIMIT, assignmentFor, fitsFor, fitsShared, fitsWork, isValidRoleName, rolesForText } from "#otp/assignment";
 import { invalid, nameKey, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
 import { cleared, given, holderOf, isDefined, isLead, ORCHESTRATOR, rolesStoredFor, storedFor, storedIn, suspension } from "#otp/holders";
 import { releaseMisdirected } from "#otp/mailbox";
 import { needsRole } from "#otp/inbox";
-import { checkChange, checkRemoval } from "#otp/role-changes";
+import { checkChange, checkProjectEdit, checkRemoval } from "#otp/role-changes";
 import { beginsToRead, promote, setProject, strip, superviseByRole, takesLead, tell, unsupervise } from "#otp/roles";
 import * as timers from "#otp/timers";
 import { checkLead } from "#otp/teams";
@@ -22,11 +24,16 @@ function checkRevision(draft: Draft, revision: number | undefined): Refusal {
   return revision === undefined || revision === current ? undefined : { code: "revision_conflict", current };
 }
 
-function checkText(state: State, project: Project): Refusal {
+function checkText(state: State, project: Project, old?: Project): Refusal {
   if (!project.name.trim()) return invalid("name", "A project needs a name.");
   const taken = [...state.projects.values()]
     .some(other => other.id !== project.id && nameKey(other.name) === nameKey(project.name));
   if (taken) return { code: "already_exists" };
+  if (ACCOUNT_ROLES && state.roles) {
+    const mode = old?.archived && !project.archived ? "return" : "edit";
+    const problems = [...projectProblems(project, old), ...roleProblems(state, old ?? project, project, state.roles, mode)];
+    return problems.length ? invalid("instructions", problems.join(". ")) : undefined;
+  }
   if (!fitsShared(project)) {
     return invalid("instructions", `The name and instructions must fit in ${ASSIGNMENT_LIMIT} characters.`);
   }
@@ -87,6 +94,10 @@ function applyRolePatch(
         `Role "${role}" must match /^[a-z][a-z0-9_-]{0,31}$/ and cannot be "orchestrator" or "worker".`);
     }
     if (value === null || value === "") {
+      if (ACCOUNT_ROLES && state.roles?.has(role)) {
+        delete roles[role];
+        continue;
+      }
       if (isLead(project, role)) return invalid("workerRoles", 'Role "' + role + '" is a lead of this team.');
       const tasks = needsRole(state, project.id, role);
       if (tasks.length > 0) return invalid("workerRoles", `Role "${role}" is needed by open tasks: ${tasks.join(", ")}.`);
@@ -116,6 +127,7 @@ export function create(draft: Draft, args: Args<"projects_create">): Refusal {
     id: draft.id("project"), instructions: "", placement: null, harness: null, archived: false,
     pinned: false, icon: "", orchestrator: "vacant", vacancyReason: null, ...fields,
   };
+  if (ACCOUNT_ROLES && draft.next.roles && rolePatch) return invalid("workerRoles", "Use account roles.");
   const patched = applyRolePatch(draft.next, base, rolePatch);
   if ("code" in patched) return patched;
   const refusal = checkText(draft.next, patched);
@@ -132,27 +144,52 @@ export function update(draft: Draft, args: Args<"projects_update">): Refusal {
   if ("parkWhenDone" in fields || "parkAfterMinutes" in fields) return invalid("parkWhenDone", "Parking is not available yet.");
   const revRefusal = checkRevision(draft, revision);
   if (revRefusal) return revRefusal;
+  const shared = ACCOUNT_ROLES && draft.next.roles !== undefined;
+  if (shared && (old.archived || rolePatch)) {
+    const denied = checkProjectEdit(draft, projectId);
+    if (denied) return denied;
+    if (old.archived && fields.archived === false && (rolePatch || Object.keys(fields).length > 1)) {
+      return invalid("archived", "Finish repairs before explicitly returning the project.");
+    }
+  }
   if (!old.archived && fields.archived) {
     const denied = checkRemoval(draft, old);
     if (denied) return denied;
+    // A reconnect can be the first time the host sees a parked worker's reopen.
+    // Its pending command names the stable worker separately from the new tab.
+    if (shared) {
+      for (const { worker, command, confirmed } of draft.next.pendingHostCommands.values()) {
+        if (confirmed || command.name !== "agents_wake" || worker === undefined) continue;
+        if (draft.next.sessions.get(worker)?.assignment.projectId === projectId) {
+          return { code: "unavailable", reason: "Wait for the host to finish reopening the worker before archiving this project." };
+        }
+      }
+    }
   }
   const patched = applyRolePatch(draft.next, { ...old, ...fields }, rolePatch);
   if ("code" in patched) return patched;
   // A patch can also restore the project. A suspended holder has no say in that same step.
   if (rolePatch) {
     for (const role of storedIn(old).last.keys()) {
-      if (isDefined(patched, role)) continue;
+      if (isDefined(patched, role) || (shared && draft.next.roles?.has(role))) continue;
       const denied = checkChange(draft, old.id, role, null);
       if (denied) return denied;
     }
   }
-  const refusal = checkText(draft.next, patched);
+  const refusal = checkText(draft.next, patched, old);
   if (refusal) return refusal;
   setProject(draft, patched);
   draft.next.revision += 1;
+  if (shared && old.archived && patched.archived) return undefined;
   if (patched.archived) timers.archive(draft, projectId);
   for (const { id, assignment } of draft.next.sessions.values()) {
     if (assignment.projectId === projectId) tell(draft, id);
+  }
+  // Reconnect may have skipped a direct attempt while dormant. Retry its original key even on a busy tab.
+  if (shared && old.archived) {
+    for (const { key } of draft.next.inFlight) {
+      if (draft.next.sessions.get(key.session)?.assignment.projectId === projectId) draft.retries.add(key.session);
+    }
   }
   const holder = old.archived ? holderOf(draft.next, projectId, ORCHESTRATOR) : null;
   if (holder !== null) {
@@ -172,6 +209,13 @@ function refile(draft: Draft, sessions: readonly string[], projectId: string | n
   const project = projectId === null ? null : draft.next.projects.get(projectId);
   if (project === undefined) return notFound("project", projectId ?? "");
   if (project?.archived) return { code: "archived" };
+  // No move may strip an address out of a dormant project, even in a multi-session move.
+  if (ACCOUNT_ROLES && draft.next.roles) {
+    for (const id of sessions) {
+      const source = draft.before.sessions.get(id)?.assignment.projectId;
+      if (source && draft.before.projects.get(source)?.archived) return { code: "archived" };
+    }
+  }
   for (const id of sessions) {
     const session = draft.next.sessions.get(id);
     if (!session) return notFound("session", id);
@@ -200,6 +244,13 @@ function refile(draft: Draft, sessions: readonly string[], projectId: string | n
   return undefined;
 }
 
+function checkGrant(draft: Draft, project: Project, id: string, role: string): Refusal {
+  if (project.team) return invalid("role", "Team grants need lead rendering.");
+  const held = [...rolesStoredFor(project, id), role];
+  const names = rolesForText(held, draft.next.sessions.get(id)?.worksAs);
+  if (!fitsWork(project, names, draft.next.roles)) return invalid("role", "Session " + id + " exceeds 3000 characters.");
+}
+
 export function orchestrate(draft: Draft, args: Args<"projects_orchestrate">): Refusal {
   const refusal = checkRevision(draft, args.revision);
   if (refusal) return refusal;
@@ -222,7 +273,9 @@ export function orchestrate(draft: Draft, args: Args<"projects_orchestrate">): R
   if (member !== projectId && mode === "promote") return { code: "not_a_member" };
   if (member !== projectId && member !== null) return { code: "session_in_other_project" };
   const lead = project.team?.orchestrator;
-  const tooLong = (lead === undefined ? undefined : checkLead(project, lead, id))
+  const tooLong = ACCOUNT_ROLES && draft.next.roles
+    ? checkGrant(draft, project, id, ORCHESTRATOR)
+    : (lead === undefined ? undefined : checkLead(project, lead, id))
     ?? checkRoom(project, ORCHESTRATOR, id, lead) ?? checkFormer(project);
   if (tooLong) return tooLong;
   if (member !== projectId) {
@@ -247,7 +300,7 @@ export function assignRole(draft: Draft, args: Args<"projects_role">): Refusal {
     return invalid("role",
       `Role "${role}" must match /^[a-z][a-z0-9_-]{0,31}$/ and cannot be "orchestrator" or "worker".`);
   }
-  if (!isDefined(project, role)) {
+  if (!isDefined(project, role) && !(ACCOUNT_ROLES && draft.next.roles?.has(role))) {
     return invalid("role", `Project "${project.name}" has no custom worker role "${role}".`);
   }
   const current = holderOf(draft.next, projectId, role);
@@ -272,7 +325,9 @@ export function assignRole(draft: Draft, args: Args<"projects_role">): Refusal {
     if (session.ended || session.archived) return { code: "session_ended", session: targetId };
     if (session.assignment.projectId !== projectId) return { code: "not_a_member" };
     if (current === targetId) return undefined;
-    const tooLong = checkLead(project, role, targetId)
+    const tooLong = ACCOUNT_ROLES && draft.next.roles
+      ? checkGrant(draft, project, targetId, role)
+      : checkLead(project, role, targetId)
       ?? (runsProject ? checkRoom(project, ORCHESTRATOR, targetId, role) ?? checkFormer(project) : checkRoom(project, role, targetId));
     if (tooLong) return tooLong;
     if (runsProject) {
