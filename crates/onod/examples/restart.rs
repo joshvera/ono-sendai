@@ -8,9 +8,9 @@ use ono_rex::{RecordId, Status};
 use onod::{
     config::{Config, HarnessConfig},
     delivery::Unrest,
-    ipc::{Holder, Outcome},
+    ipc::{Holder, Outcome, Recovery},
     process::ProcessIdentity,
-    restarted::{Closing, Finish, Successor, close_for_restart, not_closed},
+    restarted::{Closing, Finish, Reopening, Restarted, Successor, close_for_restart, not_closed},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -56,6 +56,8 @@ struct View {
     worker: u8,
     open: bool,
     claims: bool,
+    failed: bool,
+    independent: bool,
     holds: u8,
     finish: u8,
     named: bool,
@@ -103,29 +105,70 @@ impl Closing for Close<'_> {
     }
 }
 
-/// What is said of a restart whose new session came out this way.
-fn told(view: &View, how: Successor) -> View {
-    let (role, error) = match view.worker {
+fn answer(worker: u8) -> Restarted {
+    let (role, error) = match worker {
         1 => (Holder::Other, Some("reopened as a worker")),
         2 => (Holder::Vacant, Some("reopened as a worker")),
+        3 | 4 => (Holder::Vacant, Some("Use projects_role to fill eng.")),
         _ => (Holder::New, None),
     };
+    Restarted {
+        successor: Some("t".into()),
+        role,
+        recovery: match worker {
+            3 => Recovery::WorkerGuided,
+            4 => Recovery::Unverified,
+            _ => Recovery::Orchestrator,
+        },
+        apply_failed: false,
+        error: error.map(str::to_owned),
+    }
+}
+
+fn older(worker: u8) -> Restarted {
+    Restarted {
+        recovery: Recovery::Unverified,
+        ..answer(worker)
+    }
+}
+
+fn told(view: &View, how: Successor) -> View {
+    report(view, how, answer(view.worker), [])
+}
+
+/// Replay the worker's decisions while the tab is opening, then report its arrival.
+fn report(
+    view: &View,
+    mut how: Successor,
+    applied: Restarted,
+    lookups: impl IntoIterator<Item = Result<Restarted, String>>,
+) -> View {
     let mut outcome = Outcome {
         session: "s".into(),
         project_id: "p".into(),
         project_name: "p".into(),
-        successor: Some("t".into()),
+        successor: None,
         closed: true,
         opened: false,
-        role,
-        error: error.map(str::to_owned),
+        role: Holder::Unknown,
+        recovery: Recovery::Unverified,
+        error: None,
     };
-    outcome.arrived(how);
+    let mut pending = Reopening::new(&mut outcome, applied);
+    for lookup in lookups {
+        if !pending.refresh(lookup) {
+            how = Successor::Gone;
+            break;
+        }
+    }
+    pending.arrived(how);
     let error = outcome.error.as_deref().unwrap_or_default();
     View {
         open: outcome.opened,
+        failed: outcome.error.is_some(),
+        independent: error.contains("apply failed") || error.contains("timeout"),
         named: outcome.successor.is_some(),
-        claims: error.contains("reopened"),
+        claims: error.contains("reopened") || error.contains("projects_role"),
         holds: match outcome.role {
             Holder::New => 0,
             Holder::Other => 1,
@@ -189,6 +232,8 @@ impl Driver {
             said: 0,
             open: false,
             claims: false,
+            failed: false,
+            independent: false,
             holds: 0,
             finish: 0,
             named: false,
@@ -260,6 +305,35 @@ impl Driver {
             "the_worker_says_it_has_the_role" => next.worker = 0,
             "the_worker_says_another_has" => next.worker = 1,
             "the_worker_says_nobody_has" => next.worker = 2,
+            "the_worker_guides_recovery" => next.worker = 3,
+            "recovery_is_not_confirmed" => next.worker = 4,
+            "older_worker_confirms_return" => {
+                next = report(&next, Successor::Up, older(0), [Ok(older(1)), Ok(older(0))]);
+            }
+            "older_worker_confirms_vacancy" => {
+                next = report(&next, Successor::Up, answer(2), [Ok(older(2))]);
+            }
+            "older_worker_supersedes_guidance" => {
+                next = report(&next, Successor::Up, answer(3), [Ok(older(0))]);
+            }
+            "worker_finds_a_replacement" => {
+                let replacement = Restarted {
+                    successor: Some("other".into()),
+                    ..answer(2)
+                };
+                next = report(&next, Successor::Up, answer(2), [Ok(replacement)]);
+            }
+            "apply_failed_before_refresh" => {
+                let refused = Restarted {
+                    apply_failed: true,
+                    error: Some("apply failed".into()),
+                    ..answer(0)
+                };
+                next = report(&next, Successor::Up, refused, [Ok(older(0))]);
+            }
+            "last_lookup_failed" => {
+                next = report(&next, Successor::Up, answer(3), [Err("timeout".into())]);
+            }
             "the_tab_is_up" => next = told(&next, Successor::Up),
             "the_tab_waits" => next = told(&next, Successor::Waits(BusyState::Starting)),
             "nothing_is_heard_of_the_agent" => next = told(&next, Successor::Unheard),

@@ -1,10 +1,10 @@
 // `ono restart` (RFD 0010, and RFD 0018 for the roles). onod closes the tab, and this puts the conversation and the roles back in one step.
 import type { Project, RestartAnswer, RestartedRole, Session, State } from "./contract";
-import { ASSIGNMENT_LIMIT, whatFits } from "#otp/assignment";
+import { ASSIGNMENT_LIMIT, fitsFor, whatFits } from "#otp/assignment";
 import { wake } from "#otp/agents";
-import { invalid, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
-import { given, holderOf, inOrder, ORCHESTRATOR, rolesLastOf, rolesOf, rolesStoredFor } from "#otp/holders";
-import { promote, setProject, tell, unsupervise } from "#otp/roles";
+import { invalid, leadTarget, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
+import { given, holderOf, inOrder, isLead, ORCHESTRATOR, rolesLastOf, rolesOf, rolesStoredFor } from "#otp/holders";
+import { promote, setProject, takesLead, tell, unsupervise } from "#otp/roles";
 import { conversationOwner } from "#otp/tabs";
 
 const projectOf = ({ projects }: Pick<State, "projects">, { assignment: { projectId } }: Session): Project | undefined =>
@@ -40,9 +40,24 @@ const givesRoles = (project: Project | undefined, { archived, assignment }: Sess
 
 /** Of the roles that the old session had last, those that its successor can be told of beside what it has. */
 const givesBack = (project: Project, old: string, successor: string) =>
+  project.team ? teamRoles(project, project.team.orchestrator, rolesStoredFor(project, successor), rolesLastOf(project, old)) :
   whatFits(project, rolesStoredFor(project, successor), rolesLastOf(project, old));
 
+/** Choose one lead before fitting plain roles. If it cannot fit, no other lead takes its place (RFD 0020 §2). */
+function teamRoles(project: Project, orchestrator: string, held: readonly string[], waiting: readonly string[]) {
+  const plain = waiting.filter(role => !isLead(project, role));
+  if (held.some(role => isLead(project, role))) return whatFits(project, held, plain);
+  // rolesLastOf is in name order. The orchestrator's lead also brings the orchestrator's instructions.
+  const lead = waiting.includes(orchestrator) ? orchestrator : waiting.find(role => isLead(project, role));
+  if (!lead) return whatFits(project, held, plain);
+  const withLead = lead === orchestrator ? [...held, ORCHESTRATOR, lead] : [...held, lead];
+  if (!fitsFor(project, withLead)) return whatFits(project, held, plain);
+  return [lead, ...whatFits(project, withLead, plain)];
+}
+
 const named = (roles: readonly string[]) => roles.map(role => `"${role}"`).join(", ");
+const fitError = (roles: readonly string[]) =>
+  `What the new session is told would not fit in ${ASSIGNMENT_LIMIT} characters with ${named(roles)} as well. Shorten a text or take another role away from it, then restart it once more.`;
 
 /** After an answer: how the step that restored it came out. */
 export function restored(state: State, id: string): RestartAnswer {
@@ -58,25 +73,40 @@ export function restored(state: State, id: string): RestartAnswer {
     holder: holds.includes(role) ? "new" : holderOf(state, project?.id ?? null, role) === null ? "vacant" : "other",
   }));
   // What it was told last says so, unless it ended while its role was suspended.
-  const isOrchestrators = old.assignment.role === "orchestrator" || [...waiting, ...holds].includes(ORCHESTRATOR);
+  const isOrchestrators = old.assignment.role === "orchestrator" || holds.includes(ORCHESTRATOR)
+    || waiting.includes(project?.team?.orchestrator ?? ORCHESTRATOR);
   const role = isOrchestrators ? roles[0]?.holder ?? "vacant" : holds.length > 0 ? "new" : waiting.length > 0 ? "vacant" : "other";
-  return { successor: successor?.id ?? null, role, error: whyNot(project, old, successor, role, waiting), ...(project && { roles }) };
+  const recovery = isOrchestrators && successor && givesRoles(project, successor) && !project?.team
+    ? "orchestrator" : "worker_guided";
+  return { successor: successor?.id ?? null, role, error: whyNot(state, old, successor, role, waiting), recovery, ...(project && { roles }) };
 }
 
 function whyNot(
-  project: Project | undefined, old: Session, successor: Session | undefined, role: RestartAnswer["role"], waiting: readonly string[],
+  state: State, old: Session, successor: Session | undefined, role: RestartAnswer["role"], waiting: readonly string[],
 ): string | null {
   if (!successor) return "The conversation was not opened again.";
+  const project = projectOf(state, old);
   const open = givesRoles(project, successor);
   if (!open) {
     return project?.archived ? "Its project is archived, so it was reopened as a worker. Restart it once more when the project is back."
       : "The new session is in no project, in another one, or being deleted, so it was reopened as a worker.";
   }
-  const back = givesBack(open, old.id, successor.id);
-  const tooLong = waiting.filter(other => !back.includes(other));
-  if (tooLong.length > 0) {
-    return `What the new session is told would not fit in ${ASSIGNMENT_LIMIT} characters with ${named(tooLong)} as well. Shorten a text or take another role away from it, then restart it once more.`;
+  const member = leadTarget(state, successor);
+  const vacantLeads = waiting.filter(role => isLead(open, role));
+  // An affiliated successor can receive only plain roles. A refused lead costs it no text.
+  const back = member && vacantLeads.length > 0
+    ? whatFits(open, rolesStoredFor(open, successor.id), waiting.filter(role => !isLead(open, role)))
+    : givesBack(open, old.id, successor.id);
+  const excluded = waiting.filter(other => !back.includes(other));
+  if (vacantLeads.length > 0) {
+    const held = rolesStoredFor(open, successor.id).find(role => isLead(open, role));
+    const fill = `Use projects_role to fill ${named(vacantLeads)}.`;
+    const plain = excluded.filter(role => !isLead(open, role));
+    const advice = `${fill}${plain.length ? " " + fitError(plain) : ""}`;
+    if (held) return `The new session already holds the lead "${held}". ${advice}`;
+    if (member) return `The new session already belongs to "${member.lead}". ${advice}`;
   }
+  if (excluded.length > 0) return fitError(excluded);
   if (back.length > 0) return `It is still the last holder of ${named(back)}. Restart it once more.`;
   switch (role) {
     case "new": return null;
@@ -100,6 +130,7 @@ export function restart(draft: Draft, id: string): Refusal {
   if (!old.ended) return invalid("session", "Only a session that has ended can be restored.");
   let successor = conversationOwner(draft.next, id, id);
   if (successor?.compute) return invalid("session", "This worker has no available tab. Wake it first.");
+  const member = leadTarget(draft.next, successor);
   if (!successor) {
     const refusal = wake(draft, { name: "agents_wake", args: { agentId: id } });
     if (refusal) return refusal;
@@ -109,8 +140,14 @@ export function restart(draft: Draft, id: string): Refusal {
   if (!successor || !project) return undefined;
   const back = givesBack(project, id, successor.id);
   if (back.length === 0) return undefined;
-  setProject(draft, given(project, back.filter(role => role !== ORCHESTRATOR), successor.id));
-  if (back.includes(ORCHESTRATOR)) {
+  // A fresh wake can relinquish the affiliation it just inherited. An existing member keeps it.
+  const roles = member && back.some(role => isLead(project, role))
+    ? whatFits(project, rolesStoredFor(project, successor.id), rolesLastOf(project, id).filter(role => !isLead(project, role)))
+    : back;
+  if (roles.length === 0) return undefined;
+  if (roles.some(role => isLead(project, role))) takesLead(draft, project.id, successor.id);
+  setProject(draft, given(project, roles.filter(role => role !== ORCHESTRATOR), successor.id));
+  if (roles.includes(ORCHESTRATOR)) {
     // A wake supervises for the role, which this session is about to hold itself.
     const role = { orchestratorOf: project.id };
     unsupervise(draft, ({ worker, target }) => worker === successor.id && sameTarget(target, role));

@@ -7,8 +7,8 @@ use crate::{
     decision::MAX_WAIT_S,
     delivery::Unrest,
     engine::{Action, CloseOf, HostCommand, Next, Question, Refused, Restarted, Told, new_id},
-    ipc::{self, Candidate, Holder, Outcome, Response, Targets},
-    restarted::{CANCELLED, RestartStep, Successor, close_for_restart, not_closed},
+    ipc::{self, Candidate, Holder, Outcome, Recovery, Response, Targets},
+    restarted::{CANCELLED, Reopening, RestartStep, Successor, close_for_restart, not_closed},
 };
 use ono_harnesses::event::HostReport;
 use std::{
@@ -142,6 +142,7 @@ fn one(
         closed: false,
         opened: false,
         role: Holder::Unknown,
+        recovery: Recovery::Unverified,
         error: None,
     };
     let targets = Targets::AllOrchestrators;
@@ -322,15 +323,16 @@ fn follow_up(shared: &Shared, session: &str, outcome: &mut Outcome) -> io::Resul
             return Ok(());
         }
     };
-    (outcome.role, outcome.error) = (said.role, said.error);
-    outcome.successor = said.successor;
-    let Some(successor) = outcome.successor.clone() else {
-        outcome
-            .error
-            .get_or_insert_with(|| "the worker did not reopen the conversation".into());
+    let Some(successor) = said.successor.clone() else {
+        outcome.role = said.role;
+        outcome.error = Some(
+            said.error
+                .unwrap_or_else(|| "the worker did not reopen the conversation".into()),
+        );
         return Ok(());
     };
-    await_successor(shared, session, &successor, outcome)
+    let mut pending = Reopening::new(outcome, said);
+    await_successor(shared, session, &successor, &mut pending)
 }
 
 /// Waits for the new tab. A failed open is the worker's to know: it drops the session, and the
@@ -339,7 +341,7 @@ fn await_successor(
     shared: &Shared,
     session: &str,
     successor: &str,
-    outcome: &mut Outcome,
+    pending: &mut Reopening<'_>,
 ) -> io::Result<()> {
     let deadline = Instant::now() + UP_WITHIN;
     let mut state = Successor::NotYet;
@@ -348,20 +350,11 @@ fn await_successor(
             state = engine.successor(successor);
             matches!(state, Successor::Up | Successor::Gone).then_some(())
         })?;
-        match ask(shared, session, false)? {
-            // The worker no longer has it: it has dropped it, and may have made another.
-            Ok(said) if said.successor.as_deref() != Some(successor) => {
-                outcome.role = match said.successor {
-                    Some(_) => Holder::Unknown,
-                    None => said.role,
-                };
-                state = Successor::Gone;
-                break;
-            }
-            Ok(said) => outcome.role = said.role,
-            Err(_) => outcome.role = Holder::Unknown,
+        if !pending.refresh(ask(shared, session, false)?) {
+            state = Successor::Gone;
+            break;
         }
-        let is_answered = state == Successor::Up && outcome.role != Holder::Unknown;
+        let is_answered = state == Successor::Up && pending.outcome.role != Holder::Unknown;
         if is_answered || Instant::now() >= deadline {
             break;
         }
@@ -373,7 +366,7 @@ fn await_successor(
             thread::sleep(AGAIN);
         }
     }
-    outcome.arrived(state);
+    pending.arrived(state);
     Ok(())
 }
 
@@ -426,5 +419,150 @@ fn until_told(shared: &Shared, request: &str) -> io::Result<Option<Result<Told, 
             return Ok(None);
         }
         shared.wait_for_change(AGAIN)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::restarted::Finish;
+
+    fn answer(recovery: Recovery, why: &str) -> Restarted {
+        Restarted {
+            successor: Some("new".into()),
+            role: Holder::Vacant,
+            recovery,
+            error: Some(why.into()),
+            apply_failed: false,
+        }
+    }
+
+    fn report(applied: Restarted, latest: Result<Restarted, String>) -> Outcome {
+        after_lookups(applied, [latest])
+    }
+
+    fn after_lookups(
+        applied: Restarted,
+        lookups: impl IntoIterator<Item = Result<Restarted, String>>,
+    ) -> Outcome {
+        let mut outcome = Outcome {
+            session: "old".into(),
+            project_id: "p".into(),
+            project_name: "star".into(),
+            successor: None,
+            closed: true,
+            opened: false,
+            role: Holder::Unknown,
+            recovery: Recovery::Unverified,
+            error: None,
+        };
+        let mut pending = Reopening::new(&mut outcome, applied);
+        let current = lookups.into_iter().all(|reply| pending.refresh(reply));
+        pending.arrived(if current {
+            Successor::Up
+        } else {
+            Successor::Gone
+        });
+        outcome
+    }
+
+    #[test]
+    fn a_matching_refresh_replaces_the_explanation_and_the_advice_together() {
+        let guided = answer(Recovery::WorkerGuided, "use projects_role");
+        let legacy = answer(Recovery::Orchestrator, "vacant");
+        let now = report(legacy.clone(), Ok(guided.clone()));
+        assert_eq!(now.error, guided.error);
+        assert_eq!(now.finish(), Finish::Nothing);
+        let now = report(guided.clone(), Ok(legacy.clone()));
+        assert_eq!(now.error, legacy.error);
+        assert_eq!(now.finish(), Finish::Assign("new"));
+        let restored = Restarted {
+            role: Holder::New,
+            error: None,
+            ..guided.clone()
+        };
+        assert_eq!(report(guided, Ok(restored)).error, None);
+    }
+
+    #[test]
+    fn an_older_worker_can_confirm_the_holder_without_authorizing_assignment() {
+        let restored = Restarted {
+            successor: Some("new".into()),
+            role: Holder::New,
+            recovery: Recovery::Unverified,
+            error: None,
+            apply_failed: false,
+        };
+        let other = Restarted {
+            role: Holder::Other,
+            error: Some("another session has it".into()),
+            ..restored.clone()
+        };
+        // Without an applyFailed tag, even the initial explanation can be superseded.
+        assert_eq!(report(other, Ok(restored.clone())).error, None);
+        let guided = answer(Recovery::WorkerGuided, "use projects_role");
+        let now = after_lookups(guided, [Err("timeout".into()), Ok(restored.clone())]);
+        assert_eq!(now.error, None);
+        assert_eq!(now.recovery, Recovery::Unverified);
+
+        let refused = Restarted {
+            error: Some("apply failed".into()),
+            apply_failed: true,
+            ..restored.clone()
+        };
+        let now = after_lookups(refused, [Ok(restored), Err("timeout".into())]);
+        let error = now.error.as_deref().unwrap();
+        assert!(error.contains("apply failed") && error.contains("timeout"));
+        assert_eq!(now.finish(), Finish::Nothing);
+    }
+
+    #[test]
+    fn an_independent_failure_survives_a_role_refresh() {
+        let mut refused = answer(Recovery::WorkerGuided, "apply failed");
+        refused.apply_failed = true;
+        let guided = answer(Recovery::WorkerGuided, "use projects_role");
+        let now = report(refused.clone(), Ok(guided.clone()));
+        assert_eq!(
+            now.error.as_deref(),
+            Some("apply failed. use projects_role")
+        );
+        assert_eq!(now.finish(), Finish::Nothing);
+        let now = report(guided, Err("disconnected".into()));
+        assert_eq!(
+            now.error.as_deref(),
+            Some("disconnected. use projects_role")
+        );
+        assert_eq!(now.finish(), Finish::Nothing);
+        let restored = Restarted {
+            role: Holder::New,
+            error: None,
+            apply_failed: false,
+            ..refused.clone()
+        };
+        assert_eq!(
+            report(refused, Ok(restored)).error.as_deref(),
+            Some("apply failed")
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_or_changed_successor_is_never_offered_the_role() {
+        let legacy = answer(Recovery::Orchestrator, "vacant");
+        for successor in [None, Some("different".into())] {
+            let changed = Restarted {
+                successor,
+                ..legacy.clone()
+            };
+            let now = report(legacy.clone(), Ok(changed));
+            assert_eq!(now.successor, None);
+            assert_eq!(now.finish(), Finish::Wake);
+        }
+        let older = answer(Recovery::Unverified, "older");
+        let now = report(legacy.clone(), Ok(older.clone()));
+        assert_eq!(now.error, older.error);
+        assert_eq!(now.finish(), Finish::Nothing);
+        let now = report(legacy, Err("timeout".into()));
+        assert_eq!(now.error.as_deref(), Some("timeout. vacant"));
+        assert_eq!(now.finish(), Finish::Nothing);
     }
 }

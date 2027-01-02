@@ -530,6 +530,44 @@ mod tests {
     }
 
     #[test]
+    fn restart_result_carries_recovery_and_reads_an_older_answer() {
+        use crate::ipc::{Holder, Recovery};
+        for (fields, recovery, failed) in [
+            (
+                r#","recovery":"worker_guided""#,
+                Recovery::WorkerGuided,
+                false,
+            ),
+            (
+                r#","recovery":"orchestrator","applyFailed":true"#,
+                Recovery::Orchestrator,
+                true,
+            ),
+            ("", Recovery::Unverified, false),
+        ] {
+            let message = format!(
+                r#"{{"type":"restart_result","request":"r","successor":"new","role":"vacant","error":"why","roles":[]{fields}}}"#
+            );
+            let WorkerMessage::RestartResult { request, answer } =
+                serde_json::from_str(&message).unwrap()
+            else {
+                panic!("expected restart_result");
+            };
+            assert_eq!(request, "r");
+            assert_eq!(
+                answer,
+                engine::Restarted {
+                    successor: Some("new".into()),
+                    role: Holder::Vacant,
+                    recovery,
+                    error: Some("why".into()),
+                    apply_failed: failed,
+                }
+            );
+        }
+    }
+
+    #[test]
     fn role_change_result_requires_explicit_null_or_string_error() {
         let ok: WorkerMessage =
             serde_json::from_str(r#"{"type":"role_change_result","request":"r1","error":null}"#)

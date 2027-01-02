@@ -384,7 +384,7 @@ export class Account extends DurableObject {
     if (result.ok) return answer;
     const { error } = result;
     const why = "reason" in error && typeof error.reason === "string" ? error.reason : `The worker refused: ${error.code}.`;
-    return { ...answer, error: why };
+    return { ...answer, error: why, applyFailed: true };
   }
 
   /** The worker whose current tab the host names. Of an older tab it hears the same as of one that is not there. */

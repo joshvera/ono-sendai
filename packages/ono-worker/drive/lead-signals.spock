@@ -1,0 +1,425 @@
+// RFD 0020 sections 2 to 4. Bounded traces of Hears and Options/Moves at 1f40c21b.
+// Each action starts a fresh stored team and runs one through the Worker. Count the
+// signals still waiting by target and every delivery, including unconfirmed attempts.
+// sound checks intermediate targets, wake event IDs, subscriptions and acknowledgements.
+// No team write, silence clock, prompt or timer is driven here.
+
+struct Routing {
+    phase: 0..=36,
+    lead: 0..=2,
+    project: 0..=2,
+    named: 0..=2,
+    delivered: 0..=3,
+    sound: Bool,
+}
+
+impl Routing {
+    action init() -> Routing { Routing::empty() }
+    fn empty() -> Routing {
+        Routing { phase: 0, lead: 0, project: 0, named: 0, delivered: 0, sound: true }
+    }
+    action vacancy(self) -> Routing {
+        require self.phase == 0;
+        Routing { ..Routing::empty(), phase: 1, delivered: 1 }
+    }
+    action trouble(self) -> Routing {
+        require self.phase == 1;
+        Routing { ..Routing::empty(), phase: 2, project: 1 }
+    }
+    action own_report(self) -> Routing {
+        require self.phase == 2;
+        Routing { ..Routing::empty(), phase: 3 }
+    }
+    action named(self) -> Routing {
+        require self.phase == 3;
+        Routing { ..Routing::empty(), phase: 4, lead: 1, delivered: 2 }
+    }
+    action known_reader(self) -> Routing {
+        require self.phase == 4;
+        Routing { ..Routing::empty(), phase: 5, delivered: 1 }
+    }
+    action muted(self) -> Routing {
+        require self.phase == 5;
+        Routing { ..Routing::empty(), phase: 6, named: 1 }
+    }
+    action archived_failure(self) -> Routing {
+        require self.phase == 6;
+        Routing { ..Routing::empty(), phase: 7, project: 2, delivered: 1 }
+    }
+    action moved(self) -> Routing {
+        require self.phase == 7;
+        Routing { ..Routing::empty(), phase: 8, lead: 1, project: 1 }
+    }
+    action stale_link(self) -> Routing {
+        require self.phase == 8;
+        Routing { ..Routing::empty(), phase: 9 }
+    }
+    action handover(self) -> Routing {
+        require self.phase == 9;
+        Routing { ..Routing::empty(), phase: 10, delivered: 3 }
+    }
+    action inherited(self) -> Routing {
+        require self.phase == 10;
+        Routing { ..Routing::empty(), phase: 11, lead: 1 }
+    }
+    action union(self) -> Routing {
+        require self.phase == 11;
+        Routing { ..Routing::empty(), phase: 12, lead: 2 }
+    }
+    action ended_observer(self) -> Routing {
+        require self.phase == 12;
+        Routing { ..Routing::empty(), phase: 13 }
+    }
+    action failed_wake(self) -> Routing {
+        require self.phase == 13;
+        Routing { ..Routing::empty(), phase: 14, lead: 1 }
+    }
+    action old_default(self) -> Routing {
+        require self.phase == 14;
+        Routing { ..Routing::empty(), phase: 15 }
+    }
+    action fresh_lead(self) -> Routing {
+        require self.phase == 15;
+        Routing { ..Routing::empty(), phase: 16 }
+    }
+    action awake_member(self) -> Routing {
+        require self.phase == 16;
+        Routing { ..Routing::empty(), phase: 17, lead: 2, named: 2 }
+    }
+    action awake_unaffiliated(self) -> Routing {
+        require self.phase == 17;
+        Routing { ..Routing::empty(), phase: 18, named: 1 }
+    }
+    action manual_read(self) -> Routing {
+        require self.phase == 18;
+        Routing { ..Routing::empty(), phase: 19, delivered: 2 }
+    }
+    action different_reader(self) -> Routing {
+        require self.phase == 19;
+        Routing { ..Routing::empty(), phase: 20, delivered: 3 }
+    }
+    action partial_read(self) -> Routing {
+        require self.phase == 20;
+        Routing { ..Routing::empty(), phase: 21, delivered: 3 }
+    }
+    action late_receipt(self) -> Routing {
+        require self.phase == 21;
+        Routing { ..Routing::empty(), phase: 22, delivered: 2 }
+    }
+    action return_move(self) -> Routing {
+        require self.phase == 22;
+        Routing { ..Routing::empty(), phase: 23, project: 2, named: 1 }
+    }
+    action early_cause(self) -> Routing {
+        require self.phase == 23;
+        Routing { ..Routing::empty(), phase: 24, delivered: 1 }
+    }
+    action late_cause(self) -> Routing {
+        require self.phase == 24;
+        Routing { ..Routing::empty(), phase: 25, delivered: 2 }
+    }
+    action named_cause(self) -> Routing {
+        require self.phase == 25;
+        Routing { ..Routing::empty(), phase: 26, delivered: 2 }
+    }
+    action already_leads(self) -> Routing {
+        require self.phase == 26;
+        Routing { ..Routing::empty(), phase: 27, project: 1 }
+    }
+    action also_plain(self) -> Routing {
+        require self.phase == 27;
+        Routing { ..Routing::empty(), phase: 28, project: 1 }
+    }
+    action eng_first(self) -> Routing {
+        require self.phase == 28;
+        Routing { ..Routing::empty(), phase: 29 }
+    }
+    action by_name(self) -> Routing {
+        require self.phase == 29;
+        Routing { ..Routing::empty(), phase: 30 }
+    }
+    action no_substitute(self) -> Routing {
+        require self.phase == 30;
+        Routing { ..Routing::empty(), phase: 31 }
+    }
+    action before_plain(self) -> Routing {
+        require self.phase == 31;
+        Routing { ..Routing::empty(), phase: 32 }
+    }
+    action mixed_refusal(self) -> Routing {
+        require self.phase == 32;
+        Routing { ..Routing::empty(), phase: 33 }
+    }
+    action member_refusal(self) -> Routing {
+        require self.phase == 33;
+        Routing { ..Routing::empty(), phase: 34 }
+    }
+    action guided_recovery(self) -> Routing {
+        require self.phase == 34;
+        Routing { ..Routing::empty(), phase: 35 }
+    }
+    action legacy_recovery(self) -> Routing {
+        require self.phase == 35;
+        Routing { ..Routing::empty(), phase: 36 }
+    }
+    action next(self) -> Routing {
+        any {
+            self.vacancy(),
+            self.trouble(),
+            self.own_report(),
+            self.named(),
+            self.known_reader(),
+            self.muted(),
+            self.archived_failure(),
+            self.moved(),
+            self.stale_link(),
+            self.handover(),
+            self.inherited(),
+            self.union(),
+            self.ended_observer(),
+            self.failed_wake(),
+            self.old_default(),
+            self.fresh_lead(),
+            self.awake_member(),
+            self.awake_unaffiliated(),
+            self.manual_read(),
+            self.different_reader(),
+            self.partial_read(),
+            self.late_receipt(),
+            self.return_move(),
+            self.early_cause(),
+            self.late_cause(),
+            self.named_cause(),
+            self.already_leads(),
+            self.also_plain(),
+            self.eng_first(),
+            self.by_name(),
+            self.no_substitute(),
+            self.before_plain(),
+            self.mixed_refusal(),
+            self.member_refusal(),
+            self.guided_recovery(),
+            self.legacy_recovery(),
+        }
+    }
+    fn routed(self) -> Bool { self.sound }
+    fn read_once(self) -> Bool { self.phase != 1 || self.lead == 0 && self.delivered == 1 }
+}
+
+model lead_signals {
+    init = Routing::init;
+    next = Routing::next;
+    invariants = [Routing::routed, Routing::read_once];
+    deadlock = false;
+}
+
+test persisted_lead_signals {
+    model = lead_signals;
+    mode = drive;
+    runtime = node;
+    entry = "drive/lead-signals-driver.mjs";
+    seeds = 1;
+    steps = 36;
+    coverage = strict;
+    expect = ok;
+}
+test lead_signals_fallback {
+    ..persisted_lead_signals;
+    args = ["fallback"];
+    expect = diverges;
+}
+test lead_signals_no_trouble {
+    ..persisted_lead_signals;
+    args = ["no_trouble"];
+    expect = diverges;
+}
+test lead_signals_own_mail {
+    ..persisted_lead_signals;
+    args = ["own_mail"];
+    expect = diverges;
+}
+test lead_signals_named_lost {
+    ..persisted_lead_signals;
+    args = ["named_lost"];
+    expect = diverges;
+}
+test lead_signals_forget_read {
+    ..persisted_lead_signals;
+    args = ["forget_read"];
+    expect = diverges;
+}
+test lead_signals_unmute {
+    ..persisted_lead_signals;
+    args = ["unmute"];
+    expect = diverges;
+}
+test lead_signals_archived {
+    ..persisted_lead_signals;
+    args = ["archived"];
+    expect = diverges;
+}
+test lead_signals_old_link {
+    ..persisted_lead_signals;
+    args = ["old_link"];
+    expect = diverges;
+}
+test lead_signals_cross_project {
+    ..persisted_lead_signals;
+    args = ["cross_project"];
+    expect = diverges;
+}
+test lead_signals_unresolved {
+    ..persisted_lead_signals;
+    args = ["unresolved"];
+    expect = diverges;
+}
+test lead_signals_lost_mail {
+    ..persisted_lead_signals;
+    args = ["lost_mail"];
+    expect = diverges;
+}
+test lead_signals_once {
+    ..persisted_lead_signals;
+    args = ["once"];
+    expect = diverges;
+}
+test lead_signals_stored_trouble {
+    ..persisted_lead_signals;
+    args = ["stored_trouble"];
+    expect = diverges;
+}
+test lead_signals_lost_wake {
+    ..persisted_lead_signals;
+    args = ["lost_wake"];
+    expect = diverges;
+}
+test lead_signals_stale_default {
+    ..persisted_lead_signals;
+    args = ["stale_default"];
+    expect = diverges;
+}
+test lead_signals_replay_unacked {
+    ..persisted_lead_signals;
+    args = ["replay_unacked"];
+    expect = diverges;
+}
+test lead_signals_stale_member {
+    ..persisted_lead_signals;
+    args = ["stale_member"];
+    expect = diverges;
+}
+test lead_signals_stale_subscription {
+    ..persisted_lead_signals;
+    args = ["stale_subscription"];
+    expect = diverges;
+}
+test lead_signals_fresh_member {
+    ..persisted_lead_signals;
+    args = ["fresh_member"];
+    expect = diverges;
+}
+test lead_signals_take_affiliated {
+    ..persisted_lead_signals;
+    args = ["take_affiliated"];
+    expect = diverges;
+}
+test lead_signals_no_recovery {
+    ..persisted_lead_signals;
+    args = ["no_recovery"];
+    expect = diverges;
+}
+test lead_signals_lose_named {
+    ..persisted_lead_signals;
+    args = ["lose_named"];
+    expect = diverges;
+}
+test lead_signals_forget_manual {
+    ..persisted_lead_signals;
+    args = ["forget_manual"];
+    expect = diverges;
+}
+test lead_signals_overwrite_wake {
+    ..persisted_lead_signals;
+    args = ["overwrite_wake"];
+    expect = diverges;
+}
+test lead_signals_read_whole_wake {
+    ..persisted_lead_signals;
+    args = ["read_whole_wake"];
+    expect = diverges;
+}
+test lead_signals_miss_cause {
+    ..persisted_lead_signals;
+    args = ["miss_cause"];
+    expect = diverges;
+}
+test lead_signals_second_lead {
+    ..persisted_lead_signals;
+    args = ["second_lead"];
+    expect = diverges;
+}
+test lead_signals_lose_plain {
+    ..persisted_lead_signals;
+    args = ["lose_plain"];
+    expect = diverges;
+}
+test lead_signals_false_success {
+    ..persisted_lead_signals;
+    args = ["false_success"];
+    expect = diverges;
+}
+test lead_signals_silent_refusal {
+    ..persisted_lead_signals;
+    args = ["silent_refusal"];
+    expect = diverges;
+}
+test lead_signals_hide_plain_error {
+    ..persisted_lead_signals;
+    args = ["hide_plain_error"];
+    expect = diverges;
+}
+test lead_signals_hide_member_error {
+    ..persisted_lead_signals;
+    args = ["hide_member_error"];
+    expect = diverges;
+}
+test lead_signals_count_refused_lead {
+    ..persisted_lead_signals;
+    args = ["count_refused_lead"];
+    expect = diverges;
+}
+test lead_signals_omit_recovery {
+    ..persisted_lead_signals;
+    args = ["omit_recovery"];
+    expect = diverges;
+}
+test lead_signals_always_guided {
+    ..persisted_lead_signals;
+    args = ["always_guided"];
+    expect = diverges;
+}
+test lead_signals_wrong_priority {
+    ..persisted_lead_signals;
+    args = ["wrong_priority"];
+    expect = diverges;
+}
+test lead_signals_last_by_name {
+    ..persisted_lead_signals;
+    args = ["last_by_name"];
+    expect = diverges;
+}
+test lead_signals_substitute {
+    ..persisted_lead_signals;
+    args = ["substitute"];
+    expect = diverges;
+}
+test lead_signals_ignore_instructions {
+    ..persisted_lead_signals;
+    args = ["ignore_instructions"];
+    expect = diverges;
+}
+test lead_signals_plain_first {
+    ..persisted_lead_signals;
+    args = ["plain_first"];
+    expect = diverges;
+}

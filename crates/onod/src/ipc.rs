@@ -196,6 +196,17 @@ pub enum Holder {
     Unknown,
 }
 
+/// Whether the worker permits the generic orchestrator recovery commands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recovery {
+    /// No answer, an older peer, or no confirmation of this successor.
+    #[default]
+    Unverified,
+    WorkerGuided,
+    Orchestrator,
+}
+
 /// How the restart of one session went.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
@@ -210,6 +221,8 @@ pub struct Outcome {
     #[serde(default)]
     pub opened: bool,
     pub role: Holder,
+    #[serde(default)]
+    pub recovery: Recovery,
     /// None if all of it was done.
     pub error: Option<String>,
 }

@@ -2,13 +2,12 @@
 //! only passes on what is asked and answered. Nothing is kept for another connection: the
 //! approval is still there when the person asks again.
 use super::*;
+pub(crate) use crate::restarted::Restarted;
 use crate::{
     decision::{Decision, Undecided},
     handoff::Wanted,
-    ipc::Holder,
 };
 use ono_handoff::names::ProjectId;
-use serde::Deserialize;
 use serde_json::Value;
 
 /// What onod asks the worker for `ono`.
@@ -48,18 +47,6 @@ pub(crate) enum Told {
     /// None if the session is not in that project any more.
     Found(Option<Vec<Value>>),
     Inbox(ono_harnesses::inbox::InboxAnswer),
-}
-
-/// What the worker says of a restart.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub(crate) struct Restarted {
-    /// The session that resumes the conversation, once there is one.
-    #[serde(default)]
-    pub successor: Option<String>,
-    pub role: Holder,
-    /// Why it is not done, or cannot be.
-    #[serde(default)]
-    pub error: Option<String>,
 }
 
 #[derive(Debug)]
