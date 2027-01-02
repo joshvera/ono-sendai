@@ -157,7 +157,7 @@ export const mutations = {
   a_vacant_role_loses_the_timer: ["timers", "    place(draft, {", '    if (draft.next.projects.get(timer.projectId)?.orchestrator !== "vacant") place(draft, {'],
   cancel_forgets_the_mailbox: ["timers", "else forget(draft, id);", ""],
   cancel_takes_back_what_is_typed: ["timers", 'timer.state !== "unconfirmed" && ', ""],
-  setting_again_adds_a_timer: ["timers", "const replaced = withdraw(draft, projectId, name);", "const replaced = false;"],
+  setting_again_adds_a_timer: ["timers", "const replaced = withdraw(draft, projectId, name, lead);", "const replaced = false;"],
   an_archived_project_goes_on: ["timers", "new Map([...draft.next.timers].filter(([, { projectId }]) => projectId !== project));", "draft.next.timers;"],
   a_fired_alarm_asks_for_no_other: ["alarm", "const isNews = woken || ", "const isNews = "],
   // stuck-prompt.spock

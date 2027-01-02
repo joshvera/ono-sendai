@@ -1,17 +1,8 @@
-// RFD 0020 §8. Projection only, until team removal can commit all its changes together.
+// RFD 0020 §8. Project all timer copies together before removing the team.
 import type { State, TimerEntry } from "./contract";
 import { nameKey, type Pending, type Queued, type Sent, type Target } from "#otp/draft";
 
-type Running = State["timers"] extends ReadonlyMap<string, infer Row> ? Row : never;
-type MailRows = Pick<State, "mailbox" | "inFlight" | "unresolved">;
-type Removal = MailRows & {
-  projectId: string;
-  orchestrator: string;
-  // Running rows have no persisted lead field yet. null means the implicit
-  // orchestrator, distinct even from an explicit timer of its own lead.
-  running: readonly { timer: Running; lead: string | null }[];
-};
-
+type Rows = Pick<State, "timers" | "mailbox" | "inFlight" | "unresolved">;
 type Named = Pick<TimerEntry, "name" | "note">;
 type LeadTimer = Named & { lead: string };
 
@@ -56,38 +47,42 @@ function textOf(text: string, before: Named, after: Named): string {
 
 /** One decision per message in this project, shared by the queue and all attempts.
  * Only an explicit lead address changes. An earlier removal's session stays put. */
-export function projectTimerRemoval({
-  projectId, orchestrator, running, mailbox, inFlight, unresolved,
-}: Removal): MailRows & Pick<State, "timers"> {
+export function projectTimerRemoval(rows: Rows, projectId: string, orchestrator: string): Rows {
+  const { mailbox, inFlight, unresolved } = rows;
   const taken = new Set<string>();
   const leads = new Map<string, LeadTimer>();
   function collect(id: string, { name, note }: Named, lead: string | null) {
     if (lead === null) taken.add(nameKey(name));
     else leads.set(id, { name, note: `[Lead: ${lead}] ${note}`, lead });
   }
-  for (const { timer, lead } of running) {
-    if (timer.projectId === projectId) collect(timer.id, timer, lead);
+  for (const timer of rows.timers.values()) {
+    if (timer.projectId === projectId) collect(timer.id, timer, timer.lead ?? null);
   }
   function collectMail({ message, target, source }: Queued | Sent) {
     if (source.type !== "timer" || source.projectId !== projectId) return;
     collect(message, source, "leadOf" in target && target.leadOf === projectId ? target.lead : null);
   }
   for (const mail of mailbox) collectMail(mail);
-  const latest = new Map<string, Pending>();
+  const selected = new Map<string, Pending>();
   const order = (attempt: Pending) => attempt.attemptOrder ?? attempt.startedAt;
-  for (const pending of [...inFlight, ...unresolved]) {
+  function consider(pending: Pending, decision: boolean) {
     const { mail } = pending;
-    if (mail.source.type !== "timer" || mail.source.projectId !== projectId) continue;
+    if (mail.source.type !== "timer" || mail.source.projectId !== projectId) return;
     collectMail(mail);
-    const prior = latest.get(mail.message);
-    if (!prior || order(pending) >= order(prior)) latest.set(mail.message, pending);
+    const prior = selected.get(mail.message);
+    if (decision || !prior || order(pending) > order(prior)) selected.set(mail.message, pending);
   }
+  for (const pending of inFlight) consider(pending, false);
+  // A live question belongs to its reader even if another send was newer.
+  for (const pending of unresolved) consider(pending, true);
 
   const assigned = names(leads, taken);
-  const timers = new Map<string, Running>();
-  for (const { timer } of running) {
+  const timers = new Map(rows.timers);
+  for (const timer of rows.timers.values()) {
     const fields = timer.projectId === projectId && assigned.get(timer.id);
-    timers.set(timer.id, fields ? { ...timer, ...fields } : timer);
+    if (!fields) continue;
+    const { lead: _lead, ...implicit } = timer;
+    timers.set(timer.id, { ...implicit, ...fields });
   }
   function rewrite<T extends Queued | Sent>(mail: T): T {
     const { message, source } = mail;
@@ -95,7 +90,7 @@ export function projectTimerRemoval({
     const fields = assigned.get(message);
     const timer = leads.get(message);
     if (!fields || !timer) return mail;
-    const attempt = latest.get(message);
+    const attempt = selected.get(message);
     const target: Target = attempt && timer.lead !== orchestrator
       ? { session: attempt.key.session } : { orchestratorOf: projectId };
     return { ...mail, target, source: { ...source, ...fields }, text: textOf(mail.text, source, fields) };

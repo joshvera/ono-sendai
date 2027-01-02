@@ -1,9 +1,9 @@
-// RFD 0020 §§4,7,8. Each step projects a fresh fixture and reads the
+// RFD 0020 §§4,7,8. Each step uses real commands and reads the
 // project's timers after a Worker reload. The drive checks names, notes,
 // targets and attempt keys before and after recovery in each step.
 struct Removal {
-    phase: 0..=6,
-    running: 0..=1,
+    phase: 0..=24,
+    running: 0..=17,
     waiting: 0..=2,
     unconfirmed: 0..=1,
     sound: Bool,
@@ -13,37 +13,169 @@ impl Removal {
     action init() -> Removal {
         Removal { phase: 0, running: 0, waiting: 0, unconfirmed: 0, sound: true }
     }
-    action collision(self) -> Removal {
-        require self.phase == 0;
-        Removal { ..self, phase: 1, running: 1 }
-    }
-    action attempted_name(self) -> Removal {
-        require self.phase == 1;
-        Removal { ..self, phase: 2, waiting: 1 }
-    }
-    action latest_attempt(self) -> Removal {
-        require self.phase == 2;
-        Removal { ..self, phase: 3, running: 0, waiting: 0 }
-    }
-    action explicit_own_lead(self) -> Removal {
-        require self.phase == 3;
-        Removal { ..self, phase: 4, running: 1, waiting: 0, unconfirmed: 1 }
-    }
-    action running_origin(self) -> Removal {
-        require self.phase == 4;
-        Removal { ..self, phase: 5, running: 0, waiting: 2, unconfirmed: 0 }
-    }
-    action released_attempt(self) -> Removal {
-        require self.phase == 5;
-        Removal { ..self, phase: 6, waiting: 1 }
-    }
-    action next(self) -> Removal {
-        any {
-            self.collision(), self.attempted_name(), self.latest_attempt(),
-            self.explicit_own_lead(), self.running_origin(), self.released_attempt(),
+
+    fn counts(self, running: Int, waiting: Int, unconfirmed: Int) -> Removal {
+        Removal {
+            ..self,
+            phase: self.phase + 1,
+            running,
+            waiting,
+            unconfirmed,
         }
     }
-    fn recovered(self) -> Bool { self.sound }
+
+    action collision(self) -> Removal {
+        require self.phase == 0;
+        self.counts(1, 0, 0)
+    }
+
+    action attempted_name(self) -> Removal {
+        require self.phase == 1;
+        self.counts(1, 1, 0)
+    }
+
+    action latest_attempt(self) -> Removal {
+        require self.phase == 2;
+        self.counts(0, 0, 0)
+    }
+
+    action explicit_own_lead(self) -> Removal {
+        require self.phase == 3;
+        self.counts(1, 0, 1)
+    }
+
+    action running_origin(self) -> Removal {
+        require self.phase == 4;
+        self.counts(0, 2, 0)
+    }
+
+    action released_attempt(self) -> Removal {
+        require self.phase == 5;
+        self.counts(0, 1, 0)
+    }
+
+    action protocol(self) -> Removal {
+        require self.phase == 6;
+        self.counts(0, 1, 1)
+    }
+
+    action resend(self) -> Removal {
+        require self.phase == 7;
+        self.counts(0, 0, 0)
+    }
+
+    action release(self) -> Removal {
+        require self.phase == 8;
+        self.counts(0, 0, 0)
+    }
+
+    action read(self) -> Removal {
+        require self.phase == 9;
+        self.counts(0, 0, 0)
+    }
+
+    action newer_decision(self) -> Removal {
+        require self.phase == 10;
+        self.counts(0, 0, 0)
+    }
+
+    action early(self) -> Removal {
+        require self.phase == 11;
+        self.counts(0, 0, 0)
+    }
+
+    action consumed(self) -> Removal {
+        require self.phase == 12;
+        self.counts(0, 0, 0)
+    }
+
+    action receipts(self) -> Removal {
+        require self.phase == 13;
+        self.counts(0, 0, 0)
+    }
+
+    action archive(self) -> Removal {
+        require self.phase == 14;
+        self.counts(0, 0, 0)
+    }
+
+    action shelf(self) -> Removal {
+        require self.phase == 15;
+        self.counts(0, 0, 0)
+    }
+
+    action vacancy(self) -> Removal {
+        require self.phase == 16;
+        self.counts(0, 0, 1)
+    }
+
+    action limit(self) -> Removal {
+        require self.phase == 17;
+        self.counts(17, 0, 0)
+    }
+
+    action suffix(self) -> Removal {
+        require self.phase == 18;
+        self.counts(2, 0, 0)
+    }
+
+    action atomic(self) -> Removal {
+        require self.phase == 19;
+        self.counts(2, 1, 0)
+    }
+
+    action vacant_prompt(self) -> Removal {
+        require self.phase == 20;
+        self.counts(0, 1, 0)
+    }
+
+    action retained_prompt(self) -> Removal {
+        require self.phase == 21;
+        self.counts(0, 1, 0)
+    }
+
+    action taken(self) -> Removal {
+        require self.phase == 22;
+        self.counts(0, 0, 0)
+    }
+
+    action composition(self) -> Removal {
+        require self.phase == 23;
+        self.counts(0, 1, 0)
+    }
+
+    action next(self) -> Removal {
+        any {
+            self.collision(),
+            self.attempted_name(),
+            self.latest_attempt(),
+            self.explicit_own_lead(),
+            self.running_origin(),
+            self.released_attempt(),
+            self.protocol(),
+            self.resend(),
+            self.release(),
+            self.read(),
+            self.newer_decision(),
+            self.early(),
+            self.consumed(),
+            self.receipts(),
+            self.archive(),
+            self.shelf(),
+            self.vacancy(),
+            self.limit(),
+            self.suffix(),
+            self.atomic(),
+            self.vacant_prompt(),
+            self.retained_prompt(),
+            self.taken(),
+            self.composition(),
+        }
+    }
+
+    fn recovered(self) -> Bool {
+        self.sound
+    }
 }
 
 model lead_timer_removal {
@@ -59,42 +191,145 @@ test persisted_timer_removal {
     runtime = node;
     entry = "drive/lead-timer-removal-driver.mjs";
     seeds = 1;
-    steps = 6;
+    steps = 24;
     coverage = strict;
     expect = ok;
 }
+
 test timer_removal_ignores_attempt {
     ..persisted_timer_removal;
     args = ["ignore_attempted_name"];
     expect = diverges;
 }
+
 test timer_removal_uses_retry_clock {
     ..persisted_timer_removal;
     args = ["retry_clock"];
     expect = diverges;
 }
+
 test timer_removal_loses_running_lead {
     ..persisted_timer_removal;
     args = ["implicit_running"];
     expect = diverges;
 }
+
 test timer_removal_loses_mail_lead {
     ..persisted_timer_removal;
     args = ["implicit_mail"];
     expect = diverges;
 }
+
 test timer_removal_sends_own_to_session {
     ..persisted_timer_removal;
     args = ["own_to_session"];
     expect = diverges;
 }
+
 test timer_removal_loses_former_holder {
     ..persisted_timer_removal;
     args = ["lose_session"];
     expect = diverges;
 }
+
 test timer_removal_keeps_both_names {
     ..persisted_timer_removal;
     args = ["keep_duplicate"];
+    expect = diverges;
+}
+
+test lead_timer_pooled_order {
+    ..persisted_timer_removal;
+    args = ["pooled_order"];
+    expect = diverges;
+}
+
+test lead_timer_stale_origin {
+    ..persisted_timer_removal;
+    args = ["stale_origin"];
+    expect = diverges;
+}
+
+test lead_timer_drop_origin {
+    ..persisted_timer_removal;
+    args = ["drop_origin"];
+    expect = diverges;
+}
+
+test lead_timer_alias_own {
+    ..persisted_timer_removal;
+    args = ["alias_own"];
+    expect = diverges;
+}
+
+test lead_timer_ignore_lead {
+    ..persisted_timer_removal;
+    args = ["ignore_lead"];
+    expect = diverges;
+}
+
+test lead_timer_per_lead_cap {
+    ..persisted_timer_removal;
+    args = ["per_lead_cap"];
+    expect = diverges;
+}
+
+test lead_timer_count_displayed {
+    ..persisted_timer_removal;
+    args = ["count_displayed"];
+    expect = diverges;
+}
+
+test lead_timer_count_twin {
+    ..persisted_timer_removal;
+    args = ["count_twin"];
+    expect = diverges;
+}
+
+test lead_timer_strip_lead {
+    ..persisted_timer_removal;
+    args = ["strip_lead"];
+    expect = diverges;
+}
+
+test lead_timer_skip_projection {
+    ..persisted_timer_removal;
+    args = ["skip_projection"];
+    expect = diverges;
+}
+
+test lead_timer_keep_archived {
+    ..persisted_timer_removal;
+    args = ["keep_archived"];
+    expect = diverges;
+}
+
+test lead_timer_restore_silence {
+    ..persisted_timer_removal;
+    args = ["restore_silence"];
+    expect = diverges;
+}
+
+test lead_timer_ignore_retained {
+    ..persisted_timer_removal;
+    args = ["ignore_retained"];
+    expect = diverges;
+}
+
+test lead_timer_refusal_changes_state {
+    ..persisted_timer_removal;
+    args = ["refusal_changes_state"];
+    expect = diverges;
+}
+
+test lead_timer_partial_commit {
+    ..persisted_timer_removal;
+    args = ["partial_commit"];
+    expect = diverges;
+}
+
+test lead_timer_ignore_attempt {
+    ..persisted_timer_removal;
+    args = ["ignore_attempt"];
     expect = diverges;
 }

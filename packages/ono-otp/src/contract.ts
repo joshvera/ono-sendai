@@ -71,7 +71,8 @@ export type ShownProject = Omit<Project, "lastHolders">;
 export type ProjectMembers = { project: ShownProject; members: readonly Session[] };
 /** Waiting: its message is in the mailbox. Unconfirmed: somebody may have it, so it can no longer be taken back. */
 export type TimerState = "running" | "waiting" | "unconfirmed";
-export type TimerEntry = { name: string; note: string; dueAt: number };
+/** Omission means the orchestrator, distinct from explicitly naming its lead. */
+export type TimerEntry = { lead?: string; name: string; note: string; dueAt: number };
 export type ProjectSnapshot = ProjectMembers & { revision: number; teamDigest: string; timers: readonly (TimerEntry & { state: TimerState })[] };
 
 // What was asked for, not what runs: the agent can fall back, and a person can switch in the tab.
@@ -196,7 +197,8 @@ type Outcomes = Reported & {
 // waits: it says which prompts wait. If it is refused, it is not sent again as it is, since that can be over by then.
 type Wake = { type: "wake"; events: readonly string[]; workers: readonly string[]; waits?: true };
 /** One that was due. The message has the ID of the timer. */
-type Timer = TimerEntry & { type: "timer"; projectId: string };
+// Once fired the address alone carries the origin.
+type Timer = Omit<TimerEntry, "lead"> & { type: "timer"; projectId: string };
 
 type Letter = {
   // Resolve omitted mode to followUp before dispatch. Steer queues like followUp.
@@ -440,10 +442,10 @@ export type Commands = {
   projects_orchestrate: Operation<Revision & ProjectId & { session: string; mode?: "assign" | "promote" }, ShownProject>;
   // Assign, atomically transfer, or unassign (session: null) a project-defined worker role by stable session ID.
   projects_role: Operation<Revision & ProjectId & { role: string; session: string | null; expectedSession?: string | null }, ShownProject>;
-  // For whoever holds the role when it is due. The name is the key: setting it again replaces the timer.
-  projects_timer_set: Operation<ProjectId & { name: string; minutes: number; note: string }, { timer: TimerEntry; replaced: boolean }>;
+  // For whoever holds the role when it is due. Names are scoped to the project and explicit lead (or none).
+  projects_timer_set: Operation<ProjectId & { lead?: string; name: string; minutes: number; note: string }, { timer: TimerEntry; replaced: boolean }>;
   // Unconfirmed: somebody may get it, or has it.
-  projects_timer_cancel: Operation<ProjectId & { name: string }, { status: "cancelled" | "unconfirmed" | "not_found" }>;
+  projects_timer_cancel: Operation<ProjectId & { lead?: string; name: string }, { status: "cancelled" | "unconfirmed" | "not_found" }>;
   agents_create: Operation<AgentFields & Supervised & {
     role?: string;
     digest: string;
