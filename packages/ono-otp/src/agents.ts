@@ -1,3 +1,4 @@
+import { needsTab, reopen } from "#otp/parking";
 import type {
   Command, Commands, HostCommand, MonitorOptions, Opening, Placement, Project, Requested, Session, Signal,
 } from "./contract";
@@ -9,9 +10,9 @@ import { archiveEnded, erase, requestStop, settleDeletes, understands } from "#o
 import { deliver, forget, isFull, place } from "#otp/mailbox";
 import { rests } from "#otp/queries";
 import { checkRemoval } from "#otp/role-changes";
-import { supervise, superviseByRole, tell, unsupervise } from "#otp/roles";
+import { end, supervise, superviseByRole, tell, unsupervise } from "#otp/roles";
 import * as silence from "#otp/silence";
-import { ownerOf, placementFor, tabFor, tabOf } from "#otp/tabs";
+import { conversationOwner, ownerOf, placementFor, rootOf, tabFor, tabOf } from "#otp/tabs";
 
 type Args<K extends keyof Commands> = Commands[K]["args"];
 
@@ -46,6 +47,10 @@ const cannotResume = ({ adoption }: Session): Refusal => (adoption === null ? un
   : { code: "unsupported", reason: "A person started this agent, so ono does not know where its conversation is. Resume it by hand and adopt it again." });
 
 function open(draft: Draft, plan: Plan, project: Project | null, opening: Opening): string | Refusal {
+  if (plan.placement?.splitWith !== undefined) {
+    const refusal = needsTab(ownerOf(draft.next, plan.placement.splitWith));
+    if (refusal) return refusal;
+  }
   const host = hostOf(plan.workspace);
   if (!host) return invalid("workspace", "Expected file://<host>/<path>.");
   const known = draft.next.hosts.get(host);
@@ -57,6 +62,8 @@ function open(draft: Draft, plan: Plan, project: Project | null, opening: Openin
   }
   const id = draft.id("session");
   draft.next.sessions = new Map(draft.next.sessions).set(id, {
+    ...(opening.name === "agents_create" && opening.args.prompt && { opening: true }),
+    ...(plan.resumedFrom !== null && { resumeRoot: rootOf(draft.next, plan.resumedFrom) }),
     ...plan, id, host, createdAt: draft.now, sequence: 0, ready: false, activeTurn: null, awaitingSubagents: new Map(),
     blocks: new Map(), ended: null, archived: false, renamesTaken: 0, adoption: null,
     assignment: { ...assignmentFor(project, []), revision: 0 },
@@ -89,6 +96,9 @@ export function create(draft: Draft, opening: Extract<Command, { name: "agents_c
   const resumed = args.sessionId === undefined ? undefined : ownerOf(draft.next, args.sessionId);
   const refusal = resumed && cannotResume(resumed);
   if (refusal) return refusal;
+  if (args.sessionId !== undefined && conversationOwner(draft.next, resumed?.id ?? args.sessionId)) {
+    return invalid("sessionId", "That conversation has a worker that has not ended. Use agents_wake.");
+  }
   const harness = args.harness ?? resumed?.harness ?? project?.harness;
   if (!harness) return invalid("harness", "Neither the request nor the project names a harness.");
   const workspace = args.workspace ?? resumed?.workspace;
@@ -97,6 +107,8 @@ export function create(draft: Draft, opening: Extract<Command, { name: "agents_c
   if (typeof args.supervisor === "string") {
     const supervisor = live(draft, args.supervisor);
     if (isRefusal(supervisor)) return supervisor;
+    const needs = needsTab(supervisor);
+    if (needs) return needs;
   }
   const id = open(draft, {
     harness, workspace, name: args.name ?? "", emoji: args.emoji ?? "",
@@ -120,8 +132,12 @@ export function wake(draft: Draft, opening: Extract<Command, { name: "agents_wak
   if (!old) return notFound("session", agentId);
   const refusal = cannotResume(old);
   if (refusal) return refusal;
-  const isOpen = [...draft.next.sessions.values()].some(({ resumedFrom, ended }) => resumedFrom === agentId && !ended);
-  if (!old.ended || isOpen) return undefined;
+  if (old.compute === "parking") return { code: "unavailable", reason: "This worker is being parked. Try again in a few seconds." };
+  if (old.compute === "parked") {
+    if (!draft.online(agentId)) return { code: "host_offline", session: agentId };
+    return reopen(draft, old);
+  }
+  if (!old.ended || conversationOwner(draft.next, agentId)) return undefined;
   const project = old.assignment.projectId === null ? null
     : draft.next.projects.get(old.assignment.projectId) ?? null;
   const { harness, workspace, name, emoji, placement, requested } = old;
@@ -144,6 +160,8 @@ export function update(draft: Draft, { agentId, ...fields }: Args<"agents_update
 export function configure(draft: Draft, request: Extract<Command, { name: "agents_configure" }>): Refusal {
   const session = live(draft, request.args.agentId);
   if (isRefusal(session)) return session;
+  const needs = needsTab(session);
+  if (needs) return needs;
   if (!draft.online(session.id)) return { code: "host_offline", session: session.id };
   command(draft, session.id, {
     type: "host_command", request: draft.id("request"), host: session.host, session: tabOf(session), command: request,
@@ -167,6 +185,12 @@ export function remove(draft: Draft, request: Extract<Command, { name: "agents_d
   if (project && (!session.ended || mode === "erase")) {
     const denied = checkRemoval(draft, project, agentId);
     if (denied) return denied;
+  }
+  if (session.compute === "parked") {
+    draft.session(agentId, { archived: true, compute: undefined });
+    end(draft, agentId, { type: "ended", reason: "normal", stranded: false, evidence: null });
+    if (mode === "erase") erase(draft, agentId);
+    return undefined;
   }
   if (session.ended) {
     if (mode === "erase") {
@@ -211,6 +235,10 @@ export function prompt(draft: Draft, args: Args<"agents_prompt">): Refusal {
     source: { type: "prompt", quiet: args.quiet ?? false, agentId, requestId, digest: args.digest },
   };
   if (delivery === "turn") {
+    if (session.compute) {
+      const why = session.compute === "parking" ? "being parked" : session.compute === "parked" ? "parked" : "being reopened";
+      return { code: "unavailable", reason: `This worker is ${why}.` };
+    }
     if (!draft.online(agentId)) return { code: "host_offline", session: agentId };
     draft.submission(mail, { status: "queued" });
     deliver(draft, mail, agentId);
@@ -273,6 +301,8 @@ export function watch(draft: Draft, args: Args<"agents_supervise">): Refusal {
     const session = live(draft, id);
     if (isRefusal(session)) return session;
   }
+  const needs = needsTab(draft.next.sessions.get(supervisor));
+  if (needs) return needs;
   draft.response = supervise(draft, worker, { session: supervisor }, monitor(on, once, delivery));
   return undefined;
 }

@@ -2,7 +2,7 @@
 
 - Status: accepted after five reviews, with a clock of an hour. **Revised on 2026-12-30: now the worker's own `done` starts a park.** The revision was approved after a review by another model. Of the lanes (section 13), lane 1 is on `main`, and lane 3 is being built and not touched by the revision
 - Date: 2026-12-30
-- Models: [`specs/idle-parking.spock`](../../specs/idle-parking.spock) (one worker, its tabs, `onod` and `ono-otp`) and [`specs/idle-parking-clock.spock`](../../specs/idle-parking-clock.spock) (the delay, several workers on one host)
+- Models include [`specs/idle-parking.spock`](../../specs/idle-parking.spock) (one worker, its tabs, `onod` and `ono-otp`), [`specs/idle-parking-clock.spock`](../../specs/idle-parking-clock.spock) (the delay, several workers on one host), [`specs/idle-parking-upkeep.spock`](../../specs/idle-parking-upkeep.spock) (what the rest of `ono-otp` goes by meanwhile) and [`specs/idle-parking-recovery.spock`](../../specs/idle-parking-recovery.spock) (what must survive a reload, reconnect or rollback)
 - Measurements: [2026-12-29-idle-parking-probes.md](../research/2026-12-29-idle-parking-probes.md)
 - Builds on [RFD 0010](RFD0010-restart.md) (closing a tab at rest) and [RFD 0013](RFD0013-report-status.md) (a worker's report), and changes one sentence of [RFD 0001](RFD0001-ono-sendai-architecture.md), "Ending and reopening"
 - It was RFD 0013 at first, a number that `main` now uses for a worker's report. Section 10 answers each finding of the reviews, section 11 says what was cut
@@ -42,15 +42,16 @@ The user's reason: a tab should close because its part of the task is done, and 
 
 A worker is one entry in `ono-otp`, and each of its tabs is a session of `onod`. The version before compared this with a session of `onod` that outlives its tab. The second review agrees with the choice: `onod` has nothing open that a restart, a lost Rex or a downgrade could end.
 
-`Session` in `ono-otp` gets five optional fields, so nothing that is stored needs a migration:
+All six new `Session` fields are optional. `upgrade` fills in what the surviving rows establish.
 
 | Field | What it is |
 |---|---|
 | `tabs` | The `onod` session of each tab, oldest first. The last one is the current one. Absent: one, with the worker's own ID |
 | `compute` | `parking`, `parked` or `resuming`. Absent: it has a tab, called `attached` here |
-| `done` | The turn that it finished with, whether an ono prompt began it, and whether somebody has read the result (section 2) |
+| `done` | The finished turn, its prompt and receipt status, and the event numbers that still make it eligible (sections 2 and 8) |
 | `opening` | Of a worker that was created with a prompt: its first turn, which has that prompt (section 2) |
 | `parkAt` | When to ask for a park, if nothing comes between (section 3) |
+| `resumeRoot` | Earliest known worker ID on a resumed conversation (section 7) |
 
 **Inside `ono-otp` everything is keyed by the worker. Tabs are translated in two places of `transition`:** the input on its way in, the effects on their way out. No rule in between knows of tabs. Whatever `onod` says, hears or shows names a tab, also in `ono ls`, `ono settle` and `ono restart`.
 
@@ -64,6 +65,7 @@ A worker is one entry in `ono-otp`, and each of its tabs is a session of `onod`.
 - **A host command is stored under its worker, with the tabs that it names.** Those are its own and the ones in `resumedFrom` and `splitWith`. They are set when it is first sent and never again, so a repeat says the same, whatever has become of the list. The stored command gets one optional field, `worker`. Absent: its `session`. So `hostResult`, `eraseEnded` and the question of section 2 find a worker's commands as today.
 - **The answer to a command is found by its request, never by its tab.** It counts if it names the tab that the command was sent with, and is then about the command's worker, also if that tab is off the list by then. That happens: a delete that waits behind an open which fails names a tab that never was. `onod` says `ok` of a session that it does not know, and that answer takes the command away and erases the worker if that was asked, as it does today after a failed `agents_create`.
 - **What belongs to a tab starts anew with the next one:** the event sequence, the open turn, blocks, subagents, silence, the count of taken renames, doubts, holds, refusals and stops. So do `done`, `opening` and `parkAt`: `report` stays, and with the old `done` beside it a worker that was only woken would count as finished, and `onod` would be asked for a park every hour. `lastTurn` and `activeSince` are numbers in that sequence and go with it: left alone, `unresolvedView` compares the old tab's `lastTurn` with a sequence that starts at 0 again, and says of a prompt in doubt that a turn has run since. So do `unexplained` and the worker's entries in `failedClears`, `pendingSettles`, `pendingClears`, `pendingConfirmations`, `unplaced`, `origins` and `endedTurns`.
+- **Composer state belongs to a tab.** Ending it discards refusals, holds, clears and stops. A late `clear_failed` or gate report cannot recreate them. `upgrade` cleans up old rows for ended and parked workers.
 - **A tab whose open has failed is taken off the list again.** `onod` writes down a session only once its tab exists, so nothing can ever come from that one. A tab that opened and ended at once stays on the list, since its events have to be answered.
 - **`ono-worker` asks one helper, `workerOf(state, tab)`,** wherever a host asks about a session: `#settle`, `#restart` and the answer to `ask_unresolved`. Three places need the owner of an older tab as well (`ownerOf`): `#hear`, so that no other host can speak of it, `#carryOut`, so that its rename is answered, and `#adopt`, to say that it is not there. `#history` gets the worker's ID and goes through `tabs` itself. Two places have to change that the helper does not reach:
   - **`#hostAnswer` finds the command under the worker** (`worker ?? session`) **and takes the answer that names the tab the command was sent with** (`pending.session`). Its listener gets the host's message as it came (`Machine#apply`), with the tab in it. Compared with the worker's ID, as today, every answer about a later tab is missed, the command is gone when it looks again, and `agents_wake`, `agents_delete` and `agents_configure` report the error that is meant for an adoption although they worked.
@@ -229,16 +231,18 @@ Against that stand the 219 workers that got no further prompt. Each can give bac
 
 **A prompt for a parked worker opens a tab,** and so does `agents_wake`, which answers with the same ID. If the host is offline, a prompt waits and is reported as stuck, like any other.
 
-1. `ono-otp` adds a tab, sends it the **assignment as it is now**, and then today's open for `agents_wake`, with the tab before as `resumedFrom` and the model and effort of `requested`.
+1. `ono-otp` adds a tab, sends it the **assignment as it is now**, and then today's open for `agents_wake`, with the tab before as `resumedFrom` and the model and effort of `requested`. The command captures the project's group. The worker records that placement on acceptance, on `ready` or `working`, or when the tab ends before the reply, even if the group has changed since. A refusal leaves the old placement alone. A stored split from before this change can outlive its neighbor. If the tab reopened and the command is gone, the old group is unknown. In that case `upgrade` uses the current group.
 2. `onod` refuses if **a running process has the conversation**: a person can have run `claude --resume` by hand. It looks through `sessions/<pid>.json` in Claude Code's directory, as `parked.rs` in `ono-harnesses` does today. (That `parked` is another one: a conversation that Claude Code has moved to the background.)
 3. With the first `ready` or `working` of the new tab the worker is `attached`, and the prompt goes in as any other.
 
-**`blocked` does not end the resume.** The tab asks something first, for example whether to trust the folder. The supervisors hear of that as today, the prompt stays queued, and a person answers. The worker shows as `input_required` then: `sessionStatus` asks for a block before it asks for `resuming`.
+**A prompt for a parked worker is looked at first in a transition,** before `ono-otp` looks at which prompts are stuck and before it sends anything. The prompt can fail in that same step, if the host cannot restore the model and effort. Then the orchestrator is woken at once if it is ready, and the prompt does not count as stuck. Nothing else would bring that up before the next input.
+
+**`blocked` does not end the resume.** The tab asks something first, for example whether to trust the folder. The supervisors hear of that as today, the prompt stays queued, and a person answers. A question alone cannot confirm a pending open. If the host refuses it, the queued question goes away and the failure notice stays. The same holds on upgrade. The worker shows as `input_required` then: `sessionStatus` asks for a block before it asks for `resuming`.
 
 **The resume has failed if `onod` answers `failed`, or if the tab ends while the worker is `resuming`.** Then:
 
 - **Every prompt that waits gets the new status `failed`**, with the reason: "could not reopen the worker: `/work/x` is not a directory". Nothing was typed, so sending it again is safe.
-- **The project's orchestrator role is told once**, whatever it supervises, and so is every other supervisor that asked for `failed`.
+- **The project's orchestrator role is told once**, whatever it supervises, and so is every other supervisor that asked for `failed`. This includes subscriptions inherited by another project's role. A vacancy holds the mail. When a role and a named subscription have the same reader, one message to the role covers both.
 - **The worker stays parked,** with its role and its supervisions. The next prompt tries again. Nothing tries by itself.
 
 After `ready` an end is an ordinary end: a prompt that was on its way becomes `unconfirmed`, as today, and is not called safe to repeat.
@@ -286,9 +290,11 @@ At their last rest 48 of 219 workers (22%) were in the last row. For them it tak
 | `agents_cancel` of a queued prompt | Takes it back | Takes it back | Takes it back. The tab opens all the same |
 | `agents_delete` | As today. The command is carried out after the park | **At once, also with the host offline** | As today, after the open |
 
+- **A turn can begin while the worker is `parking`:** a person types before `onod` has refused. Until `onod` has closed the tab it is a tab as any other. So the turn's clock starts, its silence is reported, and a prompt waits behind the turn. Only what people see says `parking` first (`sessionStatus`). Everything that `ono-otp` decides goes by the tab's own status (`tabStatus`).
 - **The end of an archived worker is always an ordinary end,** also while `parking` or `resuming`, and also if it is the open that fails. The delete that waited behind it is then answered about a tab that is off the list (section 1).
 - **A worker that was only woken** is parked again after its next finished turn, not before.
-- **An ended worker with several tabs** is woken from its last one, also by `ono restart` and `agents_create`, whichever of its tabs is named. The command names that tab, and `resumedFrom` of the new worker is the old worker's ID. `wake` looks for that ID to see whether somebody is on the conversation already (`isOpen`), and would miss a tab's name. `ono restart` of a worker without a tab says that it has none.
+- **An ended worker with several tabs** is woken from its last one. `agents_create` accepts the name of any of its tabs. `ono restart` takes a project. `onod` then names the last tab, the one it has just closed. An older tab is refused there as in section 1, also after the worker has ended. The command names that tab, and `resumedFrom` of the new worker is the old worker's ID.
+- **One live worker reserves the known conversation**, even while parked. Create checks the whole chain for a new request, after answering idempotent repeats. A wake of an ended predecessor returns the current owner. Restart cannot give a role to an owner without an available tab. The first known worker's ID (`resumeRoot`) keeps earlier branches connected if an intermediate row is erased. An upgrade follows the surviving `resumedFrom` links, including tab names. Links erased before any version recorded the root cannot be reconstructed. A second live owner left by an older version prevents even a parked worker from reopening.
 - **`agents_create` looks its `sessionId` up among the workers' IDs and all their tabs,** the older ones too. `ono ls` shows those names, and `sessions` is keyed by the worker alone. `workerOf` is no help here, since it knows the current tab only. So `ono-mcp` asks for the worker of a tab (`agents_get` by `tab`), and does so only here: everywhere else in MCP an agent has one ID. A name that no worker has is `unknownAgent` in MCP, as today. `ono-otp` itself would pass it on to `onod`.
 
 **What people see:** `status` is `parking`, `parked` or `resuming`, in MCP and in the web, which has a "Wake" for parked workers. Today a parked one would show as `idle`. `waitsOn` has the reasons `parking` and `resuming`. `agents_submission` has `failed` with the reason, and a wait for it ends at once (`isSettled`). `parkWhenDone` is in `projects_get`, `projects_create` and `projects_update`.
@@ -301,6 +307,8 @@ At their last rest 48 of 219 workers (22%) were in the last row. For them it tak
 | old | new | Never asks |
 | new | downgraded while workers are parked | Nothing is lost: it sees ended sessions, and a resume is an ordinary `agents_wake`. It does not look for a process that has the conversation, as today |
 | **downgraded while workers are parked** | any | **It would show them as idle and queue their prompts for ever.** So before that, turn `parkWhenDone` off and wake or delete those that are parked |
+
+**After a rollback and another upgrade** an old `ono-worker` may have processed events and left `done` untouched. A block followed by release and `ready` can leave even `lastTurn` unchanged. A completion therefore records both the turn end and the last consecutive event checked (`through`). Each subsequent event must follow without a gap. An upgrade discards a completion missing that evidence, including an old deadline. Even a late receipt or prompt link cannot make it eligible again. `opening` can bind only before the first turn.
 
 A worker that finished before the upgrade stays open until it has finished another turn, since nobody wrote down who read the last one or what it left. One that has no tool for reports stays open until its tab is resumed.
 
@@ -316,9 +324,13 @@ Order: lanes 5 and 6 of RFD 0013 first, and some days to count who says `done`. 
 | `whatever_comes_between` | 519,163 | Two mishaps between a park, a resume and a delete, with edits, promotion, move, wake, downgrade, a second worker and a prompt in doubt that a person settles |
 | `two_prompts` | 121,180 | Two prompts at any time, with a question or a failure at the resume |
 | `whatever_waits_is_settled` | 112,080 | Liveness: every prompt gets an outcome, or the worker shows that it asks something. Every delete gets its answer |
-| `three_finished_workers`, `each_gets_its_turn` | 1,199,097 and 27,518 | The delay, the second try, and that each gets its turn although others are refused, for a while or always |
+| `upkeep` | 1,716 | What the rest of `ono-otp` goes by while a tab closes, is gone or opens: the turn's clock, which prompts are stuck and why, the composer, and that a failed resume is told in the same step. One step is one whole transition |
+| `three_finished_workers`, `each_gets_its_turn` | 709,287 and 18,378 | The delay, the second try, relative order of overdue deadlines, and that each gets its turn although others are refused, for a while or always |
+| `a_conversation`, `a_return`, `a_stored_result` | 30, 140 and 18 | One owner through creation, wake, restart and erasure. Placement, composer state and delivery to inherited roles across reconnects. No stale completion after an older worker handled events |
 
-**Each rule is a constant at the top of its spec, and a negative control turns it off.** There are 59 and 9. The name of a control says what goes wrong without its rule, for example `a_result_that_nobody_read_is_closed` or `an_early_end_ends_the_worker`. Section 10 names those that answer a finding.
+**A negative control breaks each rule in turn.** There are 61 in `idle-parking.spock`, 11 in `idle-parking-clock.spock`, 7 in `idle-parking-upkeep.spock` and 10 in `idle-parking-recovery.spock`. The name of a control says what goes wrong without its rule, for example `a_result_that_nobody_read_is_closed` or `an_early_end_ends_the_worker`. Section 10 names those that answer a finding. Three additional models retain a fault that breaks the mail obligation and verify that the delete obligation still holds.
+
+The clock preserves the order of all distinct overdue deadlines. With three workers there are at most three, so ranks from −3 to −1 suffice. Equal deadlines stay tied. `two_old_deadlines_become_a_tie` restores the earlier cutoff and breaks this check in the model alone. The drive compares those ranks with the actual timestamps and shortens the retry to three ticks. Plain tests check the hour.
 
 Eight witnesses show that the models get that far: a worker comes back with new instructions, is parked twice, gets a prompt after a failed resume, is parked although `onod` was downgraded, hears an old tab's end during a turn of the new one, has a prompt settled in its second tab, and is deleted by a command whose tab never was. The eighth is the accepted case of section 3.
 
@@ -370,7 +382,7 @@ Each was checked against the code, and all of them hold. "Not taken" is a remedy
 | **H4** nothing says that a result was read | `done.read` is set in one place, every reader has to have it, and the prompt of `agents_create` counts (section 2). **Not taken:** an input for fetches. No query says which agent asked, so quiet and unsupervised workers stay open | `a_result_that_nobody_read_is_closed`, `one_of_two_readers_is_enough` |
 | **H5** the five minutes | Cut. A sign of life from the tab decides, as proposed | `a_downgrade_undoes_a_park`, `nothing_ends_a_park_after_a_downgrade` |
 | **H6.1** a parked worker leaves its project | Moving needs a tab | `a_parked_worker_leaves_its_project` |
-| **H6.2** a second worker on the conversation | Refused for every worker that has not ended | `a_second_worker_gets_the_conversation` |
+| **H6.2** a second worker on the conversation | A live owner reserves every known predecessor and tab | `a_second_worker_gets_the_conversation`, `create_checks_only_the_named_worker`, `wake_sees_only_one_generation`, `erasing_the_middle_hides_the_owner` |
 | **H6.3** `/add-dir` was not probed | Now it is. It writes an entry. So does a permission for the session, which is lost as well. Both are reasons not to park | `a_choice_in_the_tab_is_forgotten` |
 | **H6.4** `/effort` loses `[1m]` | Gone with `runs` | The same |
 | **M1** translations are missing | Two places in `transition` and one helper cover all six (section 1). `ono settle` and `ono restart` name tabs. **Not taken:** a field for a delete that waits. It is an ordinary command behind the open one | `the_old_tabs_end_counts_for_the_new_one`, `a_deleted_worker_is_parked` |
@@ -443,8 +455,10 @@ Lanes 1 to 3 are about persistence and concurrency, and each needs a review of i
 
 **Drive tests**
 
-- **`specs/idle-parking.spock` against the real `transition`**, for its three safety models. The driver plays `onod` and Rex and names tabs as `onod` does, and a person at the web, who names the worker. So it covers the translation. It has to be added to `tools/spock/discover.mjs`.
+- **`specs/idle-parking.spock` against the real `transition`**, for its three safety models. The driver plays `onod` and Rex and names tabs as `onod` does, and a person at the web, who names the worker. So it covers the translation. `tools/spock/discover.mjs` finds these tests in the specs.
 - **`specs/idle-parking-clock.spock` against the real `transition`**, with a fake clock and three workers.
+- **`specs/idle-parking-upkeep.spock` against the real `transition`**, by random walks of one input at a time. Each broken copy of the code is held against the model with the same rule broken, and has to fail for just that rule.
+- **`specs/idle-parking-recovery.spock` against the real `transition`** uses the store codec and `upgrade` during walks. The rollback action preserves the fields that a worker from before parking would ignore while it processes intervening events. Each of ten changes to the source must violate the matching invariant.
 - **`crates/onod/drive/park.spock` against the real log and engine**, with a fake Rex as in `many_closed.rs`: each reason to refuse, a wakeup made in a turn whose `Stop` comes late, one made after a rest beside a job, one made after a `Stop` that another hook overruled, a cron that a job made, a turn or a draft between the looks, a park that is repeated while the tab is out of sight, a restart and a lost Rex at each step, all answers of `block.close`.
 - **Plain tests:** each row of section 2 by itself keeps a worker open and clears `parkAt`, each with a report of `done` where there can be one. A report that comes before the end of its turn, and the next turn without one. Each row of section 7. The answers to an old tab's messages. `settle`, `clear` and `restart` of a resumed worker, by its ID and by its tab. State that was stored before the upgrade, also a command without `worker`. The cursor over three tabs, at its longest, from the end with an empty newest tab, and between two tabs with another end, turn or worker. `ono adopt` of each tab of a resumed worker. `agents_create` with each name of a worker that is parked, and of one that has ended, and then `agents_wake` of the ended one, which opens no second tab. `agents_wake` and `agents_delete` of a worker on its second tab answer without the adoption error. A `confirm` about an older tab reaches its host. A prompt in doubt on a second tab does not say that a turn has run since. A resume that is blocked shows as `input_required`, and a wait for a failed prompt ends at once.
 

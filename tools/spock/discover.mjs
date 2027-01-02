@@ -54,8 +54,6 @@ const designOnly = new Set([
   "specs/handoff-inbox.spock",
   "specs/history.spock",
   "specs/holds.spock",
-  "specs/idle-parking-clock.spock",
-  "specs/idle-parking.spock",
   "specs/late-hook.spock",
   "specs/leads-prompts.spock",
   "specs/leads-rollback.spock",

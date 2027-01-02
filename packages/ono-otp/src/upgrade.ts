@@ -1,6 +1,8 @@
 import type { Mail, Project, Session, State } from "./contract";
 import { assignmentFor, isToldAlready, whatFits } from "#otp/assignment";
 import { isDefined, rolesOf, storedIn, withRoles } from "#otp/holders";
+import { currentDone, pendingResume, resumePlacement } from "#otp/parking";
+import { forgetComposer, hasTab, rootOf } from "#otp/tabs";
 import { unitsOf } from "#otp/units";
 
 type Pending = State["inFlight"][number];
@@ -83,8 +85,44 @@ function withRolesPutRight(state: State): State {
   return settled === state && sessions === state.sessions ? state : { ...settled, sessions, revision: state.revision + 1 };
 }
 
+// ─── Workers and tabs (RFD 0014) ────────────────────────────────────────────
+
+function withTabs(state: State): State {
+  const sessions = each(state.sessions, session => {
+    let next = session;
+    if (session.resumedFrom !== null && session.resumeRoot === undefined) {
+      next = { ...next, resumeRoot: rootOf(state, session.id) };
+    }
+    if (session.done && !currentDone(session)) next = { ...next, done: undefined, parkAt: undefined };
+    if (session.placement?.splitWith !== undefined && (session.tabs?.length ?? 0) > 1) {
+      // Older rows kept the original split. An unanswered open may still fail. After a lost reply the command
+      // still has the exact group. If the command is gone, only the current group is known.
+      const opening = pendingResume(state, session);
+      if (!opening || (session.compute !== "resuming" && session.sequence > 0)) {
+        next = { ...next, placement: opening && "placement" in opening ? opening.placement : resumePlacement(state, session) };
+      }
+    }
+    return next;
+  });
+  const composers = new Set([
+    ...state.failedClears.keys(), ...state.clearSeqs.keys(), ...state.refusals.keys(),
+    ...state.pendingClears.map(key => key.session),
+    ...state.uncleared.map(({ key }) => key.session), ...state.stops.map(({ stop }) => stop.session),
+  ]);
+  const gone = [...composers].filter(id => {
+    const session = sessions.get(id);
+    return session && !hasTab(session);
+  });
+  // A refused open could leave the tab's question queued beside the failure notice.
+  const mailbox = state.mailbox.filter(mail => isStanding(state, mail));
+  if (!gone.length && sessions === state.sessions && mailbox.length === state.mailbox.length) return state;
+  const next = { ...state, sessions, mailbox };
+  for (const id of gone) forgetComposer({ next }, id);
+  return next;
+}
+
 /** The same object if there is nothing to do. */
-export const upgrade = (state: Stored): State => withRolesPutRight(withWakes(state));
+export const upgrade = (state: Stored): State => withTabs(withRolesPutRight(withWakes(state)));
 
 function withWakes(state: Stored): State {
   if (isCurrent(state)) return state;
