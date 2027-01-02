@@ -133,7 +133,7 @@ const aloneDrives = [
 const RUST_DRIVE_SHARDS = 3;
 // With three shards, handoff-adapter shared a job with settle that hit 30 minutes. Settle is alone now.
 const SLOW_SPEC_DRIVE_SHARDS = 5;
-const OTHER_SPEC_SHARDS = 2;
+const OTHER_SPEC_SHARDS = 3;
 
 /** Split `files` into at most `count` balanced shards using round-robin. */
 function groupShards(files, prefix, count) {
