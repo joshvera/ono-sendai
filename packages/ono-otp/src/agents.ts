@@ -4,7 +4,7 @@ import type {
 } from "./contract";
 import { ROLE_ASSIGNMENTS } from "#otp/request";
 import { assignmentFor, fitsWork, isValidRoleName, rolesForText } from "#otp/assignment";
-import { holderOf, isLead, ORCHESTRATOR, rolesStoredFor, storedFor } from "#otp/holders";
+import { holderOf, isLead, ORCHESTRATOR, rolesOf, rolesStoredFor, storedFor } from "#otp/holders";
 import { labelOf } from "#otp/label";
 import { submissionKey, invalid, notFound, recipient, type Draft, type Mail, type Refusal, type Sent, type Target } from "#otp/draft";
 import { archiveEnded, erase, requestStop, settleDeletes, understands } from "#otp/host";
@@ -263,9 +263,17 @@ export function prompt(draft: Draft, args: Args<"agents_prompt">): Refusal {
   const session = live(draft, agentId);
   if (isRefusal(session)) return session;
   const project = session.assignment.projectId;
-  // The orchestrator's mail belongs to the role. Only an immediate turn is for this session alone.
-  const target = project && delivery !== "turn" && holderOf(draft.next, project, ORCHESTRATOR) === agentId
-    ? { orchestratorOf: project } : { session: agentId };
+  let target: Target = { session: agentId };
+  if (project && delivery !== "turn") {
+    const owner = draft.next.projects.get(project);
+    if (owner?.team) {
+      // Even the orchestrator's prompts stay with the named lead it holds.
+      const lead = rolesOf(draft.next, session).find(role => isLead(owner, role));
+      if (lead !== undefined) target = { leadOf: project, lead };
+    } else if (holderOf(draft.next, project, ORCHESTRATOR) === agentId) {
+      target = { orchestratorOf: project };
+    }
+  }
   const mail: Mail & Sent = {
     delivery, message, target, text, createdAt: draft.now,
     source: { type: "prompt", quiet: args.quiet ?? false, agentId, requestId, digest: args.digest },
