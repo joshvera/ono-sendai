@@ -351,7 +351,10 @@ impl State {
         // wakes.tidy settles a taken event only for the session that took it.
         // A report about the holder itself is withdrawn by with_reader instead.
         let report = Silent(self.since, Role);
-        let received = report in self.mailbox
+        // A live attempt holds the signal in place of the mailbox.
+        // Undecided deliveries remain a separate manual decision.
+        let open = self.open_message();
+        let received = report in (self.mailbox | open)
         && self.stands(report)
         && exists who in self.taken_by {
             self.reader(Role) == Some(who)
@@ -361,14 +364,15 @@ impl State {
             && (self.stands(m) || !State::is_timer(m) && !OLD_SILENCE_IS_WITHDRAWN)
         };
         let dropped = {
-            m for m in self.open_message() if !self.stands(m) && SWEEP_REACHES_AN_ATTEMPT
+            m for m in open if (received && m == report)
+            || (!self.stands(m) && SWEEP_REACHES_AN_ATTEMPT)
         };
         State {
             ..self,
             mailbox: kept,
             heard: if received { self.heard | {Role} } else { self.heard },
             taken_by:
-                if report in kept || report in self.open_message() - dropped {
+                if report in kept || report in open - dropped {
                     self.taken_by
                 } else {
                     ({})
@@ -1175,6 +1179,65 @@ impl State {
         }
     }
 
+    // The manual drive excludes changes of reader with a wake in flight.
+    // First takes the report after losing the role. Hand it back while Second
+    // has a live attempt, with redirect and a subsequent offer still in scope.
+    action handback(self) -> State {
+        any {
+            { require self.phase == Idle; self.turn_starts() },
+            { require self.phase == Working && self.now < LIMIT; self.time_passes() },
+            // With two links, also let the alarm create distinct named and
+            // role reports, so one can be in flight while the other settles.
+            { require HAS_NAMED && self.told == {}; self.role_changes(Some(Second)) },
+            {
+                require Silent(self.since, Named) in self.mailbox && self.attempt == None;
+                self.role_changes(Some(First))
+            },
+            self.alarm_comes(),
+            any m in self.mailbox { self.delivery_starts(m) },
+            {
+                require let Some(a) = self.attempt;
+                require a.to == First && self.taken_by == {};
+                self.role_changes(Some(Second))
+            },
+            {
+                require self.holder == Some(Second) && self.taken_by == {};
+                self.archive_project()
+            },
+            {
+                require self.holder == Some(Second) && (self.archived || SETS == 0);
+                self.delivery_lands()
+            },
+            { require self.attempt == None; self.restore_project() },
+            { require First in self.taken_by; self.delivery_is_refused() },
+            {
+                require First in self.taken_by && self.attempt != None;
+                self.role_changes(Some(First))
+            },
+            self.delivery_is_redirected(),
+        }
+    }
+
+    fn no_repeat_offer(self, next: State) -> Bool {
+        match next.attempt {
+            Some(a) => a.message != Silent(next.since, Role) || !(a.to in next.taken_by),
+            None => true,
+        }
+    }
+
+    fn handback_settles_only_its_report(self, next: State) -> Bool {
+        let report = Silent(self.since, Role);
+        let returns = self.holder == Some(Second) && next.reader(Role) == Some(First)
+        && First in self.taken_by && self.waits(report);
+        // Restoring Second cannot consume a report that only First took.
+        let unread = self.archived && next.reader(Role) == Some(Second)
+        && report in self.mailbox && self.taken_by == {First};
+        (unread ==> report in next.mailbox && next.taken_by == {First})
+        && (returns ==> !next.waits(report) && next.taken_by == {} && Role in next.heard
+        && next.mailbox == self.mailbox - {report}
+        && next.attempt == (if report in self.open_message() { None } else { self.attempt }))
+    }
+
     // Both links reach First. Drop the single unread role report on promotion
     // before either link can read it, so both must be eligible again.
     action coalesced_drop(self) -> State {
@@ -1704,6 +1767,20 @@ model archived_in_flight {
 model archived_and_busy {
     ..driven_together;
     next = State::archived_and_busy;
+}
+
+model handback_after_archive {
+    ..one_alarm_for_all;
+    const HAS_SECOND = true;
+    next = State::handback;
+    step_properties = [State::no_repeat_offer, State::handback_settles_only_its_report];
+}
+
+model handback_with_two_supervisions {
+    ..two_supervisions;
+    const HAS_SECOND = true;
+    next = State::handback;
+    step_properties = [State::no_repeat_offer, State::handback_settles_only_its_report];
 }
 
 model coalesced_drop {
