@@ -13,6 +13,7 @@ const files = {
   log: "crates/onod/src/log/mod.rs",
   line: "crates/onod/src/log/line.rs",
   opens: "crates/onod/src/opens.rs",
+  restartNotes: "crates/onod/src/restart_notes.rs",
   names: "crates/onod/src/names.rs",
   rest: "crates/onod/src/delivery/rest.rs",
   background: "crates/onod/src/background.rs",
@@ -78,6 +79,13 @@ const files = {
 };
 // [module, unique expression, replacement]
 const rules = {
+  // RFD 0020 §6, passive restart-note storage.
+  restart_note_memory_only: ["restartNotes", "fs::rename(&self.pending, &self.published)?;", "fs::remove_file(&self.pending)?;"],
+  restart_note_loses_origin: ["restartNotes", "pub project: String,\n    pub shown_roles: BTreeSet<String>,", "#[serde(skip)]\n    pub project: String,\n    pub shown_roles: BTreeSet<String>,"],
+  restart_note_loses_request: ["restartNotes", "pub request: u64,", "#[serde(skip)]\n    pub request: u64,"],
+  restart_note_settles_pending: ["restartNotes", ".map(|file| file.snapshot)", ".map(|mut file| { for note in file.snapshot.notes.values_mut() { if note.progress.close == CloseStatus::Pending && note.progress.warned_at_unix_ms.is_some() { note.progress.close = CloseStatus::Refused; } } file.snapshot })"],
+  restart_note_overwrites_before_commit: ["restartNotes", "let pending = published.with_extension(\"pending\");", "let pending = published.clone();"],
+  restart_note_loses_project_credit: ["restartNotes", ".map(|file| file.snapshot)", ".map(|mut file| { for note in file.snapshot.notes.values_mut() { if note.progress.work_told.len() > 1 { note.progress.work_told.pop_last(); } } file.snapshot })"],
   // RFD 0018 §4, role-change protocol (crates/onod/drive/role-change.spock and crates/ono/drive/role-change-mcp.spock).
   tab_before_hello: ["daemon", `    if !wait_for_hello(shared, waiting)? || shared.worker_clock.now() >= until {
         if gone(stream) {
@@ -845,6 +853,8 @@ if (isOfOno) {
     process.exit(result.status ?? 1);
   }
   copy("crates/ono/examples/" + (model === "settle" ? "settle" : "handoff_approval") + ".rs", "crates/ono/examples/" + example + ".rs");
+} else if (model === "restart_notes") {
+  copy("crates/onod/examples/restart_notes.rs", "crates/onod/examples/" + example + ".rs");
 } else if (model.startsWith("role_change_")) {
   copy("crates/onod/examples/role_change.rs", "crates/onod/examples/" + example + ".rs");
   copy("crates/onod/tests/common/machine.rs");
