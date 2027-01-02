@@ -316,7 +316,7 @@ Object.assign(mutations, {
   an_archived_project_has_holders: ["holders", '  if (project.archived) return "the project is archived";\n', ""],
   a_closing_session_holds_roles: ["holders", "session && !session.ended && session.archived ?", "false ?"],
   archiving_tells_nobody: ["projects", "if (assignment.projectId === projectId) tell(draft, id);", "if (assignment.projectId === projectId && patched.archived === old.archived) tell(draft, id);"],
-  deleting_tells_nobody: ["agents", "  tell(draft, agentId);\n", ""],
+  deleting_tells_nobody: ["agents", "  tell(draft, agentId);\n  silence.withdraw(draft, agentId);", "  silence.withdraw(draft, agentId);"],
   a_failed_deletion_tells_nobody: ["host", "        tell(draft, worker);\n", ""],
   a_new_holder_alone_is_told: ["projects", "    tell(draft, stored);\n", ""],
   an_orchestrator_is_told_no_other_role: ["assignment", "inOrder(roles).filter(role => role !== ORCHESTRATOR)", "inOrder(roles).filter(role => !roles.includes(ORCHESTRATOR))"],
