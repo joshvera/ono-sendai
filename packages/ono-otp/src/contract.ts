@@ -504,6 +504,10 @@ export type RestartAnswer = {
   successor: string | null;
   role: "same" | "new" | "other" | "vacant" | "unknown";
   error: string | null;
+  /** Only "orchestrator" permits generic assignment. An older peer may omit this field. */
+  recovery?: "worker_guided" | "orchestrator";
+  /** The restart itself failed. A later role update cannot clear this error. */
+  applyFailed?: true;
   roles?: readonly RestartedRole[];
 };
 /** waits: the old session is still its last holder, so another restart can give it back. */
