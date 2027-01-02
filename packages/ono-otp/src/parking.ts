@@ -5,7 +5,7 @@ import { recipient, without, type Draft, type Refusal } from "#otp/draft";
 import { holderOf, ORCHESTRATOR } from "#otp/holders";
 import { understands } from "#otp/host";
 import { labelOf } from "#otp/label";
-import { forget, replaceBlocks } from "#otp/mailbox";
+import { dormant, forget, replaceBlocks } from "#otp/mailbox";
 import { waitsFor } from "#otp/queries";
 import { end, store } from "#otp/roles";
 import { addTab, conversationOwner, forgetComposer, ownerOf, tabOf, workerOfCommand } from "#otp/tabs";
@@ -67,7 +67,7 @@ function couldPark(draft: Draft, session: Session): boolean {
 export function resume(draft: Draft): void {
   for (const session of draft.next.sessions.values()) {
     const { id, compute, archived } = session;
-    if (compute !== "parked" || archived || !draft.online(id)) continue;
+    if (compute !== "parked" || archived || !draft.online(id) || dormant(draft.next, id)) continue;
     if (!draft.next.mailbox.some(({ target, source }) => source.type === "prompt" && "session" in target && target.session === id)) continue;
     const refusal = reopen(draft, session);
     if (refusal) failed(draft, session, draft.id("request"), refusal.reason);

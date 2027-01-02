@@ -3,11 +3,17 @@ import { createInterface } from "node:readline";
 import { isDeepStrictEqual as same } from "node:util";
 import { Account } from "../../ono-otp/test/helpers.mjs";
 import { decode, encode } from "../src/store.ts";
+import { Tab } from "../test/support/onod.ts";
 import { patching } from "../test/support/breaking.mjs";
 import { accessFor, bundled, eventually, tokenOf, Worker } from "../test/support/worker.mjs";
 
 const entry = "../../drive/account-edits-entry.mjs";
 const faults = {
+  direct_during_repair: ["ono-otp/src/mailbox.ts", " || dormant(draft.next, session)", ""],
+  turn_during_repair: ["ono-otp/src/agents.ts", 'if (dormant(draft.next, agentId)) return { code: "archived" };', ""],
+  retry_during_repair: ["ono-otp/src/mailbox.ts", ".filter(({ key }) => !dormant(draft.next, key.session))", ""],
+  no_retry_on_return: ["ono-otp/src/projects.ts", "draft.retries.add(key.session);", "continue;"],
+  resume_during_repair: ["ono-otp/src/parking.ts", " || dormant(draft.next, id)", ""],
   unchecked: ["ono-otp/src/role-changes.ts", 'if (caller !== "viewer")', "if (false)"],
   stale: ["ono-otp/src/account-roles.ts", "digest !== roleDigest(existing.text)",
     '(digest === undefined || command.name === "roles_remove") && digest !== roleDigest(existing.text)'],
@@ -333,7 +339,159 @@ async function inbox(cloud) {
   return denied.kind === "refused" && accepted.kind === "written";
 }
 
-const actions = { compete, fallback, atomic, forward: c => batch(c, edits), reverse: c => batch(c, reverse),
+// A reply on the same socket drains earlier Worker messages without guessing how long to wait.
+async function barrier(host, session) {
+  const request = "check-" + host.heard.length;
+  host.say({ type: "ask_unresolved", session, request });
+  return eventually(() => host.heard.find(m => m.type === "unresolved_list" && m.request === request), request);
+}
+
+const deliveries = host => host.heard.filter(m => m.type === "deliver").map(m => m.delivery);
+const prompt = (id, requestId, delivery) => ({ agentId: "h:" + id, requestId: "probe-" + requestId, text: requestId, delivery });
+
+async function dormant(cloud, mode = "active") {
+  const a = Account.team();
+  const { projectId, orchestrator, worker } = a;
+  a.offline();
+  await load(cloud, mode === "legacy" ? a.state : { ...a.state, roles: new Map() });
+  const host = await cloud.host("h");
+  const tabs = [worker, orchestrator].map(id => new Tab(host, id, null));
+  for (const tab of tabs) {
+    host.tabs.set(tab.session, tab);
+    tab.ready();
+  }
+  await barrier(host, worker);
+  await cloud.disconnect(host);
+  await cloud.tool("agents_prompt", prompt(worker, "direct", "followUp"));
+  await cloud.tool("agents_prompt", prompt(orchestrator, "by-role", "followUp"));
+  const before = await read(cloud);
+  assert.deepEqual(before.mailbox.map(m => m.target), [{ session: worker }, { orchestratorOf: projectId }]);
+  assert.ok((await update(cloud, projectId, { archived: true })).project.archived);
+  assert.ok((await update(cloud, projectId, { instructions: "Repaired" })).project.archived);
+  await cloud.restart();
+  await cloud.connect(host);
+  await barrier(host, worker);
+  if (mode === "active" && deliveries(host).length) return false;
+  if (mode !== "active") {
+    assert.deepEqual(tabs.map(t => t.texts), [["direct"], []]);
+    await cloud.disconnect(host);
+    return true;
+  }
+  const asleep = await read(cloud);
+  assert.deepEqual(asleep.mailbox, before.mailbox);
+  assert.deepEqual(asleep.submissions, before.submissions);
+  assert.equal(asleep.inFlight.length, 0);
+  assert.equal((await update(cloud, projectId, { archived: false })).project.archived, false);
+  await eventually(async () => {
+    const now = await read(cloud);
+    return !now.mailbox.length && !now.inFlight.length;
+  }, "both prompts taken");
+  await cloud.disconnect(host);
+  await cloud.restart();
+  await cloud.connect(host);
+  await barrier(host, worker);
+  const after = await read(cloud);
+  await cloud.disconnect(host);
+  return deliveries(host).length === 2 && same(tabs.map(t => t.texts), [["direct"], ["by-role"]])
+    && before.mailbox.every(({ message }, i) => {
+      const saved = after.submissions.get(message);
+      return saved?.status === "delivered" && saved.key.session === tabs[i].session
+        && saved.key.attempt === tabs[i].pasted[0].attempt;
+    });
+}
+
+async function immediate(cloud) {
+  const a = Account.team();
+  const { projectId, worker, orchestrator } = a;
+  a.tell(worker, { type: "working" });
+  a.offline();
+  await load(cloud, { ...a.state, roles: new Map() });
+  assert.ok((await update(cloud, projectId, { archived: true })).project.archived);
+  const host = await cloud.host("h");
+  await barrier(host, worker);
+  for (const id of [worker, orchestrator]) {
+    if (!await refused(cloud, "agents_prompt", prompt(id, "new-turn", "turn"), "mcp", "archived")) return false;
+  }
+  await cloud.tool("agents_prompt", prompt(worker, "interrupt", "interrupt"));
+  await barrier(host, worker);
+  const waiting = await read(cloud);
+  await cloud.disconnect(host);
+  return waiting.mailbox.length === 1 && !host.heard.some(m => m.type === "stop" || m.type === "deliver");
+}
+
+async function attempts(cloud) {
+  const a = Account.team();
+  const { projectId, worker, orchestrator } = a;
+  const other = a.open(projectId);
+  // The Worker expires attempts after a day. Start them on the Worker's clock.
+  a.clock = Date.now();
+  a.tick = 0;
+  const issue = (id, text, delivery) => {
+    a.ready(id);
+    assert.ok(a.prompt(id, text, delivery));
+    return a.delivery().key;
+  };
+  const retry = issue(worker, "unanswered", "turn");
+  const late = issue(other, "late", "followUp");
+  const role = issue(orchestrator, "uncertain", "followUp");
+  a.offline();
+  await load(cloud, { ...a.state, roles: new Map() });
+  assert.ok((await update(cloud, projectId, { archived: true })).project.archived);
+  await cloud.restart();
+  const host = await cloud.host("h");
+  await barrier(host, worker);
+  if (deliveries(host).length) return false;
+  assert.deepEqual((await read(cloud)).inFlight.map(p => p.key), [retry, late, role]);
+  // Receipt ownership survives suspension even though asking again is forbidden.
+  host.say({ type: "taken", key: late });
+  host.say({ type: "unresolved", key: role });
+  const { prompts } = await barrier(host, orchestrator);
+  assert.deepEqual(prompts.map(p => p.key), [role]);
+  assert.deepEqual(await cloud.post("/api/settle", { ...role, action: "read", seen: prompts[0].seen }), [200]);
+  await barrier(host, worker);
+  const settled = await read(cloud);
+  assert.deepEqual(settled.inFlight.map(p => p.key), [retry]);
+  for (const key of [late, role]) {
+    const saved = settled.submissions.get(key.message);
+    assert.equal(saved.status, "delivered");
+    assert.deepEqual(saved.key, key);
+  }
+  const tab = new Tab(host, worker, null);
+  host.tabs.set(worker, tab);
+  tab.ready();
+  await barrier(host, worker);
+  if (deliveries(host).length) return false;
+  assert.equal((await update(cloud, projectId, { archived: false })).project.archived, false);
+  await barrier(host, worker);
+  if (deliveries(host).length !== 1) return false;
+  const saved = await eventually(async () => {
+    const now = await read(cloud);
+    return !now.inFlight.length && now.submissions.get(retry.message);
+  }, "the original attempt settled");
+  await cloud.disconnect(host);
+  return saved.status === "delivered" && same(saved.key, retry) && same(tab.texts, ["unanswered"])
+    && deliveries(host)[0].attempt === retry.attempt;
+}
+
+async function parked(cloud) {
+  const a = Account.team();
+  const { projectId, worker } = a;
+  a.offline();
+  assert.ok(a.prompt(worker, "pending"));
+  await load(cloud, { ...a.state, roles: new Map() });
+  assert.ok((await update(cloud, projectId, { archived: true })).project.archived);
+  const state = await read(cloud);
+  state.sessions.get(worker).compute = "parked";
+  await load(cloud, state);
+  const host = await cloud.host("h");
+  await barrier(host, worker);
+  const asleep = await read(cloud);
+  await cloud.disconnect(host);
+  return asleep.sessions.get(worker).compute === "parked" && same(asleep.mailbox, state.mailbox)
+    && !host.heard.some(m => m.type === "host_command" || m.type === "deliver");
+}
+
+const actions = { dormant, immediate, attempts, parked, compete, fallback, atomic, forward: c => batch(c, edits), reverse: c => batch(c, reverse),
   repair, history, activation, removal, inbox };
 async function checkDisabled() {
   const cloud = await Worker.start({ after: fn => cleanup.push(fn) },
@@ -348,6 +506,7 @@ async function checkDisabled() {
     assert.ok(result.code, JSON.stringify(result));
   }
   assert.deepEqual(await read(cloud), before);
+  await dormant(cloud, "disabled");
 }
 
 let cloud, state;
@@ -359,6 +518,7 @@ try {
     if (op === "reset") {
       for (const close of cleanup.splice(0)) await close();
       cloud = await Worker.start({ after: fn => cleanup.push(fn) }, { script, access: accessFor(["vera"], ["h"]) });
+      if (!fault) await dormant(cloud, "legacy");
       state = Object.fromEntries(Object.keys(actions).map(name => [name, false]));
       console.log(JSON.stringify({ state }));
       continue;

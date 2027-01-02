@@ -175,6 +175,12 @@ export function update(draft: Draft, args: Args<"projects_update">): Refusal {
   for (const { id, assignment } of draft.next.sessions.values()) {
     if (assignment.projectId === projectId) tell(draft, id);
   }
+  // Reconnect may have skipped a direct attempt while dormant. Retry its original key even on a busy tab.
+  if (shared && old.archived) {
+    for (const { key } of draft.next.inFlight) {
+      if (draft.next.sessions.get(key.session)?.assignment.projectId === projectId) draft.retries.add(key.session);
+    }
+  }
   const holder = old.archived ? holderOf(draft.next, projectId, ORCHESTRATOR) : null;
   if (holder !== null) {
     // Its mail has waited, also what was about itself while nobody held the role.
