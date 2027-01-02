@@ -99,14 +99,14 @@ struct Driver {
     _dir: Directory,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 struct Shown {
     closed: bool,
     back: bool,
     quiet: u64,
     ended: bool,
 }
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 struct View {
     a: Shown,
     b: Shown,
@@ -182,6 +182,8 @@ impl Driver {
         let at = usize::from(action.ends_with("_b"));
         let one = &shown[at];
         let is_any_back = shown.iter().any(|one| one.back);
+        // These counters describe the last accepted action. A refusal is a stutter.
+        let previous = (self.rex.searches, self.rex.about);
         self.rex.searches = 0;
         self.rex.about = 0;
         match action {
@@ -205,7 +207,10 @@ impl Driver {
                 self.step(1000)?;
                 self.rex.is_silent = false;
             }
-            _ => return Ok(false),
+            _ => {
+                (self.rex.searches, self.rex.about) = previous;
+                return Ok(false);
+            }
         }
         Ok(true)
     }
@@ -243,5 +248,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         println!("{}", serde_json::to_string(&reply)?);
     }
+    Ok(())
+}
+
+#[test]
+fn a_refused_close_preserves_the_last_search() -> io::Result<()> {
+    let mut driver = Driver::new()?;
+    for action in ["close_a", "close_b", "second"] {
+        assert!(driver.act(action)?);
+    }
+    let searched = driver.view()?;
+    assert_eq!((searched.searches, searched.about), (1, 2));
+    assert!(!driver.act("close_b")?);
+    assert_eq!(driver.view()?, searched);
+
+    // A real step at the same instant does report zero new searches.
+    assert!(driver.act("look")?);
+    assert_eq!(
+        driver.view()?,
+        View {
+            searches: 0,
+            about: 0,
+            ..searched
+        }
+    );
     Ok(())
 }
