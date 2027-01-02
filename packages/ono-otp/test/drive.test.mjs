@@ -21,10 +21,15 @@ test("every broken rule has a control that expects a divergence", () => {
     new URL("../../../specs/wake-batching.spock", import.meta.url),
   ].map(path => readFileSync(path, "utf8")).join("\n");
   const controls = [...specs.matchAll(/^test (\w+) \{([^}]*)\}/gm)]
-    .filter(([, , body]) => /expect = (diverges|refused_enabled);/.test(body))
-    .map(([, name, body]) => {
-      assert.ok(body.includes(`"${name}"]`), `${name} must break the rule it is named after`);
-      return name;
-    });
-  assert.deepEqual(controls.sort(), Object.keys(mutations).sort());
+    .filter(([, , body]) => /expect = (diverges|refused_enabled);/.test(body));
+  const names = controls.map(([, name]) => name);
+  assert.equal(new Set(names).size, names.length, "each control must have a unique name");
+
+  const covered = new Set(controls.map(([, name, body]) => {
+    // A second scenario for the same rule can append __scenario.
+    const [mutation] = name.split("__");
+    assert.ok(body.includes(`"${mutation}"]`), `${name} must break the rule it is named after`);
+    return mutation;
+  }));
+  assert.deepEqual([...covered].sort(), Object.keys(mutations).sort());
 });

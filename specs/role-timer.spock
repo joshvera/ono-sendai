@@ -2190,7 +2190,7 @@ test archived_and_busy_drive {
     steps = 8;
 }
 
-test a_taken_wake_is_offered_again_on_restore {
+test a_returning_holder_is_told_again__archived_in_flight {
     ..archived_in_flight_drive;
     args = ["driven_together", "a_returning_holder_is_told_again"];
     expect = diverges;
