@@ -1,6 +1,6 @@
 // `ono restart` (RFD 0010, and RFD 0018 for the roles). onod closes the tab, and this puts the conversation and the roles back in one step.
 import type { Project, RestartAnswer, RestartedRole, Session, State } from "./contract";
-import { ASSIGNMENT_LIMIT, whatFits } from "#otp/assignment";
+import { ASSIGNMENT_LIMIT, fitsFor, whatFits } from "#otp/assignment";
 import { wake } from "#otp/agents";
 import { invalid, leadTarget, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
 import { given, holderOf, inOrder, isLead, ORCHESTRATOR, rolesLastOf, rolesOf, rolesStoredFor } from "#otp/holders";
@@ -40,7 +40,20 @@ const givesRoles = (project: Project | undefined, { archived, assignment }: Sess
 
 /** Of the roles that the old session had last, those that its successor can be told of beside what it has. */
 const givesBack = (project: Project, old: string, successor: string) =>
+  project.team ? teamRoles(project, project.team.orchestrator, rolesStoredFor(project, successor), rolesLastOf(project, old)) :
   whatFits(project, rolesStoredFor(project, successor), rolesLastOf(project, old));
+
+/** Choose one lead before fitting plain roles. If it cannot fit, no other lead takes its place (RFD 0020 §2). */
+function teamRoles(project: Project, orchestrator: string, held: readonly string[], waiting: readonly string[]) {
+  const plain = waiting.filter(role => !isLead(project, role));
+  if (held.some(role => isLead(project, role))) return whatFits(project, held, plain);
+  // rolesLastOf is in name order. The orchestrator's lead also brings the orchestrator's instructions.
+  const lead = waiting.includes(orchestrator) ? orchestrator : waiting.find(role => isLead(project, role));
+  if (!lead) return whatFits(project, held, plain);
+  const withLead = lead === orchestrator ? [...held, ORCHESTRATOR, lead] : [...held, lead];
+  if (!fitsFor(project, withLead)) return whatFits(project, held, plain);
+  return [lead, ...whatFits(project, withLead, plain)];
+}
 
 const named = (roles: readonly string[]) => roles.map(role => `"${role}"`).join(", ");
 
@@ -58,7 +71,8 @@ export function restored(state: State, id: string): RestartAnswer {
     holder: holds.includes(role) ? "new" : holderOf(state, project?.id ?? null, role) === null ? "vacant" : "other",
   }));
   // What it was told last says so, unless it ended while its role was suspended.
-  const isOrchestrators = old.assignment.role === "orchestrator" || [...waiting, ...holds].includes(ORCHESTRATOR);
+  const isOrchestrators = old.assignment.role === "orchestrator" || holds.includes(ORCHESTRATOR)
+    || waiting.includes(project?.team?.orchestrator ?? ORCHESTRATOR);
   const role = isOrchestrators ? roles[0]?.holder ?? "vacant" : holds.length > 0 ? "new" : waiting.length > 0 ? "vacant" : "other";
   return { successor: successor?.id ?? null, role, error: whyNot(state, old, successor, role, waiting), ...(project && { roles }) };
 }
@@ -75,8 +89,11 @@ function whyNot(
   }
   const member = leadTarget(state, successor);
   const vacantLeads = waiting.filter(role => isLead(open, role));
-  if (member && vacantLeads.length > 0) {
-    return `The new session already belongs to "${member.lead}". Use projects_role to fill ${named(vacantLeads)}.`;
+  if (vacantLeads.length > 0) {
+    const held = rolesStoredFor(open, successor.id).find(role => isLead(open, role));
+    const fill = `Use projects_role to fill ${named(vacantLeads)}.`;
+    if (held) return `The new session already holds the lead "${held}". ${fill}`;
+    if (member) return `The new session already belongs to "${member.lead}". ${fill}`;
   }
   const back = givesBack(open, old.id, successor.id);
   const tooLong = waiting.filter(other => !back.includes(other));

@@ -8,7 +8,7 @@ import { Machine } from "../src/machine.ts";
 import { Store } from "../src/store.ts";
 
 // Only the Durable Object storage API is adapted. A reload discards both Machine and Store.
-function fixture(run, { stale = false, legacy = false, foreign = false, ...options } = {}) {
+function fixture(run, { stale = false, legacy = false, foreign = false, texts = {}, ...options } = {}) {
   const db = new DatabaseSync(":memory:");
   const storage = {
     sql: { exec(query, ...args) {
@@ -36,10 +36,11 @@ function fixture(run, { stale = false, legacy = false, foreign = false, ...optio
   const target = { leadOf: projectId, lead: "research" };
   const project = {
     ...a.state.projects.get(projectId),
-    workerRoles: { eng: "Engineering", research: "Research" },
+    workerRoles: { eng: "Engineering", research: "Research", ...texts },
     roleBindings: { eng: orchestrator },
     team: { orchestrator: "eng", leads: {
       eng: { vacantSince: null, toldVacant: false }, research: { vacantSince: 1, toldVacant: false },
+      ...(texts.design && { design: { vacantSince: 1, toldVacant: false } }),
     } },
   };
   // Simulate an old writer moving the worker and leaving its subscription behind.
@@ -78,6 +79,19 @@ function fixture(run, { stale = false, legacy = false, foreign = false, ...optio
       if (!result.ok) throw new Error(JSON.stringify({ input, error: result.error }));
     }
     const command = (name, args) => apply({ type: "command", caller: "viewer", command: { name, args } });
+    function open(result) {
+      const [{ request, session }] = state().pendingHostCommands.values();
+      apply({ type: "host_result", request, session, result });
+      reload();
+      return session;
+    }
+    function failWake(agentId, roles) {
+      command("agents_wake", { agentId });
+      const [{ session }] = state().pendingHostCommands.values();
+      for (const role of roles) command("projects_role", { projectId, role, session });
+      open({ type: "failed", reason: "no" });
+      for (const role of roles) assert.equal(state().projects.get(projectId).lastHolders[role], agentId);
+    }
     const bind = session => command("projects_role", { projectId, role: "research", session });
     const event = (session, event) => {
       const sequence = state().sessions.get(session).sequence + 1;
@@ -99,7 +113,7 @@ function fixture(run, { stale = false, legacy = false, foreign = false, ...optio
     const ack = key => apply({ type: "reply", key, result: { type: "delivered" } });
     const targets = () => state().mailbox.filter(m => m.source.type === "signal").map(m => m.target);
     run({ elsewhere, projectId, orchestrator, worker, replacement, other, target, state, reload, deliveries, apply, command,
-      bind, event, ready, ack, targets, observer, giveUp, replay: id => apply(inputs.get(id)) });
+      bind, event, ready, ack, targets, observer, giveUp, open, failWake, replay: id => apply(inputs.get(id)) });
     const waiting = targets();
     return {
       lead: waiting.filter(t => "leadOf" in t).length,
@@ -117,20 +131,10 @@ const ended = { type: "ended", reason: "normal", stranded: false, evidence: null
 const blocked = { type: "blocked", record: null, on: "permission" };
 
 function restoredLead(awake) {
-  return fixture(({ worker, projectId, target, other, replacement, state, command, apply, reload, event, targets }) => {
-    const open = result => {
-      const [{ request, session }] = state().pendingHostCommands.values();
-      apply({ type: "host_result", request, session, result });
-      reload();
-      return session;
-    };
+  return fixture(({ worker, projectId, target, other, replacement, state, command, apply, reload, event, targets, open, failWake }) => {
     event(worker, ended);
-    command("agents_wake", { agentId: worker });
-    const [first] = state().pendingHostCommands.values();
-    command("projects_role", { projectId, role: "eng", session: first.session });
-    open({ type: "failed", reason: "no" });
+    failWake(worker, ["eng"]);
     const project = () => state().projects.get(projectId);
-    assert.equal(project().lastHolders.eng, worker);
     let successor;
     if (awake) {
       command("agents_wake", { agentId: worker });
@@ -164,6 +168,89 @@ function restoredLead(awake) {
       assert.deepEqual(state().sessions.get(successor).belongs, session.belongs);
     }
   });
+}
+
+function alreadyLeads(audit) {
+  return fixture(({ worker, projectId, state, event, failWake, command, open, bind, apply, reload, targets }) => {
+    event(worker, ended);
+    failWake(worker, audit ? ["eng", "audit"] : ["eng"]);
+    command("agents_wake", { agentId: worker });
+    const successor = open({ type: "ok" });
+    bind(successor);
+    reload();
+    const project = () => state().projects.get(projectId);
+    assert.deepEqual(project().roleBindings, { research: successor });
+    assert.equal(state().sessions.get(successor).belongs, undefined);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      apply({ type: "restart", session: worker });
+      reload();
+      assert.deepEqual(project().roleBindings, { research: successor, ...(audit && { audit: successor }) });
+      assert.equal(project().orchestrator, "vacant");
+      assert.deepEqual(project().lastHolders, { eng: worker });
+      const answer = restored(state(), worker);
+      assert.equal(answer.successor, successor);
+      assert.equal(answer.role, "vacant");
+      assert.match(answer.error, /already holds .*"research".*projects_role.*"eng"/);
+      assert.deepEqual(answer.roles, [
+        { role: "orchestrator", holder: "vacant", waits: false },
+        ...(audit ? [{ role: "audit", holder: "new", waits: false }] : []),
+        { role: "eng", holder: "vacant", waits: true },
+        { role: "research", holder: "new", waits: false },
+      ]);
+    }
+    event(successor, completed("research"));
+    assert.deepEqual(targets(), []);
+    event(successor, blocked);
+    assert.deepEqual(targets(), [{ orchestratorOf: projectId }]);
+  }, { texts: audit ? { audit: "Audit" } : {} });
+}
+
+// Each failed open can leave a different lead with the same last holder.
+function severalLeads(first, second, chosen) {
+  return fixture(({ worker, projectId, state, event, failWake, apply, open, reload }) => {
+    event(worker, ended);
+    failWake(worker, [first]);
+    failWake(worker, [second]);
+    apply({ type: "restart", session: worker });
+    const successor = open({ type: "ok" });
+    const vacant = first === chosen ? second : first;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt) apply({ type: "restart", session: worker });
+      reload();
+      const project = state().projects.get(projectId);
+      assert.equal(project.roleBindings[chosen], successor);
+      assert.equal(project.roleBindings[vacant], undefined);
+      assert.deepEqual(project.lastHolders, { [vacant]: worker });
+      const answer = restored(state(), worker);
+      assert.match(answer.error, new RegExp(`already holds the lead "${chosen}".*projects_role.*"${vacant}"`));
+    }
+  }, { texts: { design: "Design" } });
+}
+
+// Both texts fit separately. A plain role the successor has already keeps its place.
+function leadRoom(alreadyHeld) {
+  return fixture(({ orchestrator, projectId, state, event, failWake, apply, command, open, reload }) => {
+    event(orchestrator, ended);
+    failWake(orchestrator, [alreadyHeld ? "research" : "audit"]);
+    let successor;
+    if (alreadyHeld) {
+      // The two custom texts would fit together without the orchestrator's own instructions.
+      command("projects_update", { projectId, orchestratorInstructions: "O".repeat(1_500) });
+      command("agents_wake", { agentId: orchestrator });
+      successor = open({ type: "ok" });
+      command("projects_role", { projectId, role: "audit", session: successor });
+      reload();
+    }
+    apply({ type: "restart", session: orchestrator });
+    if (!alreadyHeld) successor = open({ type: "ok" });
+    reload();
+    const project = state().projects.get(projectId);
+    assert.deepEqual(project.roleBindings, alreadyHeld ? { audit: successor } : { eng: successor });
+    assert.deepEqual(project.lastHolders, alreadyHeld
+      ? { eng: orchestrator, research: orchestrator } : { audit: orchestrator });
+    const answer = restored(state(), orchestrator);
+    assert.match(answer.error, alreadyHeld ? /would not fit.*"eng".*"research"/ : /would not fit.*"audit"/);
+  }, { texts: { eng: "E".repeat(alreadyHeld ? 3_000 : 4_000), audit: "A".repeat(4_000) } });
 }
 
 function manualRead(same) {
@@ -243,6 +330,12 @@ function explanation(late, named) {
 }
 
 export const cases = {
+  already_leads: () => alreadyLeads(false),
+  also_plain: () => alreadyLeads(true),
+  eng_first: () => severalLeads("design", "eng", "eng"),
+  by_name: () => severalLeads("research", "design", "design"),
+  no_substitute: () => leadRoom(true),
+  before_plain: () => leadRoom(false),
   fresh_lead: () => restoredLead(false),
   awake_member: () => restoredLead(true),
   partial_read: () => partialRead(false),

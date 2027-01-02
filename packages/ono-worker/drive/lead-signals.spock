@@ -1,11 +1,11 @@
-// RFD 0020 sections 3 and 4. Bounded traces of Hears and Options/Moves at 1f40c21b.
+// RFD 0020 sections 2 to 4. Bounded traces of Hears and Options/Moves at 1f40c21b.
 // Each action starts a fresh stored team and runs one through the Worker. Count the
 // signals still waiting by target and every delivery, including unconfirmed attempts.
 // sound checks intermediate targets, wake event IDs, subscriptions and acknowledgements.
 // No team write, silence clock, prompt or timer is driven here.
 
 struct Routing {
-    phase: 0..=26,
+    phase: 0..=32,
     lead: 0..=2,
     project: 0..=2,
     named: 0..=2,
@@ -122,6 +122,30 @@ impl Routing {
         require self.phase == 25;
         Routing { ..Routing::empty(), phase: 26, delivered: 2 }
     }
+    action already_leads(self) -> Routing {
+        require self.phase == 26;
+        Routing { ..Routing::empty(), phase: 27, project: 1 }
+    }
+    action also_plain(self) -> Routing {
+        require self.phase == 27;
+        Routing { ..Routing::empty(), phase: 28, project: 1 }
+    }
+    action eng_first(self) -> Routing {
+        require self.phase == 28;
+        Routing { ..Routing::empty(), phase: 29 }
+    }
+    action by_name(self) -> Routing {
+        require self.phase == 29;
+        Routing { ..Routing::empty(), phase: 30 }
+    }
+    action no_substitute(self) -> Routing {
+        require self.phase == 30;
+        Routing { ..Routing::empty(), phase: 31 }
+    }
+    action before_plain(self) -> Routing {
+        require self.phase == 31;
+        Routing { ..Routing::empty(), phase: 32 }
+    }
     action next(self) -> Routing {
         any {
             self.vacancy(),
@@ -150,6 +174,12 @@ impl Routing {
             self.early_cause(),
             self.late_cause(),
             self.named_cause(),
+            self.already_leads(),
+            self.also_plain(),
+            self.eng_first(),
+            self.by_name(),
+            self.no_substitute(),
+            self.before_plain(),
         }
     }
     fn routed(self) -> Bool { self.sound }
@@ -169,7 +199,7 @@ test persisted_lead_signals {
     runtime = node;
     entry = "drive/lead-signals-driver.mjs";
     seeds = 1;
-    steps = 26;
+    steps = 32;
     coverage = strict;
     expect = ok;
 }
@@ -301,5 +331,50 @@ test lead_signals_read_whole_wake {
 test lead_signals_miss_cause {
     ..persisted_lead_signals;
     args = ["miss_cause"];
+    expect = diverges;
+}
+test lead_signals_second_lead {
+    ..persisted_lead_signals;
+    args = ["second_lead"];
+    expect = diverges;
+}
+test lead_signals_lose_plain {
+    ..persisted_lead_signals;
+    args = ["lose_plain"];
+    expect = diverges;
+}
+test lead_signals_false_success {
+    ..persisted_lead_signals;
+    args = ["false_success"];
+    expect = diverges;
+}
+test lead_signals_silent_refusal {
+    ..persisted_lead_signals;
+    args = ["silent_refusal"];
+    expect = diverges;
+}
+test lead_signals_wrong_priority {
+    ..persisted_lead_signals;
+    args = ["wrong_priority"];
+    expect = diverges;
+}
+test lead_signals_last_by_name {
+    ..persisted_lead_signals;
+    args = ["last_by_name"];
+    expect = diverges;
+}
+test lead_signals_substitute {
+    ..persisted_lead_signals;
+    args = ["substitute"];
+    expect = diverges;
+}
+test lead_signals_ignore_instructions {
+    ..persisted_lead_signals;
+    args = ["ignore_instructions"];
+    expect = diverges;
+}
+test lead_signals_plain_first {
+    ..persisted_lead_signals;
+    args = ["plain_first"];
     expect = diverges;
 }
