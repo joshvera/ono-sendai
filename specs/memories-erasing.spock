@@ -1255,6 +1255,7 @@ model where_passages_came_from_is_read_at_another_moment {
 model a_search_waits_for_the_writer_that_waits_for_it {
     ..answers;
     const SEARCH_GIVES_UP = false;
+    properties = [Answered::both_end];
     expect = property(Answered::both_end);
 }
 
