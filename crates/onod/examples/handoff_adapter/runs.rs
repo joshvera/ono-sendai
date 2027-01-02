@@ -430,6 +430,12 @@ impl Driven for Machine {
                 Phase::Asks
             }
             "it_is_answered" if phase == Phase::Asks && !self.hanging.contains(&project) => {
+                // "go" creates an answer. A disabled probe must not race a
+                // hang-up against a program already polling for that answer.
+                // Only it_leaves_with_its_caller observes actual NobodyWaits.
+                if !self.calls[&name].is_waited_for.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
                 fs::write(self.file("go", name), "")?;
                 if !self.sees(SOON, |all| all.calls[&name].end == Some(End::Answered))? {
                     return Ok(false);
