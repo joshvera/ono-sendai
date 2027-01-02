@@ -1,4 +1,5 @@
 import type { Effort, Harness, Report, Session, ShownProject, Submission, WaitsOn } from "ono-otp/contract";
+import { ROLE_ASSIGNMENTS } from "ono-otp/request";
 import { sessionStatus, SILENT_AFTER_MINUTES } from "ono-otp/queries";
 
 export const HARNESSES = ["claude-code", "codex", "agy", "pi"] as const;
@@ -32,6 +33,7 @@ export function wireAgent(session: Session) {
     sessionId: id,
     createdAt: session.createdAt,
     name: session.name,
+    ...(ROLE_ASSIGNMENTS && session.worksAs !== undefined && { role: session.worksAs }),
     ...(session.emoji === "" ? {} : { emoji: session.emoji }),
     harness: fromHarness(session.harness),
     status: sessionStatus(session),

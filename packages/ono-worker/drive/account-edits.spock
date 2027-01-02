@@ -108,6 +108,12 @@ test account_edits_worker {
     expect = ok;
 }
 
+test account_edits_assignment_gate_only {
+    ..account_edits_worker;
+    args = ["assignment_gate_only"];
+    expect = diverges;
+}
+
 test account_edits_unchecked {
     ..account_edits_worker;
     args = ["unchecked"];

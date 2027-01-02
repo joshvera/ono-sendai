@@ -9,6 +9,7 @@ import { accessFor, bundled, eventually, tokenOf, Worker } from "../test/support
 
 const entry = "../../drive/account-edits-entry.mjs";
 const faults = {
+  assignment_gate_only: ["ono-otp/src/roles.ts", "(ACCOUNT_ROLES || ROLE_ASSIGNMENTS)", "ROLE_ASSIGNMENTS"],
   archive_before_reply: ["ono-otp/src/projects.ts", "if (shared) {", "if (false) {"],
   block_other_project: ["ono-otp/src/projects.ts", "draft.next.sessions.get(worker)?.assignment.projectId === projectId", "true"],
   direct_during_repair: ["ono-otp/src/mailbox.ts", " || dormant(draft.next, session)", ""],
@@ -115,6 +116,11 @@ async function compete(cloud) {
   const before = await read(cloud);
   assert.equal(before.inbox.size, 1);
   assert.equal(before.mailbox.length, 1);
+  // An account editor still cannot assign work when only B is enabled.
+  if (!await refused(cloud, "agents_update", { agentId: "h:" + worker, role: "alpha" }, "viewer", "unsupported")) return false;
+  if (!await refused(cloud, "agents_create", {
+    workspace: "file://h/w", projectId: atlas, idempotencyKey: "no-assignment", role: "alpha",
+  }, "viewer", "unsupported")) return false;
   const readRole = async () => (await cloud.tool("roles_list")).roles.find(r => r.role === "alpha");
   const left = await readRole();
   const right = await readRole();

@@ -1,6 +1,6 @@
 import type { Lifecycle, MonitorOptions, Project, Run, Said, Session, Signal, Supervision } from "./contract";
 import { preview } from "#otp/records";
-import { ACCOUNT_ROLES } from "#otp/request";
+import { ACCOUNT_ROLES, ROLE_ASSIGNMENTS } from "#otp/request";
 import { assignmentFor, isToldAlready, rolesForText } from "#otp/assignment";
 import { leadTarget, recipient, sameTarget, without, type Draft, type Mail, type Target } from "#otp/draft";
 import { given, isLead, lost, ORCHESTRATOR, rolesOf, rolesStoredFor, storedFor, stripped } from "#otp/holders";
@@ -33,7 +33,7 @@ export function tell(draft: Draft, id: string): void {
   const { assignment } = session;
   const project = assignment.projectId === null ? null : draft.next.projects.get(assignment.projectId) ?? null;
   const held = rolesOf(draft.next, session);
-  const next = ACCOUNT_ROLES && project && !project.team && draft.next.roles
+  const next = (ACCOUNT_ROLES || ROLE_ASSIGNMENTS) && project && !project.team && draft.next.roles
     ? assignmentFor(project, rolesForText(held, session.worksAs), draft.next.roles)
     : assignmentFor(project, held);
   const before = draft.before.sessions.get(id);
