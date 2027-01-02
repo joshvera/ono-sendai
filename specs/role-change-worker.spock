@@ -866,6 +866,12 @@ model yields_here_race {
     const SPEAKERS = {Viewer, Speaks { host: Mac, tab: BossTab, project: Mine }};
     const COMMANDS = {Move(None, {Member}), Move(Some(Mine), {Member}), Move(Some(Other), {Member})};
 }
+// Isolate the boss tab's cross-project move. Archive(By) keeps host_answers
+// reachable without changing the move target or the caller.
+model yields_destination {
+    ..yields_here_race;
+    const COMMANDS = {Move(Some(Other), {Member}), Archive(By)};
+}
 model yields_authority_race {
     ..yields;
     const SPEAKERS = {Viewer, Speaks { host: Mac, tab: BossTab, project: Mine }};
@@ -1061,9 +1067,17 @@ test here_on_arrival_drive {
     expect = diverges;
 }
 
-test skips_here_destination_in_yields_drive {
+test yields_destination_drive {
     ..yields_drive;
-    args = ["yields", "skips_here_destination"];
+    model = yields_destination;
+    args = ["yields_here_race"];
+    // The paused move reaches goes_on on seed 9 (0.22) and 13 (0.18).
+    seeds = 16;
+}
+
+test skips_here_destination_in_yields_drive {
+    ..yields_destination_drive;
+    args = ["yields_here_race", "skips_here_destination"];
     expect = diverges;
 }
 
