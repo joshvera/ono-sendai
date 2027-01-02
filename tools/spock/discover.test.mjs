@@ -29,17 +29,24 @@ test("a new inline test goes into a drive shard", t => {
   assert.match(result.stdout, /^drives=.*specs\/example\.spock/);
 });
 
-test("CI runs each drive and each spec once, and settle has a drive job of its own", () => {
+test("CI partitions the shared-role models and keeps every drive and other spec once", () => {
   const { status, stdout, stderr } = spawnSync(process.execPath, [new URL("./discover.mjs", import.meta.url).pathname], { encoding: "utf8" });
   assert.equal(status, 0, stderr);
   const shards = Object.fromEntries(stdout.trim().split("\n").map(line => [line.slice(0, line.indexOf("=")), JSON.parse(line.slice(line.indexOf("=") + 1))]));
   const filesIn = name => shards[name].flatMap(({ files }) => files.split(" ")).sort();
   assert.deepEqual(filesIn("drives"), [...drives].sort());
-  assert.deepEqual(filesIn("specs"), [...specs].sort());
   for (const name of ["drives", "specs"]) assert.equal(new Set(shards[name].map(shard => shard.name)).size, shards[name].length);
   assert.deepEqual(shards.drives.filter(({ files }) => files.includes("specs/settle.spock")), [{ name: "settle", files: "specs/settle.spock" }]);
   const shared = "specs/shared-roles.spock";
   const containsShared = ({ files }) => files.split(" ").includes(shared);
-  assert.deepEqual(shards.specs.filter(containsShared), [{ name: "shared-roles", files: shared }]);
+  assert.deepEqual(
+    shards.specs.filter(shard => !containsShared(shard)).flatMap(({ files }) => files.split(" ")).sort(),
+    specs.filter(file => file !== shared),
+  );
+  assert.deepEqual(shards.specs.filter(containsShared), [1, 2, 3, 4].map(index => ({
+    name: `shared-roles-${index}`,
+    files: shared,
+    model_shard: `${index}/4`,
+  })));
   assert.deepEqual(shards.drives.filter(containsShared).map(({ name }) => name), ["rest"]);
 });

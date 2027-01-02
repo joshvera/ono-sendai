@@ -42,7 +42,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: node --test tools/spock/discover.test.mjs
+      - run: node --test tools/spock/discover.test.mjs tools/spock/check.test.mjs
       - id: shards
         run: node tools/spock/discover.mjs >> "$GITHUB_OUTPUT"
 
@@ -51,8 +51,9 @@ jobs:
     needs: discover
     runs-on: ubuntu-latest
     # The inbox can take about 16 minutes on a slower runner.
-    # Shared roles alone took about 27 minutes on Boat with the previous pin.
-    timeout-minutes: ${{ matrix.shard.name == 'shared-roles' && 45 || matrix.shard.name == 'handoff-inbox' && 30 || 20 }}
+    # The single shared-roles job timed out after 16 of 165 models on GitHub.
+    # Keep its time allowance per partition while measuring hosted fit.
+    timeout-minutes: ${{ startsWith(matrix.shard.name, 'shared-roles-') && 45 || matrix.shard.name == 'handoff-inbox' && 30 || 20 }}
     strategy:
       fail-fast: false
       matrix:
@@ -73,10 +74,15 @@ jobs:
       - name: Check specs
         env:
           SPECS: ${{ matrix.shard.files }}
+          MODEL_SHARD: ${{ matrix.shard.model_shard }}
         run: |
+          shard_args=()
+          if [[ -n "$MODEL_SHARD" ]]; then
+            shard_args=(--model-shard "$MODEL_SHARD")
+          fi
           for spec in $SPECS; do
             sudo systemd-run --scope -p MemoryHigh=10G -p MemoryMax=11G \
-              sudo -u "$USER" env "PATH=$PATH" node tools/spock/check.mjs "$spec"
+              sudo -u "$USER" env "PATH=$PATH" node tools/spock/check.mjs "${shard_args[@]}" "$spec"
           done
 
   spock-drives:

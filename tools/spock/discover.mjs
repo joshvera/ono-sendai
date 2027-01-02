@@ -103,6 +103,9 @@ for (const file of drives) {
   if (!inline.includes(file) && !hasTest(file)) throw new Error(`${file} has no test block`);
 }
 
+const sharedRoles = "specs/shared-roles.spock";
+const SHARED_ROLE_MODEL_SHARDS = 4;
+
 // Give the largest checks their own runners.
 const largeSpecs = [
   "specs/delivery.spock",
@@ -115,7 +118,7 @@ const largeSpecs = [
   "specs/ono-otp.spock",
   "specs/pr-bundles.spock",
   "specs/role-timer.spock",
-  "specs/shared-roles.spock",
+  sharedRoles,
   "specs/waiting-prompts.spock",
 ];
 
@@ -149,10 +152,19 @@ function groupShards(files, prefix, count) {
 function shards(files, alone) {
   const rest = files.filter(file => !alone.includes(file));
   return [
-    ...files.filter(file => alone.includes(file)).map(file => ({
-      name: file.startsWith("crates/") ? `${file.split("/")[1]}-${basename(file, ".spock")}` : basename(file, ".spock"),
-      files: file,
-    })),
+    ...files.filter(file => alone.includes(file)).flatMap(file => {
+      if (file === sharedRoles) {
+        return Array.from({ length: SHARED_ROLE_MODEL_SHARDS }, (_, index) => ({
+          name: `shared-roles-${index + 1}`,
+          files: file,
+          model_shard: `${index + 1}/${SHARED_ROLE_MODEL_SHARDS}`,
+        }));
+      }
+      const name = file.startsWith("crates/")
+        ? `${file.split("/")[1]}-${basename(file, ".spock")}`
+        : basename(file, ".spock");
+      return [{ name, files: file }];
+    }),
     ...groupShards(rest, "rest", OTHER_SPEC_SHARDS),
   ];
 }
