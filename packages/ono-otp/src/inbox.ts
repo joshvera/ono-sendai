@@ -3,8 +3,7 @@
 // These are internal operations, not a host protocol or an MCP schema.
 import type { ContractError, Result, Session, State } from "./contract";
 import { invalid, type Draft, type Refusal } from "#otp/draft";
-import { ACCOUNT_ROLES } from "#otp/request";
-import { holderOf, isDefined, rolesOf, storedIn } from "#otp/holders";
+import { holderOf, isDefined, readsAccountRoles, rolesOf, storedIn } from "#otp/holders";
 import { workerOf } from "#otp/tabs";
 
 import type { InboxAnswer, InboxTask, InboxQuery, InboxWrite as Write, InboxStatus } from "./generated/event";
@@ -274,7 +273,7 @@ export function commit(state: State, call: Commit): Committed {
   // hint), otherwise record its first held role, or worker if unassigned.
   const role = held ? wanted : rolesOf(state, session)[0] ?? "worker";
   if (write.kind === "offer") {
-    const addresses = ACCOUNT_ROLES && state.roles ? storedIn(owner) : undefined;
+    const addresses = readsAccountRoles(state, owner) ? storedIn(owner) : undefined;
     const missing = addresses ? !addresses.held.has(write.home) && !addresses.last.has(write.home) : !isDefined(owner, write.home);
     if (missing || write.home === role)
       return refuse(invalid("home", "Offer to another named role of this project."));

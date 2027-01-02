@@ -1,5 +1,5 @@
 import type { Mail, Project, Session, State } from "./contract";
-import { assignmentFor, isToldAlready, whatFits } from "#otp/assignment";
+import { assignmentFor, isToldAlready, rolesForText, whatFits } from "#otp/assignment";
 import { isDefined, rolesOf, storedIn, suspension, withRoles } from "#otp/holders";
 import { sameTarget, type Target } from "#otp/draft";
 import { canonical, distinct, includes, tracks } from "#otp/silence";
@@ -113,7 +113,13 @@ function toldAnew(state: State, session: Session): Session {
   if (session.ended) return session;
   const { assignment } = session;
   const project = assignment.projectId === null ? null : state.projects.get(assignment.projectId) ?? null;
-  const next = assignmentFor(project, rolesOf(state, session));
+  // A previous Worker could persist a worker assignment for a busy lead.
+  // Dormant teams keep their snapshot until an explicit return.
+  if (state.roles && (!project?.team || project.archived)) return session;
+  const held = rolesOf(state, session);
+  const next = state.roles
+    ? assignmentFor(project, rolesForText(held, session.worksAs), state.roles, held)
+    : assignmentFor(project, held);
   return isToldAlready(assignment, next) ? session : { ...session, assignment: { ...next, revision: assignment.revision + 1 } };
 }
 
@@ -124,10 +130,9 @@ function each<T>(from: ReadonlyMap<string, T>, change: (value: T) => T): Readonl
 }
 
 function withRolesPutRight(state: State): State {
-  // Only a legacy account needs this repair. Its local definitions and combined limit
-  // cannot reconstruct bindings or assignments written under RFD 0021, even after the last removal.
-  if (state.roles !== undefined) return state;
-  const projects = each(state.projects, project => rolesPutRight(state, project));
+  // Never reconstruct account bindings with the legacy local-only limit.
+  if (state.roles && ![...state.projects.values()].some(project => project.team && !project.archived)) return state;
+  const projects = state.roles ? state.projects : each(state.projects, project => rolesPutRight(state, project));
   const settled = projects === state.projects ? state : { ...state, projects };
   const sessions = each(state.sessions, session => toldAnew(settled, session));
   return settled === state && sessions === state.sessions ? state : { ...settled, sessions, revision: state.revision + 1 };

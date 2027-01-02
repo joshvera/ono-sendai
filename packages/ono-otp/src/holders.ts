@@ -4,6 +4,7 @@
 // refuses because somebody has it, goes by what is stored: `storedFor` and `rolesStoredFor`. Otherwise a suspended role would stay with
 // a session that has ended or moved.
 import type { Project, Session, ShownProject, State } from "./contract";
+import { ACCOUNT_ROLES } from "#otp/request";
 
 /** The name of the orchestrator's role among the others. No custom role can be called that. */
 export const ORCHESTRATOR = "orchestrator";
@@ -24,6 +25,10 @@ export type Roles = {
   /** Who had it when its session ended, for `ono restart` alone. Never of a role that is held. */
   readonly last: ReadonlyMap<string, string>;
 };
+
+// Existing teams keep their account rules while new account writes are disabled.
+export const readsAccountRoles = (state: Pick<State, "roles">, project: Project): boolean =>
+  state.roles !== undefined && (ACCOUNT_ROLES || project.team !== undefined);
 
 export const isLead = (project: Project, role: string): boolean =>
   project.team !== undefined && Object.hasOwn(project.team.leads, role);

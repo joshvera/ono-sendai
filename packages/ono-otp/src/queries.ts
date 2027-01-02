@@ -2,9 +2,8 @@ import type {
   Adoptable, CancelResult, ProjectSnapshot, Queries, Result, Session, State, Stop, Submission, Supervision,
 } from "./contract";
 import { submissionKey, invalid, nameKey, notFound, recipient } from "#otp/draft";
-import { roleText, shown } from "#otp/holders";
+import { readsAccountRoles, roleText, shown } from "#otp/holders";
 import { roleInventory } from "#otp/upgrade";
-import { ACCOUNT_ROLES } from "#otp/request";
 import { timersOf } from "#otp/timers";
 import { waiting } from "#otp/units";
 
@@ -71,7 +70,7 @@ export function project(state: Directory & Schedule, by: { projectId: string } |
   const members = [...state.sessions.values()].filter(s => !s.archived && s.assignment.projectId === found.id);
   const snapshot = { revision: state.revision, teamDigest: teamDigest(found.team), project: shown(state, found), members, timers: timersOf(state, found.id) };
   const { project } = snapshot;
-  if (ACCOUNT_ROLES && state.roles && project.roleBindings) {
+  if (readsAccountRoles(state, project) && project.roleBindings) {
     const texts = { ...project.workerRoles };
     for (const role of Object.keys(project.roleBindings)) {
       const text = roleText(project, role, state.roles);

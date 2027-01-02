@@ -4,8 +4,8 @@ import { ACCOUNT_ROLES } from "#otp/request";
 import { projectProblems, ROLE, roleProblems } from "#otp/role-limits";
 import { ASSIGNMENT_LIMIT, assignmentFor, fitsFor, fitsShared, isValidRoleName, roleSize, rolesForText } from "#otp/assignment";
 import { invalid, nameKey, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
-import { cleared, given, holderOf, isDefined, isLead, ORCHESTRATOR, rolesStoredFor, storedFor, storedIn, suspension } from "#otp/holders";
-import { releaseMisdirected } from "#otp/mailbox";
+import { cleared, given, holderOf, isDefined, isLead, ORCHESTRATOR, readsAccountRoles, rolesStoredFor, storedFor, storedIn, suspension } from "#otp/holders";
+import { dormant, releaseMisdirected } from "#otp/mailbox";
 import { needsRole } from "#otp/inbox";
 import { checkChange, checkProjectEdit, checkRemoval } from "#otp/role-changes";
 import { beginsToRead, promote, setProject, strip, superviseByRole, takesLead, tell, unsupervise } from "#otp/roles";
@@ -29,7 +29,7 @@ function checkText(state: State, project: Project, old?: Project): Refusal {
   const taken = [...state.projects.values()]
     .some(other => other.id !== project.id && nameKey(other.name) === nameKey(project.name));
   if (taken) return { code: "already_exists" };
-  if ((ACCOUNT_ROLES || project.team) && state.roles) {
+  if (readsAccountRoles(state, project)) {
     const mode = old?.archived && !project.archived ? "return" : "edit";
     const problems = [...projectProblems(project, old), ...roleProblems(state, old ?? project, project, state.roles, mode)];
     return problems.length ? invalid("instructions", problems.join(". ")) : undefined;
@@ -94,7 +94,7 @@ function applyRolePatch(
         `Role "${role}" must match /^[a-z][a-z0-9_-]{0,31}$/ and cannot be "orchestrator" or "worker".`);
     }
     if (value === null || value === "") {
-      if (ACCOUNT_ROLES && state.roles?.has(role)) {
+      if (readsAccountRoles(state, project) && state.roles?.has(role)) {
         delete roles[role];
         continue;
       }
@@ -144,7 +144,7 @@ export function update(draft: Draft, args: Args<"projects_update">): Refusal {
   if ("parkWhenDone" in fields || "parkAfterMinutes" in fields) return invalid("parkWhenDone", "Parking is not available yet.");
   const revRefusal = checkRevision(draft, revision);
   if (revRefusal) return revRefusal;
-  const shared = ACCOUNT_ROLES && draft.next.roles !== undefined;
+  const shared = readsAccountRoles(draft.next, old);
   if (shared && (old.archived || rolePatch)) {
     const denied = checkProjectEdit(draft, projectId);
     if (denied) return denied;
@@ -210,12 +210,7 @@ function refile(draft: Draft, sessions: readonly string[], projectId: string | n
   if (project === undefined) return notFound("project", projectId ?? "");
   if (project?.archived) return { code: "archived" };
   // No move may strip an address out of a dormant project, even in a multi-session move.
-  if (ACCOUNT_ROLES && draft.next.roles) {
-    for (const id of sessions) {
-      const source = draft.before.sessions.get(id)?.assignment.projectId;
-      if (source && draft.before.projects.get(source)?.archived) return { code: "archived" };
-    }
-  }
+  if (sessions.some(id => dormant(draft.before, id))) return { code: "archived" };
   for (const id of sessions) {
     const session = draft.next.sessions.get(id);
     if (!session) return notFound("session", id);
@@ -276,7 +271,7 @@ export function orchestrate(draft: Draft, args: Args<"projects_orchestrate">): R
   if (member !== projectId && mode === "promote") return { code: "not_a_member" };
   if (member !== projectId && member !== null) return { code: "session_in_other_project" };
   const lead = project.team?.orchestrator;
-  const tooLong = (ACCOUNT_ROLES || project.team) && draft.next.roles
+  const tooLong = readsAccountRoles(draft.next, project)
     ? checkGrant(draft, project, id, ORCHESTRATOR)
     : (lead === undefined ? undefined : checkLead(project, lead, id))
     ?? checkRoom(project, ORCHESTRATOR, id, lead) ?? checkFormer(project);
@@ -303,11 +298,15 @@ export function assignRole(draft: Draft, args: Args<"projects_role">): Refusal {
     return invalid("role",
       `Role "${role}" must match /^[a-z][a-z0-9_-]{0,31}$/ and cannot be "orchestrator" or "worker".`);
   }
-  if (!isDefined(project, role) && !((ACCOUNT_ROLES || project.team) && draft.next.roles?.has(role))) {
+  // A stored team may fill a lead or release an existing address. Granting
+  // another ordinary account role still requires the write gate.
+  const stored = storedFor(project, role);
+  const releasing = targetId === null && (stored !== null || storedIn(project).last.has(role));
+  const allowed = ACCOUNT_ROLES || isLead(project, role) || (project.team && releasing);
+  if (!isDefined(project, role) && !(allowed && draft.next.roles?.has(role))) {
     return invalid("role", `Project "${project.name}" has no custom worker role "${role}".`);
   }
   const current = holderOf(draft.next, projectId, role);
-  const stored = storedFor(project, role);
   if (expectedSession !== undefined && current !== expectedSession) {
     const suspended = stored === null ? null : suspension(project, draft.next.sessions.get(stored));
     const why = suspended !== null ? ` It is suspended while ${suspended}.`
@@ -328,7 +327,7 @@ export function assignRole(draft: Draft, args: Args<"projects_role">): Refusal {
     if (session.ended || session.archived) return { code: "session_ended", session: targetId };
     if (session.assignment.projectId !== projectId) return { code: "not_a_member" };
     if (current === targetId) return undefined;
-    const tooLong = (ACCOUNT_ROLES || project.team) && draft.next.roles
+    const tooLong = readsAccountRoles(draft.next, project)
       ? checkGrant(draft, project, targetId, role)
       : checkLead(project, role, targetId)
       ?? (runsProject ? checkRoom(project, ORCHESTRATOR, targetId, role) ?? checkFormer(project) : checkRoom(project, role, targetId));

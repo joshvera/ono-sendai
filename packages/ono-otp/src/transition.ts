@@ -8,11 +8,11 @@ import { ingest } from "#otp/events";
 import { publish } from "#otp/records";
 import { commit, hint } from "#otp/inbox";
 import * as host from "#otp/host";
-import { dispatch } from "#otp/mailbox";
+import { dispatch, dormant } from "#otp/mailbox";
 import { pruneTurns } from "#otp/outcomes";
 import { restart } from "#otp/restart";
 import { submission } from "#otp/queries";
-import { ACCOUNT_ROLES } from "#otp/request";
+import { readsAccountRoles } from "#otp/holders";
 import { editRole } from "#otp/account-roles";
 import * as projects from "#otp/projects";
 import { waitsOn } from "#otp/queued";
@@ -45,12 +45,9 @@ export const transition: Transition = (state, input, context) => {
       state: fresh.next, effects: fresh.effects.map(effect => toHost(fresh, effect)), response: written.value.response,
     } };
   }
-  if (ACCOUNT_ROLES && state.roles) {
-    const id = input.type === "restart" ? input.session
-      : input.type === "command" && input.command.name === "agents_wake" ? input.command.args.agentId : undefined;
-    const project = id && state.sessions.get(id)?.assignment.projectId;
-    if (project && state.projects.get(project)?.archived) return { ok: false, error: { code: "archived" } };
-  }
+  const waking = input.type === "restart" ? input.session
+    : input.type === "command" && input.command.name === "agents_wake" ? input.command.args.agentId : undefined;
+  if (waking && dormant(state, waking)) return { ok: false, error: { code: "archived" } };
   const draft = new Draft(state, context, input.type === "command" ? input.caller : undefined);
   const heard = fromHost(state, input);
   const error = heard ? apply(draft, heard) : undefined;
@@ -59,9 +56,10 @@ export const transition: Transition = (state, input, context) => {
     return { ok: true, value: { state, effects: [] } };
   }
   // Repair edits on a dormant project are storage-only. Do not drain unrelated queues or arrange a wake.
-  if (ACCOUNT_ROLES && state.roles && input.type === "command" && input.command.name === "projects_update") {
+  if (input.type === "command" && input.command.name === "projects_update") {
     const id = input.command.args.projectId;
-    if (state.projects.get(id)?.archived && draft.next.projects.get(id)?.archived) {
+    const old = state.projects.get(id);
+    if (old?.archived && readsAccountRoles(state, old) && draft.next.projects.get(id)?.archived) {
       return { ok: true, value: { state: draft.next, effects: [] } };
     }
   }

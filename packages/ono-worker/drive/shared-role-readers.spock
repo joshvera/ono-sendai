@@ -87,3 +87,83 @@ test readers_hook {
     ..readers_worker;
     args = ["hook"];
 }
+
+// Compatibility requires a stored team, never a public write gate.
+struct ExistingTeam { upgraded: Bool, gated: Bool, repaired: Bool }
+impl ExistingTeam {
+    action init() -> ExistingTeam { ExistingTeam { upgraded: false, gated: false, repaired: false } }
+    action upgrade(self) -> ExistingTeam {
+        require !self.upgraded;
+        ExistingTeam { ..self, upgraded: true }
+    }
+    action ordinary(self) -> ExistingTeam {
+        require self.upgraded && !self.gated;
+        ExistingTeam { ..self, gated: true }
+    }
+    action repair(self) -> ExistingTeam {
+        require self.gated && !self.repaired;
+        ExistingTeam { ..self, repaired: true }
+    }
+    action next(self) -> ExistingTeam { any { self.upgrade(), self.ordinary(), self.repair() } }
+    fn gates_stay_closed(self) -> Bool { !self.repaired || self.gated }
+}
+model existing_team {
+    init = ExistingTeam::init;
+    next = ExistingTeam::next;
+    invariants = [ExistingTeam::gates_stay_closed];
+    deadlock = false;
+}
+
+test readers_stock {
+    model = existing_team;
+    mode = drive;
+    runtime = node;
+    entry = "drive/shared-role-readers-stock.mjs";
+    seeds = 1;
+    steps = 3;
+    coverage = strict;
+    shrink = false;
+    expect = ok;
+}
+
+test readers_stock_stale {
+    ..readers_stock;
+    args = ["stale"];
+    expect = diverges;
+}
+
+test readers_stock_repeat {
+    ..readers_stock;
+    args = ["repeat"];
+    expect = diverges;
+}
+
+test readers_stock_grant {
+    ..readers_stock;
+    args = ["grant"];
+    expect = diverges;
+}
+
+test readers_stock_repair {
+    ..readers_stock;
+    args = ["repair"];
+    expect = diverges;
+}
+
+test readers_stock_fallback {
+    ..readers_stock;
+    args = ["fallback"];
+    expect = diverges;
+}
+
+test readers_stock_direct {
+    ..readers_stock;
+    args = ["direct"];
+    expect = diverges;
+}
+
+test readers_stock_inbox {
+    ..readers_stock;
+    args = ["inbox"];
+    expect = diverges;
+}

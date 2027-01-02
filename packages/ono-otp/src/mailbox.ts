@@ -1,4 +1,4 @@
-import { ACCOUNT_ROLES } from "#otp/request";
+import { readsAccountRoles } from "#otp/holders";
 import { linkedOutcome } from "#otp/outcomes";
 import type { SettleAction, State, Unresolved } from "./contract";
 import {
@@ -239,9 +239,9 @@ export function forgetAsked(draft: Draft, host: string): void {
 
 /** Suspension prevents starting work. It never changes whose receipt can settle an issued attempt. */
 export function dormant(state: State, id: string): boolean {
-  if (!ACCOUNT_ROLES || state.roles === undefined) return false;
-  const project = state.sessions.get(id)?.assignment.projectId;
-  return !!project && state.projects.get(project)?.archived === true;
+  const projectId = state.sessions.get(id)?.assignment.projectId;
+  const project = projectId && state.projects.get(projectId);
+  return !!project && project.archived && readsAccountRoles(state, project);
 }
 
 const expired = (draft: Draft, { startedAt }: Pending) => startedAt + DAY <= draft.now;
