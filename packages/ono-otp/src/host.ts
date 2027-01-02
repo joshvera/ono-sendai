@@ -6,7 +6,7 @@ import { notFound, sameKey, without, type Draft, type Refusal } from "#otp/draft
 import { givenBack, rolesStoredFor, stripped } from "#otp/holders";
 import { names, replaceHostHolds, type Named } from "#otp/holds";
 import { readRename } from "#otp/label";
-import { abandoned, busy, forget, forgetAsked, isCurrent, receive, resolve, taken } from "#otp/mailbox";
+import { abandoned, busy, dormant, forget, forgetAsked, isCurrent, receive, resolve, taken } from "#otp/mailbox";
 import { linkedOutcome } from "#otp/outcomes";
 import { end, setProject, tell } from "#otp/roles";
 import { settleDoubt } from "#otp/runs";
@@ -457,6 +457,23 @@ function failUnanswerable(draft: Draft, host: Host): void {
   }
 }
 
+function replay(draft: Draft, { confirmed, worker, ...command }: PendingCommand): void {
+  if (confirmed) return;
+  // Older Workers could archive during a parked reopen. Keep the request
+  // for a late answer, but don't let a reconnect open a dormant worker.
+  if (worker !== undefined && command.command.name === "agents_wake" && dormant(draft.next, worker)) return;
+  const host = draft.next.hosts.get(command.host);
+  // A host that would misread the original command must wait for an upgrade.
+  if (host?.online && understands(host, command.command)) draft.effects.push(command);
+}
+
+export function replayReopens(draft: Draft, projectId: string): void {
+  for (const pending of draft.next.pendingHostCommands.values()) {
+    if (pending.command.name !== "agents_wake" || pending.worker === undefined) continue;
+    if (draft.next.sessions.get(pending.worker)?.assignment.projectId === projectId) replay(draft, pending);
+  }
+}
+
 /** On every connection, say again whatever has no answer. Assignments go ahead of any prompt. */
 export function connect(draft: Draft, host: Host): Refusal {
   draft.next.hosts = new Map(draft.next.hosts).set(host.id, host);
@@ -485,9 +502,8 @@ export function connect(draft: Draft, host: Host): Refusal {
     draft.name(id);
     draft.retries.add(id);
   }
-  for (const { confirmed, worker: _worker, ...command } of draft.next.pendingHostCommands.values()) {
-    // The answer may only have been lost, so an open that this onod would misread waits for the next one.
-    if (!confirmed && command.host === host.id && understands(host, command.command)) draft.effects.push(command);
+  for (const pending of draft.next.pendingHostCommands.values()) {
+    if (pending.host === host.id) replay(draft, pending);
   }
   for (const settle of draft.next.pendingSettles) {
     if (here(settle.session)) draft.effects.push({ type: "settle", settle });

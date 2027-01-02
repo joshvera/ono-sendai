@@ -89,9 +89,9 @@ test readers_hook {
 }
 
 // Compatibility requires a stored team, never a public write gate.
-struct ExistingTeam { upgraded: Bool, gated: Bool, repaired: Bool }
+struct ExistingTeam { upgraded: Bool, gated: Bool, repaired: Bool, offered: Bool, replayed: Bool, settled: Bool }
 impl ExistingTeam {
-    action init() -> ExistingTeam { ExistingTeam { upgraded: false, gated: false, repaired: false } }
+    action init() -> ExistingTeam { ExistingTeam { upgraded: false, gated: false, repaired: false, offered: false, replayed: false, settled: false } }
     action upgrade(self) -> ExistingTeam {
         require !self.upgraded;
         ExistingTeam { ..self, upgraded: true }
@@ -104,13 +104,30 @@ impl ExistingTeam {
         require self.gated && !self.repaired;
         ExistingTeam { ..self, repaired: true }
     }
-    action next(self) -> ExistingTeam { any { self.upgrade(), self.ordinary(), self.repair() } }
+    action vacant(self) -> ExistingTeam {
+        require self.repaired && !self.offered;
+        ExistingTeam { ..self, offered: true }
+    }
+    action pending(self) -> ExistingTeam {
+        require self.offered && !self.replayed;
+        ExistingTeam { ..self, replayed: true }
+    }
+    action late(self) -> ExistingTeam {
+        require self.replayed && !self.settled;
+        ExistingTeam { ..self, settled: true }
+    }
+    action next(self) -> ExistingTeam {
+        any { self.upgrade(), self.ordinary(), self.repair(), self.vacant(), self.pending(), self.late() }
+    }
     fn gates_stay_closed(self) -> Bool { !self.repaired || self.gated }
+    fn compatibility(self) -> Bool {
+        (!self.offered || self.repaired) && (!self.replayed || self.offered) && (!self.settled || self.replayed)
+    }
 }
 model existing_team {
     init = ExistingTeam::init;
     next = ExistingTeam::next;
-    invariants = [ExistingTeam::gates_stay_closed];
+    invariants = [ExistingTeam::gates_stay_closed, ExistingTeam::compatibility];
     deadlock = false;
 }
 
@@ -120,7 +137,7 @@ test readers_stock {
     runtime = node;
     entry = "drive/shared-role-readers-stock.mjs";
     seeds = 1;
-    steps = 3;
+    steps = 6;
     coverage = strict;
     shrink = false;
     expect = ok;
@@ -165,5 +182,41 @@ test readers_stock_direct {
 test readers_stock_inbox {
     ..readers_stock;
     args = ["inbox"];
+    expect = diverges;
+}
+
+test readers_stock_hidden {
+    ..readers_stock;
+    args = ["hidden"];
+    expect = diverges;
+}
+
+test readers_stock_vacant {
+    ..readers_stock;
+    args = ["vacant"];
+    expect = diverges;
+}
+
+test readers_stock_unplanned {
+    ..readers_stock;
+    args = ["unplanned"];
+    expect = diverges;
+}
+
+test readers_stock_dormant {
+    ..readers_stock;
+    args = ["dormant"];
+    expect = diverges;
+}
+
+test readers_stock_forgotten {
+    ..readers_stock;
+    args = ["forgotten"];
+    expect = diverges;
+}
+
+test readers_stock_late {
+    ..readers_stock;
+    args = ["late"];
     expect = diverges;
 }

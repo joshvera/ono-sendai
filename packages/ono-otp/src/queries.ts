@@ -70,9 +70,11 @@ export function project(state: Directory & Schedule, by: { projectId: string } |
   const members = [...state.sessions.values()].filter(s => !s.archived && s.assignment.projectId === found.id);
   const snapshot = { revision: state.revision, teamDigest: teamDigest(found.team), project: shown(state, found), members, timers: timersOf(state, found.id) };
   const { project } = snapshot;
-  if (readsAccountRoles(state, project) && project.roleBindings) {
+  if (readsAccountRoles(state, project) && (project.roleBindings || project.team)) {
     const texts = { ...project.workerRoles };
-    for (const role of Object.keys(project.roleBindings)) {
+    // Handoff distinguishes an unfilled lead from an unknown name by its definition.
+    const names = new Set([...Object.keys(project.roleBindings ?? {}), ...Object.keys(project.team?.leads ?? {})]);
+    for (const role of names) {
       const text = roleText(project, role, state.roles);
       if (text !== undefined) texts[role] = text;
     }

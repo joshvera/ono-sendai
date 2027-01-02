@@ -6,6 +6,7 @@ import { ASSIGNMENT_LIMIT, assignmentFor, fitsFor, fitsShared, isValidRoleName, 
 import { invalid, nameKey, notFound, sameTarget, type Draft, type Refusal } from "#otp/draft";
 import { cleared, given, holderOf, isDefined, isLead, ORCHESTRATOR, readsAccountRoles, rolesStoredFor, storedFor, storedIn, suspension } from "#otp/holders";
 import { dormant, releaseMisdirected } from "#otp/mailbox";
+import { replayReopens } from "#otp/host";
 import { needsRole } from "#otp/inbox";
 import { checkChange, checkProjectEdit, checkRemoval } from "#otp/role-changes";
 import { beginsToRead, promote, setProject, strip, superviseByRole, takesLead, tell, unsupervise } from "#otp/roles";
@@ -187,6 +188,7 @@ export function update(draft: Draft, args: Args<"projects_update">): Refusal {
   }
   // Reconnect may have skipped a direct attempt while dormant. Retry its original key even on a busy tab.
   if (shared && old.archived) {
+    replayReopens(draft, projectId);
     for (const { key } of draft.next.inFlight) {
       if (draft.next.sessions.get(key.session)?.assignment.projectId === projectId) draft.retries.add(key.session);
     }

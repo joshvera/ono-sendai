@@ -19,6 +19,13 @@ const faults = {
   fallback: ["ono-otp/src/projects.ts", "readsAccountRoles(state, project) && state.roles?.has(role)", "ACCOUNT_ROLES && state.roles?.has(role)"],
   direct: ["ono-otp/src/mailbox.ts", "project.archived && readsAccountRoles(state, project)", "false"],
   inbox: ["ono-otp/src/inbox.ts", "readsAccountRoles(state, owner) ? storedIn(owner)", "false ? storedIn(owner)"],
+  hidden: ["ono-otp/src/queries.ts", "...Object.keys(project.team?.leads ?? {})", ""],
+  vacant: ["ono-otp/src/inbox.ts", "!configured && !addresses.held", "!addresses.held"],
+  unplanned: ["ono-otp/src/inbox.ts", "isLead(owner, write.home) &&", ""],
+  dormant: ["ono-otp/src/host.ts", "&& dormant(draft.next, worker)", "&& false"],
+  forgotten: ["ono-otp/src/projects.ts", "replayReopens(draft, projectId);", ""],
+  late: ["ono-otp/src/host.ts", "if (!pending || pending.confirmed || pending.session !== session)",
+    "if (!pending || pending.confirmed || pending.session !== session || dormant(draft.next, workerOfCommand(pending)))"],
 };
 const fault = process.argv[2];
 if (fault) assert.ok(Object.hasOwn(faults, fault));
@@ -197,13 +204,144 @@ async function repair(cloud) {
     });
 }
 
-const actions = { upgrade, ordinary, repair };
+// A team can have inboxes before it has any holders. Exercise both the
+// project tool and the trimmed answer that ono-handoff uses for a vacancy.
+async function vacant(cloud) {
+  const a = new Account();
+  a.online();
+  const project = a.project("Harbor");
+  a.command({ name: "projects_update", args: { projectId: project,
+    workerRoles: { editor: "Edit.", research: "Local.", proof: "Check." } } });
+  const sender = a.open(project);
+  const readers = [a.open(project), a.open(project)];
+  a.offline();
+  const empty = { vacantSince: 1, toldVacant: false };
+  a.state.projects.get(project).team = { orchestrator: "eng", leads: { eng: empty, research: empty, ops: empty } };
+  const roles = new Map([["eng", { text: "Run." }], ["research", { text: "Account." }],
+    ["ops", { text: "Deploy." }], ["extra", { text: "Unknown." }]]);
+  await seed(cloud, { ...a.state, roles });
+  await cloud.restart();
+  const host = new Onod("h");
+  host.features = capable;
+  await cloud.connect(host);
+  const direct = (await cloud.tool("projects_get", { projectId: project })).project;
+  host.say({ type: "look_up", request: "vacant", session: sender, project, wanted: [{ tool: "projects_get" }] });
+  const lookup = await eventually(() => host.heard.find(m => m.type === "look_up_result" && m.request === "vacant"));
+  const handoff = lookup.answers[0].project;
+  const expected = { editor: "Edit.", research: "Local.", proof: "Check.", eng: "Run.", ops: "Deploy." };
+  const visible = same(direct.workerRoles, expected) && same(direct.roleBindings, {})
+    && same(handoff.roleBindings, {}) && same(handoff.workerRoles, { editor: true, research: true, proof: true, eng: true, ops: true });
+  const bind = (role, id) => cloud.asViewer("projects_role", { projectId: project, role, session: "h:" + id });
+  await bind("editor", sender);
+  let n = 0;
+  async function ask(session, query) {
+    const request = "inbox-" + ++n;
+    host.say({ type: "inbox", request, session, project, query });
+    return (await eventually(() => host.heard.find(m => m.type === "inbox_result" && m.request === request))).answer;
+  }
+  const offer = (home, digit) => ({ kind: "commit", task: home, operation: "offer-" + home,
+    first: sender, conversation: "topic", digest: digit.repeat(64), write: { kind: "offer", as: "editor", home } });
+  const local = await ask(sender, offer("research", "a"));
+  const account = await ask(sender, offer("ops", "b"));
+  const legacy = await ask(sender, offer("proof", "c"));
+  const extra = await ask(sender, offer("extra", "d"));
+  if (!visible || local.kind !== "written" || account.kind !== "written" || legacy.kind !== "written"
+    || extra.kind !== "refused") return false;
+  await cloud.disconnect(host);
+  await cloud.restart();
+  await cloud.connect(host);
+  for (const [i, role] of ["research", "ops"].entries()) {
+    const id = readers[i];
+    const receipt = i === 0 ? local : account;
+    const accept = { kind: "commit", task: role, operation: "accept-" + role, first: id, conversation: "work-" + role,
+      digest: (i === 0 ? "e" : "f").repeat(64), write: { kind: "accept", head: receipt.digest, challenges: [] } };
+    assert.equal((await ask(id, accept)).kind, "refused");
+    await bind(role, id);
+    const list = await ask(id, { kind: "list", role });
+    assert.equal(list.tasks[0].waiting_for, role);
+    assert.equal(list.tasks[0].offer, receipt.digest);
+    assert.equal((await ask(id, accept)).kind, "written");
+    const accepted = await ask(id, { kind: "task", task: role });
+    assert.equal(accepted.tasks[0].status, "accepted");
+    assert.equal(accepted.tasks[0].entries[1].session, id);
+  }
+  return true;
+}
+
+// The previous compatibility Worker (c1b64c65) accepted projects_update
+// archived:true on the 4f1cedda fixture. Keep its four changed fields only.
+async function inherited(cloud, late) {
+  const saved = name => decode(readFileSync(new URL("./shared-role-readers-" + name + ".json", import.meta.url), "utf8"));
+  const before = { ...saved("4f1cedda"), ...saved("c1b64c65") };
+  const [{ confirmed, worker, ...open }] = before.pendingHostCommands.values();
+  const member = before.sessions.get(worker);
+  const projectId = member.assignment.projectId;
+  assert.ok(before.projects.get(projectId).archived && !confirmed && open.command.name === "agents_wake");
+  assert.equal(member.compute, "resuming");
+  assert.equal(member.tabs.at(-1), open.session);
+  await seed(cloud, before);
+  const host = new Onod(open.host);
+  host.answers = false;
+  // In the late case, the old send succeeded but the host lost the reply.
+  if (late) host.carryOut(open);
+  const opens = () => host.heard.filter(m => m.type === "host_command");
+  const pasted = () => host.heard.filter(m => m.type === "deliver");
+  for (const features of [old, capable]) {
+    host.features = features;
+    await cloud.restart();
+    await cloud.connect(host);
+    await barrier(host, open.session);
+    if (opens().length || pasted().length) return false;
+    const sleeping = await read(cloud);
+    if (!same(sleeping.pendingHostCommands, before.pendingHostCommands)) return false;
+    assert.deepEqual(sleeping.sessions.get(worker).tabs, member.tabs);
+    assert.deepEqual(sleeping.mailbox, before.mailbox);
+    if (features === old) await cloud.disconnect(host);
+  }
+  if (late) {
+    host.carryOut(open);
+    await barrier(host, open.session);
+    if ((await read(cloud)).pendingHostCommands.size) return false;
+    host.tab(open.session).ready();
+    await barrier(host, open.session);
+    await cloud.disconnect(host);
+    await cloud.restart();
+    await cloud.connect(host);
+    await barrier(host, open.session);
+    if (opens().length || pasted().length) return false;
+  }
+  await cloud.asViewer("projects_update", { projectId, archived: false });
+  await barrier(host, open.session);
+  if (!same(opens(), late ? [] : [open])) return false;
+  if (!late) {
+    // Lose the replay too. A reconnect must retry the same request.
+    await cloud.disconnect(host);
+    await cloud.restart();
+    await cloud.connect(host);
+    await barrier(host, open.session);
+    assert.deepEqual(opens(), [open, open]);
+    host.carryOut(open);
+    host.tab(open.session).ready();
+  }
+  const mail = before.mailbox.find(m => m.target.session === worker);
+  await eventually(async () => (await read(cloud)).submissions.get(mail.message).status === "delivered", "parked mail");
+  await cloud.disconnect(host);
+  await cloud.restart();
+  await cloud.connect(host);
+  await barrier(host, open.session);
+  const after = await read(cloud);
+  return !after.pendingHostCommands.size && same(after.sessions.get(worker).tabs, member.tabs)
+    && same(opens(), late ? [] : [open, open]) && pasted().length === 1
+    && same(host.tab(open.session).texts, [mail.text]);
+}
+
+const actions = { upgrade, ordinary, repair, vacant, pending: c => inherited(c, false), late: c => inherited(c, true) };
 let state;
 for await (const line of createInterface({ input: process.stdin })) {
   const { op, action } = JSON.parse(line);
   if (op === "quit") break;
   if (op === "reset") {
-    state = { upgraded: false, gated: false, repaired: false };
+    state = { upgraded: false, gated: false, repaired: false, offered: false, replayed: false, settled: false };
     console.log(JSON.stringify({ state }));
     continue;
   }
@@ -211,7 +349,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   let close;
   const cloud = await Worker.start({ after: f => close = f }, { script, access: accessFor(["vera"], ["h"]) });
   try {
-    const field = { upgrade: "upgraded", ordinary: "gated", repair: "repaired" }[name];
+    const field = { upgrade: "upgraded", ordinary: "gated", repair: "repaired",
+      vacant: "offered", pending: "replayed", late: "settled" }[name];
     state[field] = await actions[name](cloud);
     console.log(JSON.stringify({ state, outcome: "took" }));
   } finally {

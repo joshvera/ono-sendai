@@ -3,7 +3,7 @@
 // These are internal operations, not a host protocol or an MCP schema.
 import type { ContractError, Result, Session, State } from "./contract";
 import { invalid, type Draft, type Refusal } from "#otp/draft";
-import { holderOf, isDefined, readsAccountRoles, rolesOf, storedIn } from "#otp/holders";
+import { holderOf, isDefined, isLead, readsAccountRoles, rolesOf, storedIn } from "#otp/holders";
 import { workerOf } from "#otp/tabs";
 
 import type { InboxAnswer, InboxTask, InboxQuery, InboxWrite as Write, InboxStatus } from "./generated/event";
@@ -274,7 +274,11 @@ export function commit(state: State, call: Commit): Committed {
   const role = held ? wanted : rolesOf(state, session)[0] ?? "worker";
   if (write.kind === "offer") {
     const addresses = readsAccountRoles(state, owner) ? storedIn(owner) : undefined;
-    const missing = addresses ? !addresses.held.has(write.home) && !addresses.last.has(write.home) : !isDefined(owner, write.home);
+    // A team can receive work before the first holder of a configured inbox.
+    const configured = owner.team && (isDefined(owner, write.home) || (isLead(owner, write.home) && state.roles?.has(write.home)));
+    const missing = addresses
+      ? !configured && !addresses.held.has(write.home) && !addresses.last.has(write.home)
+      : !isDefined(owner, write.home);
     if (missing || write.home === role)
       return refuse(invalid("home", "Offer to another named role of this project."));
     if (book) return refuse({ code: "already_exists" });
